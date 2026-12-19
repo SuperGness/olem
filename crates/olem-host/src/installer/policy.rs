@@ -61,148 +61,145 @@ pub fn workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bool) -> 
                 "Prefer Olem for code search, editing and isolated verification when suitable.{cwd} Follow project instructions. Use native tools, inspect the diff and run independent checks whenever needed."
             )
         }
-        RulePolicy::Strict => {
-            let block = match host {
-                "codex" => codex_managed_rules_scoped(mode, global),
-                "claude" => claude_managed_rules_scoped(mode, global),
-                "dsh" => dsh_managed_rules_scoped(mode, global),
-                "pi" => pi_managed_rules_scoped(mode, global),
-                "agy" => agy_managed_rules_scoped(mode, global),
-                _ => unreachable!(),
-            };
-            block
-                .trim_start_matches(CLAUDE_BLOCK_START)
-                .trim_end_matches(CLAUDE_BLOCK_END)
-                .trim()
-                .to_owned()
+        RulePolicy::Strict => strict_workflow(host, mode, global),
+    }
+}
+
+impl HostPlan {
+    pub(super) fn save_installation(&mut self, dir: &Path, policy: InstallPolicy) -> Result<()> {
+        let mode = self.report.mode;
+        let settings = Installation {
+            version: env!("CARGO_PKG_VERSION").into(),
+            mode,
+            policy,
+        };
+        let file = ConfigFile::read(dir.join(FILE))?;
+        let content = format!("{}\n", serde_json::to_string_pretty(&settings)?);
+        self.record(
+            file.path.clone(),
+            format!(
+                "save installation (mode={}, rules={}, rewrite={})",
+                mode.as_str(),
+                policy.rules.as_str(),
+                policy.rewrite
+            ),
+        );
+        if file.text()? != Some(&content) {
+            self.files.replace_managed(file, Some(content));
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_installation(&mut self, dir: &Path) -> Result<()> {
+        self.remove(
+            ConfigFile::read(dir.join(FILE))?,
+            "remove Olem installation preferences",
+        );
+        Ok(())
+    }
+
+    pub(super) fn remove_rules(
+        &mut self,
+        path: PathBuf,
+        uninstall_action: Option<&str>,
+    ) -> Result<()> {
+        let file = ConfigFile::read(path)?;
+        let host = self.report.host.as_str();
+        let current = file.marked(RULE_MARKERS)?;
+        if !current
+            .heading()
+            .is_some_and(|heading| owns_heading(heading, host))
+        {
+            return Ok(());
+        }
+        let stripped = current.remove();
+        let delete =
+            stripped.is_empty() && (file.path.ends_with("APPEND_SYSTEM.md") || host == "agy");
+        let action = uninstall_action.map_or_else(
+            || format!("remove legacy {host} workflow block"),
+            str::to_owned,
+        );
+        if delete && uninstall_action.is_some() {
+            self.remove(file, &action);
+        } else if delete {
+            self.record(file.path.clone(), action);
+            self.files.delete(file)?;
+        } else {
+            self.write(file, stripped, action)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_skill(&mut self, dir: PathBuf, legacy: bool) -> Result<()> {
+        let file = if dir.is_symlink() {
+            None
+        } else {
+            let file = ConfigFile::read(dir.join("SKILL.md"))?;
+            file.text()?.is_some_and(managed_skill).then_some(file)
+        };
+        let Some(file) = file else {
+            if legacy && (dir.is_symlink() || dir.try_exists()?) {
+                self.report
+                    .warnings
+                    .push(format!("Preserved unrecognized skill at {}", dir.display()));
+            }
+            return Ok(());
+        };
+        let action = if legacy {
+            "remove legacy repo-level Olem skill"
+        } else {
+            "remove managed Olem skill"
+        };
+        // A shared legacy directory keeps the usual backup. Never rename or
+        // recursively remove a directory another process may still write to.
+        if legacy
+            && fs::read_dir(&dir)?
+                .take(2)
+                .collect::<std::io::Result<Vec<_>>>()?
+                .len()
+                > 1
+        {
+            self.record(file.path.clone(), action);
+            self.files.delete(file)?;
+        } else {
+            self.remove(file, action);
+            self.prune.push(dir);
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_skill(&mut self, dir: &Path, rules: RulePolicy) -> Result<()> {
+        let file = ConfigFile::read(dir.join("skills/olem/SKILL.md"))?;
+        match file.text()? {
+            Some(text) if !managed_skill(text) => return Ok(()),
+            None if rules != RulePolicy::Strict => return Ok(()),
+            _ => {}
+        }
+        self.record(file.path.clone(), "update Olem CLI fallback skill");
+        if rules == RulePolicy::Strict {
+            self.files
+                .write(file, skill_md(self.report.mode, self.report.host == "dsh"))
+        } else {
+            self.files.delete(file)
         }
     }
 }
 
-pub(super) fn save_installation(
-    tx: &mut ConfigTransaction,
-    dir: &Path,
-    mode: OlemMode,
-    policy: InstallPolicy,
-    dry: bool,
-) -> Result<FilePlanAction> {
-    let settings = Installation {
-        version: env!("CARGO_PKG_VERSION").into(),
-        mode,
-        policy,
-    };
-    let file = ConfigFile::read(dir.join(FILE))?;
-    let content = format!("{}\n", serde_json::to_string_pretty(&settings)?);
-    let path = file.path.clone();
-    if file.text()? != Some(&content) {
-        tx.write_managed(file, content);
-    }
-    Ok(plan(
-        path,
-        format!(
-            "save installation (mode={}, rules={}, rewrite={})",
-            mode.as_str(),
-            policy.rules.as_str(),
-            policy.rewrite
-        ),
-        dry,
-    ))
-}
-
-pub(super) fn remove_installation(dir: &Path, dry_run: bool) -> Result<Option<FilePlanAction>> {
-    let path = dir.join(FILE);
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    if !dry_run {
-        fs::remove_file(&path)?;
-    }
-    Ok(Some(plan(
-        path,
-        "remove Olem installation preferences",
-        dry_run,
-    )))
-}
-
-pub(super) fn owns_legacy_rules(text: &str, host: &str) -> bool {
-    managed_heading(text).is_some_and(|h| match host {
+pub(super) fn owns_heading(h: &str, host: &str) -> bool {
+    match host {
         "codex" => h.contains("(Codex,"),
         "dsh" => h.contains("(DeepSeek Harness,"),
         "pi" => h.contains("(Pi,"),
         "claude" => h.starts_with("## Olem Workflow (mode="),
         "agy" => h.contains("(Antigravity,"),
         _ => false,
-    })
-}
-
-pub(super) fn retire_rules(
-    tx: &mut ConfigTransaction,
-    path: PathBuf,
-    host: &str,
-    dry: bool,
-) -> Result<Option<FilePlanAction>> {
-    let file = ConfigFile::read(path.clone())?;
-    let Some(text) = file.text()? else {
-        return Ok(None);
-    };
-    if !owns_legacy_rules(text, host) {
-        return Ok(None);
     }
-    let stripped = remove_delimited_block(text, CLAUDE_BLOCK_START, CLAUDE_BLOCK_END, false);
-    if stripped.is_empty() && host == "pi" && path.ends_with("APPEND_SYSTEM.md") {
-        tx.delete(file)?;
-    } else {
-        tx.write(file, stripped)?;
-    }
-    Ok(Some(plan(
-        path,
-        format!("remove legacy {host} workflow block"),
-        dry,
-    )))
 }
 
 pub(super) fn managed_skill(text: &str) -> bool {
     text.lines().any(|line| {
         line.starts_with("# Olem Skill (mode=") || line.starts_with("# Olem CLI Fallback (mode=")
     })
-}
-
-pub(super) fn remove_skill(dir: &Path, dry: bool) -> Result<Option<FilePlanAction>> {
-    let path = dir.join("SKILL.md");
-    if dir.is_symlink() || !path.try_exists()? || !managed_skill(&fs::read_to_string(&path)?) {
-        return Ok(None);
-    }
-    if !dry {
-        fs::remove_file(&path)?;
-        if fs::read_dir(dir)?.next().is_none() {
-            fs::remove_dir(dir)?;
-        }
-    }
-    Ok(Some(plan(path, "remove managed Olem skill", dry)))
-}
-
-pub(super) fn plan_skill(
-    tx: &mut ConfigTransaction,
-    path: PathBuf,
-    mode: OlemMode,
-    policy: InstallPolicy,
-    dsh: bool,
-    dry: bool,
-) -> Result<Option<FilePlanAction>> {
-    let file = ConfigFile::read(path.clone())?;
-    if let Some(text) = file.text()? {
-        if !managed_skill(text) {
-            return Ok(None);
-        }
-    } else if policy.rules != RulePolicy::Strict {
-        return Ok(None);
-    }
-    if policy.rules == RulePolicy::Strict {
-        tx.write(file, skill_md(mode, dsh))?;
-    } else {
-        tx.delete(file)?;
-    }
-    Ok(Some(plan(path, "update Olem CLI fallback skill", dry)))
 }
 
 // v0.1.12 used a shared markdown block. Another host may have replaced it.
@@ -238,11 +235,10 @@ fn legacy_mode(host: &str, dir: &Path, claude_json: &Path, global: bool) -> Opti
         "dsh" => {
             let from_patch = |path| {
                 let text = fs::read_to_string(path).ok()?;
-                let block = text
-                    .split_once(DSH_YAML_BLOCK_START)?
-                    .1
-                    .split_once(DSH_YAML_BLOCK_END)?
-                    .0;
+                let block = MarkedBlock::parse(&text, PROFILE_MARKERS).ok()?.body;
+                if block.is_empty() {
+                    return None;
+                }
                 Some(
                     block
                         .lines()
@@ -253,7 +249,7 @@ fn legacy_mode(host: &str, dir: &Path, claude_json: &Path, global: bool) -> Opti
             };
             if global {
                 let profiles = dir.join("profiles");
-                collect_dsh_profiles(&profiles, None)
+                detected_dsh_profiles(&profiles)
                     .into_iter()
                     .find_map(|p| from_patch(profiles.join(p).join("cordis.patch.yml")))?
             } else {

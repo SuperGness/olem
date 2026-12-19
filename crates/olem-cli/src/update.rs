@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail};
+use olem_host::installer::install_checked_binary;
 use olem_host::{GlobalHostPaths, detect_host_statuses, find_executable_in_path};
+use olem_proto::TempDirGuard;
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -352,16 +354,12 @@ impl Sha256 {
             self.buf_len = 0;
             data = &data[need..];
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
+        let (blocks, tail) = data.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
+        self.buf[..tail.len()].copy_from_slice(tail);
+        self.buf_len = tail.len();
     }
 
     pub fn finalize_hex(mut self) -> String {
@@ -436,8 +434,8 @@ impl Sha256 {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader =
+        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -464,14 +462,7 @@ pub fn parse_sha256_checksum(raw: &str) -> Result<String> {
     Ok(token)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TargetPlatform {
-    triple: &'static str,
-    archive_ext: &'static str,
-    bin_name: &'static str,
-}
-
-fn detect_target_platform() -> Result<TargetPlatform> {
+fn release_triple() -> Result<&'static str> {
     let os = std::env::consts::OS;
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut arch = std::env::consts::ARCH;
@@ -488,41 +479,17 @@ fn detect_target_platform() -> Result<TargetPlatform> {
         arch = "aarch64";
     }
 
-    match (os, arch) {
-        ("macos", "aarch64") => Ok(TargetPlatform {
-            triple: "aarch64-apple-darwin",
-            archive_ext: "tar.gz",
-            bin_name: "olem",
-        }),
-        ("macos", "x86_64") => Ok(TargetPlatform {
-            triple: "x86_64-apple-darwin",
-            archive_ext: "tar.gz",
-            bin_name: "olem",
-        }),
-        ("linux", "x86_64") => Ok(TargetPlatform {
-            triple: "x86_64-unknown-linux-gnu",
-            archive_ext: "tar.gz",
-            bin_name: "olem",
-        }),
-        ("linux", "aarch64") => Ok(TargetPlatform {
-            triple: "aarch64-unknown-linux-gnu",
-            archive_ext: "tar.gz",
-            bin_name: "olem",
-        }),
-        ("windows", "x86_64") => Ok(TargetPlatform {
-            triple: "x86_64-pc-windows-msvc",
-            archive_ext: "zip",
-            bin_name: "olem.exe",
-        }),
-        ("windows", "aarch64") => Ok(TargetPlatform {
-            triple: "aarch64-pc-windows-msvc",
-            archive_ext: "zip",
-            bin_name: "olem.exe",
-        }),
+    Ok(match (os, arch) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         _ => bail!(
             "unsupported platform {os}-{arch} for prebuilt updates; build from source with `cargo build --release -p olem-cli`"
         ),
-    }
+    })
 }
 
 fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
@@ -547,7 +514,7 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
     let mut redirect_err: Option<String> = None;
 
     // 1. Prefer redirect URL resolution — avoids GitHub REST API 60 req/hr unauthenticated rate limit.
-    if let Some(curl) = find_curl_bin() {
+    if let Some(curl) = find_executable_in_path("curl") {
         let mut cmd = Command::new(&curl);
         cmd.args([
             "-fsSLI",
@@ -612,14 +579,14 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
 
     // 2. Fallback: GitHub REST API (supports GITHUB_TOKEN / GH_TOKEN securely via curl stdin config).
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let body = fetch_text_api(&api_url).with_context(|| match redirect_err {
+    let body = fetch_release(&api_url, None).with_context(|| match redirect_err {
         Some(ref re) if !re.is_empty() => {
             format!("failed to resolve latest release for {repo} (redirect check: {re})")
         }
         _ => format!("failed to resolve latest release for {repo}"),
     })?;
     let parsed: serde_json::Value =
-        serde_json::from_str(&body).context("GitHub releases API returned invalid JSON")?;
+        serde_json::from_slice(&body).context("GitHub releases API returned invalid JSON")?;
     if let Some(tag) = parsed.get("tag_name").and_then(|v| v.as_str()) {
         return SemVer::parse(tag)
             .with_context(|| format!("invalid tag_name '{tag}' returned by GitHub API"));
@@ -630,197 +597,112 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
     bail!("no published release found for {repo}")
 }
 
-fn find_curl_bin() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        find_executable_in_path("curl.exe").or_else(|| find_executable_in_path("curl"))
-    }
-    #[cfg(not(windows))]
-    {
-        find_executable_in_path("curl")
-    }
-}
-
 fn dev_null_path() -> &'static str {
-    #[cfg(windows)]
-    {
-        "NUL"
-    }
-    #[cfg(not(windows))]
-    {
-        "/dev/null"
-    }
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
-fn fetch_text_api(url: &str) -> Result<String> {
-    if let Some(curl) = find_curl_bin() {
-        let mut cmd = Command::new(&curl);
+/// API responses go to stdout. Release assets stream directly to a temporary file.
+fn fetch_release(url: &str, dest: Option<&Path>) -> Result<Vec<u8>> {
+    let timeout = if dest.is_some() { "180" } else { "30" };
+    let mut cmd;
+    let mut token = None;
+    if let Some(curl) = find_executable_in_path("curl") {
+        cmd = Command::new(curl);
         cmd.args([
             "-fsSL",
             "--connect-timeout",
             "15",
             "--max-time",
-            "30",
+            timeout,
             "--retry",
-            "2",
-            "-H",
-            "Accept: application/vnd.github+json",
+        ]);
+        if let Some(path) = dest {
+            cmd.args(["3", "--retry-delay", "1", "-o"]).arg(path);
+        } else {
+            cmd.args(["2", "-H", "Accept: application/vnd.github+json"]);
+        }
+        cmd.args([
             "-H",
             concat!("User-Agent: olem/", env!("CARGO_PKG_VERSION")),
         ]);
-        // Pass auth header via stdin config (`-K -`) so token never appears in process args (`ps`).
-        let token = github_auth_token();
+        token = github_auth_token();
         if token.is_some() {
             cmd.args(["-K", "-"]).stdin(Stdio::piped());
         }
-        cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
-        olem_proto::configure_no_window_std(&mut cmd, false);
-        let mut child = cmd.spawn().context("failed to spawn curl")?;
-        if let Some(tok) = token
-            && let Some(mut stdin) = child.stdin.take()
+        cmd.arg(url);
+    } else {
+        #[cfg(not(windows))]
         {
-            let _ = writeln!(stdin, "header = \"Authorization: Bearer {tok}\"");
-        }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!("HTTP request failed ({}): {}", url, err.trim());
-        }
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-    }
-
-    #[cfg(windows)]
-    {
-        let script = format!(
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-             $ProgressPreference = 'SilentlyContinue'; \
-             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
-             $h = @{{ 'User-Agent' = 'olem/{}'; 'Accept' = 'application/vnd.github+json' }}; \
-             if ($env:GITHUB_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN }} \
-             elseif ($env:GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }}; \
-             (Invoke-WebRequest -Uri '{}' -Headers $h -UseBasicParsing -TimeoutSec 30).Content",
-            env!("CARGO_PKG_VERSION"),
-            url.replace('\'', "''")
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Command", &script]);
-        olem_proto::configure_no_window_std(&mut cmd, false);
-        let out = cmd
-            .output()
-            .context("failed to run powershell for HTTP request")?;
-        if !out.status.success() {
-            bail!(
-                "PowerShell HTTP request failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(wget) = find_executable_in_path("wget") {
-            let out = Command::new(&wget)
-                .args([
-                    "-qO-",
-                    "--timeout=30",
-                    "--header=Accept: application/vnd.github+json",
-                    url,
-                ])
-                .output()
-                .context("failed to run wget")?;
-            if !out.status.success() {
-                bail!("wget request failed for {url}");
+            let wget = find_executable_in_path("wget")
+                .context("neither 'curl' nor 'wget' was found in PATH")?;
+            cmd = Command::new(wget);
+            cmd.args(["-q", "--timeout=30"]);
+            if let Some(path) = dest {
+                cmd.args(["--tries=3", "-O"]).arg(path);
+            } else {
+                cmd.args(["-O", "-", "--header=Accept: application/vnd.github+json"]);
             }
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            cmd.arg(url);
         }
-        bail!("neither 'curl' nor 'wget' was found in PATH")
-    }
-}
-
-fn download_file(url: &str, dest: &Path) -> Result<()> {
-    if let Some(curl) = find_curl_bin() {
-        let mut cmd = Command::new(&curl);
-        cmd.args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "1",
-            "-H",
-            concat!("User-Agent: olem/", env!("CARGO_PKG_VERSION")),
-            "-o",
-        ])
-        .arg(dest);
-        let token = github_auth_token();
-        if token.is_some() {
-            cmd.args(["-K", "-"]).stdin(Stdio::piped());
-        }
-        cmd.arg(url).stdout(Stdio::null()).stderr(Stdio::piped());
-        olem_proto::configure_no_window_std(&mut cmd, false);
-        let mut child = cmd.spawn().context("failed to spawn curl")?;
-        if let Some(tok) = token
-            && let Some(mut stdin) = child.stdin.take()
+        #[cfg(windows)]
         {
-            let _ = writeln!(stdin, "header = \"Authorization: Bearer {tok}\"");
-        }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!("failed to download {} ({})", url, err.trim());
-        }
-        return Ok(());
-    }
-
-    #[cfg(windows)]
-    {
-        let script = format!(
-            "$ProgressPreference = 'SilentlyContinue'; \
-             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
-             $h = @{{ 'User-Agent' = 'olem/{}' }}; \
-             if ($env:GITHUB_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN }} \
-             elseif ($env:GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }}; \
-             Invoke-WebRequest -Uri '{}' -OutFile '{}' -Headers $h -UseBasicParsing -TimeoutSec 180",
-            env!("CARGO_PKG_VERSION"),
-            url.replace('\'', "''"),
-            dest.to_string_lossy().replace('\'', "''")
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Command", &script]);
-        olem_proto::configure_no_window_std(&mut cmd, false);
-        let out = cmd
-            .output()
-            .context("failed to spawn powershell to download release")?;
-        if !out.status.success() {
-            bail!(
-                "failed to download {}: {}",
-                url,
-                String::from_utf8_lossy(&out.stderr).trim()
+            let mut script = format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
+                 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
+                 $h = @{{ 'User-Agent' = 'olem/{}' }}; \
+                 if ($env:GITHUB_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN }} \
+                 elseif ($env:GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }}; ",
+                env!("CARGO_PKG_VERSION")
             );
-        }
-        return Ok(());
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(wget) = find_executable_in_path("wget") {
-            let out = Command::new(&wget)
-                .args(["-q", "--timeout=30", "--tries=3", "-O"])
-                .arg(dest)
-                .arg(url)
-                .output()
-                .context("failed to spawn wget")?;
-            if !out.status.success() {
-                bail!("wget failed to download {url}");
+            let request = format!(
+                "Invoke-WebRequest -Uri '{}' -Headers $h -UseBasicParsing -TimeoutSec {timeout}",
+                url.replace('\'', "''")
+            );
+            if let Some(path) = dest {
+                script.push_str(&format!(
+                    "{request} -OutFile '{}'",
+                    path.to_string_lossy().replace('\'', "''")
+                ));
+            } else {
+                script.push_str(&format!(
+                    "$h['Accept'] = 'application/vnd.github+json'; ({request}).Content"
+                ));
             }
-            return Ok(());
+            cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", &script]);
         }
-        bail!("neither 'curl' nor 'wget' was found in PATH")
     }
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    let agent = cmd.get_program().to_string_lossy().into_owned();
+    cmd.stdout(if dest.is_some() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    })
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to run {agent} for {url}"))?;
+    // Pass the header on stdin so command-line diagnostics cannot expose the credential.
+    let header = token
+        .map(|secret| {
+            writeln!(
+                child.stdin.take().expect("curl has piped stdin"),
+                "header = \"Authorization: Bearer {secret}\""
+            )
+        })
+        .transpose();
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!(
+            "{agent} failed to fetch {url} ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    header.context("failed to supply GitHub authorization to curl")?;
+    Ok(output.stdout)
 }
 
 fn find_tar_bin() -> Option<PathBuf> {
@@ -844,107 +726,74 @@ fn find_tar_bin() -> Option<PathBuf> {
     find_executable_in_path("tar")
 }
 
-fn extract_archive(archive: &Path, extract_dir: &Path, is_zip: bool) -> Result<()> {
+fn extract_archive(archive: &Path, extract_dir: &Path) -> Result<()> {
     fs::create_dir_all(extract_dir)?;
-    if is_zip {
-        // Windows 10/11 includes bsdtar (`tar.exe`) which extracts .zip reliably and fast.
-        if let Some(tar_bin) = find_tar_bin() {
-            let mut cmd = Command::new(&tar_bin);
-            cmd.arg("-xf").arg(archive).arg("-C").arg(extract_dir);
-            olem_proto::configure_no_window_std(&mut cmd, false);
-            let out = cmd.output();
-            if let Ok(o) = out
-                && o.status.success()
-            {
-                return Ok(());
-            }
-        }
-        #[cfg(windows)]
-        {
-            let script = format!(
-                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                archive.to_string_lossy().replace('\'', "''"),
-                extract_dir.to_string_lossy().replace('\'', "''")
-            );
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoProfile", "-Command", &script]);
-            olem_proto::configure_no_window_std(&mut cmd, false);
-            let out = cmd.output().context("failed to run Expand-Archive")?;
-            if !out.status.success() {
-                bail!(
-                    "Expand-Archive failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            return Ok(());
-        }
-        #[cfg(not(windows))]
-        {
-            if let Some(unzip) = find_executable_in_path("unzip") {
-                let out = Command::new(&unzip)
-                    .args(["-qq", "-o"])
-                    .arg(archive)
-                    .arg("-d")
-                    .arg(extract_dir)
-                    .output()
-                    .context("failed to spawn unzip")?;
-                if out.status.success() {
-                    return Ok(());
-                }
-            }
-            bail!("unable to extract .zip archive (install 'unzip' or provide a .tar.gz archive)");
-        }
-    } else {
-        let tar_bin = find_tar_bin()
-            .ok_or_else(|| anyhow::anyhow!("required command 'tar' was not found in PATH"))?;
-        let mut cmd = Command::new(&tar_bin);
-        cmd.arg("-xzf").arg(archive).arg("-C").arg(extract_dir);
+    let zip = archive
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    if let Some(tar) = find_tar_bin() {
+        let mut cmd = Command::new(tar);
+        cmd.arg(if zip { "-xf" } else { "-xzf" })
+            .arg(archive)
+            .arg("-C")
+            .arg(extract_dir);
         olem_proto::configure_no_window_std(&mut cmd, false);
-        let out = cmd.output().context("failed to spawn tar")?;
-        if !out.status.success() {
-            bail!(
+        match cmd.output() {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) if !zip => bail!(
                 "tar extraction failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            );
+            ),
+            Err(err) if !zip => return Err(err).context("failed to spawn tar"),
+            _ => {}
         }
-        Ok(())
+    } else if !zip {
+        bail!("required command 'tar' was not found in PATH");
     }
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &format!(
+            "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            archive.to_string_lossy().replace('\'', "''"),
+            extract_dir.to_string_lossy().replace('\'', "''")
+        )]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = Command::new(find_executable_in_path("unzip").context(
+            "unable to extract .zip archive (install 'unzip' or provide a .tar.gz archive)",
+        )?);
+        cmd.args(["-qq", "-o"])
+            .arg(archive)
+            .arg("-d")
+            .arg(extract_dir);
+        cmd
+    };
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    let out = cmd.output().context("failed to run zip extractor")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "zip extraction failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
 }
 
-/// Safely locates the extracted regular binary file (rejects symlinks and paths outside `extract_dir`).
 fn find_extracted_binary(extract_dir: &Path, bin_name: &str) -> Result<PathBuf> {
-    let direct = extract_dir.join(bin_name);
-    if let Ok(meta) = fs::symlink_metadata(&direct)
-        && meta.is_file()
-        && !meta.file_type().is_symlink()
-        && meta.len() > 0
-    {
-        return Ok(direct);
-    }
-
     let mut stack = vec![(extract_dir.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 {
-            continue;
+        let binary = dir.join(bin_name);
+        if fs::symlink_metadata(&binary).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Ok(binary);
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push((p, depth + 1));
-            } else if meta.is_file()
-                && meta.len() > 0
-                && p.file_name().and_then(|n| n.to_str()) == Some(bin_name)
-            {
-                return Ok(p);
+        if depth < 4 {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    stack.push((entry.path(), depth + 1));
+                }
             }
         }
     }
@@ -953,13 +802,8 @@ fn find_extracted_binary(extract_dir: &Path, bin_name: &str) -> Result<PathBuf> 
 
 /// Probes that `dest_dir` is writable BEFORE downloading a remote release archive.
 fn probe_dir_writable(dest_dir: &Path) -> Result<()> {
-    let probe = dest_dir.join(format!(".olem-write-probe-{}", std::process::id()));
-    match File::create(&probe) {
-        Ok(f) => {
-            drop(f);
-            let _ = fs::remove_file(&probe);
-            Ok(())
-        }
+    match TempDirGuard::new_in(dest_dir, ".olem-write-probe") {
+        Ok(_) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             #[cfg(windows)]
             let hint = "Run your terminal as Administrator";
@@ -975,81 +819,17 @@ fn probe_dir_writable(dest_dir: &Path) -> Result<()> {
     }
 }
 
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self> {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        for attempt in 0..16u32 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let candidate = base.join(format!("{prefix}-{pid}-{nanos:x}-{attempt}"));
-            match fs::create_dir(&candidate) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
-                    }
-                    return Ok(Self { path: candidate });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!(
-                            "failed to create temporary directory {}",
-                            candidate.display()
-                        )
-                    });
-                }
-            }
-        }
-        bail!(
-            "failed to allocate a unique temporary directory under {}",
-            base.display()
-        )
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(ref p) = self.path {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
 /// Executes `<bin> --version` to verify architecture, dynamic linking, and integrity before swapping.
-fn verify_staged_binary(staged_bin: &Path) -> Result<Option<SemVer>> {
+fn verify_staged_binary(staged_bin: &Path, expected: Option<&SemVer>) -> Result<Option<SemVer>> {
+    #[cfg(target_os = "macos")]
+    if let Some(xattr) = find_executable_in_path("xattr") {
+        let _ = Command::new(xattr)
+            .args(["-d", "com.apple.quarantine"])
+            .arg(staged_bin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let mut cmd = Command::new(staged_bin);
     cmd.arg("--version");
     olem_proto::configure_no_window_std(&mut cmd, false);
@@ -1073,185 +853,72 @@ fn verify_staged_binary(staged_bin: &Path) -> Result<Option<SemVer>> {
         .split_whitespace()
         .last()
         .and_then(|tok| SemVer::parse(tok).ok());
+    if let Some(expected) = expected {
+        let found = parsed.as_ref().with_context(|| {
+            format!("downloaded binary did not report a valid version, expected {expected}")
+        })?;
+        anyhow::ensure!(
+            found == expected,
+            "release version mismatch: expected {expected}, downloaded binary reports {found}"
+        );
+    }
     Ok(parsed)
 }
 
-fn prepare_staged_binary(src: &Path, dest_bin: &Path) -> Result<(PathBuf, TempFileGuard)> {
-    let dest_dir = dest_bin.parent().ok_or_else(|| {
-        anyhow::anyhow!(
-            "target binary '{}' has no parent directory",
-            dest_bin.display()
-        )
-    })?;
-    #[cfg(windows)]
-    let stage_name = format!(".olem-update-tmp-{}.exe", std::process::id());
-    #[cfg(not(windows))]
-    let stage_name = format!(".olem-update-tmp-{}", std::process::id());
-
-    let staged_path = dest_dir.join(stage_name);
-    let guard = TempFileGuard::new(staged_path.clone());
-
-    let mut src_file = File::open(src)
-        .with_context(|| format!("failed to read extracted binary {}", src.display()))?;
-    let mut dst_file = File::create(&staged_path)
-        .with_context(|| format!("failed to create staging file {}", staged_path.display()))?;
-    std::io::copy(&mut src_file, &mut dst_file)?;
-    dst_file.sync_all().with_context(|| {
-        format!(
-            "failed to flush staged binary {} to disk",
-            staged_path.display()
-        )
-    })?;
-    drop(dst_file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755))?;
+fn refresh_configured_hosts(report: &mut UpdateReport, binary: &Path, opts: &UpdateOptions) {
+    if opts.no_refresh {
+        return;
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        if find_executable_in_path("xattr").is_some() {
-            let _ = Command::new("xattr")
-                .args(["-d", "com.apple.quarantine"])
-                .arg(&staged_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+    let paths = match GlobalHostPaths::from_env() {
+        Ok(paths) => paths,
+        Err(err) => {
+            report
+                .notes
+                .push(format!("Could not check host configuration: {err:#}"));
+            return;
         }
-    }
-
-    Ok((staged_path, guard))
-}
-
-fn swap_binary_atomic(staged_path: &Path, dest_bin: &Path, mut guard: TempFileGuard) -> Result<()> {
-    #[cfg(windows)]
+    };
+    for host in detect_host_statuses(&paths)
+        .into_iter()
+        .filter(|h| h.configured)
     {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let backup = PathBuf::from(format!(
-            "{}.old.{}.{nanos}",
-            dest_bin.display(),
-            std::process::id()
-        ));
-        let had_existing = dest_bin.exists();
-        if had_existing {
-            olem_proto::rename_with_windows_retry(dest_bin, &backup).with_context(|| {
-                format!(
-                    "failed to move current binary '{}' aside to '{}' before replacement",
-                    dest_bin.display(),
-                    backup.display()
-                )
-            })?;
-        }
-        if let Err(err) = olem_proto::rename_with_windows_retry(staged_path, dest_bin) {
-            if had_existing {
-                let _ = olem_proto::rename_with_windows_retry(&backup, dest_bin);
+        let mode = opts
+            .mode_override
+            .clone()
+            .or(host.configured_mode)
+            .unwrap_or_else(|| "full".into());
+        let error = if opts.dry_run {
+            None
+        } else {
+            let mut cmd = Command::new(binary);
+            olem_proto::configure_no_window_std(&mut cmd, false);
+            if let Some(dir) = binary.parent() {
+                cmd.env("OLEM_INSTALL_DIR", dir);
             }
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to install new binary to '{}' (restored previous binary)",
-                    dest_bin.display()
-                )
-            });
-        }
-        guard.disarm();
-        // Best-effort cleanup; if currently running on Windows, `.old*` is swept on next update/uninstall.
-        let _ = olem_proto::remove_file_with_windows_retry(&backup);
-        cleanup_stale_windows_backup(dest_bin);
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    {
-        fs::rename(staged_path, dest_bin)
-            .with_context(|| format!("failed to atomically replace '{}'", dest_bin.display()))?;
-        guard.disarm();
-        Ok(())
-    }
-}
-
-fn cleanup_stale_windows_backup(dest_bin: &Path) {
-    #[cfg(windows)]
-    {
-        if let (Some(parent), Some(base_name)) = (
-            dest_bin.parent(),
-            dest_bin.file_name().and_then(|n| n.to_str()),
-        ) {
-            let old_prefix = format!("{base_name}.old");
-            if let Ok(entries) = fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str()
-                        && name.starts_with(&old_prefix)
-                    {
-                        let _ = fs::remove_file(entry.path());
-                    }
+            match cmd
+                .args(["setup", "--host", host.id, "--mode", &mode, "--binary"])
+                .arg(binary)
+                .output()
+            {
+                Ok(out) if out.status.success() => None,
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    Some(if stderr.trim().is_empty() {
+                        format!("exit status {:?}", out.status.code())
+                    } else {
+                        stderr.trim().to_owned()
+                    })
                 }
+                Err(err) => Some(err.to_string()),
             }
-        }
+        };
+        report.refreshed_hosts.push(HostRefreshOutcome {
+            host: host.id.to_owned(),
+            mode,
+            refreshed: !opts.dry_run && error.is_none(),
+            error,
+        });
     }
-    #[cfg(not(windows))]
-    let _ = dest_bin;
-}
-
-fn refresh_configured_hosts(
-    new_binary: &Path,
-    gpaths: &GlobalHostPaths,
-    mode_override: Option<&str>,
-) -> Vec<HostRefreshOutcome> {
-    let statuses = detect_host_statuses(gpaths);
-    let mut results = Vec::new();
-    let bin_dir = new_binary.parent();
-    for h in statuses.into_iter().filter(|h| h.configured) {
-        let mode = mode_override
-            .or(h.configured_mode.as_deref())
-            .unwrap_or("full")
-            .to_string();
-        let mut cmd = Command::new(new_binary);
-        olem_proto::configure_no_window_std(&mut cmd, false);
-        if let Some(dir) = bin_dir {
-            cmd.env("OLEM_INSTALL_DIR", dir);
-        }
-        let out = cmd
-            .args(["setup", "--host", h.id, "--mode", &mode, "--binary"])
-            .arg(new_binary)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => {
-                results.push(HostRefreshOutcome {
-                    host: h.id.to_string(),
-                    mode,
-                    refreshed: true,
-                    error: None,
-                });
-            }
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                let msg = if stderr.is_empty() {
-                    format!("exit status {:?}", o.status.code())
-                } else {
-                    stderr
-                };
-                results.push(HostRefreshOutcome {
-                    host: h.id.to_string(),
-                    mode,
-                    refreshed: false,
-                    error: Some(msg),
-                });
-            }
-            Err(e) => {
-                results.push(HostRefreshOutcome {
-                    host: h.id.to_string(),
-                    mode,
-                    refreshed: false,
-                    error: Some(e.to_string()),
-                });
-            }
-        }
-    }
-    results
 }
 
 fn outdated_host_notes(gpaths: &GlobalHostPaths, cur_ver: &str) -> Vec<String> {
@@ -1271,382 +938,179 @@ fn outdated_host_notes(gpaths: &GlobalHostPaths, cur_ver: &str) -> Vec<String> {
 }
 
 pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
-    let current_ver_str = env!("CARGO_PKG_VERSION").to_string();
-    let current_ver = SemVer::parse(&current_ver_str)?;
-
-    let raw_target_bin = match &opts.binary {
-        Some(b) => b.clone(),
+    let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
+    let raw = match &opts.binary {
+        Some(path) => path.clone(),
         None => std::env::current_exe().context("cannot determine current olem binary path")?,
     };
-    let resolved_target_bin = olem_proto::normalize_canon_path(&raw_target_bin);
-    let origin = classify_install_origin(&raw_target_bin, &resolved_target_bin);
-
-    // Offline local archive path (`--from-archive`)
-    if let Some(ref archive_path) = opts.from_archive {
-        if !archive_path.is_file() {
-            bail!("archive not found: {}", archive_path.display());
-        }
-        if origin != InstallOrigin::Standalone && opts.binary.is_none() && !opts.check_only {
-            return Ok(UpdateReport {
-                status: "managed_externally".to_string(),
-                current_version: current_ver_str,
-                target_version: None,
-                install_origin: origin.as_str().to_string(),
-                binary_path: Some(resolved_target_bin),
-                target_triple: None,
-                sha256: None,
-                refreshed_hosts: Vec::new(),
-                upgrade_command: origin.upgrade_hint().map(str::to_string),
-                notes: vec![format!(
-                    "Olem appears to be managed by {} — pass `--binary <path>` to target a standalone binary.",
-                    origin.as_str()
-                )],
-            });
-        }
-
-        let sha_candidate = opts.sha256_file.clone().or_else(|| {
-            let sidecar = PathBuf::from(format!("{}.sha256", archive_path.display()));
-            if sidecar.is_file() {
-                Some(sidecar)
-            } else {
-                None
-            }
-        });
-        let verified_sha = if let Some(ref sha_path) = sha_candidate {
-            let expected =
-                parse_sha256_checksum(&fs::read_to_string(sha_path).with_context(|| {
-                    format!("failed to read checksum file {}", sha_path.display())
-                })?)?;
-            let actual = sha256_file(archive_path)?;
-            if expected != actual {
-                bail!(
-                    "SHA-256 verification failed for {}! Expected {expected}, got {actual}",
-                    archive_path.display()
-                );
-            }
-            Some(actual)
-        } else {
-            Some(sha256_file(archive_path)?)
-        };
-
-        let is_zip = archive_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-        #[cfg(windows)]
-        let bin_name = "olem.exe";
-        #[cfg(not(windows))]
-        let bin_name = "olem";
-
-        let tmp = TempDirGuard::create("olem-update-extract")?;
-        let extract_dir = tmp.path().join("extract");
-        extract_archive(archive_path, &extract_dir, is_zip)?;
-        let extracted_bin = find_extracted_binary(&extract_dir, bin_name)?;
-
-        let dest_dir = resolved_target_bin.parent().ok_or_else(|| {
-            anyhow::anyhow!(
+    let binary = olem_proto::normalize_canon_path(&raw);
+    let origin = classify_install_origin(&raw, &binary);
+    let managed = origin != InstallOrigin::Standalone && opts.binary.is_none();
+    let mut report = UpdateReport {
+        status: String::new(),
+        current_version: current.to_string(),
+        target_version: None,
+        install_origin: origin.as_str().into(),
+        binary_path: Some(binary.clone()),
+        target_triple: None,
+        sha256: None,
+        refreshed_hosts: Vec::new(),
+        upgrade_command: None,
+        notes: Vec::new(),
+    };
+    let destination = || {
+        let parent = binary.parent().with_context(|| {
+            format!(
                 "target binary '{}' has no parent directory",
-                resolved_target_bin.display()
+                binary.display()
             )
         })?;
-        if opts.binary.is_some() && !opts.dry_run && !opts.check_only {
-            fs::create_dir_all(dest_dir)?;
-        }
-        if !opts.dry_run && !opts.check_only {
-            probe_dir_writable(dest_dir)?;
-        }
-
-        let (staged_path, guard) = if !opts.dry_run && !opts.check_only {
-            prepare_staged_binary(&extracted_bin, &resolved_target_bin)?
-        } else {
-            // For dry-run/check, verify inside temp dir without touching dest_dir
-            let probe_stage = tmp.path().join(bin_name);
-            fs::copy(&extracted_bin, &probe_stage)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&probe_stage, fs::Permissions::from_mode(0o755));
-            }
-            (probe_stage, TempFileGuard::new(tmp.path().join(bin_name)))
-        };
-        let detected_ver = verify_staged_binary(&staged_path)?;
-        let target_ver_str = detected_ver.as_ref().map(ToString::to_string);
-
-        if opts.check_only || opts.dry_run {
-            let status = if opts.dry_run {
-                "dry_run"
-            } else if detected_ver.as_ref().is_some_and(|v| v > &current_ver) {
-                "update_available"
-            } else {
-                "up_to_date"
-            };
-            return Ok(UpdateReport {
-                status: status.to_string(),
-                current_version: current_ver_str,
-                target_version: target_ver_str,
-                install_origin: origin.as_str().to_string(),
-                binary_path: Some(resolved_target_bin),
-                target_triple: None,
-                sha256: verified_sha,
-                refreshed_hosts: Vec::new(),
-                upgrade_command: None,
-                notes: vec![format!("Verified local archive {}", archive_path.display())],
-            });
-        }
-
-        cleanup_stale_windows_backup(&resolved_target_bin);
-        swap_binary_atomic(&staged_path, &resolved_target_bin, guard)?;
-
-        let refreshed_hosts = if opts.no_refresh {
-            Vec::new()
-        } else if let Ok(gpaths) = GlobalHostPaths::from_env() {
-            refresh_configured_hosts(&resolved_target_bin, &gpaths, opts.mode_override.as_deref())
-        } else {
-            Vec::new()
-        };
-
-        let status = match detected_ver {
-            Some(ref v) if v > &current_ver => "updated",
-            Some(ref v) if v < &current_ver => "downgraded",
-            _ => "reinstalled",
-        };
-        return Ok(UpdateReport {
-            status: status.to_string(),
-            current_version: current_ver_str,
-            target_version: target_ver_str,
-            install_origin: origin.as_str().to_string(),
-            binary_path: Some(resolved_target_bin),
-            target_triple: None,
-            sha256: verified_sha,
-            refreshed_hosts,
-            upgrade_command: None,
-            notes: vec![
-                "Running MCP sessions and daemons will auto-retire and pick up the new binary on next use."
-                    .to_string(),
-            ],
-        });
-    }
-
-    // Remote GitHub Releases path
-    let repo = validate_repo_slug(&opts.repo)?;
-    let platform = detect_target_platform()?;
-
-    let explicit_version = !opts.version.eq_ignore_ascii_case("latest");
-    let target_ver = if explicit_version {
-        SemVer::parse(&opts.version)?
-    } else {
-        resolve_latest_release_tag(repo)?
+        probe_dir_writable(parent)
     };
 
-    let target_ver_str = target_ver.to_string();
-    let cmp = target_ver.cmp(&current_ver);
-
-    // Handle externally managed installations (Homebrew / npm / npx / cargo dev build)
-    if origin != InstallOrigin::Standalone && opts.binary.is_none() {
-        let status = if opts.check_only {
-            match cmp {
-                Ordering::Greater => "update_available",
-                Ordering::Equal => "up_to_date",
-                Ordering::Less => "newer_than_release",
-            }
-        } else {
-            "managed_externally"
-        };
-        let mut notes = Vec::new();
-        if let Some(hint) = origin.upgrade_hint() {
-            notes.push(format!(
-                "Olem is managed by {} ({}). Upgrade via: {}",
-                origin.as_str(),
-                resolved_target_bin.display(),
-                hint
+    let tmp;
+    let (archive, checksum, release) = if let Some(local) = &opts.from_archive {
+        anyhow::ensure!(local.is_file(), "archive not found: {}", local.display());
+        if managed && !opts.check_only {
+            report.status = "managed_externally".into();
+            report.upgrade_command = origin.upgrade_hint().map(str::to_string);
+            report.notes.push(format!(
+                "Olem appears to be managed by {} — pass `--binary <path>` to target a standalone binary.",
+                origin.as_str()
             ));
+            return Ok(report);
         }
-        return Ok(UpdateReport {
-            status: status.to_string(),
-            current_version: current_ver_str,
-            target_version: Some(target_ver_str),
-            install_origin: origin.as_str().to_string(),
-            binary_path: Some(resolved_target_bin),
-            target_triple: Some(platform.triple.to_string()),
-            sha256: None,
-            refreshed_hosts: Vec::new(),
-            upgrade_command: origin.upgrade_hint().map(str::to_string),
-            notes,
+        let sha = opts.sha256_file.clone().or_else(|| {
+            let mut name = local.as_os_str().to_owned();
+            name.push(".sha256");
+            let path = PathBuf::from(name);
+            path.is_file().then_some(path)
         });
-    }
-
-    // Version comparison short-circuits (up-to-date, newer local build, or --check)
-    if opts.check_only {
-        let status = match cmp {
-            Ordering::Greater => "update_available",
-            Ordering::Equal => "up_to_date",
-            Ordering::Less if explicit_version => "downgrade_available",
-            Ordering::Less => "newer_than_release",
-        };
-        let notes = GlobalHostPaths::from_env()
-            .map(|gp| outdated_host_notes(&gp, &current_ver_str))
-            .unwrap_or_default();
-        return Ok(UpdateReport {
-            status: status.to_string(),
-            current_version: current_ver_str,
-            target_version: Some(target_ver_str),
-            install_origin: origin.as_str().to_string(),
-            binary_path: Some(resolved_target_bin),
-            target_triple: Some(platform.triple.to_string()),
-            sha256: None,
-            refreshed_hosts: Vec::new(),
-            upgrade_command: None,
-            notes,
-        });
-    }
-
-    if cmp == Ordering::Equal && !opts.force {
-        let notes = GlobalHostPaths::from_env()
-            .map(|gp| outdated_host_notes(&gp, &current_ver_str))
-            .unwrap_or_default();
-        return Ok(UpdateReport {
-            status: "up_to_date".to_string(),
-            current_version: current_ver_str,
-            target_version: Some(target_ver_str),
-            install_origin: origin.as_str().to_string(),
-            binary_path: Some(resolved_target_bin),
-            target_triple: Some(platform.triple.to_string()),
-            sha256: None,
-            refreshed_hosts: Vec::new(),
-            upgrade_command: None,
-            notes,
-        });
-    }
-
-    if cmp == Ordering::Less && !explicit_version && !opts.force {
-        return Ok(UpdateReport {
-            status: "newer_than_release".to_string(),
-            current_version: current_ver_str.clone(),
-            target_version: Some(target_ver_str.clone()),
-            install_origin: origin.as_str().to_string(),
-            binary_path: Some(resolved_target_bin),
-            target_triple: Some(platform.triple.to_string()),
-            sha256: None,
-            refreshed_hosts: Vec::new(),
-            upgrade_command: None,
-            notes: vec![format!(
-                "Current binary (v{current_ver_str}) is newer than latest release (v{target_ver_str}). Pass `--version v{target_ver_str} --force` to downgrade."
-            )],
-        });
-    }
-
-    let tag = target_ver.tag();
-    let archive_name = format!("olem-{tag}-{}.{}", platform.triple, platform.archive_ext);
-    let base_url = format!("https://github.com/{repo}/releases/download/{tag}");
-    let archive_url = format!("{base_url}/{archive_name}");
-    let sha_url = format!("{archive_url}.sha256");
-
-    if opts.dry_run {
-        let configured_hosts: Vec<HostRefreshOutcome> = if opts.no_refresh {
-            Vec::new()
+        tmp = TempDirGuard::new("olem-update-extract")?;
+        (local.clone(), sha, None)
+    } else {
+        let repo = validate_repo_slug(&opts.repo)?;
+        let triple = release_triple()?;
+        let explicit = !opts.version.eq_ignore_ascii_case("latest");
+        let target = if explicit {
+            SemVer::parse(&opts.version)?
         } else {
-            GlobalHostPaths::from_env()
-                .map(|gp| {
-                    detect_host_statuses(&gp)
-                        .into_iter()
-                        .filter(|h| h.configured)
-                        .map(|h| HostRefreshOutcome {
-                            host: h.id.to_string(),
-                            mode: opts
-                                .mode_override
-                                .clone()
-                                .or(h.configured_mode)
-                                .unwrap_or_else(|| "full".to_string()),
-                            refreshed: false,
-                            error: None,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            resolve_latest_release_tag(repo)?
         };
-        return Ok(UpdateReport {
-            status: "dry_run".to_string(),
-            current_version: current_ver_str,
-            target_version: Some(target_ver_str),
-            install_origin: origin.as_str().to_string(),
-            binary_path: Some(resolved_target_bin),
-            target_triple: Some(platform.triple.to_string()),
-            sha256: None,
-            refreshed_hosts: configured_hosts,
-            upgrade_command: None,
-            notes: vec![format!("Would download {archive_url} and verify {sha_url}")],
-        });
-    }
+        report.target_version = Some(target.to_string());
+        report.target_triple = Some(triple.into());
+        let comparison = target.cmp(&current);
+        if managed || opts.check_only || (!opts.force && comparison == Ordering::Equal) {
+            report.status = match comparison {
+                _ if managed && !opts.check_only => "managed_externally",
+                Ordering::Greater => "update_available",
+                Ordering::Less if explicit && !managed => "downgrade_available",
+                Ordering::Less => "newer_than_release",
+                Ordering::Equal => "up_to_date",
+            }
+            .into();
+            if managed {
+                report.upgrade_command = origin.upgrade_hint().map(str::to_string);
+                if let Some(hint) = &report.upgrade_command {
+                    report.notes.push(format!(
+                        "Olem is managed by {} ({}). Upgrade via: {hint}",
+                        origin.as_str(),
+                        binary.display()
+                    ));
+                }
+            } else {
+                report.notes = match GlobalHostPaths::from_env() {
+                    Ok(paths) => outdated_host_notes(&paths, &report.current_version),
+                    Err(err) => vec![format!("Could not check host configuration: {err:#}")],
+                };
+            }
+            return Ok(report);
+        }
+        if comparison == Ordering::Less && !explicit && !opts.force {
+            report.status = "newer_than_release".into();
+            report.notes.push(format!(
+                "Current binary (v{current}) is newer than latest release (v{target}). Pass `--version v{target} --force` to downgrade."
+            ));
+            return Ok(report);
+        }
+        let tag = target.tag();
+        let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+        let name = format!("olem-{tag}-{triple}.{ext}");
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
+        let sha_url = format!("{url}.sha256");
+        if opts.dry_run {
+            report.status = "dry_run".into();
+            report
+                .notes
+                .push(format!("Would download {url} and verify {sha_url}"));
+            refresh_configured_hosts(&mut report, &binary, opts);
+            return Ok(report);
+        }
+        destination()?;
+        tmp = TempDirGuard::new("olem-update-dl")?;
+        let file = tmp.path().join(&name);
+        let sha = tmp.path().join(format!("{name}.sha256"));
+        if !opts.json {
+            eprintln!("[olem-update] Downloading {name} ({repo})...");
+        }
+        fetch_release(&url, Some(&file))?;
+        fetch_release(&sha_url, Some(&sha))?;
+        (file, Some(sha), Some(target))
+    };
 
-    // Probe target directory write permissions BEFORE downloading the archive!
-    let dest_dir = resolved_target_bin.parent().ok_or_else(|| {
-        anyhow::anyhow!(
-            "target binary '{}' has no parent directory",
-            resolved_target_bin.display()
-        )
-    })?;
-    if opts.binary.is_some() {
-        fs::create_dir_all(dest_dir)?;
-    }
-    probe_dir_writable(dest_dir)?;
-
-    let tmp = TempDirGuard::create("olem-update-dl")?;
-    let archive_path = tmp.path().join(&archive_name);
-    let sha_path = tmp.path().join(format!("{archive_name}.sha256"));
-
-    if !opts.json {
-        eprintln!("[olem-update] Downloading {} ({})...", archive_name, repo);
-    }
-    download_file(&archive_url, &archive_path)?;
-    download_file(&sha_url, &sha_path)?;
-
-    let expected_sha = parse_sha256_checksum(
-        &fs::read_to_string(&sha_path).context("failed to read downloaded checksum file")?,
-    )?;
-    let actual_sha = sha256_file(&archive_path)?;
-    if expected_sha != actual_sha {
-        bail!(
-            "SHA-256 verification failed for {archive_name}! Expected {expected_sha}, got {actual_sha}"
+    let digest = sha256_file(&archive)?;
+    if let Some(path) = checksum {
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read checksum file {}", path.display()))?;
+        let expected = parse_sha256_checksum(&text)?;
+        anyhow::ensure!(
+            expected == digest,
+            "SHA-256 verification failed for {}! Expected {expected}, got {digest}",
+            if release.is_some() {
+                Path::new(archive.file_name().expect("download has a release name")).display()
+            } else {
+                archive.display()
+            }
         );
     }
-
-    let extract_dir = tmp.path().join("extract");
-    extract_archive(&archive_path, &extract_dir, platform.archive_ext == "zip")?;
-    let extracted_bin = find_extracted_binary(&extract_dir, platform.bin_name)?;
-
-    cleanup_stale_windows_backup(&resolved_target_bin);
-    let (staged_path, guard) = prepare_staged_binary(&extracted_bin, &resolved_target_bin)?;
-    let _ = verify_staged_binary(&staged_path)?;
-    swap_binary_atomic(&staged_path, &resolved_target_bin, guard)?;
-
-    let refreshed_hosts = if opts.no_refresh {
-        Vec::new()
-    } else if let Ok(gpaths) = GlobalHostPaths::from_env() {
-        refresh_configured_hosts(&resolved_target_bin, &gpaths, opts.mode_override.as_deref())
+    report.sha256 = Some(digest);
+    let extract = tmp.path().join("extract");
+    extract_archive(&archive, &extract)?;
+    let bin_name = if cfg!(windows) { "olem.exe" } else { "olem" };
+    let source = find_extracted_binary(&extract, bin_name)?;
+    // Local --check/--dry-run probes a private copy without touching the installation.
+    let preview = opts.check_only || opts.dry_run;
+    let target = if preview {
+        tmp.path().join(bin_name)
     } else {
-        Vec::new()
+        if release.is_none() {
+            destination()?;
+        }
+        binary.clone()
     };
-
-    let status = match cmp {
-        Ordering::Greater => "updated",
-        Ordering::Less => "downgraded",
-        Ordering::Equal => "reinstalled",
-    };
-    Ok(UpdateReport {
-        status: status.to_string(),
-        current_version: current_ver_str,
-        target_version: Some(target_ver_str),
-        install_origin: origin.as_str().to_string(),
-        binary_path: Some(resolved_target_bin),
-        target_triple: Some(platform.triple.to_string()),
-        sha256: Some(actual_sha),
-        refreshed_hosts,
-        upgrade_command: None,
-        notes: vec![
-            "Running MCP sessions and daemons will auto-retire and pick up the new binary on next use."
-                .to_string(),
-        ],
-    })
+    let detected = install_checked_binary(&source, &target, |copy| {
+        verify_staged_binary(copy, release.as_ref())
+    })?;
+    report.target_version = detected.as_ref().map(ToString::to_string);
+    let cmp = detected.as_ref().map(|version| version.cmp(&current));
+    report.status = match cmp {
+        _ if opts.dry_run => "dry_run",
+        Some(Ordering::Greater) if opts.check_only => "update_available",
+        _ if opts.check_only => "up_to_date",
+        Some(Ordering::Greater) => "updated",
+        Some(Ordering::Less) => "downgraded",
+        _ => "reinstalled",
+    }
+    .into();
+    if preview {
+        report
+            .notes
+            .push(format!("Verified local archive {}", archive.display()));
+    } else {
+        refresh_configured_hosts(&mut report, &binary, opts);
+        report.notes.push("Running MCP sessions and daemons will auto-retire and pick up the new binary on next use.".into());
+    }
+    Ok(report)
 }
 
 pub fn render_update_terminal(r: &UpdateReport) -> String {
@@ -1791,6 +1255,25 @@ mod tests {
             "v1.0.0-",
         ] {
             assert!(SemVer::parse(bad).is_err(), "expected error for '{bad}'");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mismatched_or_unreadable_release_versions_never_replace_the_installed_file() {
+        let dir = TempDirGuard::new("olem-version-check").unwrap();
+        let target = dir.path().join("olem");
+        let download = dir.path().join("download");
+        let expected = SemVer::parse("0.7.1").unwrap();
+        fs::write(&target, b"previous").unwrap();
+        for version in ["0.5.5", "unknown"] {
+            fs::write(&download, format!("#!/bin/sh\necho olem {version}\n")).unwrap();
+            let err = install_checked_binary(&download, &target, |copy| {
+                verify_staged_binary(copy, Some(&expected))
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("expected 0.7.1"), "{err:#}");
+            assert_eq!(fs::read(&target).unwrap(), b"previous");
         }
     }
 

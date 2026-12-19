@@ -1,69 +1,46 @@
+#[path = "../../test-support/process.rs"]
+mod isolated;
+use isolated::rerun_with_env;
+
+mod common;
+
+use common::{callers_of, rust_project, wait_for_warmup};
 use olem_host::{OlemEngine, OlemMcpServer};
-use olem_proto::ImpactRequest;
 use serde_json::json;
-use std::fs;
-use std::process::Command;
-use std::time::{Duration, Instant};
 use tempfile::tempdir;
-
-async fn wait_for_warmup(engine: &OlemEngine) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    while !engine.semantic_warmup_idle() {
-        assert!(Instant::now() < deadline, "warm-up did not finish in time");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn callers_of(engine: &OlemEngine, symbol: &str, path: &str) -> Vec<(String, String)> {
-    let resp = engine
-        .impact(ImpactRequest {
-            symbols: vec![symbol.to_string()],
-            paths: vec![path.to_string()],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    resp.exact_edges
-        .iter()
-        .chain(resp.inferred_edges.iter())
-        .map(|e| (e.from_file.clone(), e.to_symbol.clone()))
-        .collect()
-}
 
 #[tokio::test]
 async fn post_apply_warmup_and_impact_use_delta_path_never_a_full_rust_index() {
-    unsafe {
-        std::env::set_var("OLEM_DISABLE_RA", "1");
-        std::env::remove_var("OLEM_DISABLE_BG_WARMUP");
+    if rerun_with_env(
+        post_apply_warmup_and_impact_use_delta_path_never_a_full_rust_index,
+        &[
+            ("OLEM_DISABLE_RA", Some("1")),
+            ("OLEM_DISABLE_BG_WARMUP", None),
+        ],
+    )
+    .await
+    {
+        return;
     }
     let dir = tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
-    fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"inc_fix\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
-        "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod app;\n",
-    )
-    .unwrap();
-    fs::write(root.join("src/a.rs"), "pub fn helper_a() -> i32 { 1 }\n").unwrap();
-    fs::write(root.join("src/b.rs"), "pub fn helper_b() -> i32 { 2 }\n").unwrap();
-    fs::write(root.join("src/c.rs"), "pub fn helper_c() -> i32 { 3 }\n").unwrap();
-    fs::write(root.join("src/d.rs"), "pub fn helper_d() -> i32 { 4 }\n").unwrap();
-    fs::write(
-        root.join("src/app.rs"),
-        "use crate::a::helper_a;\n\npub fn run() -> i32 { 1 }\n",
-    )
-    .unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&root)
-        .status()
-        .unwrap();
+    let root = rust_project(
+        dir.path(),
+        "inc_fix",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod app;\n",
+            ),
+            ("src/a.rs", "pub fn helper_a() -> i32 { 1 }\n"),
+            ("src/b.rs", "pub fn helper_b() -> i32 { 2 }\n"),
+            ("src/c.rs", "pub fn helper_c() -> i32 { 3 }\n"),
+            ("src/d.rs", "pub fn helper_d() -> i32 { 4 }\n"),
+            (
+                "src/app.rs",
+                "use crate::a::helper_a;\n\npub fn run() -> i32 { 1 }\n",
+            ),
+        ],
+    );
 
     let engine = OlemEngine::open(&root).unwrap();
     let srv = OlemMcpServer::direct(engine.clone());

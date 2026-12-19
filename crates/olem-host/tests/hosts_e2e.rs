@@ -1,3 +1,6 @@
+#[path = "../../test-support/git.rs"]
+mod test_git;
+
 use olem_host::{
     InstallOptions, install_agy, install_claude, install_codex, install_dsh, install_pi,
     tool_definitions_for_mode,
@@ -32,21 +35,9 @@ fn resolve_olem_bin() -> PathBuf {
 fn create_demo_repo(root: &Path) {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::create_dir_all(root.join("migrations")).unwrap();
-    Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.name", "T"])
-        .current_dir(root)
-        .status()
-        .unwrap();
-    Command::new("git")
-        .args(["config", "user.email", "t@t"])
-        .current_dir(root)
-        .status()
-        .unwrap();
+    assert!(test_git::run(root, &["init", "-q"]).success());
+    assert!(test_git::run(root, &["config", "user.name", "T"]).success());
+    assert!(test_git::run(root, &["config", "user.email", "t@t"]).success());
 
     fs::write(
         root.join("Cargo.toml"),
@@ -69,16 +60,8 @@ fn create_demo_repo(root: &Path) {
         let mut s = fs::read_to_string(root.join("src/dto.rs")).unwrap();
         s.push_str(&format!("// rev {i}\n"));
         fs::write(root.join("src/dto.rs"), s).unwrap();
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(root)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["commit", "-q", "-m", &format!("v{i}")])
-            .current_dir(root)
-            .status()
-            .unwrap();
+        assert!(test_git::run(root, &["add", "."]).success());
+        assert!(test_git::run(root, &["commit", "-q", "-m", &format!("v{i}")]).success());
     }
 }
 
@@ -228,14 +211,7 @@ impl McpProbe {
 }
 
 fn sample_repo(root: &Path) {
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(test_git::run(root, &["init", "-q"]).success());
     let source: String = (1..=100)
         .map(|i| format!("// session body long enough for read deduplication {i}\n"))
         .collect();
@@ -522,14 +498,7 @@ async fn linked_worktrees_follow_the_same_session_reset_in_global_stdio() {
             linked.to_str().unwrap(),
         ],
     ] {
-        assert!(
-            Command::new("git")
-                .current_dir(&root)
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(test_git::run(&root, &args).success());
     }
     for direct in [true, false] {
         let mut mcp = McpProbe::start(&root, "pi", &[("OLEM_SESSION_ID", "A")], true, direct).await;

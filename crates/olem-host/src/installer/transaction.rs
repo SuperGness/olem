@@ -58,18 +58,28 @@ impl Snapshot {
     }
 }
 
-pub(super) struct ConfigFile {
+pub(crate) struct ConfigFile {
     pub(super) path: PathBuf,
     snapshot: Snapshot,
 }
 
 impl ConfigFile {
-    pub(super) fn read(path: PathBuf) -> Result<Self> {
+    pub(super) fn exists(&self) -> bool {
+        self.snapshot.contents.is_some()
+    }
+
+    pub(crate) fn backup_path(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".olem.bak");
+        path.into()
+    }
+
+    pub(crate) fn read(path: PathBuf) -> Result<Self> {
         let snapshot = Snapshot::read(&path)?;
         Ok(Self { path, snapshot })
     }
 
-    pub(super) fn text(&self) -> Result<Option<&str>> {
+    pub(crate) fn text(&self) -> Result<Option<&str>> {
         self.snapshot
             .contents
             .as_ref()
@@ -92,24 +102,23 @@ impl FileUpdate {
         let path = &self.file.path;
         create_parent(parent_dir(path), created_dirs)
             .with_context(|| format!("failed to create parent directory for {}", path.display()))?;
-        let Some(updated) = &self.updated else {
-            ensure!(
-                Snapshot::read(path)? == self.file.snapshot,
-                "configuration at {} changed during installation",
-                path.display()
-            );
-            let perms = fs::symlink_metadata(path)?.permissions();
-            fs::remove_file(path)?;
-            return Ok(perms);
-        };
-        replace_file(path, updated, self.permissions.as_ref(), || {
+        let verify = || {
             ensure!(
                 Snapshot::read(path)? == self.file.snapshot,
                 "configuration at {} changed during installation",
                 path.display(),
             );
             Ok(())
-        })
+        };
+        if let Some(updated) = &self.updated {
+            replace_file(path, updated, self.permissions.as_ref(), verify)
+        } else {
+            verify()?;
+            let permissions = fs::symlink_metadata(path)?.permissions();
+            fs::remove_file(path)
+                .with_context(|| format!("failed to remove {}", path.display()))?;
+            Ok(permissions)
+        }
     }
 
     fn rollback(&self, installed_permissions: Permissions) -> Result<()> {
@@ -157,34 +166,48 @@ impl FileUpdate {
 }
 
 #[derive(Default)]
-pub(super) struct ConfigTransaction {
+pub(crate) struct ConfigTransaction {
     updates: Vec<FileUpdate>,
 }
 
 impl ConfigTransaction {
-    pub(super) fn write_managed(&mut self, file: ConfigFile, content: String) {
+    pub(super) fn replace_managed(&mut self, file: ConfigFile, content: Option<String>) {
         self.updates.push(FileUpdate {
             file,
-            updated: Some(content.into_bytes()),
+            updated: content.map(String::into_bytes),
             permissions: None,
         });
     }
     pub(super) fn write(&mut self, file: ConfigFile, content: impl Into<Vec<u8>>) -> Result<()> {
-        self.stage(file, Some(content.into()))
+        self.stage(file, Some(content.into()), true)
     }
     pub(super) fn delete(&mut self, file: ConfigFile) -> Result<()> {
-        self.stage(file, None)
+        self.stage(file, None, true)
     }
-    fn stage(&mut self, file: ConfigFile, updated: Option<Vec<u8>>) -> Result<()> {
+
+    pub(crate) fn write_preserving_backup(
+        &mut self,
+        file: ConfigFile,
+        updated: String,
+    ) -> Result<()> {
+        self.stage(file, Some(updated.into_bytes()), false)
+    }
+
+    fn stage(
+        &mut self,
+        file: ConfigFile,
+        updated: Option<Vec<u8>>,
+        replace_backup: bool,
+    ) -> Result<()> {
         let permissions = if let Some(original) = &file.snapshot.contents {
-            let mut backup_path = file.path.as_os_str().to_os_string();
-            backup_path.push(".olem.bak");
-            let backup = ConfigFile::read(backup_path.into())?;
-            self.updates.push(FileUpdate {
-                file: backup,
-                updated: Some(original.bytes.clone()),
-                permissions: Some(original.permissions.clone()),
-            });
+            let backup = ConfigFile::read(file.backup_path())?;
+            if replace_backup || backup.snapshot.contents.is_none() {
+                self.updates.push(FileUpdate {
+                    file: backup,
+                    updated: Some(original.bytes.clone()),
+                    permissions: Some(original.permissions.clone()),
+                });
+            }
             Some(original.permissions.clone())
         } else {
             None
@@ -204,7 +227,7 @@ impl ConfigTransaction {
         self.commit_then(|| Ok(()))
     }
 
-    pub(super) fn commit_then<T>(self, finish: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(crate) fn commit_then<T>(self, finish: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut applied = Vec::new();
         let mut created_dirs = Vec::new();
         let result = self
@@ -239,51 +262,14 @@ impl ConfigTransaction {
             }
         }
         if failures.is_empty() {
-            Err(cause.context("configuration installation failed, changes rolled back"))
+            Err(cause.context("configuration change failed, changes rolled back"))
         } else {
             Err(cause.context(format!(
-                "configuration installation failed, rollback incomplete: {}",
+                "configuration change failed, rollback incomplete: {}",
                 failures.join(" | ")
             )))
         }
     }
-}
-
-pub(super) fn retire_directory(path: &Path) -> Result<Option<String>> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect legacy skills at {}", path.display()))?;
-    ensure!(
-        metadata.is_dir() || metadata.is_symlink(),
-        "legacy skills at {} must be a directory",
-        path.display()
-    );
-    let staging = create_unique_temp(parent_dir(path), |temp| fs::create_dir(temp))
-        .with_context(|| {
-            format!(
-                "failed to create staging directory for legacy skills at {}",
-                path.display()
-            )
-        })?
-        .0;
-    if let Err(err) = fs::rename(path, staging.join("olem")) {
-        let err = anyhow::Error::from(err).context(format!(
-            "failed to move legacy skills at {}",
-            path.display()
-        ));
-        return match fs::remove_dir(&staging) {
-            Ok(()) => Err(err),
-            Err(cleanup) => {
-                Err(err.context(format!("failed to remove {}: {cleanup}", staging.display())))
-            }
-        };
-    }
-    // The move is committed. A cleanup error can leave part of the tree at the staging path.
-    Ok(fs::remove_dir_all(&staging).err().map(|err| {
-        format!(
-            "Installed configuration, but could not fully remove legacy skills in {}: {err}",
-            staging.display()
-        )
-    }))
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -366,14 +352,16 @@ fn finish_replace<T>(
             .with_context(|| format!("failed to replace {}", path.display()))?;
         Ok(value)
     });
-    result.map_err(|cause| match olem_proto::remove_file_with_windows_retry(temp) {
-        Ok(()) => cause,
-        Err(err) if err.kind() == ErrorKind::NotFound => cause,
-        Err(err) => cause.context(format!(
-            "failed to remove staged file {}: {err}",
-            temp.display()
-        )),
-    })
+    result.map_err(
+        |cause| match olem_proto::remove_file_with_windows_retry(temp) {
+            Ok(()) => cause,
+            Err(err) if err.kind() == ErrorKind::NotFound => cause,
+            Err(err) => cause.context(format!(
+                "failed to remove staged file {}: {err}",
+                temp.display()
+            )),
+        },
+    )
 }
 
 #[cfg(unix)]

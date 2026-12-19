@@ -1,99 +1,104 @@
+#[path = "../../test-support/git.rs"]
+mod test_git;
+
+#[path = "../../test-support/legacy_daemon.rs"]
+mod legacy_daemon;
+
+use legacy_daemon::spawn_mock_v2_daemon;
 use olem_host::DaemonClient;
 use olem_proto::{
-    DAEMON_PROTOCOL_VERSION, DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, IpcListener,
-    LeaderLock, cleanup_endpoint_file, discover_repo,
+    DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, LeaderLock, discover_repo,
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStdout, Command};
 
-fn olem_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_olem"))
+const OLEM_BIN: &str = env!("CARGO_BIN_EXE_olem");
+
+struct McpChild {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+impl McpChild {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self { child, stdout }
+    }
 
-async fn spawn_mock_v2_daemon(
-    repo: olem_proto::RepoIdentity,
-    release_lock_delay: Duration,
-) -> (tokio::task::JoinHandle<()>, Arc<AtomicBool>, PathBuf) {
-    let endpoint = repo.legacy_v2_ipc_endpoint();
-    let lock = LeaderLock::try_acquire(repo.lock_path())
-        .unwrap()
-        .expect("mock v2 daemon should acquire daemon.lock");
-    cleanup_endpoint_file(&endpoint);
-    let mut listener = IpcListener::bind(&endpoint).unwrap();
-    let pid = std::process::id();
-    repo.write_daemon_discovery(&DaemonDiscoveryRecord {
-        endpoint: endpoint.to_string_lossy().into_owned(),
-        pid,
-        version: "0.1.5".to_string(),
-        protocol_version: 2,
-        repo_id: repo.repo_id.clone(),
-        started_at_epoch_secs: now_epoch_secs(),
-    })
-    .unwrap();
-
-    let shutdown_seen = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&shutdown_seen);
-    let ep_task = endpoint.clone();
-    let handle = tokio::spawn(async move {
-        let _hold_lock = lock;
-        loop {
-            let Ok(stream) = listener.accept().await else {
-                break;
-            };
-            let (r, mut w) = tokio::io::split(stream);
-            let mut br = BufReader::new(r);
-            let mut line = String::new();
-            if br.read_line(&mut line).await.unwrap_or(0) == 0 {
-                continue;
-            }
-            let Ok(req) = serde_json::from_str::<DaemonRequest>(line.trim()) else {
-                continue;
-            };
-            match req {
-                DaemonRequest::Ping => {
-                    let resp = DaemonResponse::Pong {
-                        pid,
-                        repo_id: repo.repo_id.clone(),
-                        worktree_root: repo.worktree_root.clone(),
-                        version: "0.1.5".to_string(),
-                        protocol_version: 2,
-                    };
-                    let mut out = serde_json::to_string(&resp).unwrap();
-                    out.push('\n');
-                    let _ = w.write_all(out.as_bytes()).await;
-                    let _ = w.flush().await;
-                }
-                DaemonRequest::Shutdown => {
-                    flag.store(true, Ordering::Release);
-                    let mut out = serde_json::to_string(&DaemonResponse::ShutdownAck).unwrap();
-                    out.push('\n');
-                    let _ = w.write_all(out.as_bytes()).await;
-                    let _ = w.flush().await;
-                    drop(listener);
-                    cleanup_endpoint_file(&ep_task);
-                    tokio::time::sleep(release_lock_delay).await;
-                    break;
-                }
-                _ => {}
-            }
+    async fn send(&mut self, messages: &[Value]) {
+        let mut bytes = Vec::new();
+        for message in messages {
+            serde_json::to_writer(&mut bytes, message).unwrap();
+            bytes.push(b'\n');
         }
-        cleanup_endpoint_file(&ep_task);
-    });
-    (handle, shutdown_seen, endpoint)
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(&bytes).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    async fn receive(&mut self, timeout_secs: u64) -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            self.stdout.read_line(&mut line),
+        )
+        .await
+        .expect("MCP response timed out")
+        .unwrap();
+        serde_json::from_str(&line)
+            .unwrap_or_else(|err| panic!("invalid MCP response {line:?}: {err}"))
+    }
+
+    async fn close(self) {
+        let output = tokio::time::timeout(Duration::from_secs(5), self.child.wait_with_output())
+            .await
+            .expect("MCP process did not exit after stdin EOF")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "MCP failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn initialize() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "e2e", "version": "1.0"}
+        }
+    })
+}
+
+fn initialized() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+}
+
+fn explore(pattern: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {
+            "name": "olem_explore",
+            "arguments": {"queries": [{"kind": "lexical", "pattern": pattern}]}
+        }
+    })
 }
 
 #[tokio::test]
@@ -106,21 +111,15 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
         "pub fn upgrade_e2e_needle() -> u32 { 20251125 }\n",
     )
     .unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(test_git::run(&root, &["init", "-q"]).success());
 
     let repo = discover_repo(&root);
-    let (v2_task, v2_shutdown, v2_ep) =
-        spawn_mock_v2_daemon(repo.clone(), Duration::from_millis(120)).await;
+    let v2_ep = repo.legacy_v2_ipc_endpoint();
+    let (v2_task, v2_shutdown) =
+        spawn_mock_v2_daemon(repo.clone(), Some(Duration::from_millis(120)));
 
     // 1. `olem doctor --json` sees the active v2 daemon as outdated rather than offline.
-    let doc_out = Command::new(olem_bin())
+    let doc_out = Command::new(OLEM_BIN)
         .args(["doctor", "--root", root.to_str().unwrap(), "--json"])
         .output()
         .await
@@ -136,44 +135,22 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
     assert_eq!(doc_json["repository"]["daemon_up_to_date"], json!(false));
 
     // 2. Real `olem mcp --global` stdio session under MCP 2025-11-25.
-    let mut child = Command::new(olem_bin())
-        .args(["mcp", "--global", "--host", "claude"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut mcp =
+        McpChild::start(Command::new(OLEM_BIN).args(["mcp", "--global", "--host", "claude"]));
 
     // 2a. initialize (2025-11-25)
-    stdin
-        .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1.0\"}}}\n",
-        )
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-    let mut line = String::new();
-    stdout.read_line(&mut line).await.unwrap();
-    let init_resp: Value = serde_json::from_str(&line).unwrap();
+    mcp.send(&[initialize()]).await;
+    let init_resp = mcp.receive(15).await;
     assert_eq!(init_resp["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(init_resp["result"]["capabilities"], json!({ "tools": {} }));
 
     // 2b. notifications/initialized + tools/list
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-        .await
-        .unwrap();
-    stdin
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-    line.clear();
-    stdout.read_line(&mut line).await.unwrap();
-    let list_resp: Value = serde_json::from_str(&line).unwrap();
+    mcp.send(&[
+        initialized(),
+        json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}),
+    ])
+    .await;
+    let list_resp = mcp.receive(15).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|t| t["name"] == "olem_explore"));
 
@@ -190,17 +167,8 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
             }
         }
     });
-    stdin
-        .write_all(format!("{}\n", serde_json::to_string(&call_req).unwrap()).as_bytes())
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-    line.clear();
-    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
-        .await
-        .expect("olem_explore over global MCP must not time out")
-        .unwrap();
-    let call_resp: Value = serde_json::from_str(&line).unwrap();
+    mcp.send(&[call_req]).await;
+    let call_resp = mcp.receive(15).await;
     assert_eq!(
         call_resp["result"]["isError"],
         json!(false),
@@ -245,11 +213,10 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
         other => panic!("expected v3 Pong, got {other:?}"),
     }
 
-    drop(stdin);
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    mcp.close().await;
 
     // 4. `olem stop` cleanly stops the v3 daemon.
-    let stop_out = Command::new(olem_bin())
+    let stop_out = Command::new(OLEM_BIN)
         .args(["stop", "--root", root.to_str().unwrap()])
         .output()
         .await
@@ -269,19 +236,12 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
 async fn olem_stop_retires_running_legacy_v2_daemon() {
     let dir = tempdir().unwrap();
     let root = olem_proto::normalize_canon_path(dir.path());
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(test_git::run(&root, &["init", "-q"]).success());
     let repo = discover_repo(&root);
-    let (v2_task, v2_shutdown, _v2_ep) =
-        spawn_mock_v2_daemon(repo.clone(), Duration::from_millis(50)).await;
+    let (v2_task, v2_shutdown) =
+        spawn_mock_v2_daemon(repo.clone(), Some(Duration::from_millis(50)));
 
-    let stop_out = Command::new(olem_bin())
+    let stop_out = Command::new(OLEM_BIN)
         .args(["stop", "--root", root.to_str().unwrap()])
         .output()
         .await
@@ -305,53 +265,33 @@ async fn global_mcp_honors_explicit_root_flag_over_process_cwd() {
     )
     .unwrap();
 
-    let mut child = Command::new(olem_bin())
-        .args([
-            "mcp",
-            "--global",
-            "--direct",
-            "--root",
-            target_repo.to_str().unwrap(),
-            "--host",
-            "agy",
-        ])
-        .current_dir(&other_cwd)
-        .env_remove("ANTIGRAVITY_WORKSPACE_ROOT")
-        .env_remove("CLAUDE_PROJECT_DIR")
-        .env_remove("CODEX_WORKSPACE_ROOT")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut mcp = McpChild::start(
+        Command::new(OLEM_BIN)
+            .args([
+                "mcp",
+                "--global",
+                "--direct",
+                "--root",
+                target_repo.to_str().unwrap(),
+                "--host",
+                "agy",
+            ])
+            .current_dir(&other_cwd)
+            .env_remove("ANTIGRAVITY_WORKSPACE_ROOT")
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("CODEX_WORKSPACE_ROOT"),
+    );
 
-    stdin
-        .write_all(
-            concat!(
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1.0\"}}}\n",
-                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"explicit_global_root_marker\"}]}}}\n",
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-
-    let mut line = String::new();
-    stdout.read_line(&mut line).await.unwrap();
-    let init_resp: Value = serde_json::from_str(&line).unwrap();
+    mcp.send(&[
+        initialize(),
+        initialized(),
+        explore("explicit_global_root_marker"),
+    ])
+    .await;
+    let init_resp = mcp.receive(15).await;
     assert_eq!(init_resp["id"], 1);
 
-    line.clear();
-    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
-        .await
-        .expect("olem_explore over --global --root must not time out")
-        .unwrap();
-    let call_resp: Value = serde_json::from_str(&line).unwrap();
+    let call_resp = mcp.receive(15).await;
     assert_eq!(call_resp["id"], 2);
     assert_eq!(call_resp["result"]["isError"], json!(false), "{call_resp}");
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
@@ -360,8 +300,7 @@ async fn global_mcp_honors_explicit_root_flag_over_process_cwd() {
         "expected match from explicit --root repo: {text}"
     );
 
-    drop(stdin);
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    mcp.close().await;
 }
 
 #[cfg(unix)]
@@ -398,46 +337,23 @@ async fn daemon_and_client_fallback_when_olem_cache_dir_is_readonly() {
 
     // Spawn `olem mcp` (daemon-backed, NOT `--direct`) so client spawns detached `olem daemon`
     // with `OLEM_CACHE_DIR` pointing at the read-only directory.
-    let mut child = Command::new(olem_bin())
-        .args(["mcp", "--root", ws.to_str().unwrap(), "--host", "agy"])
-        .env("OLEM_CACHE_DIR", &ro_cache)
-        .env_remove("OLEM_WORKSPACE_DATA_DIR")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut mcp = McpChild::start(
+        Command::new(OLEM_BIN)
+            .args(["mcp", "--root", ws.to_str().unwrap(), "--host", "agy"])
+            .env("OLEM_CACHE_DIR", &ro_cache)
+            .env_remove("OLEM_WORKSPACE_DATA_DIR"),
+    );
 
-    stdin
-        .write_all(
-            concat!(
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"e2e\",\"version\":\"1.0\"}}}\n",
-                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
-                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"olem_explore\",\"arguments\":{\"queries\":[{\"kind\":\"lexical\",\"pattern\":\"readonly_cache_daemon_marker\"}]}}}\n",
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-
-    let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
-        .await
-        .expect("mcp initialize must not time out")
-        .unwrap();
-    let init_resp: Value = serde_json::from_str(&line).unwrap();
+    mcp.send(&[
+        initialize(),
+        initialized(),
+        explore("readonly_cache_daemon_marker"),
+    ])
+    .await;
+    let init_resp = mcp.receive(15).await;
     assert_eq!(init_resp["id"], 1);
 
-    line.clear();
-    tokio::time::timeout(Duration::from_secs(20), stdout.read_line(&mut line))
-        .await
-        .expect("daemon-backed olem_explore under read-only OLEM_CACHE_DIR must not time out")
-        .unwrap();
-    let call_resp: Value = serde_json::from_str(&line).unwrap();
+    let call_resp = mcp.receive(20).await;
     assert_eq!(call_resp["id"], 2);
     assert_eq!(call_resp["result"]["isError"], json!(false), "{call_resp}");
     let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
@@ -447,7 +363,7 @@ async fn daemon_and_client_fallback_when_olem_cache_dir_is_readonly() {
     );
 
     // Verify `olem status` sees the live daemon and reports the fallback temp workspace state dir.
-    let status_out = Command::new(olem_bin())
+    let status_out = Command::new(OLEM_BIN)
         .args(["status", "--root", ws.to_str().unwrap()])
         .env("OLEM_CACHE_DIR", &ro_cache)
         .env_remove("OLEM_WORKSPACE_DATA_DIR")
@@ -467,7 +383,7 @@ async fn daemon_and_client_fallback_when_olem_cache_dir_is_readonly() {
     );
 
     // Cleanly stop the spawned daemon and shut down the MCP process.
-    let stop_out = Command::new(olem_bin())
+    let stop_out = Command::new(OLEM_BIN)
         .args(["stop", "--root", ws.to_str().unwrap()])
         .env("OLEM_CACHE_DIR", &ro_cache)
         .env_remove("OLEM_WORKSPACE_DATA_DIR")
@@ -476,6 +392,5 @@ async fn daemon_and_client_fallback_when_olem_cache_dir_is_readonly() {
         .unwrap();
     assert!(stop_out.status.success());
 
-    drop(stdin);
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    mcp.close().await;
 }

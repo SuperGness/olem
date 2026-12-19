@@ -145,11 +145,7 @@ fn codex_events<'a>(
     root: &'a mut Map<String, Value>,
     path: &Path,
 ) -> Result<&'a mut Map<String, Value>> {
-    let events = root
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("hooks in {} must be a JSON object", path.display()))?;
+    let events = json_child(root, "hooks", path)?;
     for (event, _) in CODEX_HOOK_MARKERS {
         let Some(groups) = events.get(event) else {
             continue;
@@ -232,17 +228,17 @@ pub fn missing_codex_hooks(dir: &Path) -> Result<Vec<&'static str>> {
 }
 
 pub(super) fn plan_codex_hooks(
-    transaction: &mut ConfigTransaction,
+    plan: &mut HostPlan,
     hooks_path: PathBuf,
     doc: &DocumentMut,
+    previous_cmd: Option<&str>,
     olem_cmd: &str,
-    dry_run: bool,
-) -> Result<Option<FilePlanAction>> {
+) -> Result<()> {
     let file = ConfigFile::read(hooks_path)?;
     let mut root = read_json_object_or_empty(&file)?;
     let hooks = codex_events(&mut root, &file.path)?;
     let mut changed = Vec::new();
-    for hook in definitions(&CODEX_HOOK_MARKERS, codex_mcp_command(doc), Some(olem_cmd)) {
+    for hook in definitions(&CODEX_HOOK_MARKERS, previous_cmd, Some(olem_cmd)) {
         // Codex loads both files. Leave inline definitions under user control.
         let mut desired = if hook.in_toml(doc)? {
             None
@@ -277,57 +273,33 @@ pub(super) fn plan_codex_hooks(
             changed.push(hook.event);
         }
     }
-    if changed.is_empty() {
-        return Ok(None);
+    if !changed.is_empty() {
+        plan.write_json(
+            file,
+            &root,
+            format!("update Codex hooks.json ({})", changed.join(" + ")),
+        )?;
     }
-    let eol = detect_line_ending(file.text()?.unwrap_or_default());
-    let rendered = format_json_pretty_with_eol(&root, eol)?;
-    plan_config_write(
-        transaction,
-        file,
-        rendered,
-        dry_run,
-        format!("update Codex hooks.json ({})", changed.join(" + ")),
-    )
-    .map(Some)
+    Ok(())
 }
 
 pub(super) fn remove_codex_hooks_file(
-    hooks_path: &Path,
+    plan: &mut HostPlan,
+    path: PathBuf,
     binary: Option<&str>,
-    dry_run: bool,
-) -> Result<Option<FilePlanAction>> {
-    let file = ConfigFile::read(hooks_path.to_owned())?;
-    let Some(raw) = file.text()? else {
-        return Ok(None);
-    };
+) -> Result<()> {
+    let file = ConfigFile::read(path)?;
     let mut root = read_json_object_or_empty(&file)?;
     let hooks = codex_events(&mut root, &file.path)?;
     if !remove_olem_hooks(hooks, &CODEX_HOOK_MARKERS, binary, None) {
-        return Ok(None);
+        return Ok(());
     }
     if hooks.is_empty() {
         root.remove("hooks");
     }
-    let msg = if root.is_empty() {
-        if !dry_run {
-            fs::remove_file(hooks_path)
-                .with_context(|| format!("failed to remove {}", hooks_path.display()))?;
-            let backup = hooks_path.with_file_name("hooks.json.olem.bak");
-            if backup.exists() {
-                fs::remove_file(&backup)
-                    .with_context(|| format!("failed to remove {}", backup.display()))?;
-            }
-        }
-        "remove empty Codex hooks.json"
+    if root.is_empty() {
+        plan.remove_with_backup(file, "remove empty Codex hooks.json")
     } else {
-        write_json_pretty(
-            hooks_path,
-            &Value::Object(root),
-            detect_line_ending(raw),
-            dry_run,
-        )?;
-        "remove Olem hooks from Codex hooks.json"
-    };
-    Ok(Some(plan(hooks_path.to_path_buf(), msg, dry_run)))
+        plan.write_json(file, &root, "remove Olem hooks from Codex hooks.json")
+    }
 }

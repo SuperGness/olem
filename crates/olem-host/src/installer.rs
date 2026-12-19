@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
-use olem_proto::OlemMode;
+use olem_proto::{HostKind, OlemMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -13,14 +14,13 @@ mod policy;
 pub use policy::{
     Installation, effective_installation, installation, workflow, workspace_config_dir,
 };
-use policy::{owns_legacy_rules, plan_skill, remove_installation, retire_rules, save_installation};
 mod transaction;
 #[cfg(test)]
 mod transaction_tests;
 
 use hooks::{codex_mcp_command, plan_codex_hooks, remove_codex_hooks_file, remove_olem_hooks};
 pub use hooks::{has_claude_clear_hook, missing_codex_hooks};
-use transaction::{ConfigFile, ConfigTransaction, retire_directory};
+pub(crate) use transaction::{ConfigFile, ConfigTransaction};
 
 pub const CLAUDE_BLOCK_START: &str = "<!-- OLEM_MANAGED_START -->";
 pub const CLAUDE_BLOCK_END: &str = "<!-- OLEM_MANAGED_END -->";
@@ -124,22 +124,6 @@ fn plan(path: PathBuf, action: impl Into<String>, dry_run: bool) -> FilePlanActi
     }
 }
 
-fn report(
-    host: &str,
-    mode: OlemMode,
-    dry_run: bool,
-    actions: Vec<FilePlanAction>,
-    warnings: Vec<String>,
-) -> InstallReport {
-    InstallReport {
-        host: host.to_string(),
-        mode,
-        dry_run,
-        actions,
-        warnings,
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct GlobalHostPaths {
     pub home_dir: PathBuf,
@@ -220,29 +204,29 @@ pub struct DetectedHostInfo {
 }
 
 fn managed_heading(content: &str) -> Option<&str> {
-    let start = content.find(CLAUDE_BLOCK_START)?;
-    let end = content[start..].find(CLAUDE_BLOCK_END)? + start;
-    content[start..end]
-        .lines()
-        .find(|l| l.starts_with("## Olem "))
+    MarkedBlock::parse(content, RULE_MARKERS).ok()?.heading()
 }
 
 pub fn managed_version_for_host(content: &str, host: &str) -> Option<String> {
-    if !owns_legacy_rules(content, host) {
-        return None;
-    }
-    extract_managed_block_version(content)
+    let heading = managed_heading(content)?;
+    heading_version(heading).filter(|_| policy::owns_heading(heading, host))
 }
 
 pub fn extract_managed_block_version(content: &str) -> Option<String> {
-    let h = managed_heading(content)?;
-    let ver = h[h.rfind(", v")? + 3..].split(')').next()?.trim();
+    heading_version(managed_heading(content)?)
+}
+
+fn heading_version(h: &str) -> Option<String> {
+    let ver = h.rsplit_once(", v")?.1.split(')').next()?.trim();
     (!ver.is_empty()).then(|| ver.to_string())
 }
 
 pub fn extract_managed_block_mode(content: &str) -> Option<String> {
-    let h = managed_heading(content)?;
-    let mode = h[h.find("mode=")? + 5..].split([',', ')']).next()?.trim();
+    heading_mode(managed_heading(content)?)
+}
+
+fn heading_mode(h: &str) -> Option<String> {
+    let mode = h.split_once("mode=")?.1.split([',', ')']).next()?.trim();
     matches!(mode, "lite" | "full" | "ultra").then(|| mode.to_string())
 }
 
@@ -282,124 +266,115 @@ fn agy_plugin_manifest_json() -> Result<String> {
 
 const SHORT_EDIT_HINT: &str = "1-3L: single `{path,target,replacement}` OR multiple `{path,blocks:[{target,replacement},...]}` (optional `rev`)";
 
-fn claude_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
-    let global_cwd_hint = if is_global {
-        " Always pass `\"cwd\": \"<workspace_root>\"`."
+fn strict_workflow(host: &str, mode: OlemMode, global: bool) -> String {
+    let lite = mode == OlemMode::Lite;
+    let mode_name = mode.as_str();
+    let version = env!("CARGO_PKG_VERSION");
+    let global_cwd_hint = if global {
+        r#" Always pass `"cwd": "<workspace_root>"`."#
     } else {
         ""
     };
-    let extra = if mode == OlemMode::Lite {
-        ""
-    } else {
-        "\n- **Signature/schema change**: `olem_impact` first (skip on body-only fixes); edit attached full slices (`1-N/N`) directly without re-reading; if fields/schema changed, co-edit attached `Git Co-Changes` slices (skip `git log`/`show`). `olem_code_mode` (sync TS, no `await`) for batches."
-    };
-    format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (mode={}, v{})\n\nCall preloaded `mcp__olem__*` directly (never `ToolSearch`, `Bash` `cargo`/`pytest`, or `Read`/`Grep`); trust `[olem L0 map]` (`.env` audits -> `olem_explore` returns safe keys + git status via `[Redacted sensitive paths]`):{global_cwd_hint}\n- **Bugfix/tests**: `olem_verify` first (auto-detects tests + `rev` suspect slices); never run test suites via `Bash`.\n- **Locate/trace**: `olem_explore` (`kind:\"files\"`|`\"git\"`; known symbol -> `queries` only; batch slices; cite `Ldef`).{extra}\n- **Edit**: `olem_apply` (`>=4`L / whole-fn -> `{{path,start_line,end_line,rev,replacement}}` to avoid echoing long `target`; {SHORT_EDIT_HINT}; `verify:\"affected\"`, or `\"full\"` for whole suite). Receipt already lists updated symbol `(Lstart-Lend)` spans — reply immediately on `verify PASSED` (no post-apply `outline_paths`/`git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
-        mode.as_str(),
-        env!("CARGO_PKG_VERSION")
-    )
-}
+    match host {
+        "claude" | "pi" => {
+            let (label, prefix, shell, intro) = if host == "pi" {
+                (
+                    "Pi, ",
+                    "mcp__olem__",
+                    "bash",
+                    r#"Call direct `mcp__olem__*` tools instead of built-in `read`/`edit`/`write`/`bash` (`cargo`/`pytest`/`rg`/`git`); "#,
+                )
+            } else {
+                (
+                    "",
+                    "",
+                    "Bash",
+                    r#"Call preloaded `mcp__olem__*` directly (never `ToolSearch`, `Bash` `cargo`/`pytest`, or `Read`/`Grep`); "#,
+                )
+            };
+            let extra = if lite {
+                String::new()
+            } else {
+                format!(
+                    r#"
+- **Signature/schema change**: `{prefix}olem_impact` first (skip on body-only fixes); edit attached full slices (`1-N/N`) directly without re-reading; if fields/schema changed, co-edit attached `Git Co-Changes` slices (skip `git log`/`show`). `{prefix}olem_code_mode` (sync TS, no `await`) for batches."#
+                )
+            };
+            format!(
+                r#"## Olem Workflow ({label}mode={mode_name}, v{version})
 
-fn agy_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
-    let tool_list = active_tool_names(mode)
-        .iter()
-        .copied()
-        .filter(|t| *t != "olem_code_mode")
-        .map(|t| format!("mcp_olem_olem_{t}"))
-        .collect::<Vec<_>>()
-        .join("`, `");
-    let global_cwd_hint = if is_global {
-        " Always pass `\"cwd\": \"<workspace_root>\"`."
-    } else {
-        ""
-    };
-    let extra = if mode == OlemMode::Lite {
-        ""
-    } else {
-        "\n- **Signature/schema change**: `mcp_olem_olem_olem_impact` first (attaches 1-hop & 2-hop callers + `rev` slices -> edit full slices (`1-N/N`) directly via `mcp_olem_olem_olem_apply` without re-reading; skip follow-up `olem_explore` only when the response header confirms exhaustive 0-reference coverage; co-edit `Git Co-Changes` if fields/schema changed). Lazy `olem_code_mode` via `call_mcp_tool`."
-    };
-    format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Antigravity, mode={}, v{})\n\nEager: `{tool_list}` (pass `toolSummary`; pair or skip `update_steps` — never solo turns; skip `mcp/olem/*.json`; repo-relative paths; NEVER fall back to native `read_file`/`grep` for exploration — batch all slices in `mcp_olem_olem_olem_explore` `read_files`). Trust `[olem L0 map]` (`.env` audits -> `mcp_olem_olem_olem_explore` safe keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: Unknown failures -> `mcp_olem_olem_olem_verify` (attaches suspect `rev` slices). Respect MCP denials without retrying (use native absolute paths only after denial).\n- **Locate/trace**: `mcp_olem_olem_olem_explore` (`<=9.5` KB; `kind:\"files\"`|`\"git\"`; known symbol -> `queries` 1st, then batch `read_files:[\"a.rs:1-80\",\"b.rs:10-60\"]` — skip attached ranges & native `read_file`; cite `Ldef`).{extra}\n- **Edit**: atomic `mcp_olem_olem_olem_apply` (`>=4`L -> `start_line`/`end_line`/`rev`; {SHORT_EDIT_HINT}; `verify:\"affected\"`, or `\"full\"` for whole suite; `best_effort:true` only for independent edits). Stop on `verify PASSED`; `/compact` resets dedup. Swarm without MCP: `olem` CLI.\n{CLAUDE_BLOCK_END}",
-        mode.as_str(),
-        env!("CARGO_PKG_VERSION")
-    )
-}
+{intro}trust `[olem L0 map]` (`.env` audits -> `{prefix}olem_explore` returns safe keys + git status via `[Redacted sensitive paths]`):{global_cwd_hint}
+- **Bugfix/tests**: `{prefix}olem_verify` first (auto-detects tests + `rev` suspect slices); never run test suites via `{shell}`.
+- **Locate/trace**: `{prefix}olem_explore` (`kind:"files"`|`"git"`; known symbol -> `queries` only; batch slices; cite `Ldef`).{extra}
+- **Edit**: `{prefix}olem_apply` (`>=4`L / whole-fn -> `{{path,start_line,end_line,rev,replacement}}` to avoid echoing long `target`; {SHORT_EDIT_HINT}; `verify:"affected"`, or `"full"` for whole suite). Receipt already lists updated symbol `(Lstart-Lend)` spans — reply immediately on `verify PASSED` (no post-apply `outline_paths`/`git diff`); fix only `failed_files` on `partially_committed`."#
+            )
+        }
+        "agy" => {
+            let tool_list = active_tool_names(mode)
+                .iter()
+                .copied()
+                .filter(|t| *t != "olem_code_mode")
+                .map(|t| format!("mcp_olem_olem_{t}"))
+                .collect::<Vec<_>>()
+                .join("`, `");
 
-fn codex_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
-    let tools = active_tool_names(mode);
-    let cwd_kv = if is_global {
-        ",cwd:\"<workspace_root>\""
-    } else {
-        ""
-    };
-    let mut examples = Vec::new();
-    if tools.contains(&"olem_verify") {
-        examples.push(format!(
-            "- Verify: `await tools.mcp__olem__olem_verify({{scope:\"affected\"{cwd_kv}}})` (or \"full\"; 1st on bugs/tests -> attaches suspect rev slices -> apply directly)."
-        ));
-    }
-    if tools.contains(&"olem_explore") {
-        examples.push(format!(
-            "- Explore: `await tools.mcp__olem__olem_explore({{queries:[{{kind:\"regex\",pattern:\"foo\",path:\"pkg\"}},{{kind:\"lexical\",pattern:\"bar\",path:\"lib\"}}]{cwd_kv}}})` (batch symbols 1st; read_files:[\"a.rs:1-40\"] — skip attached ranges; {{kind:\"git\",args:\"status -s\"}}; cite full path:Ldef)."
-        ));
-    }
-    if tools.contains(&"olem_impact") {
-        examples.push(format!(
-            "- Impact: `await tools.mcp__olem__olem_impact({{symbols:[\"sym\"],paths:[\"path\"]{cwd_kv}}})` (sig/schema changes ONLY — skip on body-only bugfixes; edit rev/co-change slices)."
-        ));
-    }
-    if tools.contains(&"olem_code_mode") {
-        examples.push(format!(
-            "- Sync TS: `await tools.mcp__olem__olem_code_mode({{code:\"return olem.outline(['a.rs'])\"{cwd_kv}}})` (no await)"
-        ));
-    }
-    if tools.contains(&"olem_apply") {
-        examples.push(format!(
-            "- Edit: `await tools.mcp__olem__olem_apply({{edits:[{{path:\"a.rs\",start_line:1,end_line:5,rev:\"a1b2c3\",replacement:\"x\\n\"}}],verify:\"affected\"{cwd_kv}}})` (\"full\" suite -> skip shell tests on PASSED; {SHORT_EDIT_HINT})."
-        ));
-    }
-    format!(
-        "{CLAUDE_BLOCK_START}\n## Olem (Codex, mode={}, v{})\n\nUse Olem (never shell rg/git/cargo/pytest; .env* -> [Redacted sensitive paths]; RefErr: `Object.keys(tools).filter(k=>k.startsWith(\"mcp__olem__\"))`; denial -> native).\n{}\n{CLAUDE_BLOCK_END}",
-        mode.as_str(),
-        env!("CARGO_PKG_VERSION"),
-        examples.join("\n"),
-    )
-}
+            let extra = if lite {
+                ""
+            } else {
+                r#"
+- **Signature/schema change**: `mcp_olem_olem_olem_impact` first (attaches 1-hop & 2-hop callers + `rev` slices -> edit full slices (`1-N/N`) directly via `mcp_olem_olem_olem_apply` without re-reading; skip follow-up `olem_explore` only when the response header confirms exhaustive 0-reference coverage; co-edit `Git Co-Changes` if fields/schema changed). Lazy `olem_code_mode` via `call_mcp_tool`."#
+            };
+            format!(
+                r#"## Olem Workflow (Antigravity, mode={mode_name}, v{version})
 
-fn dsh_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
-    let global_cwd_hint = if is_global {
-        " Always pass `\"cwd\": \"<workspace_root>\"`."
-    } else {
-        ""
-    };
-    let extra = if mode == OlemMode::Lite {
-        ""
-    } else {
-        "\n- **Signature/schema change**: `mcp__olem__olem_impact` first (skip on body-only fixes); edit attached full slices (`1-N/N`) directly; if fields/schema changed, co-edit attached `Git Co-Changes` slices (skip `git log`/`show`); `mcp__olem__olem_code_mode` (sync TS, NO `await`) for batches."
-    };
-    format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (DeepSeek Harness, mode={}, v{})\n\nALWAYS call `mcp__olem__*` INSTEAD OF built-in `bash`/`read`/`grep`/`glob` (skip `skill` for `olem`) — NEVER use `bash` (`ls`/`grep`/`cat`/`git`/`cargo`) or `read` (`[olem L0 map]` lists files & `[Redacted sensitive paths]` lists safe `.env` keys + git status):{global_cwd_hint}\n- **Bugfix/tests**: `mcp__olem__olem_verify` first (auto-detects tests + suspect slices); never run tests via `bash`.\n- **Locate/trace**: `mcp__olem__olem_explore` (`<=7.7` KB/call: issue 2-3 parallel calls/turn for multi-part traces; `kind:\"lexical\"`, or `\"regex\"`/`\"files\"`/`\"git\"`; known symbols -> `queries` only; stop once asked items are verified; cite full repo-relative `path:Ldef`).{extra}\n- **Edit**: batch multi-file edits in one `mcp__olem__olem_apply` (`>=4`L -> `start_line`/`end_line`/`rev`; {SHORT_EDIT_HINT}; `verify:\"affected\"`, or `\"full\"` for whole suite). Reply immediately on `verify PASSED` (no re-reads/`git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
-        mode.as_str(),
-        env!("CARGO_PKG_VERSION")
-    )
-}
+Eager: `{tool_list}` (pass `toolSummary`; pair or skip `update_steps` — never solo turns; skip `mcp/olem/*.json`; repo-relative paths; NEVER fall back to native `read_file`/`grep` for exploration — batch all slices in `mcp_olem_olem_olem_explore` `read_files`). Trust `[olem L0 map]` (`.env` audits -> `mcp_olem_olem_olem_explore` safe keys + git status):{global_cwd_hint}
+- **Bugfix/tests**: Unknown failures -> `mcp_olem_olem_olem_verify` (attaches suspect `rev` slices). Respect MCP denials without retrying (use native absolute paths only after denial).
+- **Locate/trace**: `mcp_olem_olem_olem_explore` (`<=9.5` KB; `kind:"files"`|`"git"`; known symbol -> `queries` 1st, then batch `read_files:["a.rs:1-80","b.rs:10-60"]` — skip attached ranges & native `read_file`; cite `Ldef`).{extra}
+- **Edit**: atomic `mcp_olem_olem_olem_apply` (`>=4`L -> `start_line`/`end_line`/`rev`; {SHORT_EDIT_HINT}; `verify:"affected"`, or `"full"` for whole suite; `best_effort:true` only for independent edits). Stop on `verify PASSED`; `/compact` resets dedup. Swarm without MCP: `olem` CLI."#
+            )
+        }
+        "dsh" => {
+            let extra = if lite {
+                ""
+            } else {
+                r#"
+- **Signature/schema change**: `mcp__olem__olem_impact` first (skip on body-only fixes); edit attached full slices (`1-N/N`) directly; if fields/schema changed, co-edit attached `Git Co-Changes` slices (skip `git log`/`show`); `mcp__olem__olem_code_mode` (sync TS, NO `await`) for batches."#
+            };
+            format!(
+                r#"## Olem Workflow (DeepSeek Harness, mode={mode_name}, v{version})
 
-fn pi_managed_rules_scoped(mode: OlemMode, is_global: bool) -> String {
-    let global_cwd_hint = if is_global {
-        " Always pass `\"cwd\": \"<workspace_root>\"`."
-    } else {
-        ""
-    };
-    let extra = if mode == OlemMode::Lite {
-        ""
-    } else {
-        "\n- **Signature/schema change**: `mcp__olem__olem_impact` first (skip on body-only fixes); edit attached full slices (`1-N/N`) directly without re-reading; if fields/schema changed, co-edit attached `Git Co-Changes` slices (skip `git log`/`show`). `mcp__olem__olem_code_mode` (sync TS, no `await`) for batches."
-    };
-    format!(
-        "{CLAUDE_BLOCK_START}\n## Olem Workflow (Pi, mode={}, v{})\n\nCall direct `mcp__olem__*` tools instead of built-in `read`/`edit`/`write`/`bash` (`cargo`/`pytest`/`rg`/`git`); trust `[olem L0 map]` (`.env` audits -> `mcp__olem__olem_explore` returns safe keys + git status via `[Redacted sensitive paths]`):{global_cwd_hint}\n- **Bugfix/tests**: `mcp__olem__olem_verify` first (auto-detects tests + `rev` suspect slices); never run test suites via `bash`.\n- **Locate/trace**: `mcp__olem__olem_explore` (`kind:\"files\"`|`\"git\"`; known symbol -> `queries` only; batch slices; cite `Ldef`).{extra}\n- **Edit**: `mcp__olem__olem_apply` (`>=4`L / whole-fn -> `{{path,start_line,end_line,rev,replacement}}` to avoid echoing long `target`; {SHORT_EDIT_HINT}; `verify:\"affected\"`, or `\"full\"` for whole suite). Receipt already lists updated symbol `(Lstart-Lend)` spans — reply immediately on `verify PASSED` (no post-apply `outline_paths`/`git diff`); fix only `failed_files` on `partially_committed`.\n{CLAUDE_BLOCK_END}",
-        mode.as_str(),
-        env!("CARGO_PKG_VERSION")
-    )
+ALWAYS call `mcp__olem__*` INSTEAD OF built-in `bash`/`read`/`grep`/`glob` (skip `skill` for `olem`) — NEVER use `bash` (`ls`/`grep`/`cat`/`git`/`cargo`) or `read` (`[olem L0 map]` lists files & `[Redacted sensitive paths]` lists safe `.env` keys + git status):{global_cwd_hint}
+- **Bugfix/tests**: `mcp__olem__olem_verify` first (auto-detects tests + suspect slices); never run tests via `bash`.
+- **Locate/trace**: `mcp__olem__olem_explore` (`<=7.7` KB/call: issue 2-3 parallel calls/turn for multi-part traces; `kind:"lexical"`, or `"regex"`/`"files"`/`"git"`; known symbols -> `queries` only; stop once asked items are verified; cite full repo-relative `path:Ldef`).{extra}
+- **Edit**: batch multi-file edits in one `mcp__olem__olem_apply` (`>=4`L -> `start_line`/`end_line`/`rev`; {SHORT_EDIT_HINT}; `verify:"affected"`, or `"full"` for whole suite). Reply immediately on `verify PASSED` (no re-reads/`git diff`); fix only `failed_files` on `partially_committed`."#
+            )
+        }
+        "codex" => {
+            let cwd_kv = if global {
+                ",cwd:\"<workspace_root>\""
+            } else {
+                ""
+            };
+            let extra = if lite {
+                String::new()
+            } else {
+                format!(
+                    r#"
+- Impact: `await tools.mcp__olem__olem_impact({{symbols:["sym"],paths:["path"]{cwd_kv}}})` (sig/schema changes ONLY — skip on body-only bugfixes; edit rev/co-change slices).
+- Sync TS: `await tools.mcp__olem__olem_code_mode({{code:"return olem.outline(['a.rs'])"{cwd_kv}}})` (no await)"#
+                )
+            };
+            format!(
+                r#"## Olem (Codex, mode={mode_name}, v{version})
+
+Use Olem (never shell rg/git/cargo/pytest; .env* -> [Redacted sensitive paths]; RefErr: `Object.keys(tools).filter(k=>k.startsWith("mcp__olem__"))`; denial -> native).
+- Verify: `await tools.mcp__olem__olem_verify({{scope:"affected"{cwd_kv}}})` (or "full"; 1st on bugs/tests -> attaches suspect rev slices -> apply directly).
+- Explore: `await tools.mcp__olem__olem_explore({{queries:[{{kind:"regex",pattern:"foo",path:"pkg"}},{{kind:"lexical",pattern:"bar",path:"lib"}}]{cwd_kv}}})` (batch symbols 1st; read_files:["a.rs:1-40"] — skip attached ranges; {{kind:"git",args:"status -s"}}; cite full path:Ldef).{extra}
+- Edit: `await tools.mcp__olem__olem_apply({{edits:[{{path:"a.rs",start_line:1,end_line:5,rev:"a1b2c3",replacement:"x\n"}}],verify:"affected"{cwd_kv}}})` ("full" suite -> skip shell tests on PASSED; {SHORT_EDIT_HINT})."#
+            )
+        }
+        _ => unreachable!(),
+    }
 }
 
 const PI_SERVER_DESCRIPTION: &str = "Olem AST/lexical code exploration, impact analysis, syntax-gated edits, and isolated verification";
@@ -508,327 +483,340 @@ fn dsh_managed_yaml_block(olem_cmd: &str, root_arg: Option<&str>, mode: OlemMode
     )
 }
 
-fn is_yaml_blank_or_comment(line: &str) -> bool {
-    let t = line.trim();
-    t.is_empty() || t.starts_with('#')
-}
-
-fn is_yaml_empty_seq_line(line: &str) -> bool {
-    line.split('#')
-        .next()
-        .unwrap_or(line)
-        .trim()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .is_some_and(|inner| inner.trim().is_empty())
-}
-
-fn strip_empty_seq_placeholder_if_only_yaml(text: &str) -> String {
-    let mut saw = false;
-    for line in text.lines() {
-        if is_yaml_blank_or_comment(line) {
-            continue;
-        }
-        if is_yaml_empty_seq_line(line) {
-            saw = true;
+// DSH creates an empty sequence before the first profile entry. Keep comments
+// when replacing the placeholder, including a comment on the same line.
+fn strip_yaml_placeholder(text: &str) -> Cow<'_, str> {
+    let mut cleaned = String::new();
+    let mut found = false;
+    for line in text.split_inclusive('\n') {
+        let (value, comment) = line.split_at(line.find('#').unwrap_or(line.len()));
+        if value.trim().is_empty() {
+            cleaned.push_str(line);
+        } else if value
+            .trim()
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .is_some_and(|inner| inner.trim().is_empty())
+        {
+            cleaned.push_str(comment);
+            found = true;
         } else {
-            return text.to_string();
+            return Cow::Borrowed(text);
         }
     }
-    if !saw {
-        return text.to_string();
+    if !found {
+        return Cow::Borrowed(text);
     }
-    let joined = text
-        .lines()
-        .filter(|l| !is_yaml_empty_seq_line(l))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let trimmed = joined.trim_end_matches('\n');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
+    cleaned.truncate(cleaned.trim_end_matches(['\r', '\n']).len());
+    if !cleaned.is_empty() {
+        cleaned.push('\n');
     }
+    Cow::Owned(cleaned)
 }
 
-fn detect_line_ending(raw: &str) -> &'static str {
+pub(crate) fn detect_line_ending(raw: &str) -> &'static str {
     if raw.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
-fn apply_line_ending(text: &str, eol: &str) -> String {
+pub(crate) fn apply_line_ending(text: String, eol: &str) -> String {
     if eol == "\r\n" {
         text.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
-        text.to_string()
+        text
     }
 }
 
-fn upsert_delimited_block(
-    existing: &str,
-    block: &str,
-    start_marker: &str,
-    end_marker: &str,
-    strip_yaml_empty_seq: bool,
-) -> String {
-    let eol = detect_line_ending(existing);
-    let existing_lf = if eol == "\r\n" {
-        existing.replace("\r\n", "\n")
-    } else {
-        existing.to_string()
-    };
-    let block_lf = block.replace("\r\n", "\n");
-    let clean = |s: &str| {
-        if strip_yaml_empty_seq {
-            strip_empty_seq_placeholder_if_only_yaml(s)
-        } else {
-            s.to_string()
-        }
-    };
-    let out_lf = if let (Some(start), Some(end_pos)) =
-        (existing_lf.find(start_marker), existing_lf.find(end_marker))
-        && end_pos >= start
-    {
-        format!(
-            "{}{block_lf}{}",
-            clean(&existing_lf[..start]),
-            clean(&existing_lf[end_pos + end_marker.len()..])
-        )
-    } else {
-        let cleaned = clean(&existing_lf);
-        if cleaned.trim().is_empty() {
-            format!("{block_lf}\n")
-        } else if cleaned.ends_with('\n') {
-            format!("{cleaned}\n{block_lf}\n")
-        } else {
-            format!("{cleaned}\n\n{block_lf}\n")
-        }
-    };
-    apply_line_ending(&out_lf, eol)
+const RULE_MARKERS: (&str, &str) = (CLAUDE_BLOCK_START, CLAUDE_BLOCK_END);
+const PROFILE_MARKERS: (&str, &str) = (DSH_YAML_BLOCK_START, DSH_YAML_BLOCK_END);
+
+pub(crate) struct MarkedBlock<'a> {
+    before: &'a str,
+    body: &'a str,
+    after: &'a str,
+    eol: &'static str,
+    yaml: bool,
 }
 
-fn remove_delimited_block(
-    existing: &str,
-    start_marker: &str,
-    end_marker: &str,
-    keep_yaml_seq_if_comment_only: bool,
-) -> String {
-    let eol = detect_line_ending(existing);
-    let existing_lf = if eol == "\r\n" {
-        existing.replace("\r\n", "\n")
-    } else {
-        existing.to_string()
-    };
-    let (Some(start), Some(end_pos)) =
-        (existing_lf.find(start_marker), existing_lf.find(end_marker))
-    else {
-        return existing.to_string();
-    };
-    if end_pos < start {
-        return existing.to_string();
-    }
-    let before = existing_lf[..start].trim_end_matches('\n');
-    let after = existing_lf[end_pos + end_marker.len()..].trim_start_matches('\n');
-    let remaining = match (before.is_empty(), after.is_empty()) {
-        (true, true) => return String::new(),
-        (false, true) => format!("{before}\n"),
-        (true, false) => format!("{after}\n"),
-        (false, false) => format!("{before}\n\n{after}"),
-    };
-    let out_lf = if keep_yaml_seq_if_comment_only
-        && !remaining.lines().any(|l| !is_yaml_blank_or_comment(l))
-    {
-        format!("{remaining}[]\n")
-    } else {
-        remaining
-    };
-    apply_line_ending(&out_lf, eol)
-}
-
-fn strip_invalid_frontmatter(raw: &str) -> String {
-    let eol = detect_line_ending(raw);
-    let normalized = if eol == "\r\n" {
-        raw.replace("\r\n", "\n")
-    } else {
-        raw.to_string()
-    };
-    if let Some(rest) = normalized.strip_prefix("---\n")
-        && let Some(end_idx) = rest.find("\n---\n")
-    {
-        return apply_line_ending(&rest[end_idx + 5..], eol);
-    }
-    raw.to_string()
-}
-
-fn write_config_atomic_with_backup(path: &Path, content: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("config path {} has no parent dir", path.display()))?;
-    fs::create_dir_all(parent)?;
-    if path.exists() {
-        let bak = format!(
-            "{}.olem.bak",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config")
-        );
-        let bak_path = parent.join(bak);
-        fs::copy(path, &bak_path).with_context(|| {
-            format!(
-                "failed to back up {} to {}; config left unchanged",
-                path.display(),
-                bak_path.display()
-            )
-        })?;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp_path = parent.join(format!(".olem-cfg-tmp-{}-{nanos}", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()
-    })();
-    if let Err(err) = written {
-        let _ = olem_proto::remove_file_with_windows_retry(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("failed to write temp config for {}", path.display()));
-    }
-    if let Err(err) = olem_proto::rename_with_windows_retry(&tmp_path, path) {
-        let _ = olem_proto::remove_file_with_windows_retry(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "failed to replace {}; existing file left unchanged",
-                path.display()
-            )
+impl<'a> MarkedBlock<'a> {
+    pub(crate) fn parse(text: &'a str, (start, end): (&str, &str)) -> Result<Self> {
+        // Generated markers occupy entire lines. Never pair an example in user
+        // text with the closing marker of a different block.
+        let mut offset = 0;
+        let mut marks = text.split_inclusive('\n').filter_map(|line| {
+            let from = offset;
+            offset += line.len();
+            let marker = line.trim_end();
+            (marker == start || marker == end).then_some((from, marker))
         });
+        let (before, body, after) = match (marks.next(), marks.next(), marks.next()) {
+            (None, _, _) => (text, "", ""),
+            (Some((i, a)), Some((j, b)), None) if a == start && b == end => {
+                let to = j + b.len();
+                (&text[..i], &text[i..to], &text[to..])
+            }
+            _ => anyhow::bail!("expected exactly one pair of {start} and {end} on separate lines"),
+        };
+        Ok(Self {
+            before,
+            body,
+            after,
+            eol: detect_line_ending(text),
+            yaml: start == DSH_YAML_BLOCK_START,
+        })
     }
-    Ok(())
+
+    fn heading(&self) -> Option<&'a str> {
+        self.body.lines().find(|line| line.starts_with("## Olem "))
+    }
+
+    fn upsert(&self, replacement: &str) -> String {
+        let clean = |text| {
+            if self.yaml {
+                strip_yaml_placeholder(text)
+            } else {
+                Cow::Borrowed(text)
+            }
+        };
+        let before = clean(self.before);
+        let updated = if !self.body.is_empty() {
+            format!("{before}{replacement}{}", clean(self.after))
+        } else if before.trim().is_empty() {
+            format!("{replacement}\n")
+        } else {
+            let gap = if before.ends_with('\n') { "\n" } else { "\n\n" };
+            format!("{before}{gap}{replacement}\n")
+        };
+        apply_line_ending(updated, self.eol)
+    }
+
+    pub(crate) fn remove(&self) -> String {
+        if self.body.is_empty() {
+            return self.before.to_owned();
+        }
+        let before = self.before.trim_end_matches(['\r', '\n']);
+        let after = self.after.trim_start_matches(['\r', '\n']);
+        let mut remaining = match (before.is_empty(), after.is_empty()) {
+            (true, true) => return String::new(),
+            (false, true) => format!("{before}\n"),
+            (true, false) => format!("{after}\n"),
+            (false, false) => format!("{before}\n\n{after}"),
+        };
+        if self.yaml
+            && remaining
+                .lines()
+                .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'))
+        {
+            remaining.push_str("[]\n");
+        }
+        apply_line_ending(remaining, self.eol)
+    }
+}
+
+impl ConfigFile {
+    fn marked(&self, markers: (&str, &str)) -> Result<MarkedBlock<'_>> {
+        MarkedBlock::parse(self.text()?.unwrap_or_default(), markers)
+            .with_context(|| format!("stage=managed_block path={}", self.path.display()))
+    }
+}
+
+fn strip_invalid_frontmatter(raw: &str) -> &str {
+    raw.strip_prefix("---\ntrigger: always_on\n---\n")
+        .or_else(|| raw.strip_prefix("---\r\ntrigger: always_on\r\n---\r\n"))
+        .unwrap_or(raw)
+}
+
+// Keep reported actions and file changes together until the whole host is ready.
+struct HostPlan {
+    report: InstallReport,
+    files: ConfigTransaction,
+    prune: Vec<PathBuf>,
+}
+
+impl HostPlan {
+    fn new(host: &str, mode: OlemMode, dry_run: bool) -> Self {
+        Self {
+            report: InstallReport {
+                host: host.into(),
+                mode,
+                dry_run,
+                actions: Vec::new(),
+                warnings: Vec::new(),
+            },
+            files: ConfigTransaction::default(),
+            prune: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, path: PathBuf, action: impl Into<String>) {
+        self.report
+            .actions
+            .push(plan(path, action, self.report.dry_run));
+    }
+
+    fn write(
+        &mut self,
+        file: ConfigFile,
+        content: impl Into<Vec<u8>>,
+        action: impl Into<String>,
+    ) -> Result<()> {
+        self.record(file.path.clone(), action);
+        self.files.write(file, content)
+    }
+
+    fn write_json(
+        &mut self,
+        file: ConfigFile,
+        value: &Map<String, Value>,
+        action: impl Into<String>,
+    ) -> Result<()> {
+        let text = format_json_pretty_with_eol(
+            value,
+            detect_line_ending(file.text()?.unwrap_or_default()),
+        )?;
+        self.write(file, text, action)
+    }
+
+    fn remove(&mut self, file: ConfigFile, action: &str) {
+        if file.exists() {
+            self.record(file.path.clone(), action);
+            self.files.replace_managed(file, None);
+        }
+    }
+
+    fn remove_with_backup(&mut self, file: ConfigFile, action: &str) -> Result<()> {
+        if file.exists() {
+            let backup = ConfigFile::read(file.backup_path())?;
+            if backup.exists() {
+                self.files.replace_managed(backup, None);
+            }
+            self.remove(file, action);
+        }
+        Ok(())
+    }
+
+    fn remove_server(
+        &mut self,
+        path: PathBuf,
+        managed: impl FnOnce(&Value) -> bool,
+    ) -> Result<Option<Value>> {
+        let file = ConfigFile::read(path)?;
+        let mut root = read_json_object_or_empty(&file)?;
+        let Some(servers) = root.get_mut("mcpServers") else {
+            return Ok(None);
+        };
+        let servers = servers
+            .as_object_mut()
+            .with_context(|| format!("mcpServers in {} must be an object", file.path.display()))?;
+        if !servers.get("olem").is_some_and(managed) {
+            return Ok(None);
+        }
+        let removed = servers.remove("olem");
+        self.write_json(file, &root, "remove mcpServers.olem")?;
+        Ok(removed)
+    }
+
+    fn finish(mut self) -> Result<InstallReport> {
+        self.files.commit(self.report.dry_run)?;
+        if !self.report.dry_run {
+            for dir in self.prune {
+                if let Err(err) = fs::remove_dir(&dir)
+                    && !matches!(
+                        err.kind(),
+                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                    )
+                {
+                    self.report.warnings.push(format!(
+                        "cannot remove empty directory {}: {err}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        Ok(self.report)
+    }
+}
+
+#[cfg(test)]
+fn write_config_atomic_with_backup(path: &Path, content: &str) -> Result<()> {
+    let mut transaction = ConfigTransaction::default();
+    transaction.write(ConfigFile::read(path.to_owned())?, content.as_bytes())?;
+    transaction.commit(false)
+}
+
+fn json_child<'a>(
+    object: &'a mut Map<String, Value>,
+    key: &str,
+    path: &Path,
+) -> Result<&'a mut Map<String, Value>> {
+    object
+        .entry(key)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| format!("{key} in {} must be a JSON object", path.display()))
 }
 
 fn read_json_object_or_empty(file: &ConfigFile) -> Result<Map<String, Value>> {
     let Some(raw) = file.text()? else {
         return Ok(Map::new());
     };
-    serde_json::from_str::<Value>(raw)
+    match serde_json::from_str(raw)
         .with_context(|| format!("invalid JSON in {}", file.path.display()))?
-        .as_object()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("{} root must be a JSON object", file.path.display()))
+    {
+        Value::Object(object) => Ok(object),
+        _ => anyhow::bail!("{} root must be a JSON object", file.path.display()),
+    }
 }
 
-fn format_json_pretty_with_eol<T: Serialize + ?Sized>(val: &T, eol: &str) -> Result<String> {
+pub(crate) fn format_json_pretty_with_eol<T: Serialize + ?Sized>(
+    val: &T,
+    eol: &str,
+) -> Result<String> {
     Ok(apply_line_ending(
-        &format!("{}\n", serde_json::to_string_pretty(val)?),
+        format!("{}\n", serde_json::to_string_pretty(val)?),
         eol,
     ))
 }
 
-fn write_json_pretty(path: &Path, val: &Value, eol: &str, dry_run: bool) -> Result<()> {
-    if !dry_run {
-        write_config_atomic_with_backup(path, &format_json_pretty_with_eol(val, eol)?)?;
-    }
-    Ok(())
-}
-
-fn write_text_action(
+fn plan_agy_rules(
+    plan: &mut HostPlan,
     path: PathBuf,
-    content: &str,
-    dry_run: bool,
-    action: impl Into<String>,
-) -> Result<FilePlanAction> {
-    if !dry_run {
-        write_config_atomic_with_backup(&path, content)?;
-    }
-    Ok(plan(path, action, dry_run))
-}
-
-fn plan_config_write(
-    transaction: &mut ConfigTransaction,
-    file: ConfigFile,
-    content: impl Into<Vec<u8>>,
-    dry_run: bool,
-    action: impl Into<String>,
-) -> Result<FilePlanAction> {
-    let planned = plan(file.path.clone(), action, dry_run);
-    transaction.write(file, content)?;
-    Ok(planned)
-}
-
-fn plan_md_block(
-    transaction: &mut ConfigTransaction,
-    path: PathBuf,
-    rules: &str,
-    strip_frontmatter: bool,
-    policy: InstallPolicy,
-    dry_run: bool,
-    action: &str,
-) -> Result<FilePlanAction> {
+    rules: RulePolicy,
+    global: bool,
+) -> Result<()> {
+    let mode = plan.report.mode;
     let file = ConfigFile::read(path)?;
-    let existing = file.text()?.unwrap_or_default();
-    let stripped;
-    let existing = if strip_frontmatter
-        && owns_legacy_rules(existing, "agy")
-        && existing.starts_with("---")
-        && existing.lines().nth(1) == Some("trigger: always_on")
-    {
-        stripped = strip_invalid_frontmatter(existing);
-        &stripped
-    } else {
-        existing
-    };
-    if policy.rules == RulePolicy::Off {
+    let mut current = file.marked(RULE_MARKERS)?;
+    let managed = current
+        .heading()
+        .is_some_and(|h| policy::owns_heading(h, "agy"));
+    if rules == RulePolicy::Off {
         let path = file.path.clone();
-        let original = file.text()?.unwrap_or_default();
-        if owns_legacy_rules(original, "agy") {
-            let updated =
-                remove_delimited_block(original, CLAUDE_BLOCK_START, CLAUDE_BLOCK_END, false);
+        if managed {
+            let updated = current.remove();
             if updated.is_empty() {
-                transaction.delete(file)?;
+                plan.files.delete(file)?;
             } else {
-                transaction.write(file, updated)?;
+                plan.files.write(file, updated)?;
             }
         }
-        return Ok(plan(path, "disable Antigravity workflow rules", dry_run));
+        plan.record(path, "disable Antigravity workflow rules");
+        return Ok(());
     }
-    let updated =
-        upsert_delimited_block(existing, rules, CLAUDE_BLOCK_START, CLAUDE_BLOCK_END, false);
-    plan_config_write(transaction, file, updated, dry_run, action)
-}
 
-fn remove_md_block_file(
-    path: &Path,
-    host: &str,
-    dry_run: bool,
-    action: &str,
-) -> Result<Option<FilePlanAction>> {
-    if !path.exists() {
-        return Ok(None);
+    if managed {
+        current.before = strip_invalid_frontmatter(current.before);
     }
-    let raw = fs::read_to_string(path)?;
-    if !owns_legacy_rules(&raw, host) {
-        return Ok(None);
+    let mut body = workflow("agy", mode, rules, global);
+    if rules == RulePolicy::Prefer {
+        body = format!(
+            "## Olem Workflow (Antigravity, mode={}, v{})\n\n{body}",
+            mode.as_str(),
+            env!("CARGO_PKG_VERSION")
+        );
     }
-    let stripped = remove_delimited_block(&raw, CLAUDE_BLOCK_START, CLAUDE_BLOCK_END, false);
-    if stripped.is_empty() && (path.ends_with("APPEND_SYSTEM.md") || host == "agy") {
-        if !dry_run {
-            fs::remove_file(path)?;
-        }
-        return Ok(Some(plan(path.to_owned(), action, dry_run)));
-    }
-    if stripped == raw {
-        return Ok(None);
-    }
-    Ok(Some(write_text_action(
-        path.to_path_buf(),
-        &stripped,
-        dry_run,
-        action,
-    )?))
+    let block = format!("{CLAUDE_BLOCK_START}\n{body}\n{CLAUDE_BLOCK_END}");
+    let updated = current.upsert(&block);
+    plan.write(file, updated, "upsert Antigravity rules/AGENTS.md")
 }
 
 fn clean_olem_entries_from_claude_settings_obj(
@@ -1192,9 +1180,7 @@ mod win_user_path {
             return Ok((None, REG_EXPAND_SZ));
         }
         if rc != ERROR_SUCCESS {
-            anyhow::bail!(
-                "RegQueryValueExW(HKCU\\Environment\\Path) failed with Win32 error {rc}"
-            );
+            anyhow::bail!("RegQueryValueExW(HKCU\\Environment\\Path) failed with Win32 error {rc}");
         }
         if byte_len == 0 {
             return Ok((Some(String::new()), val_type));
@@ -1335,9 +1321,7 @@ mod win_user_path {
             )
         };
         if rc != ERROR_SUCCESS {
-            anyhow::bail!(
-                "RegSetValueExW(HKCU\\Environment\\Path) failed with Win32 error {rc}"
-            );
+            anyhow::bail!("RegSetValueExW(HKCU\\Environment\\Path) failed with Win32 error {rc}");
         }
 
         let env_wide = to_wide_nul("Environment");
@@ -1373,88 +1357,89 @@ pub fn is_dir_in_windows_user_path(dir: &Path) -> bool {
     }
 }
 
-fn stage_binary_file(current_exe: &Path, staged_dest: &Path) -> Result<()> {
-    let dest_dir = staged_dest.parent().ok_or_else(|| {
-        anyhow::anyhow!(
-            "staged binary '{}' has no parent directory",
-            staged_dest.display()
-        )
-    })?;
-    fs::create_dir_all(dest_dir)?;
-    #[cfg(windows)]
-    let tmp_name = format!(".olem-bin-tmp-{}.exe", std::process::id());
-    #[cfg(not(windows))]
-    let tmp_name = format!(".olem-bin-tmp-{}", std::process::id());
-    let tmp_dest = dest_dir.join(tmp_name);
-    fs::copy(current_exe, &tmp_dest).with_context(|| {
-        format!(
-            "failed to stage permanent olem binary to {}",
-            staged_dest.display()
-        )
-    })?;
+/// Validate a private copy on the destination filesystem before publishing it.
+pub fn install_checked_binary<T>(
+    source: &Path,
+    destination: &Path,
+    validate: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let dir = destination
+        .parent()
+        .context("missing installation directory")?;
+    let staging = olem_proto::TempDirGuard::new_in(dir, ".olem-bin-tmp")
+        .with_context(|| format!("cannot stage binary in {}", dir.display()))?;
+    let copy = staging
+        .path()
+        .join(if cfg!(windows) { "olem.exe" } else { "olem" });
+    let mut input = fs::File::open(source)
+        .with_context(|| format!("failed to read binary {}", source.display()))?;
+    let mut output = fs::File::create_new(&copy)?;
+    std::io::copy(&mut input, &mut output)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755));
+        output.set_permissions(fs::Permissions::from_mode(0o755))?;
     }
+    output.sync_all()?;
+    drop(output);
+    drop(input);
+    let value = validate(&copy)?;
     #[cfg(windows)]
-    {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let backup = PathBuf::from(format!(
-            "{}.old.{}.{nanos}",
-            staged_dest.display(),
-            std::process::id()
-        ));
-        let had_existing = staged_dest.exists();
-        if had_existing && let Err(err) = olem_proto::rename_with_windows_retry(staged_dest, &backup) {
-            let _ = olem_proto::remove_file_with_windows_retry(&tmp_dest);
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to move existing binary '{}' aside to '{}' before staging",
-                    staged_dest.display(),
-                    backup.display()
-                )
-            });
-        }
-        if let Err(err) = olem_proto::rename_with_windows_retry(&tmp_dest, staged_dest) {
-            if had_existing {
-                let _ = olem_proto::rename_with_windows_retry(&backup, staged_dest);
-            }
-            let _ = olem_proto::remove_file_with_windows_retry(&tmp_dest);
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to stage permanent olem binary to {}",
-                    staged_dest.display()
-                )
-            });
-        }
-        let _ = olem_proto::remove_file_with_windows_retry(&backup);
-        // Best-effort sweep of older `.old*` backups left by previously running binaries.
-        if let (Some(parent), Some(base_name)) = (
-            staged_dest.parent(),
-            staged_dest.file_name().and_then(|n| n.to_str()),
-        ) {
-            let old_prefix = format!("{base_name}.old");
-            if let Ok(entries) = fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str()
-                        && name.starts_with(&old_prefix)
-                    {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
-            }
-        }
-    }
+    publish_windows_binary(&copy, destination)?;
     #[cfg(not(windows))]
+    fs::rename(&copy, destination)
+        .with_context(|| format!("failed to atomically replace '{}'", destination.display()))?;
+    Ok(value)
+}
+
+#[cfg(windows)]
+fn publish_windows_binary(staged: &Path, dest: &Path) -> Result<()> {
+    use olem_proto::{remove_file_with_windows_retry, rename_with_windows_retry};
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let mut name = dest.as_os_str().to_owned();
+    name.push(format!(".old.{pid}.{nanos}"));
+    let backup = PathBuf::from(name);
+    let replace = dest.try_exists()?;
+    if replace {
+        rename_with_windows_retry(dest, &backup).with_context(|| {
+            format!(
+                "cannot move '{}' aside to '{}'",
+                dest.display(),
+                backup.display()
+            )
+        })?;
+    }
+    if let Err(err) = rename_with_windows_retry(staged, dest) {
+        if replace && let Err(restore) = rename_with_windows_retry(&backup, dest) {
+            anyhow::bail!(
+                "install '{}' failed: {err}. Restore failed: {restore}. Previous binary: '{}'",
+                dest.display(),
+                backup.display()
+            );
+        }
+        return Err(err).with_context(|| format!("cannot install '{}'", dest.display()));
+    }
+    if replace {
+        let _ = remove_file_with_windows_retry(&backup);
+    }
+    // A previous executable can remain locked until its last process exits.
+    if let Some(base) = dest.file_name().and_then(|n| n.to_str())
+        && let Some(parent) = dest.parent()
+        && let Ok(entries) = fs::read_dir(parent)
     {
-        if fs::rename(&tmp_dest, staged_dest).is_err() {
-            let _ = fs::remove_file(staged_dest);
-            if let Err(err) = fs::rename(&tmp_dest, staged_dest) {
-                let _ = fs::remove_file(&tmp_dest);
-                return Err(err.into());
+        let prefix = format!("{base}.old.");
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && let Some((pid, stamp)) =
+                    name.strip_prefix(&prefix).and_then(|s| s.split_once('.'))
+                && let Ok(owner) = pid.parse::<u32>()
+                && stamp.parse::<u128>().is_ok()
+                && !olem_proto::is_pid_alive(owner)
+            {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -1536,8 +1521,7 @@ pub fn ensure_permanent_global_binary(
     let bin_name = "olem";
     let staged_dest = paths.bin_install_dir.join(bin_name);
     let in_path = find_olem_in_path();
-    let already_at_staged =
-        current_exe.is_file() && same_canonical_file(current_exe, &staged_dest);
+    let already_at_staged = current_exe.is_file() && same_canonical_file(current_exe, &staged_dest);
     let needs_stage = current_exe.is_file()
         && !already_at_staged
         && (is_ephemeral_exec_path(current_exe) || in_path.is_none());
@@ -1546,7 +1530,7 @@ pub fn ensure_permanent_global_binary(
 
     if needs_stage {
         if !dry_run {
-            stage_binary_file(current_exe, &staged_dest)?;
+            install_checked_binary(current_exe, &staged_dest, |_| Ok(()))?;
         }
         staged_act = Some(plan(
             staged_dest.clone(),
@@ -1587,105 +1571,143 @@ pub fn ensure_permanent_global_binary(
     Ok((PathBuf::from("olem"), None, warnings))
 }
 
-fn prepare_global_bin(
-    olem_binary: &Path,
-    paths: &GlobalHostPaths,
+/// The binary is staged once, even when several hosts share an installation.
+pub struct GlobalSetup<'a> {
+    paths: &'a GlobalHostPaths,
+    command: String,
+    staged: Option<FilePlanAction>,
+    warnings: Vec<String>,
     dry_run: bool,
-    actions: &mut Vec<FilePlanAction>,
-) -> Result<(String, Vec<String>)> {
-    let (resolved, act, warnings) = ensure_permanent_global_binary(olem_binary, paths, dry_run)?;
-    actions.extend(act);
-    Ok((resolved.to_string_lossy().into_owned(), warnings))
 }
 
-#[allow(clippy::too_many_arguments)]
+impl<'a> GlobalSetup<'a> {
+    pub fn prepare(paths: &'a GlobalHostPaths, binary: &Path, dry_run: bool) -> Result<Self> {
+        let (resolved, staged, warnings) = ensure_permanent_global_binary(binary, paths, dry_run)?;
+        Ok(Self {
+            paths,
+            command: resolved.to_string_lossy().into_owned(),
+            staged,
+            warnings,
+            dry_run,
+        })
+    }
+
+    pub fn install(
+        &self,
+        host: HostKind,
+        mode: OlemMode,
+        policy: InstallPolicy,
+        profile: Option<&str>,
+    ) -> Result<InstallReport> {
+        let paths = self.paths;
+        let cmd = &self.command;
+        let mut result = HostPlan::new(host.as_str(), mode, self.dry_run);
+        result.report.actions.extend(self.staged.iter().cloned());
+        result.report.warnings.clone_from(&self.warnings);
+        match host {
+            HostKind::Claude => install_claude_core(
+                &paths.claude_dir,
+                paths.claude_json_path.clone(),
+                paths.claude_dir.join("CLAUDE.md"),
+                cmd,
+                None,
+                policy,
+                result,
+            ),
+            HostKind::Codex => install_codex_core(
+                &paths.codex_dir,
+                paths.codex_dir.join("AGENTS.md"),
+                None,
+                cmd,
+                None,
+                policy,
+                result,
+            ),
+            HostKind::Agy => install_agy_core(paths.config_dir("agy"), cmd, None, policy, result),
+            HostKind::Pi => install_pi_core(&paths.pi_agent_dir, cmd, None, policy, result),
+            HostKind::Dsh => install_dsh_profiles(paths, cmd, policy, profile, result),
+            HostKind::Auto => anyhow::bail!("global installation requires an explicit host"),
+        }
+    }
+}
+
+fn workspace_install(opts: &InstallOptions, host: &str) -> (String, String, HostPlan) {
+    let (cmd, warnings) = resolve_install_command(opts);
+    let mut plan = HostPlan::new(host, opts.mode, opts.dry_run);
+    plan.report.warnings = warnings;
+    (cmd, resolve_mcp_root_arg(opts), plan)
+}
+
+fn mcp_args<'a>(host: &'a str, root: Option<&'a str>, mode: OlemMode) -> Vec<&'a str> {
+    let mut args = match root {
+        Some(dir) => vec!["mcp", "--root", dir],
+        None => vec!["mcp", "--global"],
+    };
+    args.extend(["--host", host, "--mode", mode.as_str()]);
+    args
+}
+
 fn install_claude_core(
+    dir: &Path,
     mcp_path: PathBuf,
     claude_md_path: PathBuf,
-    settings_path: PathBuf,
-    legacy_shared_settings: Option<PathBuf>,
     olem_cmd: &str,
-    mcp_args: Vec<&str>,
-    mode: OlemMode,
+    fixed_root: Option<&str>,
     policy: InstallPolicy,
-    dry_run: bool,
-    actions: &mut Vec<FilePlanAction>,
-    warnings: Vec<String>,
+    mut plan: HostPlan,
 ) -> Result<InstallReport> {
-    let mut transaction = ConfigTransaction::default();
+    let mode = plan.report.mode;
+    let mcp_args = mcp_args(&plan.report.host, fixed_root, mode);
+    let warnings = &mut plan.report.warnings;
+    let settings_path = dir.join(if fixed_root.is_some() {
+        "settings.local.json"
+    } else {
+        "settings.json"
+    });
+    let legacy_shared_settings = fixed_root.map(|_| dir.join("settings.json"));
     let mcp_file = ConfigFile::read(mcp_path)?;
-    let mcp_eol = detect_line_ending(mcp_file.text()?.unwrap_or_default());
     let mut root_obj = read_json_object_or_empty(&mcp_file)?;
-    let mut warnings = warnings;
     if !policy.rewrite {
         if legacy_shared_settings.is_some() {
             warnings.push("A separately installed global Claude Bash hook can still start. Current Olem hooks honor the workspace's no-rewrite setting. Run olem setup --host claude --no-rewrite to remove the global hook as well.".into());
         }
         warnings.push("Olem Bash rewriting is disabled. Native output, including .env reads, is not automatically redacted.".into());
     }
-    let previous_mcp = root_obj
-        .entry("mcpServers".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("mcpServers must be a JSON object"))?
-        .insert(
-            "olem".into(),
-            json!({ "command": olem_cmd, "args": mcp_args, "alwaysLoad": true }),
-        );
+    let previous_mcp = json_child(&mut root_obj, "mcpServers", &mcp_file.path)?.insert(
+        "olem".into(),
+        json!({ "command": olem_cmd, "args": mcp_args, "alwaysLoad": true }),
+    );
     let previous_cmd = previous_mcp
         .as_ref()
         .and_then(|mcp| mcp["command"].as_str());
-    actions.push(plan_config_write(
-        &mut transaction,
+    plan.write_json(
         mcp_file,
-        format_json_pretty_with_eol(&root_obj, mcp_eol)?,
-        dry_run,
+        &root_obj,
         format!("upsert mcpServers.olem (mode={})", mode.as_str()),
-    )?);
-    actions.push(save_installation(
-        &mut transaction,
-        settings_path.parent().unwrap(),
-        mode,
-        policy,
-        dry_run,
-    )?);
-    actions.extend(retire_rules(
-        &mut transaction,
-        claude_md_path,
-        "claude",
-        dry_run,
-    )?);
+    )?;
+    plan.save_installation(dir, policy)?;
+    plan.remove_rules(claude_md_path, None)?;
 
     if let Some(shared) = legacy_shared_settings {
         let file = ConfigFile::read(shared)?;
         let shared_eol = detect_line_ending(file.text()?.unwrap_or_default());
         let mut obj = read_json_object_or_empty(&file)?;
         if clean_olem_entries_from_claude_settings_obj(&mut obj, previous_cmd, Some(olem_cmd)) {
-            transaction.write(file, format_json_pretty_with_eol(&obj, shared_eol)?)?;
+            plan.files
+                .write(file, format_json_pretty_with_eol(&obj, shared_eol)?)?;
         }
     }
 
     let settings = ConfigFile::read(settings_path)?;
-    let settings_eol = detect_line_ending(settings.text()?.unwrap_or_default());
-    let settings_path = &settings.path;
     let mut settings_obj = read_json_object_or_empty(&settings)?;
-    let allow_arr = settings_obj
-        .entry("permissions".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "permissions in {} must be an object",
-                settings_path.display()
-            )
-        })?
-        .entry("allow".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()))
+    let allow_arr = json_child(&mut settings_obj, "permissions", &settings.path)?
+        .entry("allow")
+        .or_insert_with(|| json!([]))
         .as_array_mut()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
+        .with_context(|| {
+            format!(
                 "permissions.allow in {} must be an array",
-                settings_path.display()
+                settings.path.display()
             )
         })?;
     allow_arr.retain(|v| {
@@ -1698,11 +1720,7 @@ fn install_claude_core(
             .map(|t| Value::String(format!("mcp__olem__{t}"))),
     );
 
-    let hooks_obj = settings_obj
-        .entry("hooks".to_string())
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("hooks in {} must be an object", settings_path.display()))?;
+    let hooks_obj = json_child(&mut settings_obj, "hooks", &settings.path)?;
     remove_olem_hooks(
         hooks_obj,
         &CLAUDE_HOOK_MARKERS,
@@ -1728,21 +1746,12 @@ fn install_claude_core(
             .ok_or_else(|| anyhow::anyhow!("hooks.{event} must be an array"))?
             .push(entry);
     }
-    actions.push(plan_config_write(
-        &mut transaction,
+    plan.write_json(
         settings,
-        format_json_pretty_with_eol(&settings_obj, settings_eol)?,
-        dry_run,
+        &settings_obj,
         "update Claude session hooks, optional Bash rewriting and permissions",
-    )?);
-    transaction.commit(dry_run)?;
-    Ok(report(
-        "claude",
-        mode,
-        dry_run,
-        std::mem::take(actions),
-        warnings,
-    ))
+    )?;
+    plan.finish()
 }
 
 fn uninstall_claude_core(
@@ -1751,86 +1760,38 @@ fn uninstall_claude_core(
     settings_paths: &[PathBuf],
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let mut previous_mcp = None;
-    if mcp_path.exists() {
-        let raw = fs::read_to_string(&mcp_path)?;
-        let eol = detect_line_ending(&raw);
-        let mut parsed: Value = serde_json::from_str(&raw)?;
-        previous_mcp = parsed
-            .as_object_mut()
-            .and_then(|o| o.get_mut("mcpServers"))
-            .and_then(Value::as_object_mut)
-            .and_then(|s| s.remove("olem"));
-        if previous_mcp.is_some() {
-            write_json_pretty(&mcp_path, &parsed, eol, dry_run)?;
-            actions.push(plan(mcp_path, "remove mcpServers.olem", dry_run));
-        }
-    }
-    actions.extend(remove_md_block_file(
-        &claude_md_path,
-        "claude",
-        dry_run,
-        "remove OLEM_MANAGED block from CLAUDE.md",
-    )?);
-    let previous_cmd = previous_mcp
-        .as_ref()
-        .and_then(|mcp| mcp["command"].as_str());
-    for sp in settings_paths.iter().filter(|p| p.exists()) {
-        let raw = fs::read_to_string(sp)?;
-        let eol = detect_line_ending(&raw);
-        let mut parsed: Value = serde_json::from_str(&raw)?;
-        if parsed
-            .as_object_mut()
-            .is_some_and(|obj| clean_olem_entries_from_claude_settings_obj(obj, previous_cmd, None))
-        {
-            write_json_pretty(sp, &parsed, eol, dry_run)?;
-            actions.push(plan(
-                sp.clone(),
+    let mut plan = HostPlan::new("claude", OlemMode::Full, dry_run);
+    let previous = plan.remove_server(mcp_path, |_| true)?;
+    let previous_cmd = previous.as_ref().and_then(|mcp| mcp["command"].as_str());
+    plan.remove_rules(
+        claude_md_path,
+        Some("remove OLEM_MANAGED block from CLAUDE.md"),
+    )?;
+    for path in settings_paths {
+        let file = ConfigFile::read(path.clone())?;
+        let mut settings = read_json_object_or_empty(&file)?;
+        if clean_olem_entries_from_claude_settings_obj(&mut settings, previous_cmd, None) {
+            plan.write_json(
+                file,
+                &settings,
                 "remove Olem hooks & permissions from Claude settings",
-                dry_run,
-            ));
+            )?;
         }
     }
-    actions.extend(remove_installation(
-        settings_paths[0].parent().unwrap(),
-        dry_run,
-    )?);
-    Ok(report(
-        "claude",
-        OlemMode::Full,
-        dry_run,
-        actions,
-        Vec::new(),
-    ))
+    plan.remove_installation(settings_paths[0].parent().unwrap())?;
+    plan.finish()
 }
 
 pub fn install_claude(opts: &InstallOptions) -> Result<InstallReport> {
-    let ((cmd, warnings), root_arg, mut actions) = (
-        resolve_install_command(opts),
-        resolve_mcp_root_arg(opts),
-        Vec::new(),
-    );
+    let (cmd, root, result) = workspace_install(opts, "claude");
     install_claude_core(
+        &opts.target_dir.join(".claude"),
         opts.target_dir.join(".mcp.json"),
         opts.target_dir.join("CLAUDE.md"),
-        opts.target_dir.join(".claude").join("settings.local.json"),
-        Some(opts.target_dir.join(".claude").join("settings.json")),
         &cmd,
-        vec![
-            "mcp",
-            "--root",
-            &root_arg,
-            "--host",
-            "claude",
-            "--mode",
-            opts.mode.as_str(),
-        ],
-        opts.mode,
+        Some(&root),
         opts.policy,
-        opts.dry_run,
-        &mut actions,
-        warnings,
+        result,
     )
 }
 
@@ -1853,28 +1814,7 @@ pub fn install_claude_global(
     policy: InstallPolicy,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let (cmd, warnings) = prepare_global_bin(olem_binary, paths, dry_run, &mut actions)?;
-    install_claude_core(
-        paths.claude_json_path.clone(),
-        paths.claude_dir.join("CLAUDE.md"),
-        paths.claude_dir.join("settings.json"),
-        None,
-        &cmd,
-        vec![
-            "mcp",
-            "--global",
-            "--host",
-            "claude",
-            "--mode",
-            mode.as_str(),
-        ],
-        mode,
-        policy,
-        dry_run,
-        &mut actions,
-        warnings,
-    )
+    GlobalSetup::prepare(paths, olem_binary, dry_run)?.install(HostKind::Claude, mode, policy, None)
 }
 
 pub fn uninstall_claude_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<InstallReport> {
@@ -1891,99 +1831,16 @@ fn parse_codex_toml(raw: &str, cfg_path: &Path) -> Result<toml_edit::DocumentMut
         .with_context(|| format!("invalid TOML in {}", cfg_path.display()))
 }
 
-fn validate_rendered_codex_toml(rendered: &str, cfg_path: &Path) -> Result<()> {
-    rendered
-        .parse::<toml_edit::DocumentMut>()
-        .with_context(|| {
-            format!(
-                "serialized TOML validation failed for {}",
-                cfg_path.display()
-            )
-        })?;
-    Ok(())
-}
-
-fn build_codex_args_array(args: &[&str]) -> toml_edit::Array {
-    let mut arr = toml_edit::Array::new();
-    for a in args {
-        arr.push(*a);
-    }
-    arr
-}
-
-fn upsert_codex_olem_doc(
-    doc: &mut toml_edit::DocumentMut,
-    cfg_path: &Path,
-    olem_cmd: &str,
-    args: &[&str],
-) -> Result<()> {
-    if !doc.contains_key("mcp_servers") {
-        let mut tbl = toml_edit::Table::new();
-        tbl.set_implicit(true);
-        doc["mcp_servers"] = toml_edit::Item::Table(tbl);
-    }
-    let args_arr = build_codex_args_array(args);
-    match doc.get_mut("mcp_servers") {
-        Some(toml_edit::Item::Table(servers)) => {
-            let mut olem_tbl = toml_edit::Table::new();
-            olem_tbl["command"] = toml_edit::value(olem_cmd);
-            olem_tbl["args"] = toml_edit::value(args_arr);
-            servers.insert("olem", toml_edit::Item::Table(olem_tbl));
-            Ok(())
-        }
-        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
-            let mut olem_inline = toml_edit::InlineTable::new();
-            olem_inline.insert("command", toml_edit::Value::from(olem_cmd));
-            olem_inline.insert("args", toml_edit::Value::Array(args_arr));
-            inline.insert("olem", toml_edit::Value::InlineTable(olem_inline));
-            Ok(())
-        }
-        _ => anyhow::bail!("mcp_servers in {} must be a TOML table", cfg_path.display()),
-    }
-}
-
-fn remove_codex_olem_from_doc(doc: &mut toml_edit::DocumentMut, cfg_path: &Path) -> Result<bool> {
-    let Some(servers_item) = doc.get_mut("mcp_servers") else {
-        return Ok(false);
-    };
-    let (removed, drop_empty_parent) = match servers_item {
-        toml_edit::Item::Table(servers) => {
-            let removed = servers.remove("olem").is_some();
-            let drop_parent =
-                removed && servers.is_empty() && (servers.is_implicit() || servers.is_dotted());
-            (removed, drop_parent)
-        }
-        toml_edit::Item::Value(toml_edit::Value::InlineTable(inline)) => {
-            (inline.remove("olem").is_some(), false)
-        }
-        _ => anyhow::bail!("mcp_servers in {} must be a TOML table", cfg_path.display()),
-    };
-    if drop_empty_parent {
-        doc.remove("mcp_servers");
-    }
-    Ok(removed)
-}
-
 pub fn codex_config_has_olem(path: &Path) -> bool {
     fs::read_to_string(path)
         .ok()
         .and_then(|raw| raw.parse::<toml_edit::DocumentMut>().ok())
-        .and_then(|doc| {
-            doc.get("mcp_servers")?
-                .as_table_like()?
-                .get("olem")
-                .map(|_| ())
-        })
-        .is_some()
+        .is_some_and(|doc| doc.get("mcp_servers").and_then(|v| v.get("olem")).is_some())
 }
 
 pub fn codex_toml_extract_olem_cmd_args(raw: &str) -> Option<(String, Vec<String>)> {
     let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
-    let olem = doc
-        .get("mcp_servers")?
-        .as_table_like()?
-        .get("olem")?
-        .as_table_like()?;
+    let olem = doc.get("mcp_servers")?.get("olem")?;
     let cmd = olem.get("command")?.as_str()?.to_string();
     let args = olem
         .get("args")?
@@ -1994,227 +1851,140 @@ pub fn codex_toml_extract_olem_cmd_args(raw: &str) -> Option<(String, Vec<String
     Some((cmd, args))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn install_codex_core(
-    cfg_path: PathBuf,
-    hooks_path: PathBuf,
-    skill_path: Option<PathBuf>,
+    dir: &Path,
     agents_md_path: PathBuf,
-    legacy_skill_dir: Option<&Path>,
+    workspace: Option<&Path>,
     olem_cmd: &str,
-    args: &[&str],
-    mode: OlemMode,
+    fixed_root: Option<&str>,
     policy: InstallPolicy,
-    dry_run: bool,
-    actions: &mut Vec<FilePlanAction>,
-    mut warnings: Vec<String>,
+    mut plan: HostPlan,
 ) -> Result<InstallReport> {
-    let legacy_skill_dir = if let Some(path) = legacy_skill_dir {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                anyhow::ensure!(
-                    metadata.is_dir() || metadata.is_symlink(),
-                    "legacy skills at {} must be a directory",
-                    path.display()
-                );
-                let skill = path.join("SKILL.md");
-                if metadata.is_symlink()
-                    || !skill.try_exists()?
-                    || !policy::managed_skill(&fs::read_to_string(&skill)?)
-                {
-                    warnings.push(format!(
-                        "Preserved unrecognized skill at {}",
-                        path.display()
-                    ));
-                    None
-                } else {
-                    actions.push(plan(skill, "remove legacy repo-level Olem skill", dry_run));
-                    Some(path)
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
-            }
-        }
-    } else {
-        None
-    };
-    let mut transaction = ConfigTransaction::default();
-    actions.push(save_installation(
-        &mut transaction,
-        cfg_path.parent().unwrap(),
-        mode,
-        policy,
-        dry_run,
-    )?);
-    let config = ConfigFile::read(cfg_path)?;
-    let existing_raw = config.text()?.unwrap_or_default();
-    let config_eol = detect_line_ending(existing_raw);
-    let mut doc = parse_codex_toml(existing_raw, &config.path)?;
-    let hooks = plan_codex_hooks(&mut transaction, hooks_path, &doc, olem_cmd, dry_run)?;
-    upsert_codex_olem_doc(&mut doc, &config.path, olem_cmd, args)?;
-    let rendered = apply_line_ending(&doc.to_string(), config_eol);
-    validate_rendered_codex_toml(&rendered, &config.path)?;
-    actions.push(plan_config_write(
-        &mut transaction,
-        config,
-        rendered,
-        dry_run,
-        format!(
-            "upsert [mcp_servers.olem] in config.toml (mode={})",
-            mode.as_str()
-        ),
-    )?);
-    actions.extend(hooks);
-    if let Some(skill_path) = skill_path {
-        actions.extend(plan_skill(
-            &mut transaction,
-            skill_path,
-            mode,
-            policy,
-            false,
-            dry_run,
-        )?);
+    let mode = plan.report.mode;
+    if let Some(root) = workspace {
+        plan.remove_workspace_skill(root, true)?;
     }
-    actions.extend(retire_rules(
-        &mut transaction,
-        agents_md_path,
-        "codex",
-        dry_run,
-    )?);
-    if let Some(path) = legacy_skill_dir.filter(|_| !dry_run) {
-        if fs::read_dir(path)?
-            .collect::<std::io::Result<Vec<_>>>()?
-            .len()
-            == 1
-        {
-            warnings.extend(transaction.commit_then(|| retire_directory(path))?);
+    plan.save_installation(dir, policy)?;
+    let mut server = toml_edit::Table::new();
+    server["command"] = toml_edit::value(olem_cmd);
+    let args = mcp_args(&plan.report.host, fixed_root, mode);
+    server["args"] = toml_edit::value(args.into_iter().collect::<toml_edit::Array>());
+    let (doc, previous) = plan.update_codex_server(dir, Some(server))?;
+    plan_codex_hooks(
+        &mut plan,
+        dir.join("hooks.json"),
+        &doc,
+        previous.as_deref(),
+        olem_cmd,
+    )?;
+    if fixed_root.is_none() {
+        plan.save_skill(dir, policy.rules)?;
+    }
+    plan.remove_rules(agents_md_path, None)?;
+    plan.finish()
+}
+
+impl HostPlan {
+    fn remove_workspace_skill(&mut self, root: &Path, legacy: bool) -> Result<()> {
+        let agents = root.join(".agents");
+        let skills = agents.join("skills");
+        self.remove_skill(skills.join("olem"), legacy)?;
+        self.prune.extend([skills, agents]);
+        Ok(())
+    }
+
+    fn update_codex_server(
+        &mut self,
+        dir: &Path,
+        server: Option<toml_edit::Table>,
+    ) -> Result<(toml_edit::DocumentMut, Option<String>)> {
+        let config = ConfigFile::read(dir.join("config.toml"))?;
+        let raw = config.text()?.unwrap_or_default();
+        let mut doc = parse_codex_toml(raw, &config.path)?;
+        let previous = codex_mcp_command(&doc).map(str::to_owned);
+        if !doc.contains_key("mcp_servers") {
+            if server.is_none() {
+                return Ok((doc, previous));
+            }
+            let mut table = toml_edit::Table::new();
+            table.set_implicit(true);
+            doc["mcp_servers"] = toml_edit::Item::Table(table);
+        }
+        let parent = &mut doc["mcp_servers"];
+        let servers = parent.as_table_like_mut().with_context(|| {
+            format!(
+                "mcp_servers in {} must be a TOML table",
+                config.path.display()
+            )
+        })?;
+        let action = if let Some(server) = server {
+            servers.insert("olem", toml_edit::Item::Table(server));
+            format!(
+                "upsert [mcp_servers.olem] in config.toml (mode={})",
+                self.report.mode.as_str()
+            )
         } else {
-            transaction.delete(ConfigFile::read(path.join("SKILL.md"))?)?;
-            transaction.commit(false)?;
-        }
-    } else {
-        transaction.commit(dry_run)?;
+            if servers.remove("olem").is_none() {
+                return Ok((doc, previous));
+            }
+            if parent
+                .as_table()
+                .is_some_and(|t| t.is_empty() && (t.is_implicit() || t.is_dotted()))
+            {
+                doc.remove("mcp_servers");
+            }
+            "remove [mcp_servers.olem] from config.toml".into()
+        };
+        let rendered = apply_line_ending(doc.to_string(), detect_line_ending(raw));
+        rendered
+            .parse::<toml_edit::DocumentMut>()
+            .with_context(|| {
+                format!(
+                    "serialized TOML validation failed for {}",
+                    config.path.display()
+                )
+            })?;
+        self.write(config, rendered, action)?;
+        Ok((doc, previous))
     }
-    Ok(report(
-        "codex",
-        mode,
-        dry_run,
-        std::mem::take(actions),
-        warnings,
-    ))
 }
 
 fn uninstall_codex_core(
-    cfg_path: PathBuf,
-    hooks_path: PathBuf,
-    skill_dir: PathBuf,
-    agents_md_path: PathBuf,
+    dir: &Path,
+    workspace: Option<&Path>,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let mut previous_cmd = None;
-    let mut transaction = ConfigTransaction::default();
-    let config = ConfigFile::read(cfg_path)?;
-    if let Some(raw) = config.text()? {
-        let config_eol = detect_line_ending(raw);
-        let mut doc = parse_codex_toml(raw, &config.path)?;
-        previous_cmd = codex_mcp_command(&doc).map(str::to_owned);
-        if remove_codex_olem_from_doc(&mut doc, &config.path)? {
-            let rendered = apply_line_ending(&doc.to_string(), config_eol);
-            validate_rendered_codex_toml(&rendered, &config.path)?;
-            actions.push(plan_config_write(
-                &mut transaction,
-                config,
-                rendered,
-                dry_run,
-                "remove [mcp_servers.olem] from config.toml",
-            )?);
-        }
-    }
-    let remove_hooks = || remove_codex_hooks_file(&hooks_path, previous_cmd.as_deref(), dry_run);
-    actions.extend(if dry_run {
-        remove_hooks()?
+    let mut plan = HostPlan::new("codex", OlemMode::Full, dry_run);
+    let (_, previous_cmd) = plan.update_codex_server(dir, None)?;
+    remove_codex_hooks_file(&mut plan, dir.join("hooks.json"), previous_cmd.as_deref())?;
+    if let Some(root) = workspace {
+        plan.remove_workspace_skill(root, false)?;
     } else {
-        transaction.commit_then(remove_hooks)?
-    });
-    actions.extend(policy::remove_skill(&skill_dir, dry_run)?);
-    actions.extend(remove_md_block_file(
-        &agents_md_path,
-        "codex",
-        dry_run,
-        "remove OLEM_MANAGED block from AGENTS.md",
-    )?);
-    actions.extend(remove_installation(hooks_path.parent().unwrap(), dry_run)?);
-    Ok(report(
-        "codex",
-        OlemMode::Full,
-        dry_run,
-        actions,
-        Vec::new(),
-    ))
-}
-
-fn prune_empty_agents_dirs(target_dir: &Path, dry_run: bool) {
-    if dry_run {
-        return;
+        plan.remove_skill(dir.join("skills/olem"), false)?;
     }
-    let agents = target_dir.join(".agents");
-    for dir in [agents.join("skills"), agents] {
-        if dir
-            .read_dir()
-            .ok()
-            .is_some_and(|mut it| it.next().is_none())
-        {
-            let _ = fs::remove_dir(&dir);
-        }
-    }
+    plan.remove_rules(
+        workspace.unwrap_or(dir).join("AGENTS.md"),
+        Some("remove OLEM_MANAGED block from AGENTS.md"),
+    )?;
+    plan.remove_installation(dir)?;
+    plan.finish()
 }
 
 pub fn install_codex(opts: &InstallOptions) -> Result<InstallReport> {
-    let ((cmd, warnings), root_arg, mut actions) = (
-        resolve_install_command(opts),
-        resolve_mcp_root_arg(opts),
-        Vec::new(),
-    );
-    let legacy_skill_dir = opts.target_dir.join(".agents").join("skills").join("olem");
-    let report = install_codex_core(
-        opts.target_dir.join(".codex").join("config.toml"),
-        opts.target_dir.join(".codex").join("hooks.json"),
-        None,
+    let (cmd, root, result) = workspace_install(opts, "codex");
+    install_codex_core(
+        &opts.target_dir.join(".codex"),
         opts.target_dir.join("AGENTS.md"),
-        Some(&legacy_skill_dir),
+        Some(&opts.target_dir),
         &cmd,
-        &[
-            "mcp",
-            "--root",
-            &root_arg,
-            "--host",
-            "codex",
-            "--mode",
-            opts.mode.as_str(),
-        ],
-        opts.mode,
+        Some(&root),
         opts.policy,
-        opts.dry_run,
-        &mut actions,
-        warnings,
-    )?;
-    prune_empty_agents_dirs(&opts.target_dir, opts.dry_run);
-    Ok(report)
+        result,
+    )
 }
 
 pub fn uninstall_codex(target_dir: &Path, dry_run: bool) -> Result<InstallReport> {
-    let rep = uninstall_codex_core(
-        target_dir.join(".codex").join("config.toml"),
-        target_dir.join(".codex").join("hooks.json"),
-        target_dir.join(".agents").join("skills").join("olem"),
-        target_dir.join("AGENTS.md"),
-        dry_run,
-    )?;
-    prune_empty_agents_dirs(target_dir, dry_run);
-    Ok(rep)
+    uninstall_codex_core(&target_dir.join(".codex"), Some(target_dir), dry_run)
 }
 
 pub fn install_codex_global(
@@ -2224,53 +1994,23 @@ pub fn install_codex_global(
     policy: InstallPolicy,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let (cmd, warnings) = prepare_global_bin(olem_binary, paths, dry_run, &mut actions)?;
-    install_codex_core(
-        paths.codex_dir.join("config.toml"),
-        paths.codex_dir.join("hooks.json"),
-        Some(paths.codex_dir.join("skills").join("olem").join("SKILL.md")),
-        paths.codex_dir.join("AGENTS.md"),
-        None,
-        &cmd,
-        &[
-            "mcp",
-            "--global",
-            "--host",
-            "codex",
-            "--mode",
-            mode.as_str(),
-        ],
-        mode,
-        policy,
-        dry_run,
-        &mut actions,
-        warnings,
-    )
+    GlobalSetup::prepare(paths, olem_binary, dry_run)?.install(HostKind::Codex, mode, policy, None)
 }
 
 pub fn uninstall_codex_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<InstallReport> {
-    uninstall_codex_core(
-        paths.codex_dir.join("config.toml"),
-        paths.codex_dir.join("hooks.json"),
-        paths.codex_dir.join("skills").join("olem"),
-        paths.codex_dir.join("AGENTS.md"),
-        dry_run,
-    )
+    uninstall_codex_core(&paths.codex_dir, None, dry_run)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn install_agy_core(
     plugin_dir: PathBuf,
     olem_cmd: &str,
-    mcp_args: Vec<&str>,
-    mode: OlemMode,
+    fixed_root: Option<&str>,
     policy: InstallPolicy,
-    is_global: bool,
-    dry_run: bool,
-    actions: &mut Vec<FilePlanAction>,
-    warnings: Vec<String>,
+    mut plan: HostPlan,
 ) -> Result<InstallReport> {
+    let mode = plan.report.mode;
+    let mcp_args = mcp_args(&plan.report.host, fixed_root, mode);
+    let is_global = fixed_root.is_none();
     let (rules_dir, assets_dir) = (plugin_dir.join("rules"), plugin_dir.join("assets"));
     let (manifest_path, logo_path, mcp_path, hooks_path, rules_path) = (
         plugin_dir.join("plugin.json"),
@@ -2290,7 +2030,6 @@ fn install_agy_core(
             "PreInvocation": [{ "type": "command", "command": format_shell_hook_cmd(olem_cmd, "hook pre-invocation --host agy"), "timeout": 5 }]
         }
     });
-    let mut transaction = ConfigTransaction::default();
     for (path, content, action) in [
         (
             manifest_path,
@@ -2313,111 +2052,47 @@ fn install_agy_core(
             "write Antigravity hooks.json (SessionStart + PreInvocation)".to_string(),
         ),
     ] {
-        actions.push(plan_config_write(
-            &mut transaction,
-            ConfigFile::read(path)?,
-            content,
-            dry_run,
-            action,
-        )?);
+        plan.write(ConfigFile::read(path)?, content, action)?;
     }
-    actions.push(save_installation(
-        &mut transaction,
-        &plugin_dir,
-        mode,
-        policy,
-        dry_run,
-    )?);
-    let agy_rules = if policy.rules == RulePolicy::Prefer {
-        format!(
-            "{CLAUDE_BLOCK_START}\n## Olem Workflow (Antigravity, mode={}, v{})\n\n{}\n{CLAUDE_BLOCK_END}",
-            mode.as_str(),
-            env!("CARGO_PKG_VERSION"),
-            workflow("agy", mode, policy.rules, is_global)
-        )
-    } else {
-        agy_managed_rules_scoped(mode, is_global)
-    };
-    actions.push(plan_md_block(
-        &mut transaction,
-        rules_path,
-        &agy_rules,
-        true,
-        policy,
-        dry_run,
-        "upsert Antigravity rules/AGENTS.md",
-    )?);
-    transaction.commit(dry_run)?;
-    Ok(report(
-        "agy",
-        mode,
-        dry_run,
-        std::mem::take(actions),
-        warnings,
-    ))
+    plan.save_installation(&plugin_dir, policy)?;
+    plan_agy_rules(&mut plan, rules_path, policy.rules, is_global)?;
+    plan.finish()
 }
 
 fn uninstall_agy_core(plugin_dir: PathBuf, dry_run: bool) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    actions.extend(remove_md_block_file(
-        &plugin_dir.join("rules/AGENTS.md"),
-        "agy",
-        dry_run,
-        "remove Antigravity workflow rules",
-    )?);
-    actions.extend(remove_installation(&plugin_dir, dry_run)?);
+    let mut plan = HostPlan::new("agy", OlemMode::Full, dry_run);
+    plan.remove_rules(
+        plugin_dir.join("rules/AGENTS.md"),
+        Some("remove Antigravity workflow rules"),
+    )?;
+    plan.remove_installation(&plugin_dir)?;
     for name in [
         "plugin.json",
         "mcp_config.json",
         "hooks.json",
         "assets/logo.svg",
     ] {
-        let path = plugin_dir.join(name);
-        if path.try_exists()? {
-            if !dry_run {
-                fs::remove_file(&path)?;
-            }
-            actions.push(plan(path, "remove Antigravity plugin file", dry_run));
-        }
+        plan.remove(
+            ConfigFile::read(plugin_dir.join(name))?,
+            "remove Antigravity plugin file",
+        );
     }
-    if !dry_run {
-        for dir in [
-            plugin_dir.join("rules"),
-            plugin_dir.join("assets"),
-            plugin_dir,
-        ] {
-            if dir.is_dir() && fs::read_dir(&dir)?.next().is_none() {
-                fs::remove_dir(dir)?;
-            }
-        }
-    }
-    Ok(report("agy", OlemMode::Full, dry_run, actions, Vec::new()))
+    plan.prune.extend([
+        plugin_dir.join("rules"),
+        plugin_dir.join("assets"),
+        plugin_dir,
+    ]);
+    plan.finish()
 }
 
 pub fn install_agy(opts: &InstallOptions) -> Result<InstallReport> {
-    let ((cmd, warnings), root_arg, mut actions) = (
-        resolve_install_command(opts),
-        resolve_mcp_root_arg(opts),
-        Vec::new(),
-    );
+    let (cmd, root, result) = workspace_install(opts, "agy");
     install_agy_core(
-        opts.target_dir.join(".agents").join("plugins").join("olem"),
+        workspace_config_dir(&opts.target_dir, "agy"),
         &cmd,
-        vec![
-            "mcp",
-            "--root",
-            &root_arg,
-            "--host",
-            "agy",
-            "--mode",
-            opts.mode.as_str(),
-        ],
-        opts.mode,
+        Some(&root),
         opts.policy,
-        false,
-        opts.dry_run,
-        &mut actions,
-        warnings,
+        result,
     )
 }
 
@@ -2435,38 +2110,33 @@ pub fn install_agy_global(
     policy: InstallPolicy,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let (cmd, warnings) = prepare_global_bin(olem_binary, paths, dry_run, &mut actions)?;
-    install_agy_core(
-        paths.agy_config_dir.join("plugins").join("olem"),
-        &cmd,
-        vec!["mcp", "--global", "--host", "agy", "--mode", mode.as_str()],
-        mode,
-        policy,
-        true,
-        dry_run,
-        &mut actions,
-        warnings,
-    )
+    GlobalSetup::prepare(paths, olem_binary, dry_run)?.install(HostKind::Agy, mode, policy, None)
 }
 
 pub fn uninstall_agy_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<InstallReport> {
     uninstall_agy_core(paths.agy_config_dir.join("plugins").join("olem"), dry_run)
 }
 
-fn collect_dsh_profiles(profiles_root: &Path, explicit_profile: Option<&str>) -> Vec<String> {
-    if let Some(p) = explicit_profile {
-        return vec![p.to_string()];
+pub fn parse_dsh_profile(name: &str) -> std::result::Result<String, String> {
+    if Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)) {
+        Ok(name.to_owned())
+    } else {
+        Err(format!(
+            "invalid DSH profile '{name}': expected a single profile name such as desktop"
+        ))
     }
-    let mut profiles: Vec<String> = fs::read_dir(profiles_root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| dsh_profile_name(&e.file_name()).map(str::to_string))
-        .collect();
-    profiles.sort();
-    profiles
+}
+
+fn dsh_profile_file(home: &Path, name: &str) -> Result<ConfigFile> {
+    let name = parse_dsh_profile(name).map_err(anyhow::Error::msg)?;
+    ConfigFile::read(home.join("profiles").join(name).join("cordis.patch.yml"))
+}
+
+fn detected_dsh_profiles(root: &Path) -> Vec<String> {
+    discover_dsh_profiles(root, None).unwrap_or_else(|err| {
+        eprintln!("[olem] stage=detect_dsh_profiles {err:#}");
+        Vec::new()
+    })
 }
 
 fn dsh_profile_name(name: &std::ffi::OsStr) -> Option<&str> {
@@ -2474,7 +2144,10 @@ fn dsh_profile_name(name: &std::ffi::OsStr) -> Option<&str> {
         .filter(|name| !name.starts_with('.') && *name != "node_modules")
 }
 
-fn discover_install_dsh_profiles(profiles_root: &Path) -> Result<Vec<String>> {
+fn discover_dsh_profiles(profiles_root: &Path, explicit: Option<&str>) -> Result<Vec<String>> {
+    if let Some(name) = explicit {
+        return Ok(vec![name.to_owned()]);
+    }
     let read = || -> std::io::Result<Vec<String>> {
         let entries = match fs::read_dir(profiles_root) {
             Ok(entries) => entries,
@@ -2518,56 +2191,24 @@ fn install_dsh_workspace(
     profile: Option<(&Path, &str)>,
 ) -> Result<InstallReport> {
     let dsh_dir = opts.target_dir.join(".dsh");
-    let ((cmd, warnings), root_arg) = (resolve_install_command(opts), resolve_mcp_root_arg(opts));
+    let (cmd, root_arg, mut plan) = workspace_install(opts, "dsh");
     let patch_content = format!(
         "# DeepSeek Harness (dsh) overlay managed by Olem (`dsh <profile> --patch .dsh/olem.patch.yml`).\n{}\n",
         dsh_managed_yaml_block(&cmd, Some(&root_arg), opts.mode)
     );
-    let mut transaction = ConfigTransaction::default();
-    let mut actions = vec![
-        plan_config_write(
-            &mut transaction,
-            ConfigFile::read(dsh_dir.join("olem.patch.yml"))?,
-            patch_content,
-            opts.dry_run,
-            format!(
-                "write .dsh/olem.patch.yml (--host dsh --mode {})",
-                opts.mode.as_str()
-            ),
-        )?,
-        save_installation(
-            &mut transaction,
-            &dsh_dir,
-            opts.mode,
-            opts.policy,
-            opts.dry_run,
-        )?,
-    ];
-    actions.extend(plan_skill(
-        &mut transaction,
-        dsh_dir.join("skills/olem/SKILL.md"),
-        opts.mode,
-        opts.policy,
-        true,
-        opts.dry_run,
-    )?);
-    actions.extend(retire_rules(
-        &mut transaction,
-        opts.target_dir.join("AGENTS.md"),
-        "dsh",
-        opts.dry_run,
-    )?);
+    plan.write(
+        ConfigFile::read(dsh_dir.join("olem.patch.yml"))?,
+        patch_content,
+        format!(
+            "write .dsh/olem.patch.yml (--host dsh --mode {})",
+            opts.mode.as_str()
+        ),
+    )?;
+    plan.save_dsh_settings(&dsh_dir, &opts.target_dir, opts.policy)?;
     if let Some((home, name)) = profile {
-        actions.push(plan_workspace_dsh_profile(
-            &mut transaction,
-            opts,
-            home,
-            name,
-            &cmd,
-        )?);
+        plan.write_dsh_profile(home, name, &cmd, Some(&opts.repo_root))?;
     }
-    transaction.commit(opts.dry_run)?;
-    Ok(report("dsh", opts.mode, opts.dry_run, actions, warnings))
+    plan.finish()
 }
 
 pub fn install_dsh_profile(
@@ -2576,68 +2217,87 @@ pub fn install_dsh_profile(
     profile: &str,
 ) -> Result<FilePlanAction> {
     let (cmd, _) = resolve_install_command(opts);
-    let mut transaction = ConfigTransaction::default();
-    let action = plan_workspace_dsh_profile(&mut transaction, opts, dsh_home, profile, &cmd)?;
-    transaction.commit(opts.dry_run)?;
-    Ok(action)
+    let mut plan = HostPlan::new("dsh", opts.mode, opts.dry_run);
+    plan.write_dsh_profile(dsh_home, profile, &cmd, Some(&opts.repo_root))?;
+    Ok(plan.finish()?.actions.pop().unwrap())
 }
 
-fn plan_workspace_dsh_profile(
-    transaction: &mut ConfigTransaction,
-    opts: &InstallOptions,
-    dsh_home: &Path,
-    profile: &str,
-    cmd: &str,
-) -> Result<FilePlanAction> {
-    let patch = dsh_home
-        .join("profiles")
-        .join(profile)
-        .join("cordis.patch.yml");
-    let root_arg = opts.repo_root.to_string_lossy().into_owned();
-    let block = dsh_managed_yaml_block(cmd, Some(&root_arg), opts.mode);
-    let action = format!("upsert OLEM_MANAGED block in DSH profile '{profile}' cordis.patch.yml");
-    plan_dsh_profile(transaction, patch, &block, opts.dry_run, action)
-}
+impl HostPlan {
+    fn save_dsh_settings(&mut self, dir: &Path, rules: &Path, policy: InstallPolicy) -> Result<()> {
+        self.save_installation(dir, policy)?;
+        self.save_skill(dir, policy.rules)?;
+        self.remove_rules(rules.join("AGENTS.md"), None)
+    }
 
-fn plan_dsh_profile(
-    transaction: &mut ConfigTransaction,
-    patch: PathBuf,
-    block: &str,
-    dry_run: bool,
-    action: String,
-) -> Result<FilePlanAction> {
-    let file = ConfigFile::read(patch)?;
-    let updated = upsert_delimited_block(
-        file.text()?.unwrap_or_default(),
-        block,
-        DSH_YAML_BLOCK_START,
-        DSH_YAML_BLOCK_END,
-        true,
-    );
-    plan_config_write(transaction, file, updated, dry_run, action)
+    fn write_dsh_profile(
+        &mut self,
+        home: &Path,
+        name: &str,
+        cmd: &str,
+        root: Option<&Path>,
+    ) -> Result<()> {
+        let file = dsh_profile_file(home, name)?;
+        let root = root.map(Path::to_string_lossy);
+        let block = dsh_managed_yaml_block(cmd, root.as_deref(), self.report.mode);
+        let updated = file.marked(PROFILE_MARKERS)?.upsert(&block);
+        let action = if root.is_some() {
+            format!("upsert OLEM_MANAGED block in DSH profile '{name}' cordis.patch.yml")
+        } else {
+            format!("upsert OLEM_MANAGED block in global DSH profile '{name}'")
+        };
+        self.write(file, updated, action)
+    }
+
+    fn remove_dsh_profile(&mut self, home: &Path, name: &str, stray: bool) -> Result<()> {
+        let file = dsh_profile_file(home, name)?;
+        if !file.exists() {
+            return Ok(());
+        }
+        let current = file.marked(PROFILE_MARKERS)?;
+        let stripped = current.remove();
+        if stray && strip_yaml_placeholder(&stripped).trim().is_empty() {
+            self.remove_with_backup(
+                file,
+                "remove stray Olem-created node_modules/cordis.patch.yml",
+            )?;
+        } else if !current.body.is_empty() {
+            let action = if stray {
+                "remove Olem block from node_modules/cordis.patch.yml".to_owned()
+            } else {
+                format!("remove OLEM_MANAGED block from DSH profile '{name}' cordis.patch.yml")
+            };
+            self.write(file, stripped, action)?;
+        }
+        Ok(())
+    }
+
+    fn remove_dsh_settings(&mut self, dir: &Path, rules: &Path, action: &str) -> Result<()> {
+        self.remove_skill(dir.join("skills/olem"), false)?;
+        self.remove_rules(rules.join("AGENTS.md"), Some(action))?;
+        self.remove_installation(dir)
+    }
 }
 
 pub fn uninstall_dsh(target_dir: &Path, dry_run: bool) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let dsh_dir = target_dir.join(".dsh");
-    let patch_path = dsh_dir.join("olem.patch.yml");
-    let skill_dir = dsh_dir.join("skills").join("olem");
-    if patch_path.exists() {
-        if !dry_run {
-            fs::remove_file(&patch_path)?;
-            let _ = fs::remove_file(dsh_dir.join("olem.patch.yml.olem.bak"));
-        }
-        actions.push(plan(patch_path, "remove .dsh/olem.patch.yml", dry_run));
+    uninstall_dsh_workspace(target_dir, None, dry_run)
+}
+
+pub fn uninstall_dsh_workspace(
+    target_dir: &Path,
+    profile: Option<(&Path, &str)>,
+    dry_run: bool,
+) -> Result<InstallReport> {
+    let dir = target_dir.join(".dsh");
+    let mut plan = HostPlan::new("dsh", OlemMode::Full, dry_run);
+    plan.remove_with_backup(
+        ConfigFile::read(dir.join("olem.patch.yml"))?,
+        "remove .dsh/olem.patch.yml",
+    )?;
+    plan.remove_dsh_settings(&dir, target_dir, "remove OLEM_MANAGED block from AGENTS.md")?;
+    if let Some((home, name)) = profile {
+        plan.remove_dsh_profile(home, name, false)?;
     }
-    actions.extend(policy::remove_skill(&skill_dir, dry_run)?);
-    actions.extend(remove_md_block_file(
-        &target_dir.join("AGENTS.md"),
-        "dsh",
-        dry_run,
-        "remove OLEM_MANAGED block from AGENTS.md",
-    )?);
-    actions.extend(remove_installation(&target_dir.join(".dsh"), dry_run)?);
-    Ok(report("dsh", OlemMode::Full, dry_run, actions, Vec::new()))
+    plan.finish()
 }
 
 pub fn uninstall_dsh_profile(
@@ -2645,24 +2305,9 @@ pub fn uninstall_dsh_profile(
     profile: &str,
     dry_run: bool,
 ) -> Result<Option<FilePlanAction>> {
-    let patch = dsh_home
-        .join("profiles")
-        .join(profile)
-        .join("cordis.patch.yml");
-    if !patch.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&patch)?;
-    let stripped = remove_delimited_block(&raw, DSH_YAML_BLOCK_START, DSH_YAML_BLOCK_END, true);
-    if stripped == raw {
-        return Ok(None);
-    }
-    Ok(Some(write_text_action(
-        patch,
-        &stripped,
-        dry_run,
-        format!("remove OLEM_MANAGED block from DSH profile '{profile}' cordis.patch.yml"),
-    )?))
+    let mut plan = HostPlan::new("dsh", OlemMode::Full, dry_run);
+    plan.remove_dsh_profile(dsh_home, profile, false)?;
+    Ok(plan.finish()?.actions.pop())
 }
 
 pub fn install_dsh_global(
@@ -2673,51 +2318,31 @@ pub fn install_dsh_global(
     explicit_profile: Option<&str>,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let (cmd, warnings) = prepare_global_bin(olem_binary, paths, dry_run, &mut actions)?;
-    let profiles_root = paths.dsh_dir.join("profiles");
-    let mut targets = match explicit_profile {
-        Some(profile) => vec![profile.to_string()],
-        None => discover_install_dsh_profiles(&profiles_root)?,
-    };
+    GlobalSetup::prepare(paths, olem_binary, dry_run)?.install(
+        HostKind::Dsh,
+        mode,
+        policy,
+        explicit_profile,
+    )
+}
+
+fn install_dsh_profiles(
+    paths: &GlobalHostPaths,
+    cmd: &str,
+    policy: InstallPolicy,
+    explicit_profile: Option<&str>,
+    mut plan: HostPlan,
+) -> Result<InstallReport> {
+    let home = &paths.dsh_dir;
+    let mut targets = discover_dsh_profiles(&home.join("profiles"), explicit_profile)?;
     if targets.is_empty() {
         targets = vec!["desktop".into(), "web".into()];
     }
-    let yaml_block = dsh_managed_yaml_block(&cmd, None, mode);
-    let mut transaction = ConfigTransaction::default();
-    for prof in &targets {
-        let patch = profiles_root.join(prof).join("cordis.patch.yml");
-        actions.push(plan_dsh_profile(
-            &mut transaction,
-            patch,
-            &yaml_block,
-            dry_run,
-            format!("upsert OLEM_MANAGED block in global DSH profile '{prof}'"),
-        )?);
+    for name in targets {
+        plan.write_dsh_profile(home, &name, cmd, None)?;
     }
-    actions.push(save_installation(
-        &mut transaction,
-        &paths.dsh_dir,
-        mode,
-        policy,
-        dry_run,
-    )?);
-    actions.extend(plan_skill(
-        &mut transaction,
-        paths.dsh_dir.join("skills/olem/SKILL.md"),
-        mode,
-        policy,
-        true,
-        dry_run,
-    )?);
-    actions.extend(retire_rules(
-        &mut transaction,
-        paths.dsh_dir.join("AGENTS.md"),
-        "dsh",
-        dry_run,
-    )?);
-    transaction.commit(dry_run)?;
-    Ok(report("dsh", mode, dry_run, actions, warnings))
+    plan.save_dsh_settings(home, home, policy)?;
+    plan.finish()
 }
 
 pub fn uninstall_dsh_global(
@@ -2725,47 +2350,21 @@ pub fn uninstall_dsh_global(
     explicit_profile: Option<&str>,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let profiles_root = paths.dsh_dir.join("profiles");
-    for prof in collect_dsh_profiles(&profiles_root, explicit_profile) {
-        actions.extend(uninstall_dsh_profile(&paths.dsh_dir, &prof, dry_run)?);
+    let home = &paths.dsh_dir;
+    let mut plan = HostPlan::new("dsh", OlemMode::Full, dry_run);
+    let profiles = home.join("profiles");
+    for name in discover_dsh_profiles(&profiles, explicit_profile)? {
+        plan.remove_dsh_profile(home, &name, false)?;
     }
     if explicit_profile.is_none() {
-        let bogus = profiles_root.join("node_modules").join("cordis.patch.yml");
-        if bogus.is_file()
-            && let Ok(raw) = fs::read_to_string(&bogus)
-            && (raw.contains(DSH_YAML_BLOCK_START)
-                || strip_empty_seq_placeholder_if_only_yaml(&raw)
-                    .trim()
-                    .is_empty())
-        {
-            if !dry_run {
-                let _ = fs::remove_file(&bogus);
-                let _ = fs::remove_file(
-                    profiles_root
-                        .join("node_modules")
-                        .join("cordis.patch.yml.olem.bak"),
-                );
-            }
-            actions.push(plan(
-                bogus,
-                "remove stray Olem-created node_modules/cordis.patch.yml",
-                dry_run,
-            ));
-        }
+        plan.remove_dsh_profile(home, "node_modules", true)?;
     }
-    actions.extend(policy::remove_skill(
-        &paths.dsh_dir.join("skills/olem"),
-        dry_run,
-    )?);
-    actions.extend(remove_md_block_file(
-        &paths.dsh_dir.join("AGENTS.md"),
-        "dsh",
-        dry_run,
+    plan.remove_dsh_settings(
+        home,
+        home,
         "remove OLEM_MANAGED block from global ~/.dsh/AGENTS.md",
-    )?);
-    actions.extend(remove_installation(&paths.dsh_dir, dry_run)?);
-    Ok(report("dsh", OlemMode::Full, dry_run, actions, Vec::new()))
+    )?;
+    plan.finish()
 }
 
 pub fn is_managed_pi_extension(path: &Path) -> bool {
@@ -2774,62 +2373,36 @@ pub fn is_managed_pi_extension(path: &Path) -> bool {
         .is_some_and(|s| s.starts_with(PI_EXTENSION_MARKER))
 }
 
-fn prune_empty_pi_dirs(target_dir: &Path, dry_run: bool) {
-    if dry_run {
-        return;
-    }
-    let pi_dir = target_dir.join(".pi");
-    for dir in [pi_dir.join("extensions"), pi_dir] {
-        if dir
-            .read_dir()
-            .ok()
-            .is_some_and(|mut it| it.next().is_none())
-        {
-            let _ = fs::remove_dir(&dir);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn install_pi_core(
-    mcp_path: PathBuf,
-    rules_path: PathBuf,
-    ext_path: PathBuf,
+    dir: &Path,
     olem_cmd: &str,
-    mcp_args: Vec<&str>,
     fixed_root: Option<&str>,
-    mode: OlemMode,
     policy: InstallPolicy,
-    dry_run: bool,
-    actions: &mut Vec<FilePlanAction>,
-    mut warnings: Vec<String>,
+    mut plan: HostPlan,
 ) -> Result<InstallReport> {
-    let mut transaction = ConfigTransaction::default();
-    actions.push(save_installation(
-        &mut transaction,
-        mcp_path.parent().unwrap(),
-        mode,
-        policy,
-        dry_run,
-    )?);
-    actions.extend(retire_rules(&mut transaction, rules_path, "pi", dry_run)?);
+    let mode = plan.report.mode;
+    let mcp_path = dir.join("mcp.json");
+    let rules_path = dir.join(if fixed_root.is_some() {
+        "APPEND_SYSTEM.md"
+    } else {
+        "AGENTS.md"
+    });
+    let ext_path = dir.join("extensions").join(PI_EXTENSION_FILENAME);
+    plan.save_installation(dir, policy)?;
+    plan.remove_rules(rules_path, None)?;
+    let mcp_args = mcp_args(&plan.report.host, fixed_root, mode);
     let ext_file = ConfigFile::read(ext_path)?;
     let extension = ext_file.text()?;
     let unmanaged = extension.is_some_and(|text| !text.starts_with(PI_EXTENSION_MARKER));
     let mcp_file = ConfigFile::read(mcp_path)?;
-    let mcp_eol = detect_line_ending(mcp_file.text()?.unwrap_or_default());
     let mut root_obj = read_json_object_or_empty(&mcp_file)?;
-    let servers = root_obj
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("mcpServers must be a JSON object"))?;
+    let servers = json_child(&mut root_obj, "mcpServers", &mcp_file.path)?;
     let server = json!({"command":olem_cmd,"args":mcp_args,"exposure":"direct","enabled":true,"description":PI_SERVER_DESCRIPTION});
     let custom = servers
         .get("olem")
         .is_some_and(|s| !managed_pi_server(s, extension));
     if custom {
-        warnings.push("Preserved custom mcpServers.olem. Pi prioritizes it over the extension, so session binding requires matching IDs.".into());
+        plan.report.warnings.push("Preserved custom mcpServers.olem. Pi prioritizes it over the extension, so session binding requires matching IDs.".into());
     }
     // A file registration takes priority over a session-scoped registration.
     let change_static = if custom {
@@ -2841,143 +2414,81 @@ fn install_pi_core(
         servers.remove("olem").is_some()
     };
     if change_static {
-        actions.push(plan_config_write(
-            &mut transaction,
+        plan.write_json(
             mcp_file,
-            format_json_pretty_with_eol(&root_obj, mcp_eol)?,
-            dry_run,
+            &root_obj,
             if unmanaged {
                 "configure standalone Olem MCP"
             } else {
                 "retire static Olem MCP registration"
             },
-        )?);
+        )?;
     }
     if unmanaged {
-        warnings.push(format!(
+        plan.report.warnings.push(format!(
             "Preserved unmanaged Pi extension {}. Only static MCP configuration is available.",
             ext_file.path.display()
         ));
     } else {
         if !policy.rewrite {
-            warnings.push("Olem Bash rewriting is disabled. Native output, including .env reads, is not automatically redacted.".into());
+            plan.report.warnings.push("Olem Bash rewriting is disabled. Native output, including .env reads, is not automatically redacted.".into());
         }
         let content = pi_hook_extension_ts(&server, fixed_root, mode, policy);
-        actions.push(plan_config_write(
-            &mut transaction,
+        plan.write(
             ext_file,
             content,
-            dry_run,
             "register Pi MCP per session and install lifecycle hooks",
-        )?);
+        )?;
     }
-    transaction.commit(dry_run)?;
-    Ok(report(
-        "pi",
-        mode,
-        dry_run,
-        std::mem::take(actions),
-        warnings,
-    ))
+    plan.finish()
 }
 
-fn uninstall_pi_core(
-    mcp_path: PathBuf,
-    rules_path: PathBuf,
-    rules_action: &str,
-    ext_path: PathBuf,
-    dry_run: bool,
-) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    if mcp_path.exists() {
-        let raw = fs::read_to_string(&mcp_path)?;
-        let eol = detect_line_ending(&raw);
-        let mut parsed: Value = serde_json::from_str(&raw)?;
-        let ext_file = ConfigFile::read(ext_path.clone())?;
-        let extension = ext_file.text()?;
-        if parsed
-            .as_object_mut()
-            .and_then(|o| o.get_mut("mcpServers"))
-            .and_then(Value::as_object_mut)
-            .is_some_and(|s| {
-                s.get("olem")
-                    .is_some_and(|entry| managed_pi_server(entry, extension))
-                    && s.remove("olem").is_some()
-            })
-        {
-            write_json_pretty(&mcp_path, &parsed, eol, dry_run)?;
-            actions.push(plan(mcp_path.clone(), "remove mcpServers.olem", dry_run));
-        }
+fn uninstall_pi_core(dir: &Path, global: bool, dry_run: bool) -> Result<InstallReport> {
+    let mut plan = HostPlan::new("pi", OlemMode::Full, dry_run);
+    let file = ConfigFile::read(dir.join("extensions").join(PI_EXTENSION_FILENAME))?;
+    let extension = file.text()?;
+    plan.remove_server(dir.join("mcp.json"), |entry| {
+        managed_pi_server(entry, extension)
+    })?;
+    let (rules, action) = if global {
+        (
+            "AGENTS.md",
+            "remove OLEM_MANAGED block from global ~/.pi/agent/AGENTS.md",
+        )
+    } else {
+        (
+            "APPEND_SYSTEM.md",
+            "remove OLEM_MANAGED block from .pi/APPEND_SYSTEM.md",
+        )
+    };
+    plan.remove_rules(dir.join(rules), Some(action))?;
+    if extension.is_some_and(|text| text.starts_with(PI_EXTENSION_MARKER)) {
+        plan.remove(file, "remove Pi Olem lifecycle hook extension (olem.ts)");
     }
-    actions.extend(remove_md_block_file(
-        &rules_path,
-        "pi",
-        dry_run,
-        rules_action,
-    )?);
-    if is_managed_pi_extension(&ext_path) {
-        if !dry_run {
-            fs::remove_file(&ext_path)?;
-        }
-        actions.push(plan(
-            ext_path,
-            "remove Pi Olem lifecycle hook extension (olem.ts)",
-            dry_run,
-        ));
+    plan.remove_installation(dir)?;
+    if !global {
+        plan.prune.extend([dir.join("extensions"), dir.to_owned()]);
     }
-    actions.extend(remove_installation(mcp_path.parent().unwrap(), dry_run)?);
-    Ok(report("pi", OlemMode::Full, dry_run, actions, Vec::new()))
+    plan.finish()
 }
 
 pub fn install_pi(opts: &InstallOptions) -> Result<InstallReport> {
-    let ((cmd, mut warnings), root_arg, mut actions) = (
-        resolve_install_command(opts),
-        resolve_mcp_root_arg(opts),
-        Vec::new(),
-    );
-    warnings.push(
+    let (cmd, root, mut result) = workspace_install(opts, "pi");
+    result.report.warnings.push(
         "Pi gates project-local .pi/extensions/ behind Project Trust; approve this folder in Pi (or launch with `pi -a`) so workspace Olem integration loads."
             .to_string(),
     );
     install_pi_core(
-        opts.target_dir.join(".pi").join("mcp.json"),
-        opts.target_dir.join(".pi").join("APPEND_SYSTEM.md"),
-        opts.target_dir
-            .join(".pi")
-            .join("extensions")
-            .join(PI_EXTENSION_FILENAME),
+        &opts.target_dir.join(".pi"),
         &cmd,
-        vec![
-            "mcp",
-            "--root",
-            &root_arg,
-            "--host",
-            "pi",
-            "--mode",
-            opts.mode.as_str(),
-        ],
-        Some(&root_arg),
-        opts.mode,
+        Some(&root),
         opts.policy,
-        opts.dry_run,
-        &mut actions,
-        warnings,
+        result,
     )
 }
 
 pub fn uninstall_pi(target_dir: &Path, dry_run: bool) -> Result<InstallReport> {
-    let rep = uninstall_pi_core(
-        target_dir.join(".pi").join("mcp.json"),
-        target_dir.join(".pi").join("APPEND_SYSTEM.md"),
-        "remove OLEM_MANAGED block from .pi/APPEND_SYSTEM.md",
-        target_dir
-            .join(".pi")
-            .join("extensions")
-            .join(PI_EXTENSION_FILENAME),
-        dry_run,
-    )?;
-    prune_empty_pi_dirs(target_dir, dry_run);
-    Ok(rep)
+    uninstall_pi_core(&target_dir.join(".pi"), false, dry_run)
 }
 
 pub fn install_pi_global(
@@ -2987,37 +2498,11 @@ pub fn install_pi_global(
     policy: InstallPolicy,
     dry_run: bool,
 ) -> Result<InstallReport> {
-    let mut actions = Vec::new();
-    let (cmd, warnings) = prepare_global_bin(olem_binary, paths, dry_run, &mut actions)?;
-    install_pi_core(
-        paths.pi_agent_dir.join("mcp.json"),
-        paths.pi_agent_dir.join("AGENTS.md"),
-        paths
-            .pi_agent_dir
-            .join("extensions")
-            .join(PI_EXTENSION_FILENAME),
-        &cmd,
-        vec!["mcp", "--global", "--host", "pi", "--mode", mode.as_str()],
-        None,
-        mode,
-        policy,
-        dry_run,
-        &mut actions,
-        warnings,
-    )
+    GlobalSetup::prepare(paths, olem_binary, dry_run)?.install(HostKind::Pi, mode, policy, None)
 }
 
 pub fn uninstall_pi_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<InstallReport> {
-    uninstall_pi_core(
-        paths.pi_agent_dir.join("mcp.json"),
-        paths.pi_agent_dir.join("AGENTS.md"),
-        "remove OLEM_MANAGED block from global ~/.pi/agent/AGENTS.md",
-        paths
-            .pi_agent_dir
-            .join("extensions")
-            .join(PI_EXTENSION_FILENAME),
-        dry_run,
-    )
+    uninstall_pi_core(&paths.pi_agent_dir, true, dry_run)
 }
 
 fn format_signal_path(path: &Path, home: &Path) -> String {
@@ -3028,31 +2513,29 @@ fn format_signal_path(path: &Path, home: &Path) -> String {
     }
 }
 
-fn json_file_has_olem_mcp(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("mcpServers")?.get("olem").cloned())
-        .is_some()
+pub fn json_olem_server(path: &Path) -> Option<Value> {
+    let mut config: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    Some(config.pointer_mut("/mcpServers/olem")?.take())
 }
 
-fn dsh_profiles_have_olem_patch(dsh_dir: &Path) -> bool {
-    collect_dsh_profiles(&dsh_dir.join("profiles"), None)
-        .into_iter()
-        .any(|p| {
-            fs::read_to_string(dsh_dir.join("profiles").join(p).join("cordis.patch.yml"))
-                .ok()
-                .is_some_and(|s| s.contains("mcp-olem"))
-        })
+pub fn has_agy_plugin(dir: &Path) -> bool {
+    dir.join("plugin.json").is_file() && json_olem_server(&dir.join("mcp_config.json")).is_some()
 }
 
-fn read_managed_meta(path: &Path) -> (Option<String>, Option<String>) {
-    fs::read_to_string(path).map_or((None, None), |raw| {
-        (
-            extract_managed_block_version(&raw),
-            extract_managed_block_mode(&raw),
-        )
-    })
+pub fn has_dsh_patch(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.contains("mcp-olem"))
+}
+
+fn read_managed_meta(path: &Path, host: Option<&str>) -> (Option<String>, Option<String>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return (None, None);
+    };
+    match managed_heading(&text) {
+        Some(h) if host.is_none_or(|id| policy::owns_heading(h, id)) => {
+            (heading_version(h), heading_mode(h))
+        }
+        _ => (None, None),
+    }
 }
 
 fn build_host_info(
@@ -3064,17 +2547,7 @@ fn build_host_info(
     signals: Vec<String>,
 ) -> DetectedHostInfo {
     let (configured_version, configured_mode) = if configured {
-        let own_rules = fs::read_to_string(rules_path)
-            .ok()
-            .filter(|text| owns_legacy_rules(text, id));
-        if let Some(text) = own_rules {
-            (
-                extract_managed_block_version(&text),
-                extract_managed_block_mode(&text),
-            )
-        } else {
-            (None, None)
-        }
+        read_managed_meta(rules_path, Some(id))
     } else {
         (None, None)
     };
@@ -3113,7 +2586,6 @@ pub fn detect_host_statuses(paths: &GlobalHostPaths) -> Vec<DetectedHostInfo> {
         .agy_config_dir
         .parent()
         .unwrap_or(&paths.agy_config_dir);
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut agy_signals = collect_signals(&[agy_root], "agy");
     #[cfg(target_os = "macos")]
     if paths
@@ -3128,69 +2600,45 @@ pub fn detect_host_statuses(paths: &GlobalHostPaths) -> Vec<DetectedHostInfo> {
     {
         agy_signals.push("/Applications/Antigravity.app".into());
     }
-    let agy_plugin = paths.agy_config_dir.join("plugins").join("olem");
-    let agy_cfg = agy_plugin.join("plugin.json").is_file()
-        && json_file_has_olem_mcp(&agy_plugin.join("mcp_config.json"));
-
-    let claude_signals = collect_signals(&[&paths.claude_dir, &paths.claude_json_path], "claude");
-    let claude_cfg = json_file_has_olem_mcp(&paths.claude_json_path);
-    let codex_signals = collect_signals(&[&paths.codex_dir], "codex");
-    let codex_cfg = codex_config_has_olem(&paths.codex_dir.join("config.toml"));
-    let dsh_signals = collect_signals(&[&paths.dsh_dir], "dsh");
-    let dsh_cfg = dsh_profiles_have_olem_patch(&paths.dsh_dir);
-    let pi_signals = collect_signals(&[&paths.pi_agent_dir], "pi");
-    let pi_cfg = json_file_has_olem_mcp(&paths.pi_agent_dir.join("mcp.json"))
-        || is_managed_pi_extension(&paths.pi_agent_dir.join("extensions/olem.ts"));
-
-    let mut hosts = vec![
-        build_host_info(
-            "agy",
-            "Google Antigravity",
-            !agy_signals.is_empty() || agy_cfg,
-            agy_cfg,
-            &agy_plugin.join("rules").join("AGENTS.md"),
-            agy_signals,
-        ),
-        build_host_info(
-            "claude",
-            "Claude Code",
-            !claude_signals.is_empty() || claude_cfg,
-            claude_cfg,
-            &paths.claude_dir.join("CLAUDE.md"),
-            claude_signals,
-        ),
-        build_host_info(
-            "codex",
-            "Codex CLI",
-            !codex_signals.is_empty() || codex_cfg,
-            codex_cfg,
-            &paths.codex_dir.join("AGENTS.md"),
-            codex_signals,
-        ),
-        build_host_info(
-            "dsh",
-            "DeepSeek Harness (dsh)",
-            !dsh_signals.is_empty() || dsh_cfg,
-            dsh_cfg,
-            &paths.dsh_dir.join("AGENTS.md"),
-            dsh_signals,
-        ),
-        build_host_info(
-            "pi",
-            "Pi Coding Agent",
-            !pi_signals.is_empty() || pi_cfg,
-            pi_cfg,
-            &paths.pi_agent_dir.join("AGENTS.md"),
-            pi_signals,
-        ),
-    ];
-    for info in &mut hosts {
-        policy::apply_installation_metadata(
-            info,
-            &paths.config_dir(info.id),
-            &paths.claude_json_path,
-            true,
+    let mut hosts = Vec::new();
+    for (id, display_name) in HOSTS {
+        let dir = paths.config_dir(id);
+        let signals = match id {
+            "agy" => std::mem::take(&mut agy_signals),
+            "claude" => collect_signals(&[&dir, &paths.claude_json_path], id),
+            _ => collect_signals(&[&dir], id),
+        };
+        let configured = match id {
+            "agy" => has_agy_plugin(&dir),
+            "claude" => json_olem_server(&paths.claude_json_path).is_some(),
+            "codex" => codex_config_has_olem(&dir.join("config.toml")),
+            "dsh" => {
+                let profiles = dir.join("profiles");
+                detected_dsh_profiles(&profiles)
+                    .into_iter()
+                    .any(|name| has_dsh_patch(&profiles.join(name).join("cordis.patch.yml")))
+            }
+            "pi" => {
+                json_olem_server(&dir.join("mcp.json")).is_some()
+                    || is_managed_pi_extension(&dir.join("extensions/olem.ts"))
+            }
+            _ => unreachable!(),
+        };
+        let rules = dir.join(match id {
+            "agy" => "rules/AGENTS.md",
+            "claude" => "CLAUDE.md",
+            _ => "AGENTS.md",
+        });
+        let mut info = build_host_info(
+            id,
+            display_name,
+            !signals.is_empty() || configured,
+            configured,
+            &rules,
+            signals,
         );
+        policy::apply_installation_metadata(&mut info, &dir, &paths.claude_json_path, true);
+        hosts.push(info);
     }
     hosts
 }
@@ -3203,109 +2651,89 @@ pub fn detect_installed_hosts(paths: &GlobalHostPaths) -> Vec<&'static str> {
         .collect()
 }
 
+const HOSTS: [(&str, &str); 5] = [
+    ("agy", "Google Antigravity"),
+    ("claude", "Claude Code"),
+    ("codex", "Codex CLI"),
+    ("dsh", "DeepSeek Harness (dsh)"),
+    ("pi", "Pi Coding Agent"),
+];
+
 pub fn detect_workspace_host_statuses(ws: &Path) -> Vec<DetectedHostInfo> {
-    let agy_plugin = ws.join(".agents").join("plugins").join("olem");
-    let agy_cfg = agy_plugin.join("plugin.json").is_file()
-        && json_file_has_olem_mcp(&agy_plugin.join("mcp_config.json"));
-    let agy_signals = agy_cfg
-        .then(|| ".agents/plugins/olem".into())
-        .into_iter()
-        .collect();
-
-    let has_claude_mcp = json_file_has_olem_mcp(&ws.join(".mcp.json"));
-    let (claude_ver, claude_mode) = read_managed_meta(&ws.join("CLAUDE.md"));
-    let claude_cfg = has_claude_mcp || claude_ver.is_some();
-    let claude_signals: Vec<String> = [
-        has_claude_mcp.then_some(".mcp.json"),
-        claude_ver.is_some().then_some("CLAUDE.md"),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::to_string)
-    .collect();
-
-    let has_codex_cfg = codex_config_has_olem(&ws.join(".codex").join("config.toml"));
-    let codex_cfg = has_codex_cfg || ws.join(".agents").join("skills").join("olem").exists();
-    let codex_signals = has_codex_cfg
-        .then(|| ".codex/config.toml".into())
-        .into_iter()
-        .collect();
-
-    let dsh_patch = ws.join(".dsh").join("olem.patch.yml");
-    let dsh_cfg = fs::read_to_string(&dsh_patch)
-        .ok()
-        .is_some_and(|s| s.contains("mcp-olem"))
-        || ws.join(".dsh").join("skills").join("olem").exists();
-    let dsh_signals = dsh_patch
-        .is_file()
-        .then(|| ".dsh/olem.patch.yml".into())
-        .into_iter()
-        .collect();
-
-    let pi_mcp = ws.join(".pi").join("mcp.json");
-    let pi_ext = ws.join(".pi").join("extensions").join(PI_EXTENSION_FILENAME);
-    let has_pi_mcp = json_file_has_olem_mcp(&pi_mcp);
-    let has_pi_ext = is_managed_pi_extension(&pi_ext);
-    let pi_cfg = has_pi_mcp || has_pi_ext;
-    let pi_signals: Vec<String> = [
-        has_pi_mcp.then_some(".pi/mcp.json"),
-        has_pi_ext.then_some(".pi/extensions/olem.ts"),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::to_string)
-    .collect();
-
-    let mut hosts = vec![
-        build_host_info(
-            "agy",
-            "Google Antigravity",
-            agy_cfg || ws.join(".agents").exists(),
-            agy_cfg,
-            &agy_plugin.join("rules").join("AGENTS.md"),
-            agy_signals,
-        ),
-        DetectedHostInfo {
-            id: "claude",
-            display_name: "Claude Code",
-            detected: claude_cfg || ws.join(".claude").exists(),
-            configured: claude_cfg,
-            configured_version: claude_ver,
-            configured_mode: claude_mode,
-            signals: claude_signals,
-        },
-        build_host_info(
-            "codex",
-            "Codex CLI",
-            codex_cfg || ws.join(".codex").exists(),
-            codex_cfg,
-            &ws.join("AGENTS.md"),
-            codex_signals,
-        ),
-        build_host_info(
-            "dsh",
-            "DeepSeek Harness (dsh)",
-            dsh_cfg || ws.join(".dsh").exists(),
-            dsh_cfg,
-            &ws.join("AGENTS.md"),
-            dsh_signals,
-        ),
-        build_host_info(
-            "pi",
-            "Pi Coding Agent",
-            pi_cfg || ws.join(".pi").exists(),
-            pi_cfg,
-            &ws.join(".pi").join("APPEND_SYSTEM.md"),
-            pi_signals,
-        ),
-    ];
-    for info in &mut hosts {
-        policy::apply_installation_metadata(
-            info,
-            &workspace_config_dir(ws, info.id),
-            &ws.join(".mcp.json"),
-            false,
-        );
+    let claude_json = ws.join(".mcp.json");
+    let mut hosts = Vec::new();
+    for (id, display_name) in HOSTS {
+        let dir = workspace_config_dir(ws, id);
+        let mut signals = Vec::new();
+        let mut signal = |present: bool, path: &str| {
+            if present {
+                signals.push(path.to_owned());
+            }
+            present
+        };
+        let (configured, rules) = match id {
+            "agy" => (
+                signal(has_agy_plugin(&dir), ".agents/plugins/olem"),
+                dir.join("rules/AGENTS.md"),
+            ),
+            "claude" => {
+                let mcp = signal(json_olem_server(&claude_json).is_some(), ".mcp.json");
+                let (version, mode) = read_managed_meta(&ws.join("CLAUDE.md"), None);
+                let rules = signal(version.is_some(), "CLAUDE.md");
+                let configured = mcp || rules;
+                let mut info = DetectedHostInfo {
+                    id,
+                    display_name,
+                    configured,
+                    detected: configured || dir.exists(),
+                    configured_version: version,
+                    configured_mode: mode,
+                    signals,
+                };
+                policy::apply_installation_metadata(&mut info, &dir, &claude_json, false);
+                hosts.push(info);
+                continue;
+            }
+            "codex" => {
+                let mcp = signal(
+                    codex_config_has_olem(&dir.join("config.toml")),
+                    ".codex/config.toml",
+                );
+                (
+                    mcp || ws.join(".agents/skills/olem").exists(),
+                    ws.join("AGENTS.md"),
+                )
+            }
+            "dsh" => {
+                let patch = dir.join("olem.patch.yml");
+                signal(patch.is_file(), ".dsh/olem.patch.yml");
+                (
+                    has_dsh_patch(&patch) || dir.join("skills/olem").exists(),
+                    ws.join("AGENTS.md"),
+                )
+            }
+            "pi" => {
+                let mcp = signal(
+                    json_olem_server(&dir.join("mcp.json")).is_some(),
+                    ".pi/mcp.json",
+                );
+                let extension = signal(
+                    is_managed_pi_extension(&dir.join("extensions/olem.ts")),
+                    ".pi/extensions/olem.ts",
+                );
+                (mcp || extension, dir.join("APPEND_SYSTEM.md"))
+            }
+            _ => unreachable!(),
+        };
+        let detected = configured
+            || if id == "agy" {
+                ws.join(".agents").exists()
+            } else {
+                dir.exists()
+            };
+        let mut info = build_host_info(id, display_name, detected, configured, &rules, signals);
+        policy::apply_installation_metadata(&mut info, &dir, &claude_json, false);
+        hosts.push(info);
     }
     hosts
 }
@@ -3564,13 +2992,8 @@ mod codex_toml_tests {
     fn all_host_managed_rules_avoid_backticked_enum_bitwise_or() {
         for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
             for is_global in [false, true] {
-                for (host_label, md) in [
-                    ("claude", claude_managed_rules_scoped(mode, is_global)),
-                    ("agy", agy_managed_rules_scoped(mode, is_global)),
-                    ("codex", codex_managed_rules_scoped(mode, is_global)),
-                    ("dsh", dsh_managed_rules_scoped(mode, is_global)),
-                    ("pi", pi_managed_rules_scoped(mode, is_global)),
-                ] {
+                for (host_label, _) in HOSTS {
+                    let md = workflow(host_label, mode, RulePolicy::Strict, is_global);
                     assert!(
                         md.contains(SHORT_EDIT_HINT),
                         "{host_label} {mode:?} global={is_global}"
@@ -3721,9 +3144,7 @@ mod path_and_staging_tests {
         assert!(!is_ephemeral_exec_path(Path::new(
             "/Users/dev/.local/bin/olem"
         )));
-        assert!(!is_ephemeral_exec_path(Path::new(
-            "/opt/homebrew/bin/olem"
-        )));
+        assert!(!is_ephemeral_exec_path(Path::new("/opt/homebrew/bin/olem")));
     }
 
     #[test]
@@ -3822,11 +3243,7 @@ mod path_and_staging_tests {
 
         // Unexpanded %LOCALAPPDATA% entry dedup
         assert_eq!(
-            prepend_windows_path_entry(
-                Some(r"%LOCALAPPDATA%\olem\bin;C:\tools"),
-                target,
-                &lookup
-            ),
+            prepend_windows_path_entry(Some(r"%LOCALAPPDATA%\olem\bin;C:\tools"), target, &lookup),
             None
         );
     }
@@ -3859,6 +3276,28 @@ mod path_and_staging_tests {
             temp,
             None
         ));
+    }
+
+    #[test]
+    fn rejected_staged_update_keeps_the_installed_binary_and_removes_only_its_copy() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("olem");
+        let archive = dir.path().join("download");
+        fs::write(&target, b"installed").unwrap();
+        fs::write(&archive, b"bad release").unwrap();
+        let result = install_checked_binary(&archive, &target, |copy| -> Result<()> {
+            assert_eq!(fs::read(copy)?, b"bad release");
+            assert_eq!(fs::read(&target)?, b"installed");
+            anyhow::bail!("unexpected release version")
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected release version")
+        );
+        assert_eq!(fs::read(target).unwrap(), b"installed");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -3921,11 +3360,9 @@ mod path_and_staging_tests {
         assert_eq!(gpaths.pi_agent_dir, home.join(".pi").join("agent"));
         fs::create_dir_all(&gpaths.pi_agent_dir).unwrap();
 
-        let bin = gpaths.bin_install_dir.join(if cfg!(windows) {
-            "olem.exe"
-        } else {
-            "olem"
-        });
+        let bin = gpaths
+            .bin_install_dir
+            .join(if cfg!(windows) { "olem.exe" } else { "olem" });
         fs::create_dir_all(&gpaths.bin_install_dir).unwrap();
         fs::write(&bin, b"fake-bin").unwrap();
 
@@ -4041,7 +3478,11 @@ mod path_and_staging_tests {
 
         // Unmanaged custom olem.ts must NOT be deleted on uninstall
         fs::create_dir_all(global_ext.parent().unwrap()).unwrap();
-        fs::write(&global_ext, "// custom user extension\nexport default () => {};\n").unwrap();
+        fs::write(
+            &global_ext,
+            "// custom user extension\nexport default () => {};\n",
+        )
+        .unwrap();
         uninstall_pi_global(&gpaths, false).unwrap();
         assert!(global_ext.exists());
 
@@ -4082,10 +3523,7 @@ mod path_and_staging_tests {
         };
         let ws_rep = install_pi(&ws_opts).unwrap();
         assert!(
-            ws_rep
-                .warnings
-                .iter()
-                .any(|w| w.contains("Project Trust")),
+            ws_rep.warnings.iter().any(|w| w.contains("Project Trust")),
             "workspace install should warn about Pi Project Trust: {:?}",
             ws_rep.warnings
         );

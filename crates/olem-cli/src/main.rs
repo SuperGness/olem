@@ -1,27 +1,37 @@
 mod doctor;
 mod gain;
 mod setup_ui;
+#[cfg(test)]
+#[path = "../../test-support/git.rs"]
+mod test_git;
 mod update;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{
+    ArgGroup, Parser, Subcommand,
+    builder::{NonEmptyStringValueParser, PossibleValuesParser, TypedValueParser},
+};
+use olem_firewall::{LogTailContext, redact_tail_with_context};
 use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
 use olem_host::{
     ConflictSeverity, DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
     detect_host_statuses, detect_workspace_host_statuses, disable_hard_conflicts,
-    ensure_permanent_global_binary, find_olem_in_path, install_agy, install_agy_global,
-    install_claude, install_claude_global, install_codex, install_codex_global, install_dsh,
-    install_dsh_global, install_dsh_with_profile, install_pi, install_pi_global,
-    is_ephemeral_exec_path, run_stdio_mcp_global_with_options, run_stdio_mcp_with_options,
-    scan_host_conflicts, uninstall_agy, uninstall_agy_global, uninstall_claude,
-    uninstall_claude_global, uninstall_codex, uninstall_codex_global, uninstall_dsh,
-    uninstall_dsh_global, uninstall_dsh_profile, uninstall_pi, uninstall_pi_global,
+    ensure_permanent_global_binary, find_olem_in_path, install_agy, install_claude, install_codex,
+    install_dsh, install_dsh_with_profile, install_pi, is_ephemeral_exec_path,
+    run_stdio_mcp_global_with_options, run_stdio_mcp_with_options, scan_host_conflicts,
+    uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
+    uninstall_codex, uninstall_codex_global, uninstall_dsh_global, uninstall_pi,
+    uninstall_pi_global,
 };
 use olem_host::{InstallPolicy, RulePolicy, installer};
 use olem_proto::{
     ApplyRequest, DaemonRequest, DaemonResponse, DecodedFile, ExploreQuery, ExploreRequest,
     GrammarId, HostKind, OlemMode, VerifyRequest, VerifyScope, audit_cargo_metadata, discover_repo,
     discover_repo_fast, render_third_party_notices,
+};
+use serde::de::{
+    DeserializeOwned,
+    value::{Error as ChoiceError, StrDeserializer},
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -39,75 +49,51 @@ struct Cli {
     command: Commands,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum CliHost {
-    Claude,
-    Codex,
-    Agy,
-    Dsh,
-    Pi,
+const HOSTS: [&str; 5] = ["claude", "codex", "agy", "dsh", "pi"];
+const MODES: [&str; 3] = ["lite", "full", "ultra"];
+
+fn parse_choice<T: DeserializeOwned>(value: &str) -> Result<T, ChoiceError> {
+    T::deserialize(StrDeserializer::new(value))
 }
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
-enum CliMcpHost {
-    Auto,
-    Claude,
-    Codex,
-    Agy,
-    Dsh,
-    Pi,
+// Reuse the protocol enum names while retaining clap's help and suggestions.
+fn choices<T: DeserializeOwned + Clone + Send + Sync + 'static>(
+    names: impl IntoIterator<Item = &'static str>,
+) -> impl TypedValueParser<Value = T> {
+    PossibleValuesParser::new(names).try_map(|value| parse_choice(&value))
 }
 
-impl From<CliMcpHost> for HostKind {
-    fn from(h: CliMcpHost) -> Self {
-        match h {
-            CliMcpHost::Auto => HostKind::Auto,
-            CliMcpHost::Claude => HostKind::Claude,
-            CliMcpHost::Codex => HostKind::Codex,
-            CliMcpHost::Agy => HostKind::Agy,
-            CliMcpHost::Dsh => HostKind::Dsh,
-            CliMcpHost::Pi => HostKind::Pi,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum HookEvent {
+    #[value(alias = "sessionstart")]
+    SessionStart,
+    #[value(alias = "sessionend")]
+    SessionEnd,
+    #[value(alias = "pretooluse")]
+    PreToolUse,
+    #[value(alias = "posttooluse")]
+    PostToolUse,
+    #[value(alias = "preinvocation")]
+    PreInvocation,
+    #[value(alias = "clearreads")]
+    ClearReads,
+    #[value(alias = "precompact")]
+    PreCompact,
 }
 
-#[derive(Copy, Clone, Debug, ValueEnum)]
-enum CliMode {
-    Lite,
-    Full,
-    Ultra,
-}
-
-impl From<CliMode> for OlemMode {
-    fn from(m: CliMode) -> Self {
-        match m {
-            CliMode::Lite => OlemMode::Lite,
-            CliMode::Full => OlemMode::Full,
-            CliMode::Ultra => OlemMode::Ultra,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, ValueEnum)]
-enum CliScope {
-    Affected,
-    Full,
-}
-
-impl From<CliScope> for VerifyScope {
-    fn from(s: CliScope) -> Self {
-        match s {
-            CliScope::Affected => VerifyScope::Affected,
-            CliScope::Full => VerifyScope::Full,
-        }
+fn hook_host(name: &str) -> Result<HostKind, ChoiceError> {
+    if name == "antigravity" {
+        Ok(HostKind::Agy)
+    } else {
+        parse_choice(name)
     }
 }
 
 #[derive(clap::Args, Debug, Default, Clone)]
 struct PolicyArgs {
     /// Workflow guidance. New installs prefer Olem while allowing independent checks.
-    #[arg(long, value_parser = ["strict","prefer","off"], conflicts_with="no_rules")]
-    rules: Option<String>,
+    #[arg(long, value_parser = choices::<RulePolicy>(["strict", "prefer", "off"]), conflicts_with = "no_rules")]
+    rules: Option<RulePolicy>,
     /// Disable workflow guidance, equivalent to --rules off.
     #[arg(long)]
     no_rules: bool,
@@ -119,27 +105,53 @@ struct PolicyArgs {
     no_rewrite: bool,
 }
 
-impl CliHost {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Agy => "agy",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Dsh => "dsh",
-            Self::Pi => "pi",
+fn select_hosts(
+    hosts: Vec<HostKind>,
+    all: bool,
+    statuses: &[olem_host::DetectedHostInfo],
+    interactive: bool,
+    action: setup_ui::PromptActionMode,
+    subtitle: &str,
+) -> Result<Option<Vec<HostKind>>> {
+    if !hosts.is_empty() {
+        let mut selected = Vec::new();
+        for host in hosts {
+            if !selected.contains(&host) {
+                selected.push(host);
+            }
         }
+        return Ok(Some(selected));
     }
+    let ids = if interactive && !all {
+        match setup_ui::prompt_host_selection(statuses, subtitle, action)? {
+            setup_ui::PromptOutcome::Cancelled => return Ok(None),
+            setup_ui::PromptOutcome::Confirmed(ids) => ids,
+        }
+    } else {
+        statuses
+            .iter()
+            .filter(|h| all || action.preselect(h))
+            .map(|h| h.id)
+            .collect()
+    };
+    let selected = ids
+        .into_iter()
+        .map(parse_choice)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(selected))
 }
 
 impl PolicyArgs {
     fn resolve(
         &self,
-        host: CliHost,
+        host: HostKind,
         dir: &Path,
-        mode: Option<CliMode>,
+        mode: Option<OlemMode>,
         statuses: &[olem_host::DetectedHostInfo],
     ) -> Result<(OlemMode, InstallPolicy)> {
-        let previous = statuses.iter().find(|h| h.id == host.id() && h.configured);
+        let previous = statuses
+            .iter()
+            .find(|h| h.id == host.as_str() && h.configured);
         let (saved, previous) = match installer::installation(dir) {
             Ok(saved) => (saved, previous),
             Err(err) if err.is::<serde_json::Error>() => {
@@ -152,14 +164,10 @@ impl PolicyArgs {
             Err(err) => return Err(err),
         };
         let legacy_mode = previous
-            .and_then(|h| h.configured_mode.as_deref())
-            .map(|m| match m {
-                "lite" => OlemMode::Lite,
-                "ultra" => OlemMode::Ultra,
-                _ => OlemMode::Full,
-            });
+            .and_then(|host| host.configured_mode.as_deref())
+            .map(parse_choice)
+            .transpose()?;
         let mode = mode
-            .map(OlemMode::from)
             .or_else(|| saved.as_ref().map(|s| s.mode))
             .or(legacy_mode)
             .unwrap_or_default();
@@ -167,7 +175,7 @@ impl PolicyArgs {
             saved.policy
         } else if let Some(previous) = previous {
             // A standalone Pi MCP entry never installed a Bash handler.
-            let static_pi = matches!(host, CliHost::Pi)
+            let static_pi = matches!(host, HostKind::Pi)
                 && !installer::is_managed_pi_extension(&dir.join("extensions/olem.ts"));
             InstallPolicy {
                 rules: if static_pi && previous.configured_version.is_none() {
@@ -175,48 +183,32 @@ impl PolicyArgs {
                 } else {
                     RulePolicy::Strict
                 },
-                rewrite: !static_pi && matches!(host, CliHost::Claude | CliHost::Pi),
+                rewrite: !static_pi && matches!(host, HostKind::Claude | HostKind::Pi),
             }
         } else {
             InstallPolicy::default()
         };
         if self.no_rules {
             policy.rules = RulePolicy::Off;
-        }
-        if let Some(value) = self.rules.as_deref() {
-            policy.rules = match value {
-                "strict" => RulePolicy::Strict,
-                "prefer" => RulePolicy::Prefer,
-                "off" => RulePolicy::Off,
-                _ => unreachable!(),
-            };
+        } else if let Some(rules) = self.rules {
+            policy.rules = rules;
         }
         if self.no_rewrite || self.rewrite {
             policy.rewrite = self.rewrite;
         }
-        if !matches!(host, CliHost::Claude | CliHost::Pi) {
+        if !matches!(host, HostKind::Claude | HostKind::Pi) {
             policy.rewrite = false;
         }
         Ok((mode, policy))
     }
 }
 
-fn install_global(
-    host: CliHost,
-    paths: &GlobalHostPaths,
-    bin: &Path,
-    mode: OlemMode,
-    policy: InstallPolicy,
-    profile: Option<&str>,
-    dry_run: bool,
-) -> Result<olem_host::InstallReport> {
-    match host {
-        CliHost::Claude => install_claude_global(paths, bin, mode, policy, dry_run),
-        CliHost::Codex => install_codex_global(paths, bin, mode, policy, dry_run),
-        CliHost::Agy => install_agy_global(paths, bin, mode, policy, dry_run),
-        CliHost::Pi => install_pi_global(paths, bin, mode, policy, dry_run),
-        CliHost::Dsh => install_dsh_global(paths, bin, mode, policy, profile, dry_run),
+fn global_paths(dsh_home: Option<PathBuf>) -> Result<GlobalHostPaths> {
+    let mut paths = GlobalHostPaths::from_env()?;
+    if let Some(dir) = dsh_home {
+        paths.dsh_dir = dir;
     }
+    Ok(paths)
 }
 
 #[derive(Subcommand, Debug)]
@@ -238,10 +230,10 @@ enum Commands {
         /// Execute in-process without auto-spawning a background daemon.
         #[arg(long, default_value_t = false)]
         direct: bool,
-        #[arg(long, value_enum, default_value_t = CliMode::Full)]
-        mode: CliMode,
-        #[arg(long, value_enum, default_value_t = CliMcpHost::Auto)]
-        host: CliMcpHost,
+        #[arg(long, value_parser = choices::<OlemMode>(MODES), default_value = "full")]
+        mode: OlemMode,
+        #[arg(long, value_parser = choices::<HostKind>(["auto"].into_iter().chain(HOSTS)), default_value = "auto")]
+        host: HostKind,
     },
     /// Query status of the repository daemon (or a committed apply operation via `--op`).
     Status {
@@ -264,9 +256,10 @@ enum Commands {
     },
     /// Ultra-fast (<12ms) synchronous lifecycle hook handler (SessionStart L0 map & PreCompact dedup reset).
     Hook {
-        event: String,
-        #[arg(long, default_value = "auto")]
-        host: String,
+        #[arg(value_enum, ignore_case = true)]
+        event: HookEvent,
+        #[arg(long, default_value = "auto", value_parser = hook_host)]
+        host: HostKind,
         #[arg(long)]
         root: Option<PathBuf>,
     },
@@ -276,22 +269,28 @@ enum Commands {
         root: PathBuf,
     },
     /// Run batched lexical/regex/AST exploration or file outlines from CLI.
+    #[command(group(
+        ArgGroup::new("source")
+            .args(["lexical", "regex", "ast", "outline", "spill_id"])
+            .multiple(true)
+            .required(true)
+    ))]
     Explore {
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         lexical: Vec<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         regex: Vec<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         ast: Vec<String>,
-        #[arg(long)]
+        #[arg(long, requires = "ast", value_parser = NonEmptyStringValueParser::new())]
         lang: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         outline: Vec<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         spill_id: Option<String>,
-        #[arg(long)]
+        #[arg(long, requires = "spill_id")]
         spill_query: Option<String>,
     },
     /// Apply a JSON ApplyRequest file with AST syntax gate and optional inline verification.
@@ -305,8 +304,8 @@ enum Commands {
     Verify {
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long, value_enum, default_value_t = CliScope::Affected)]
-        scope: CliScope,
+        #[arg(long, value_parser = choices::<VerifyScope>(["affected", "full"]), default_value = "affected")]
+        scope: VerifyScope,
         #[arg(long)]
         changed: Vec<String>,
         #[arg(long)]
@@ -328,31 +327,31 @@ enum Commands {
     ExecSlice {
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        #[arg(long)]
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         path: String,
         #[arg(long)]
-        line: usize,
-        #[arg(long)]
+        line: std::num::NonZeroUsize,
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         var: Option<String>,
     },
     /// Global onboarding: detects installed AI coding tools and lets you interactively select which hosts to configure.
     Setup {
         /// Specific hosts to configure globally (comma-separated: agy,claude,codex,dsh,pi). Skips interactive prompt.
-        #[arg(long, value_enum, value_delimiter = ',')]
-        host: Vec<CliHost>,
+        #[arg(long, value_parser = choices::<HostKind>(HOSTS), value_delimiter = ',')]
+        host: Vec<HostKind>,
         /// Configure all supported hosts (agy,claude,codex,dsh,pi) without prompting.
         #[arg(long, default_value_t = false)]
         all: bool,
         /// Non-interactive mode: auto-configure all detected hosts without prompting.
         #[arg(short = 'y', long, default_value_t = false)]
         yes: bool,
-        #[arg(long, value_enum)]
-        mode: Option<CliMode>,
+        #[arg(long, value_parser = choices::<OlemMode>(MODES))]
+        mode: Option<OlemMode>,
         #[command(flatten)]
         policy: PolicyArgs,
         #[arg(long)]
         binary: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, value_parser = olem_host::installer::parse_dsh_profile)]
         dsh_profile: Option<String>,
         #[arg(long)]
         dsh_home: Option<PathBuf>,
@@ -373,8 +372,8 @@ enum Commands {
     },
     /// Install Olem MCP config & managed rules into a host directory or globally (`--global`).
     Install {
-        #[arg(long, value_enum, default_value_t = CliHost::Claude)]
-        host: CliHost,
+        #[arg(long, value_parser = choices::<HostKind>(HOSTS), default_value = "claude")]
+        host: HostKind,
         /// Target repository directory for workspace-scoped install (defaults to `.` when `--global` is omitted).
         #[arg(long)]
         target_dir: Option<PathBuf>,
@@ -385,12 +384,12 @@ enum Commands {
         repo_root: Option<PathBuf>,
         #[arg(long)]
         binary: Option<PathBuf>,
-        #[arg(long, value_enum)]
-        mode: Option<CliMode>,
+        #[arg(long, value_parser = choices::<OlemMode>(MODES))]
+        mode: Option<OlemMode>,
         #[command(flatten)]
         policy: PolicyArgs,
         /// Optional DeepSeek Harness profile name (e.g. `web`, `desktop`, `headless`) to patch in `$DSH_HOME/profiles/<name>/cordis.patch.yml`.
-        #[arg(long)]
+        #[arg(long, value_parser = olem_host::installer::parse_dsh_profile)]
         dsh_profile: Option<String>,
         /// Optional `$DSH_HOME` directory override when `--dsh-profile` is set (defaults to `$DSH_HOME` or `~/.dsh`).
         #[arg(long)]
@@ -401,8 +400,8 @@ enum Commands {
     /// Uninstall Olem managed entries from hosts (interactive selector when `--host` is omitted) while preserving user customizations.
     Uninstall {
         /// Specific host(s) to uninstall (comma-separated: agy,claude,codex,dsh,pi). Opens interactive selector when omitted in a terminal.
-        #[arg(long, value_enum, value_delimiter = ',')]
-        host: Vec<CliHost>,
+        #[arg(long, value_parser = choices::<HostKind>(HOSTS), value_delimiter = ',')]
+        host: Vec<HostKind>,
         /// Uninstall from all supported hosts without prompting.
         #[arg(long, default_value_t = false)]
         all: bool,
@@ -416,7 +415,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         global: bool,
         /// Optional DeepSeek Harness profile name to clean in `$DSH_HOME/profiles/<name>/cordis.patch.yml`.
-        #[arg(long)]
+        #[arg(long, value_parser = olem_host::installer::parse_dsh_profile)]
         dsh_profile: Option<String>,
         /// Optional `$DSH_HOME` directory override when `--dsh-profile` is set (defaults to `$DSH_HOME` or `~/.dsh`).
         #[arg(long)]
@@ -445,8 +444,8 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_refresh: bool,
         /// Optional mode override when refreshing configured hosts (defaults to each host's current mode).
-        #[arg(long, value_enum)]
-        mode: Option<CliMode>,
+        #[arg(long, value_parser = choices::<OlemMode>(MODES))]
+        mode: Option<OlemMode>,
         /// Explicit target binary path to replace (defaults to current executable).
         #[arg(long)]
         binary: Option<PathBuf>,
@@ -529,47 +528,19 @@ fn reexec_with_malloc_large_cache_disabled() {
 fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     reexec_with_malloc_large_cache_disabled();
-    // Zero-Clap, zero-Tokio fast path for isolated Code Mode worker, mock DAP adapter & lifecycle hooks
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if raw_args.get(1).and_then(|s| s.to_str()) == Some("__code-mode-worker") {
-        if raw_args.get(2).and_then(|s| s.to_str()) == Some("--warmup") {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "__code-mode-worker") {
+        if args.next().is_some_and(|arg| arg == "--warmup") {
             return Ok(());
         }
         return olem_sandbox::run_worker_stdio();
     }
     olem_sandbox::mark_current_exe_as_worker_host();
-    if raw_args.get(1).and_then(|s| s.to_str()) == Some("hook") {
-        let event = raw_args.get(2).and_then(|s| s.to_str()).unwrap_or("");
-        let mut host = "auto";
-        let mut root: Option<PathBuf> = None;
-        let mut i = 3;
-        while i < raw_args.len() {
-            match raw_args[i].to_str() {
-                Some("--host") if i + 1 < raw_args.len() => {
-                    if let Some(h) = raw_args[i + 1].to_str() {
-                        host = h;
-                    }
-                    i += 2;
-                }
-                Some("--root") if i + 1 < raw_args.len() => {
-                    root = Some(PathBuf::from(&raw_args[i + 1]));
-                    i += 2;
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-        return run_sync_hook(event, host, root.as_deref());
-    }
-
     let cli = Cli::parse();
-    let command = if is_sync_command(&cli.command) {
-        let _ = run_sync_command_or_return(cli.command)?;
-        return Ok(());
-    } else {
-        cli.command
-    };
+    let command = cli.command;
+    if is_sync_command(&command) {
+        return run_sync_command(command);
+    }
     let mut builder = if uses_current_thread_runtime(&command) {
         tokio::runtime::Builder::new_current_thread()
     } else {
@@ -579,7 +550,14 @@ fn main() -> Result<()> {
         .enable_all()
         .build()
         .context("failed to initialize tokio runtime")?;
-    rt.block_on(async_main(command))
+    let mcp = matches!(command, Commands::Mcp { .. });
+    let result = rt.block_on(async_main(command));
+    if mcp {
+        // The MCP loop already drains accepted calls. Tokio's blocking stdin
+        // thread can still be waiting for a peer that closed only stdout.
+        rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    }
+    result
 }
 
 fn is_sync_command(command: &Commands) -> bool {
@@ -598,23 +576,15 @@ fn is_sync_command(command: &Commands) -> bool {
 fn uses_current_thread_runtime(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Status { .. }
-            | Commands::Stop { .. }
-            | Commands::Doctor { .. }
-            | Commands::Setup { .. }
-            | Commands::Install { .. }
-            | Commands::Uninstall { .. }
-            | Commands::Update { .. }
-            | Commands::AuditLicenses { .. }
-            | Commands::ExecSlice { .. }
+        Commands::Status { .. } | Commands::Stop { .. } | Commands::Doctor { .. }
     )
 }
 
-fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
+fn run_sync_command(command: Commands) -> Result<()> {
     match command {
         Commands::Hook { event, host, root } => {
-            run_sync_hook(&event, &host, root.as_deref())?;
-            Ok(None)
+            run_sync_hook(event, host, root.as_deref())?;
+            Ok(())
         }
         Commands::ExecSlice {
             root,
@@ -628,9 +598,10 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 .with_context(|| format!("failed to read {}", abs.display()))?;
             let text = DecodedFile::decode_text(&bytes);
             let grammar = GrammarId::from_path(&abs);
-            let slice = olem_graph::backward_slice(&path, grammar, &text, line, var.as_deref())?;
+            let slice =
+                olem_graph::backward_slice(&path, grammar, &text, line.get(), var.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&slice)?);
-            Ok(None)
+            Ok(())
         }
         Commands::Setup {
             host,
@@ -649,89 +620,45 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 Some(b) => b,
                 None => std::env::current_exe().context("cannot determine current olem binary")?,
             };
-            let mut gpaths = GlobalHostPaths::from_env()?;
-            if let Some(dh) = dsh_home {
-                gpaths.dsh_dir = dh;
-            }
-            let olem_mode: OlemMode = mode.map(OlemMode::from).unwrap_or_default();
+            let gpaths = global_paths(dsh_home)?;
+            let olem_mode: OlemMode = mode.unwrap_or_default();
             let host_statuses = detect_host_statuses(&gpaths);
 
-            let map_host_id = |name: &str| match name {
-                "agy" => Some(CliHost::Agy),
-                "claude" => Some(CliHost::Claude),
-                "codex" => Some(CliHost::Codex),
-                "dsh" => Some(CliHost::Dsh),
-                "pi" => Some(CliHost::Pi),
-                _ => None,
+            let interactive = !yes && !as_json && setup_ui::is_interactive_setup_terminal();
+            let Some(selected_hosts) = select_hosts(
+                host,
+                all,
+                &host_statuses,
+                interactive,
+                setup_ui::PromptActionMode::Install,
+                olem_mode.as_str(),
+            )?
+            else {
+                return Ok(());
             };
-
-            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
-                let mut dedup = Vec::with_capacity(host.len());
-                for h in host {
-                    if !dedup.contains(&h) {
-                        dedup.push(h);
-                    }
-                }
-                dedup
-            } else if all {
-                vec![
-                    CliHost::Agy,
-                    CliHost::Claude,
-                    CliHost::Codex,
-                    CliHost::Dsh,
-                    CliHost::Pi,
-                ]
-            } else if !yes && !as_json && setup_ui::is_interactive_setup_terminal() {
-                match setup_ui::prompt_host_selection(
-                    &host_statuses,
-                    env!("CARGO_PKG_VERSION"),
-                    olem_mode.as_str(),
-                )? {
-                    setup_ui::PromptOutcome::Cancelled => return Ok(None),
-                    setup_ui::PromptOutcome::Confirmed(ids) => {
-                        if ids.is_empty() {
-                            if is_ephemeral_exec_path(&bin) || find_olem_in_path().is_none() {
-                                let (resolved, act, warnings) =
-                                    ensure_permanent_global_binary(&bin, &gpaths, dry_run)?;
-                                if act.is_some() {
-                                    println!(
-                                        "Staged Olem v{} binary at {}",
-                                        env!("CARGO_PKG_VERSION"),
-                                        resolved.display()
-                                    );
-                                }
-                                for w in warnings {
-                                    eprintln!("  [note] {w}");
-                                }
-                            }
-                            if find_olem_in_path().is_some() {
-                                println!("Run `olem setup` anytime to configure AI coding hosts.");
-                            } else {
-                                #[cfg(windows)]
-                                {
-                                    println!(
-                                        "Open a new terminal (CMD / PowerShell), then run `olem setup` anytime to configure AI coding hosts."
-                                    );
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    println!(
-                                        "Run `olem setup` anytime to configure AI coding hosts."
-                                    );
-                                }
-                            }
-                            return Ok(None);
+            if selected_hosts.is_empty() {
+                if interactive {
+                    if is_ephemeral_exec_path(&bin) || find_olem_in_path().is_none() {
+                        let (resolved, act, warnings) =
+                            ensure_permanent_global_binary(&bin, &gpaths, dry_run)?;
+                        if act.is_some() {
+                            println!(
+                                "Staged Olem v{} binary at {}",
+                                env!("CARGO_PKG_VERSION"),
+                                resolved.display()
+                            );
                         }
-                        ids.into_iter().filter_map(map_host_id).collect()
+                        for w in warnings {
+                            eprintln!("  [note] {w}");
+                        }
                     }
-                }
-            } else {
-                let detected: Vec<CliHost> = host_statuses
-                    .iter()
-                    .filter(|h| h.detected)
-                    .filter_map(|h| map_host_id(h.id))
-                    .collect();
-                if detected.is_empty() {
+                    let prefix = if cfg!(windows) && find_olem_in_path().is_none() {
+                        "Open a new terminal (CMD / PowerShell), then run"
+                    } else {
+                        "Run"
+                    };
+                    println!("{prefix} `olem setup` anytime to configure AI coding hosts.");
+                } else {
                     if as_json {
                         println!(
                             "{}",
@@ -754,27 +681,24 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                             "Run `olem setup` in an interactive terminal to select tools, or pass `--host agy,claude,codex,dsh,pi` / `--all`."
                         );
                     }
-                    return Ok(None);
                 }
-                detected
-            };
+                return Ok(());
+            }
 
-            let mut reports = Vec::new();
-            let mut selected_host_ids: Vec<&'static str> = Vec::new();
-            for h in selected_hosts {
-                selected_host_ids.push(h.id());
-                let (actual_mode, policy) =
-                    policy.resolve(h, &gpaths.config_dir(h.id()), mode, &host_statuses)?;
-                let rep = install_global(
-                    h,
-                    &gpaths,
-                    &bin,
-                    actual_mode,
-                    policy,
-                    dsh_profile.as_deref(),
-                    dry_run,
+            let mut planned = Vec::new();
+            for &host in &selected_hosts {
+                let (mode, policy) = policy.resolve(
+                    host,
+                    &gpaths.config_dir(host.as_str()),
+                    mode,
+                    &host_statuses,
                 )?;
-                reports.push(rep);
+                planned.push((host, mode, policy));
+            }
+            let setup = installer::GlobalSetup::prepare(&gpaths, &bin, dry_run)?;
+            let mut reports = Vec::new();
+            for (host, mode, policy) in planned {
+                reports.push(setup.install(host, mode, policy, dsh_profile.as_deref())?);
             }
             let modes_consistent = reports.iter().all(|r| r.mode == reports[0].mode);
             let mode_label = if modes_consistent {
@@ -790,7 +714,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 .into_iter()
                 .filter(|c| {
                     c.severity == ConflictSeverity::HardConflict
-                        && selected_host_ids.contains(&c.host)
+                        && selected_hosts.iter().any(|h| h.as_str() == c.host)
                 })
                 .collect();
             let conflict_actions = if disable_conflicts {
@@ -839,17 +763,25 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     }
                 }
                 if !conflict_actions.is_empty() {
-                    println!(
-                        "\nDisabled overlapping hard-conflict entries (backups saved as .olem.bak):"
-                    );
+                    println!("\nConflict actions:");
                     for act in &conflict_actions {
+                        let status = if act.applied {
+                            "OK"
+                        } else if dry_run {
+                            "dry-run"
+                        } else {
+                            "manual"
+                        };
                         println!(
-                            "  [OK] {}/{}: {} ({})",
+                            "  [{status}] {}/{}: {} ({})",
                             act.host,
                             act.plugin_id,
                             act.action,
                             act.config_path.display()
                         );
+                        if let Some(backup) = &act.backup_path {
+                            println!("       backup: {}", backup.display());
+                        }
                     }
                 } else if !detected_hard_conflicts.is_empty() {
                     let tokens: usize = detected_hard_conflicts
@@ -888,7 +820,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     }
                 }
             }
-            Ok(None)
+            Ok(())
         }
         Commands::Install {
             host,
@@ -906,36 +838,26 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 Some(b) => b,
                 None => std::env::current_exe().context("cannot determine current olem binary")?,
             };
-            if global {
-                let mut gpaths = GlobalHostPaths::from_env()?;
-                if let Some(dh) = dsh_home {
-                    gpaths.dsh_dir = dh;
-                }
+            let report = if global {
+                let gpaths = global_paths(dsh_home)?;
                 let (mode, policy) = policy.resolve(
                     host,
-                    &gpaths.config_dir(host.id()),
+                    &gpaths.config_dir(host.as_str()),
                     mode,
                     &detect_host_statuses(&gpaths),
                 )?;
-                let report = install_global(
+                installer::GlobalSetup::prepare(&gpaths, &bin, dry_run)?.install(
                     host,
-                    &gpaths,
-                    &bin,
                     mode,
                     policy,
                     dsh_profile.as_deref(),
-                    dry_run,
-                )?;
-                for warn in &report.warnings {
-                    eprintln!("[olem install warning] {warn}");
-                }
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                )?
             } else {
                 let resolved_target = target_dir.unwrap_or_else(|| PathBuf::from("."));
                 let repo = repo_root.unwrap_or_else(|| resolved_target.clone());
                 let (mode, policy) = policy.resolve(
                     host,
-                    &installer::workspace_config_dir(&resolved_target, host.id()),
+                    &installer::workspace_config_dir(&resolved_target, host.as_str()),
                     mode,
                     &detect_workspace_host_statuses(&resolved_target),
                 )?;
@@ -947,12 +869,11 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     policy,
                     dry_run,
                 };
-                let repo_for_warm = opts.repo_root.clone();
                 let report = match host {
-                    CliHost::Claude => install_claude(&opts)?,
-                    CliHost::Codex => install_codex(&opts)?,
-                    CliHost::Agy => install_agy(&opts)?,
-                    CliHost::Dsh => match dsh_profile.as_deref() {
+                    HostKind::Claude => install_claude(&opts)?,
+                    HostKind::Codex => install_codex(&opts)?,
+                    HostKind::Agy => install_agy(&opts)?,
+                    HostKind::Dsh => match dsh_profile.as_deref() {
                         Some(profile) => install_dsh_with_profile(
                             &opts,
                             &resolve_dsh_home_path(dsh_home)?,
@@ -960,21 +881,23 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         )?,
                         None => install_dsh(&opts)?,
                     },
-                    CliHost::Pi => install_pi(&opts)?,
+                    HostKind::Pi => install_pi(&opts)?,
+                    HostKind::Auto => anyhow::bail!("installation requires an explicit host"),
                 };
                 if !dry_run {
-                    let repo_id = discover_repo_fast(&repo_for_warm);
+                    let repo_id = discover_repo_fast(&opts.repo_root);
                     if repo_id.is_git_repo {
                         ensure_git_info_excludes(&repo_id.git_dir);
-                        let _ = read_or_build_l0_with_async_prewarm(&repo_for_warm);
+                        let _ = read_or_build_l0_with_async_prewarm(&opts.repo_root);
                     }
                 }
-                for warn in &report.warnings {
-                    eprintln!("[olem install warning] {warn}");
-                }
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                report
+            };
+            for warn in &report.warnings {
+                eprintln!("[olem install warning] {warn}");
             }
-            Ok(None)
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
         }
         Commands::Uninstall {
             host,
@@ -987,72 +910,35 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             dry_run,
             json: as_json,
         } => {
-            let is_global = global || target_dir.is_none();
-            let map_host_id = |name: &str| match name {
-                "agy" => Some(CliHost::Agy),
-                "claude" => Some(CliHost::Claude),
-                "codex" => Some(CliHost::Codex),
-                "dsh" => Some(CliHost::Dsh),
-                "pi" => Some(CliHost::Pi),
-                _ => None,
+            let global_paths = (global || target_dir.is_none())
+                .then(|| global_paths(dsh_home.clone()))
+                .transpose()?;
+            let ws = target_dir.as_deref().unwrap_or(Path::new("."));
+            let (scope, host_statuses) = match &global_paths {
+                Some(paths) => ("global", detect_host_statuses(paths)),
+                None => ("workspace", detect_workspace_host_statuses(ws)),
             };
 
-            let (gpaths_opt, ws_opt, host_statuses, scope_label) = if is_global {
-                let mut gpaths = GlobalHostPaths::from_env()?;
-                if let Some(dh) = dsh_home.clone() {
-                    gpaths.dsh_dir = dh;
-                }
-                let statuses = detect_host_statuses(&gpaths);
-                (Some(gpaths), None, statuses, "scope=global")
-            } else {
-                let ws = target_dir.unwrap_or_else(|| PathBuf::from("."));
-                let statuses = detect_workspace_host_statuses(&ws);
-                (None, Some(ws), statuses, "scope=workspace")
+            let interactive = !yes && !as_json && setup_ui::is_interactive_setup_terminal();
+            let Some(selected_hosts) = select_hosts(
+                host,
+                all,
+                &host_statuses,
+                interactive,
+                setup_ui::PromptActionMode::Uninstall,
+                &format!("scope={scope}"),
+            )?
+            else {
+                return Ok(());
             };
-
-            let selected_hosts: Vec<CliHost> = if !host.is_empty() {
-                let mut dedup = Vec::with_capacity(host.len());
-                for h in host {
-                    if !dedup.contains(&h) {
-                        dedup.push(h);
-                    }
-                }
-                dedup
-            } else if all {
-                vec![
-                    CliHost::Agy,
-                    CliHost::Claude,
-                    CliHost::Codex,
-                    CliHost::Dsh,
-                    CliHost::Pi,
-                ]
-            } else if !yes && !as_json && setup_ui::is_interactive_setup_terminal() {
-                match setup_ui::prompt_uninstall_selection(
-                    &host_statuses,
-                    env!("CARGO_PKG_VERSION"),
-                    scope_label,
-                )? {
-                    setup_ui::PromptOutcome::Cancelled => return Ok(None),
-                    setup_ui::PromptOutcome::Confirmed(ids) => {
-                        if ids.is_empty() {
-                            return Ok(None);
-                        }
-                        ids.into_iter().filter_map(map_host_id).collect()
-                    }
-                }
-            } else {
-                let configured: Vec<CliHost> = host_statuses
-                    .iter()
-                    .filter(|h| h.configured)
-                    .filter_map(|h| map_host_id(h.id))
-                    .collect();
-                if configured.is_empty() {
+            if selected_hosts.is_empty() {
+                if !interactive {
                     if as_json {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&json!({
                                 "version": env!("CARGO_PKG_VERSION"),
-                                "scope": if is_global { "global" } else { "workspace" },
+                                "scope": scope,
                                 "dry_run": dry_run,
                                 "reports": [],
                                 "skipped": true,
@@ -1062,50 +948,43 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     } else {
                         println!(
                             "No hosts have Olem configured ({}). Nothing to uninstall.",
-                            if is_global { "global" } else { "workspace" }
+                            scope
                         );
                     }
-                    return Ok(None);
                 }
-                configured
-            };
+                return Ok(());
+            }
 
             let mut reports = Vec::new();
-            if let Some(ref gpaths) = gpaths_opt {
-                for h in selected_hosts {
-                    let rep = match h {
-                        CliHost::Claude => uninstall_claude_global(gpaths, dry_run)?,
-                        CliHost::Codex => uninstall_codex_global(gpaths, dry_run)?,
-                        CliHost::Agy => uninstall_agy_global(gpaths, dry_run)?,
-                        CliHost::Dsh => {
-                            uninstall_dsh_global(gpaths, dsh_profile.as_deref(), dry_run)?
-                        }
-                        CliHost::Pi => uninstall_pi_global(gpaths, dry_run)?,
-                    };
-                    reports.push(rep);
-                }
-            } else if let Some(ref resolved_target) = ws_opt {
-                for h in selected_hosts {
-                    let rep = match h {
-                        CliHost::Claude => uninstall_claude(resolved_target, dry_run)?,
-                        CliHost::Codex => uninstall_codex(resolved_target, dry_run)?,
-                        CliHost::Agy => uninstall_agy(resolved_target, dry_run)?,
-                        CliHost::Dsh => {
-                            let mut rep = uninstall_dsh(resolved_target, dry_run)?;
-                            if let Some(ref prof) = dsh_profile {
-                                let resolved_home = resolve_dsh_home_path(dsh_home.clone())?;
-                                if let Some(act) =
-                                    uninstall_dsh_profile(&resolved_home, prof, dry_run)?
-                                {
-                                    rep.actions.push(act);
-                                }
-                            }
-                            rep
-                        }
-                        CliHost::Pi => uninstall_pi(resolved_target, dry_run)?,
-                    };
-                    reports.push(rep);
-                }
+            for host in selected_hosts {
+                let report = match (host, &global_paths) {
+                    (HostKind::Claude, Some(paths)) => uninstall_claude_global(paths, dry_run)?,
+                    (HostKind::Codex, Some(paths)) => uninstall_codex_global(paths, dry_run)?,
+                    (HostKind::Agy, Some(paths)) => uninstall_agy_global(paths, dry_run)?,
+                    (HostKind::Dsh, Some(paths)) => {
+                        uninstall_dsh_global(paths, dsh_profile.as_deref(), dry_run)?
+                    }
+                    (HostKind::Pi, Some(paths)) => uninstall_pi_global(paths, dry_run)?,
+                    (HostKind::Claude, None) => uninstall_claude(ws, dry_run)?,
+                    (HostKind::Codex, None) => uninstall_codex(ws, dry_run)?,
+                    (HostKind::Agy, None) => uninstall_agy(ws, dry_run)?,
+                    (HostKind::Pi, None) => uninstall_pi(ws, dry_run)?,
+                    (HostKind::Auto, _) => {
+                        anyhow::bail!("uninstallation requires an explicit host")
+                    }
+                    (HostKind::Dsh, None) => {
+                        let home = dsh_profile
+                            .as_ref()
+                            .map(|_| resolve_dsh_home_path(dsh_home.clone()))
+                            .transpose()?;
+                        olem_host::installer::uninstall_dsh_workspace(
+                            ws,
+                            home.as_deref().zip(dsh_profile.as_deref()),
+                            dry_run,
+                        )?
+                    }
+                };
+                reports.push(report);
             }
 
             if as_json {
@@ -1113,7 +992,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "version": env!("CARGO_PKG_VERSION"),
-                        "scope": if is_global { "global" } else { "workspace" },
+                        "scope": scope,
                         "dry_run": dry_run,
                         "reports": reports,
                     }))?
@@ -1122,7 +1001,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 println!(
                     "Olem v{} {} uninstall complete (dry_run={}):",
                     env!("CARGO_PKG_VERSION"),
-                    if is_global { "global" } else { "workspace" },
+                    scope,
                     dry_run
                 );
                 for rep in &reports {
@@ -1139,13 +1018,13 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                         }
                     }
                 }
-                if is_global {
+                if global_paths.is_some() {
                     println!(
                         "\nUser configurations in each host were preserved. To also remove the `olem` binary & cache, run `uninstall.sh` / `uninstall.ps1`."
                     );
                 }
             }
-            Ok(None)
+            Ok(())
         }
         Commands::Update {
             version,
@@ -1169,7 +1048,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
                 check_only: check,
                 force,
                 no_refresh,
-                mode_override: mode.map(|m| OlemMode::from(m).as_str().to_string()),
+                mode_override: mode.map(|m| m.as_str().to_string()),
                 dry_run,
                 json: as_json,
             };
@@ -1182,7 +1061,7 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             if report.status == "managed_externally" && !check && !as_json {
                 std::process::exit(1);
             }
-            Ok(None)
+            Ok(())
         }
         Commands::AuditLicenses {
             workspace_root,
@@ -1190,9 +1069,9 @@ fn run_sync_command_or_return(command: Commands) -> Result<Option<Commands>> {
             json,
         } => {
             run_license_audit(&workspace_root, write_notices.as_deref(), json)?;
-            Ok(None)
+            Ok(())
         }
-        other => Ok(Some(other)),
+        _ => unreachable!("Tokio commands run in async_main"),
     }
 }
 
@@ -1202,410 +1081,13 @@ const MAX_EXEC_TEE_BYTES: usize = 16 * 1024 * 1024;
 const EXEC_TEE_TRUNC_NOTICE: &[u8] = b"\n[olem exec: raw failure tee truncated at 16 MiB limit]\n";
 const EXEC_READ_BYTES: usize = 16 * 1024;
 const EXEC_PARTIAL_LINE_BYTES: usize = 64 * 1024;
-static NEXT_EXEC_TEE_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-struct ExecTee {
-    path: std::path::PathBuf,
-    raw: Vec<u8>,
-    max_bytes: usize,
-    truncated: bool,
-    dirty: bool,
-    last_flushed_len: usize,
-}
-
-impl ExecTee {
-    fn open(path: &Path, max_bytes: usize) -> Option<Self> {
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(path).ok()?;
-        Some(Self {
-            path: path.to_path_buf(),
-            raw: Vec::new(),
-            max_bytes,
-            truncated: false,
-            dirty: false,
-            last_flushed_len: 0,
-        })
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.truncated || self.raw.len() >= self.max_bytes {
-            return;
-        }
-        let notice = if self.max_bytes >= EXEC_TEE_TRUNC_NOTICE.len() {
-            EXEC_TEE_TRUNC_NOTICE
-        } else {
-            &[]
-        };
-        let data_cap = self.max_bytes.saturating_sub(notice.len());
-        if self.raw.len().saturating_add(bytes.len()) <= data_cap {
-            self.raw.extend_from_slice(bytes);
-            self.dirty = true;
-            return;
-        }
-        let avail = data_cap.saturating_sub(self.raw.len());
-        if avail > 0 {
-            self.raw.extend_from_slice(&bytes[..avail]);
-            self.dirty = true;
-        }
-        if !notice.is_empty() {
-            self.raw.extend_from_slice(notice);
-            self.dirty = true;
-        }
-        self.truncated = true;
-    }
-
-    fn flush_if_due(&mut self) {
-        const LARGE_TEE_BYTES: usize = 512 * 1024;
-        const LARGE_TEE_FLUSH_STEP: usize = 512 * 1024;
-        if self.raw.len() >= LARGE_TEE_BYTES
-            && self.raw.len().saturating_sub(self.last_flushed_len) < LARGE_TEE_FLUSH_STEP
-            && !self.truncated
-        {
-            return;
-        }
-        self.flush();
-    }
-
-    fn flush(&mut self) {
-        if !std::mem::take(&mut self.dirty) {
-            return;
-        }
-        // Keep the on-disk tee sanitized even while the child process is still running.
-        // Raw bytes remain in memory only, so a crash or an external reader cannot recover
-        // credentials from `.git/olem/tee/last-fail.log`.
-        let raw = String::from_utf8_lossy(&self.raw);
-        let normalized = olem_firewall::normalize_ansi_and_cr(&raw);
-        let (safe, _) = olem_firewall::redact_secrets_keep_lines(&normalized);
-        use std::io::Write as _;
-        let Some(parent) = self.path.parent() else {
-            return;
-        };
-        let name = self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("last-fail.log");
-        let nonce = NEXT_EXEC_TEE_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temp_path = parent.join(format!(".{name}.tmp-{}-{nonce}", std::process::id()));
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let write_ok = options
-            .open(&temp_path)
-            .and_then(|mut file| {
-                file.write_all(safe.as_bytes())?;
-                file.flush()
-            })
-            .is_ok();
-        let committed = if write_ok {
-            if olem_proto::rename_with_windows_retry(&temp_path, &self.path).is_err() {
-                let _ = olem_proto::remove_file_with_windows_retry(&temp_path);
-                false
-            } else {
-                true
-            }
-        } else {
-            let _ = olem_proto::remove_file_with_windows_retry(&temp_path);
-            false
-        };
-        if committed {
-            self.last_flushed_len = self.raw.len();
-        } else {
-            self.dirty = true;
-        }
-    }
-}
-
-/// Tracks multi-line secret redaction state across evicted middle lines of an exec stream so
-/// secrets split across the head/tail truncation boundary are still redacted without leaking
-/// synthetic context lines (`Bearer`, `password: |`, `@@ -1 +1 @@`, PEM headers) into output.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct LogTailContext {
-    diff_mode: bool,
-    in_pem: bool,
-    yaml_block: Option<(usize, bool)>,
-    trailing_bearer: bool,
-}
-
-impl LogTailContext {
-    fn is_empty(&self) -> bool {
-        !self.diff_mode && !self.in_pem && self.yaml_block.is_none() && !self.trailing_bearer
-    }
-
-    fn observe_evicted_line(&mut self, raw_line: &str) {
-        let full_body = raw_line.trim_end_matches(['\r', '\n']);
-        if full_body.starts_with("@@ -")
-            && full_body[4..].contains(" +")
-            && full_body.contains(" @@")
-        {
-            self.diff_mode = true;
-        }
-
-        // Track PEM private key blocks.
-        if full_body.contains("-----BEGIN") && full_body.contains("PRIVATE KEY-----") {
-            self.in_pem = !full_body.contains("-----END");
-            self.yaml_block = None;
-            self.trailing_bearer = false;
-            return;
-        }
-        if self.in_pem {
-            let trimmed = full_body.trim();
-            if trimmed.contains("-----END") || !is_pem_continuation_line(trimmed) {
-                self.in_pem = false;
-            }
-        }
-
-        // Track trailing `Bearer` header whose token may appear on the next non-blank line.
-        let trimmed_end = full_body.trim_end_matches([' ', '\t']);
-        if trimmed_end.is_empty() {
-            // Preserve `trailing_bearer` across blank lines because `Bearer\s+` matches newlines.
-        } else {
-            self.trailing_bearer = ends_with_bearer_word(trimmed_end);
-        }
-
-        // Track multi-line YAML secret block state matching `olem-firewall`'s `YamlBlock`.
-        let body = if self.diff_mode && full_body.starts_with(['+', '-', ' ']) {
-            &full_body[1..]
-        } else {
-            full_body
-        };
-        let trimmed = body.trim_start();
-        if let Some((key_indent, has_indicator)) = self.yaml_block {
-            if trimmed.is_empty() && has_indicator {
-                return;
-            }
-            let indent = body[..body.len() - trimmed.len()].chars().count();
-            let is_item = trimmed == "-" || trimmed.starts_with("- ");
-            let payload = if is_item {
-                trimmed[1..].trim_start()
-            } else {
-                trimmed
-            };
-            let in_block =
-                indent > key_indent || (!has_indicator && is_item && indent >= key_indent);
-            if !trimmed.is_empty()
-                && in_block
-                && (has_indicator
-                    || !(payload.contains(": ") || payload.ends_with([':', ',', ';', '(', '{'])))
-            {
-                return;
-            }
-            self.yaml_block = None;
-        }
-        if let Some((indent, has_indicator)) = parse_yaml_secret_key_line(body) {
-            self.yaml_block = Some((indent, has_indicator));
-        }
-    }
-}
-
-fn is_pem_continuation_line(trimmed: &str) -> bool {
-    if trimmed.is_empty() {
-        return true;
-    }
-    if trimmed.starts_with("Proc-Type:") || trimmed.starts_with("DEK-Info:") {
-        return true;
-    }
-    trimmed.len() >= 2
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-}
-
-fn ends_with_bearer_word(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 6 {
-        return false;
-    }
-    let start = bytes.len() - 6;
-    if !bytes[start..].eq_ignore_ascii_case(b"bearer") {
-        return false;
-    }
-    start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
-}
-
-fn parse_yaml_secret_key_line(body: &str) -> Option<(usize, bool)> {
-    let trimmed = body.trim_start_matches([' ', '\t']);
-    let indent = body[..body.len() - trimmed.len()].chars().count();
-    let rest = if let Some(after_dash) = trimmed.strip_prefix('-') {
-        let after_ws = after_dash.trim_start_matches([' ', '\t']);
-        if after_ws.len() == after_dash.len() {
-            trimmed
-        } else {
-            after_ws
-        }
-    } else {
-        trimmed
-    };
-    let colon = rest.find(':')?;
-    let raw_key = rest[..colon].trim_matches(['"', '\'']);
-    if raw_key.is_empty()
-        || !raw_key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    {
-        return None;
-    }
-    let after_colon = rest[colon + 1..].trim_start_matches([' ', '\t']);
-    let before_comment = match after_colon.find('#') {
-        Some(idx) => after_colon[..idx].trim_end_matches([' ', '\t']),
-        None => after_colon.trim_end_matches([' ', '\t']),
-    };
-    let has_indicator = if before_comment.is_empty() {
-        false
-    } else if before_comment.starts_with(['|', '>'])
-        && before_comment[1..]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-'))
-    {
-        true
-    } else {
-        return None;
-    };
-    if is_yaml_secret_key_candidate(raw_key) {
-        Some((indent, has_indicator))
-    } else {
-        None
-    }
-}
-
-fn is_yaml_secret_key_candidate(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    const SECRET_SUBSTRINGS: &[&str] = &[
-        "api_key",
-        "api-key",
-        "apikey",
-        "secret",
-        "access_key",
-        "access-key",
-        "accesskey",
-        "token",
-        "password",
-        "passwd",
-        "pwd",
-        "salt",
-        "database_url",
-        "connection_string",
-        "connection-string",
-        "conn_str",
-        "conn-str",
-        "private_key",
-        "private-key",
-        "passphrase",
-        "credential",
-    ];
-    SECRET_SUBSTRINGS.iter().any(|w| lower.contains(w))
-}
-
-fn strip_first_line(s: &str) -> Option<&str> {
-    s.find('\n').map(|idx| &s[idx + 1..])
-}
-
-/// Redacts a truncated stream tail using synthetic `LogTailContext` lines, then strips every
-/// synthetic prefix line so `Bearer`, `password: |`, `@@ -1 +1 @@`, or PEM headers never leak.
-fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
-    if tail.is_empty() {
-        return String::new();
-    }
-    if ctx.is_empty() {
-        return olem_firewall::redact_secrets(tail).0;
-    }
-
-    let has_diff = ctx.diff_mode;
-    let yaml = if ctx.in_pem { None } else { ctx.yaml_block };
-    let has_pem = ctx.in_pem;
-    let has_bearer = ctx.trailing_bearer;
-
-    let mut prefix = String::new();
-    if has_diff {
-        prefix.push_str("@@ -1 +1 @@\n");
-    }
-    if let Some((indent, has_indicator)) = yaml {
-        if has_diff {
-            prefix.push(' ');
-        }
-        for _ in 0..indent {
-            prefix.push(' ');
-        }
-        prefix.push_str("password:");
-        if has_indicator {
-            prefix.push_str(" |");
-        }
-        prefix.push('\n');
-    }
-    if has_pem {
-        prefix.push_str("-----BEGIN PRIVATE KEY-----\n");
-    }
-    if has_bearer {
-        prefix.push_str("Bearer\n");
-    }
-
-    let mut combined = String::with_capacity(prefix.len() + tail.len());
-    combined.push_str(&prefix);
-    combined.push_str(tail);
-
-    let (redacted, _) = olem_firewall::redact_secrets_keep_lines(&combined);
-    let mut rest: &str = &redacted;
-    if has_diff && let Some(after) = strip_first_line(rest) {
-        rest = after;
-    }
-    if yaml.is_some()
-        && let Some(after) = strip_first_line(rest)
-    {
-        rest = after;
-    }
-    if has_pem {
-        if let Some(after) = strip_first_line(rest) {
-            rest = after;
-        }
-        let orig_first_nonempty = tail
-            .split('\n')
-            .next()
-            .is_some_and(|l| !l.trim().is_empty());
-        let rest_first_empty = rest.split('\n').next().is_some_and(|l| l.is_empty());
-        if orig_first_nonempty && rest_first_empty {
-            let mut fixed =
-                String::with_capacity(olem_firewall::REDACTED_MARKER.len() + rest.len());
-            fixed.push_str(olem_firewall::REDACTED_MARKER);
-            fixed.push_str(rest);
-            if has_bearer {
-                if let Some(after) = fixed.strip_prefix("Bearer\n") {
-                    return after.to_string();
-                }
-                if fixed == "Bearer" {
-                    return String::new();
-                }
-            }
-            return fixed;
-        }
-    }
-    if has_bearer {
-        if let Some(after) = rest.strip_prefix("Bearer\n") {
-            rest = after;
-        } else if rest == "Bearer" {
-            rest = "";
-        }
-    }
-    rest.to_string()
-}
-
+/// Keep complete runs of lines rather than one allocation and sequence number per line.
 struct StreamCapture {
     head_cap: usize,
     tail_cap: usize,
-    head: Vec<(u64, Vec<u8>)>,
-    head_bytes: usize,
-    head_full: bool,
-    tail: std::collections::VecDeque<(u64, Vec<u8>)>,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<Vec<u8>>,
+    first: usize,
     tail_bytes: usize,
     dropped_bytes: usize,
     dropped_lines: usize,
@@ -1618,9 +1100,8 @@ impl StreamCapture {
             head_cap,
             tail_cap,
             head: Vec::new(),
-            head_bytes: 0,
-            head_full: head_cap == 0,
             tail: std::collections::VecDeque::new(),
+            first: 0,
             tail_bytes: 0,
             dropped_bytes: 0,
             dropped_lines: 0,
@@ -1628,263 +1109,208 @@ impl StreamCapture {
         }
     }
 
-    fn push_line(&mut self, seq: u64, mut line: Vec<u8>) {
-        if line.is_empty() {
-            return;
-        }
-        if !self.head_full {
-            if self.head_bytes + line.len() <= self.head_cap {
-                self.tail_ctx
-                    .observe_evicted_line(&String::from_utf8_lossy(&line));
-                self.head_bytes += line.len();
-                self.head.push((seq, line));
-                return;
-            }
-            if self.head.is_empty() && self.head_cap > 0 {
-                let tail_part = line.split_off(self.head_cap);
-                self.tail_ctx
-                    .observe_evicted_line(&String::from_utf8_lossy(&line));
-                self.head_bytes = line.len();
-                self.head.push((seq, line));
-                self.head_full = true;
-                self.push_tail(seq, tail_part);
-                return;
-            }
-            self.head_full = true;
-        }
-        self.push_tail(seq, line);
-    }
-
-    fn push_tail(&mut self, seq: u64, line: Vec<u8>) {
-        if self.tail_cap == 0 {
-            self.dropped_bytes += line.len();
-            self.dropped_lines += 1;
-            self.tail_ctx
-                .observe_evicted_line(&String::from_utf8_lossy(&line));
-            return;
-        }
-        if line.len() > self.tail_cap {
-            while let Some((_, old)) = self.tail.pop_front() {
-                self.tail_bytes -= old.len();
-                self.dropped_bytes += old.len();
-                self.dropped_lines += 1;
-                self.tail_ctx
-                    .observe_evicted_line(&String::from_utf8_lossy(&old));
-            }
-            let drop_n = line.len() - self.tail_cap;
-            self.dropped_bytes += drop_n;
-            self.dropped_lines += 1;
-            self.tail_ctx
-                .observe_evicted_line(&String::from_utf8_lossy(&line[..drop_n]));
-            let kept = line[drop_n..].to_vec();
-            self.tail_bytes = kept.len();
-            self.tail.push_back((seq, kept));
-            return;
-        }
-        while self.tail_bytes + line.len() > self.tail_cap {
-            let Some((_, old)) = self.tail.pop_front() else {
-                break;
+    fn push(&mut self, mut bytes: &[u8]) {
+        if self.tail.is_empty() && self.dropped_bytes == 0 {
+            let room = self.head_cap - self.head.len();
+            let keep = if bytes.len() <= room {
+                bytes.len()
+            } else {
+                // A first line larger than the head still contributes its prefix.
+                bytes[..room]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(if self.head.is_empty() { room } else { 0 }, |i| i + 1)
             };
-            self.tail_bytes -= old.len();
-            self.dropped_bytes += old.len();
+            self.head.extend_from_slice(&bytes[..keep]);
+            bytes = &bytes[keep..];
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(last) = self.tail.back_mut()
+            && last.len() < EXEC_READ_BYTES
+            && last.ends_with(b"\n")
+        {
+            last.extend_from_slice(bytes);
+        } else {
+            self.tail.push_back(bytes.to_vec());
+        }
+        self.tail_bytes += bytes.len();
+        if self.tail_bytes > self.tail_cap && self.dropped_bytes == 0 {
+            for line in self.head.split_inclusive(|&b| b == b'\n') {
+                self.tail_ctx.observe_evicted_bytes(line);
+            }
+        }
+        while self.tail_bytes > self.tail_cap {
+            let front = &self.tail[0];
+            let line = front[self.first..]
+                .split_inclusive(|&b| b == b'\n')
+                .next()
+                .unwrap();
+            let drop_len = if line.len() > self.tail_cap {
+                line.len() - self.tail_cap
+            } else {
+                line.len()
+            };
+            self.tail_ctx.observe_evicted_bytes(&line[..drop_len]);
+            self.dropped_bytes += drop_len;
             self.dropped_lines += 1;
-            self.tail_ctx
-                .observe_evicted_line(&String::from_utf8_lossy(&old));
+            self.tail_bytes -= drop_len;
+            self.first += drop_len;
+            if self.first == front.len() {
+                self.tail.pop_front();
+                self.first = 0;
+            }
         }
-        self.tail_bytes += line.len();
-        self.tail.push_back((seq, line));
     }
 
-    fn is_empty(&self) -> bool {
-        self.head.is_empty() && self.tail.is_empty()
-    }
-
-    fn render_stream(&self, label: &str) -> String {
-        let mut head_raw = Vec::with_capacity(self.head_bytes);
-        for (_, chunk) in &self.head {
-            head_raw.extend_from_slice(chunk);
+    fn append_to(self, output: &mut String, label: &str) {
+        use std::fmt::Write as _;
+        if self.head.is_empty() && self.tail.is_empty() {
+            return;
         }
-        let mut out = String::from_utf8_lossy(&head_raw).into_owned();
-        if self.dropped_bytes > 0 {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&format!(
-                "[olem exec: omitted {} bytes ({} lines) from {} middle; kept head + tail]\n",
-                self.dropped_bytes, self.dropped_lines, label
-            ));
-            let mut tail_raw = Vec::with_capacity(self.tail_bytes);
-            for (_, chunk) in &self.tail {
-                tail_raw.extend_from_slice(chunk);
-            }
-            let tail_str = String::from_utf8_lossy(&tail_raw);
-            out.push_str(&redact_tail_with_context(&self.tail_ctx, &tail_str));
-        } else if !self.tail.is_empty() {
-            let mut tail_raw = Vec::with_capacity(self.tail_bytes);
-            for (_, chunk) in &self.tail {
-                tail_raw.extend_from_slice(chunk);
-            }
-            out.push_str(&String::from_utf8_lossy(&tail_raw));
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
         }
-        out
+        output.push_str(&String::from_utf8_lossy(&self.head));
+        let mut tail = Vec::with_capacity(self.tail_bytes);
+        for (i, chunk) in self.tail.into_iter().enumerate() {
+            tail.extend_from_slice(if i == 0 { &chunk[self.first..] } else { &chunk });
+        }
+        let text = String::from_utf8_lossy(&tail);
+        if self.dropped_bytes == 0 {
+            output.push_str(&text);
+        } else {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            let _ = writeln!(
+                output,
+                "[olem exec: omitted {} bytes ({} lines) from {label} middle; kept head + tail]",
+                self.dropped_bytes, self.dropped_lines
+            );
+            output.push_str(&redact_tail_with_context(&self.tail_ctx, &text));
+        }
     }
 }
 
-// Only whole lines leave `partial`, so chunked stdout and stderr interleave by line, never mid-line.
 struct ExecSink {
     partial: [Vec<u8>; 2],
     streams: [StreamCapture; 2],
-    notices: Vec<u8>,
-    next_seq: u64,
-    tee: Option<ExecTee>,
+    // The failure log already preserves interleaving. Reuse its prefix for non-truncated output.
+    merged: Vec<u8>,
+    merged_cap: usize,
+    notices: String,
+    path: PathBuf,
+    tee_cap: usize,
+    last_written: Option<usize>,
 }
 
 impl ExecSink {
-    fn new(tee_path: &Path) -> Self {
+    fn new(path: &Path) -> Self {
         Self::new_with_limits(
-            tee_path,
+            path,
             EXEC_STREAM_HEAD_BYTES,
             EXEC_STREAM_TAIL_BYTES,
             MAX_EXEC_TEE_BYTES,
         )
     }
 
-    fn new_with_limits(
-        tee_path: &Path,
-        head_cap: usize,
-        tail_cap: usize,
-        max_tee_bytes: usize,
-    ) -> Self {
+    fn new_with_limits(path: &Path, head: usize, tail: usize, tee_cap: usize) -> Self {
         Self {
             partial: [Vec::new(), Vec::new()],
-            streams: [
-                StreamCapture::new(head_cap, tail_cap),
-                StreamCapture::new(head_cap, tail_cap),
-            ],
-            notices: Vec::new(),
-            next_seq: 0,
-            tee: ExecTee::open(tee_path, max_tee_bytes),
+            streams: std::array::from_fn(|_| StreamCapture::new(head, tail)),
+            merged: Vec::new(),
+            merged_cap: tee_cap.max(2 * (head + tail)),
+            notices: String::new(),
+            path: path.to_owned(),
+            tee_cap,
+            last_written: None,
         }
     }
 
     fn push(&mut self, stream: usize, bytes: &[u8]) {
-        let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        if complete == 0 && self.partial[stream].len() + bytes.len() <= EXEC_PARTIAL_LINE_BYTES {
-            self.partial[stream].extend_from_slice(bytes);
-            return;
-        }
-        let end = if complete > 0 { complete } else { bytes.len() };
-        let head = std::mem::take(&mut self.partial[stream]);
-        self.emit(stream, &head, &bytes[..end]);
-        let mut rest = head;
-        rest.clear();
-        rest.extend_from_slice(&bytes[end..]);
-        self.partial[stream] = rest;
+        let pending = &mut self.partial[stream];
+        let before = pending.len();
+        pending.extend_from_slice(bytes);
+        let end = match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(i) => before + i + 1,
+            None if pending.len() > EXEC_PARTIAL_LINE_BYTES => pending.len(),
+            None => return,
+        };
+        let room = self.merged_cap - self.merged.len();
+        self.merged.extend_from_slice(&pending[..end.min(room)]);
+        self.streams[stream].push(&pending[..end]);
+        pending.drain(..end);
     }
 
     fn end_stream(&mut self, stream: usize) {
-        let head = std::mem::take(&mut self.partial[stream]);
-        if !head.is_empty() {
-            self.emit(stream, &head, b"\n");
-        }
-    }
-
-    // `head` plus `body` is one run of lines; tee writes up to `max_tee_bytes` while each stream
-    // independently retains a 128 KiB head window + 896 KiB tail ring buffer (1 MiB/stream cap).
-    fn emit(&mut self, stream: usize, head: &[u8], body: &[u8]) {
-        if let Some(tee) = &mut self.tee {
-            tee.write_bytes(head);
-            tee.write_bytes(body);
-        }
-        let mut head = head;
-        let mut rest = body;
-        while !head.is_empty() || !rest.is_empty() {
-            let line_end = rest
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(rest.len(), |i| i + 1);
-            let mut line = Vec::with_capacity(head.len() + line_end);
-            line.extend_from_slice(std::mem::take(&mut head));
-            line.extend_from_slice(&rest[..line_end]);
-            rest = &rest[line_end..];
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            self.streams[stream].push_line(seq, line);
+        if !self.partial[stream].is_empty() {
+            self.push(stream, b"\n");
         }
     }
 
     fn push_notice(&mut self, notice: &str) {
-        self.notices.extend_from_slice(notice.as_bytes());
-        if let Some(tee) = &mut self.tee {
-            tee.write_bytes(notice.as_bytes());
-        }
-        self.flush_tee();
+        self.notices.push_str(notice);
     }
 
-    fn flush_tee(&mut self) {
-        if let Some(tee) = &mut self.tee {
-            tee.flush();
+    fn flush_tee(&mut self, force: bool) -> std::io::Result<()> {
+        const STEP: usize = 512 * 1024;
+        let size = self.merged.len().min(self.tee_cap);
+        if self.last_written == Some(size)
+            || (!force && size == 0)
+            || (!force
+                && size >= STEP
+                && size < self.tee_cap
+                && size - self.last_written.unwrap_or(0) < STEP)
+        {
+            return Ok(());
         }
-    }
-
-    fn flush_tee_if_due(&mut self) {
-        if let Some(tee) = &mut self.tee {
-            tee.flush_if_due();
+        let raw = String::from_utf8_lossy(&self.merged[..size]);
+        let normalized = olem_firewall::normalize_ansi_and_cr(&raw);
+        let (safe, _) = olem_firewall::redact_secrets_keep_lines_cow(&normalized);
+        let notice = if self.tee_cap >= EXEC_TEE_TRUNC_NOTICE.len() {
+            EXEC_TEE_TRUNC_NOTICE
+        } else {
+            &[]
+        };
+        let limit = self.tee_cap - notice.len();
+        if safe.len().max(size) > limit {
+            let mut prefix = safe.as_bytes()[..safe.floor_char_boundary(limit)].to_vec();
+            prefix.extend_from_slice(notice);
+            olem_proto::write_bytes_atomic(&self.path, &prefix)?;
+        } else {
+            olem_proto::write_bytes_atomic(&self.path, safe.as_bytes())?;
         }
+        self.last_written = Some(size);
+        Ok(())
     }
 
     fn finish(mut self) -> (String, bool) {
         self.end_stream(0);
         self.end_stream(1);
-        self.flush_tee();
-
-        let tee_written = self.tee.is_some();
-        let any_dropped = self.streams.iter().any(|s| s.dropped_bytes > 0);
-        let mut combined = if !any_dropped {
-            let mut merged: Vec<(u64, &[u8])> = Vec::with_capacity(
-                self.streams[0].head.len()
-                    + self.streams[0].tail.len()
-                    + self.streams[1].head.len()
-                    + self.streams[1].tail.len(),
-            );
-            for s in &self.streams {
-                for (seq, bytes) in &s.head {
-                    merged.push((*seq, bytes.as_slice()));
-                }
-                for (seq, bytes) in &s.tail {
-                    merged.push((*seq, bytes.as_slice()));
-                }
+        self.merged.extend_from_slice(self.notices.as_bytes());
+        let saved = match self.flush_tee(true) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!(
+                    "[olem exec] failed to write failure log {}: {err}",
+                    self.path.display()
+                );
+                false
             }
-            merged.sort_by_key(|(seq, _)| *seq);
-            let total_len: usize = merged.iter().map(|(_, b)| b.len()).sum();
-            let mut raw = Vec::with_capacity(total_len + self.notices.len());
-            for (_, bytes) in merged {
-                raw.extend_from_slice(bytes);
-            }
-            raw.extend_from_slice(&self.notices);
-            String::from_utf8_lossy(&raw).into_owned()
-        } else {
-            let mut out = String::new();
-            for (label, stream) in [("stdout", &self.streams[0]), ("stderr", &self.streams[1])] {
-                if stream.is_empty() {
-                    continue;
-                }
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str(&stream.render_stream(label));
-            }
-            if !self.notices.is_empty() {
-                out.push_str(&String::from_utf8_lossy(&self.notices));
-            }
-            out
         };
-
-        // Ensure notices are always attached even if both streams were empty.
-        if combined.is_empty() && !self.notices.is_empty() {
-            combined = String::from_utf8_lossy(&self.notices).into_owned();
-        }
-        (combined, tee_written)
+        let output = if self.streams.iter().all(|s| s.dropped_bytes == 0) {
+            String::from_utf8_lossy(&self.merged).into_owned()
+        } else {
+            let mut output = String::new();
+            for (stream, label) in self.streams.into_iter().zip(["stdout", "stderr"]) {
+                stream.append_to(&mut output, label);
+            }
+            output.push_str(&self.notices);
+            output
+        };
+        (output, saved)
     }
 }
 
@@ -1892,55 +1318,48 @@ async fn capture_exec_pipes(
     mut stdout: impl tokio::io::AsyncRead + Unpin,
     mut stderr: impl tokio::io::AsyncRead + Unpin,
     stream_live: bool,
-    mut sink: ExecSink,
-) -> ExecSink {
-    use std::io::Write as _;
+    sink: &mut ExecSink,
+) -> Result<()> {
     use tokio::io::AsyncReadExt;
-    let mut out_buf = vec![0u8; EXEC_READ_BYTES];
-    let mut err_buf = vec![0u8; EXEC_READ_BYTES];
-    let mut out_open = true;
-    let mut err_open = true;
-    let mut tee_tick = tokio::time::interval(std::time::Duration::from_millis(100));
-    tee_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    while out_open || err_open {
-        tokio::select! {
-            result = stdout.read(&mut out_buf), if out_open => {
-                match result {
-                    Ok(0) | Err(_) => {
-                        out_open = false;
-                        sink.end_stream(0);
-                    }
-                    Ok(n) => {
-                        if stream_live {
-                            let mut out = std::io::stdout().lock();
-                            let _ = out.write_all(&out_buf[..n]);
-                            let _ = out.flush();
-                        }
-                        sink.push(0, &out_buf[..n]);
-                    }
-                }
+    let (mut out, mut err) = (vec![0u8; EXEC_READ_BYTES], vec![0u8; EXEC_READ_BYTES]);
+    let mut open = [true, true];
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while open[0] || open[1] {
+        let (stream, result, buffer) = tokio::select! {
+            result = stdout.read(&mut out), if open[0] => (0, result, &out),
+            result = stderr.read(&mut err), if open[1] => (1, result, &err),
+            _ = tick.tick() => {
+                // A transient write failure is retried at the next flush and reported by finish.
+                let _ = sink.flush_tee(false);
+                continue;
             }
-            result = stderr.read(&mut err_buf), if err_open => {
-                match result {
-                    Ok(0) | Err(_) => {
-                        err_open = false;
-                        sink.end_stream(1);
-                    }
-                    Ok(n) => {
-                        if stream_live {
-                            let mut err = std::io::stderr().lock();
-                            let _ = err.write_all(&err_buf[..n]);
-                            let _ = err.flush();
-                        }
-                        sink.push(1, &err_buf[..n]);
-                    }
-                }
+        };
+        let n = result.context(if stream == 0 {
+            "read command stdout"
+        } else {
+            "read command stderr"
+        })?;
+        if n == 0 {
+            open[stream] = false;
+            sink.end_stream(stream);
+            continue;
+        }
+        let bytes = &buffer[..n];
+        sink.push(stream, bytes);
+        if stream_live {
+            let forward = |writer: &mut dyn std::io::Write| {
+                writer.write_all(bytes)?;
+                writer.flush()
+            };
+            if stream == 0 {
+                forward(&mut std::io::stdout().lock())?;
+            } else {
+                forward(&mut std::io::stderr().lock())?;
             }
-            _ = tee_tick.tick() => sink.flush_tee_if_due(),
         }
     }
-    sink.flush_tee();
-    sink
+    Ok(())
 }
 
 async fn async_main(command: Commands) -> Result<()> {
@@ -1980,14 +1399,13 @@ async fn async_main(command: Commands) -> Result<()> {
                     explicit_default_root,
                     direct,
                     exe.as_deref(),
-                    mode.into(),
-                    host.into(),
+                    mode,
+                    host,
                 )
                 .await?;
             } else {
                 let root = root.unwrap_or_else(|| PathBuf::from("."));
-                run_stdio_mcp_with_options(&root, direct, exe.as_deref(), mode.into(), host.into())
-                    .await?;
+                run_stdio_mcp_with_options(&root, direct, exe.as_deref(), mode, host).await?;
             }
         }
         Commands::Status {
@@ -2001,20 +1419,39 @@ async fn async_main(command: Commands) -> Result<()> {
             if diagnose {
                 let lock_probe = olem_proto::TxLock::is_held(repo.tx_lock_path());
                 let flight_log_path = repo.olem_data_dir().join("daemon.jsonl");
-                let log = std::fs::read_to_string(&flight_log_path);
-                let mut log_tail = Vec::new();
-                if let Ok(raw) = &log {
-                    log_tail.extend(raw.lines().rev().take(15));
-                    log_tail.reverse();
-                }
+                let log = diagnostic_log_tail(&flight_log_path);
+                let log_tail = log.as_deref().unwrap_or(&[]);
+                let latest_issue = log_tail
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .find_map(|(offset, line)| {
+                        let entry: Value = match serde_json::from_str(line) {
+                            Ok(entry) => entry,
+                            Err(err) => {
+                                return Some(json!({
+                                    "level": "warn", "event": "flight_log_decode_failed",
+                                    "offset_from_end": offset, "detail": err.to_string(),
+                                }));
+                            }
+                        };
+                        matches!(
+                            entry
+                                .get("status")
+                                .or_else(|| entry.get("level"))?
+                                .as_str()?,
+                            "warn" | "error"
+                        )
+                        .then_some(entry)
+                    });
                 let daemon_log_path = repo.daemon_log_path();
-                let daemon_log = std::fs::read_to_string(&daemon_log_path);
-                let mut daemon_log_tail = Vec::new();
-                if let Ok(raw) = &daemon_log {
-                    daemon_log_tail.extend(raw.lines().rev().take(15));
-                    daemon_log_tail.reverse();
-                }
+                let daemon_log = diagnostic_log_tail(&daemon_log_path);
                 let live_status = DaemonClient::send(&sock, &DaemonRequest::Status).await;
+                let daemon_error = match &live_status {
+                    Err(err) => Some(format!("{err:#}")),
+                    Ok(DaemonResponse::Error { message }) => Some(message.clone()),
+                    _ => None,
+                };
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
@@ -2022,16 +1459,17 @@ async fn async_main(command: Commands) -> Result<()> {
                         "worktree_root": repo.worktree_root,
                         "socket_path": sock,
                         "daemon_online": live_status.is_ok(),
-                        "daemon_error": live_status.as_ref().err().map(|e| format!("{e:#}")),
+                        "daemon_error": daemon_error,
                         "tx_lock_held": lock_probe.as_ref().ok(),
                         "tx_lock_error": lock_probe.as_ref().err().map(ToString::to_string),
+                        "latest_issue": latest_issue,
                         "status": live_status.as_ref().ok(),
                         "flight_log_path": flight_log_path,
                         "flight_log_error": log.as_ref().err().map(ToString::to_string),
                         "flight_log_tail": log_tail,
                         "daemon_log_path": daemon_log_path,
                         "daemon_log_error": daemon_log.as_ref().err().map(ToString::to_string),
-                        "daemon_log_tail": daemon_log_tail,
+                        "daemon_log_tail": daemon_log.as_deref().unwrap_or(&[]),
                     }))?
                 );
             } else {
@@ -2123,43 +1561,22 @@ async fn async_main(command: Commands) -> Result<()> {
                 )
             })?;
             let legacy_lock = repo.olem_data_dir().join("prewarm.lock");
-            let wt_lock = repo
-                .olem_data_dir()
-                .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
+            let wt_lock = repo.prewarm_lock_path();
             let inherited_token = std::env::var(PREWARM_LOCK_TOKEN_ENV).ok();
             let Some(lock) =
                 PrewarmLock::try_acquire_for_run(&wt_lock, inherited_token.as_deref())?
             else {
                 return Ok(());
             };
-            let sock = repo.socket_path();
-            let result: Result<()> = if DaemonClient::send(&sock, &DaemonRequest::Ping)
-                .await
-                .is_ok()
-            {
-                match DaemonClient::send(
-                    &sock,
-                    &DaemonRequest::IndexWorktree {
-                        worktree_root: repo.worktree_root.clone(),
-                    },
-                )
-                .await
-                {
-                    Ok(DaemonResponse::WorktreeIndexed(_)) => Ok(()),
-                    Ok(DaemonResponse::Error { message }) => Err(anyhow::anyhow!("{message}")),
-                    Ok(other) => Err(anyhow::anyhow!("unexpected daemon response: {other:?}")),
-                    Err(err) => Err(err),
-                }
-            } else {
-                match OlemEngine::open(&root) {
-                    Ok(engine) => {
-                        let res = engine.index_worktree(&repo.worktree_root).await;
-                        engine.shutdown().await;
-                        res.map(|_| ())
-                    }
-                    Err(err) => Err(err),
-                }
+            let request = DaemonRequest::IndexWorktree {
+                worktree_root: repo.worktree_root.clone(),
             };
+            let result = DaemonClient::run_once(repo, request)
+                .await
+                .and_then(|response| match response {
+                    DaemonResponse::WorktreeIndexed(_) => Ok(()),
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                });
             match result {
                 Ok(()) => {
                     lock.finish_success(&legacy_lock);
@@ -2231,45 +1648,37 @@ async fn async_main(command: Commands) -> Result<()> {
                 max_inline_bytes: None,
                 ..Default::default()
             };
-            let sock = repo.socket_path();
-            let resp = if DaemonClient::send(&sock, &DaemonRequest::Ping)
-                .await
-                .is_ok()
-            {
-                match DaemonClient::send(&sock, &DaemonRequest::Explore(req)).await? {
-                    DaemonResponse::Explore(r) => r,
-                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
-                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
-                }
-            } else {
-                let engine = OlemEngine::open(&root)?;
-                let r = engine.explore(req).await;
-                engine.shutdown().await;
-                r?
+            let resp = match DaemonClient::run_once(repo, DaemonRequest::Explore(req)).await? {
+                DaemonResponse::Explore(response) => response,
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            if resp.unavailable_outlines > 0
+                || resp
+                    .results
+                    .iter()
+                    .any(|r| matches!(r, olem_proto::ExploreResultItem::Error { .. }))
+            {
+                std::process::exit(1);
+            }
         }
         Commands::Apply { root, request_json } => {
             let raw = std::fs::read_to_string(&request_json)
                 .with_context(|| format!("failed to read {}", request_json.display()))?;
-            let mut req: ApplyRequest = serde_json::from_str(&raw)?;
+            let mut req: ApplyRequest = serde_json::from_str(&raw)
+                .with_context(|| format!("stage=apply_request path={request_json:?}"))?;
             let repo = discover_repo(&root);
             if req.worktree_root.is_none() {
                 req.worktree_root = Some(repo.worktree_root.clone());
             }
-            let sock = repo.socket_path();
-            let resp = if DaemonClient::send(&sock, &DaemonRequest::Ping)
-                .await
-                .is_ok()
-            {
-                DaemonClient::apply_two_phase(&sock, &repo.worktree_root, req).await?
-            } else {
-                let engine = OlemEngine::open(&root)?;
-                let r = engine.apply(req).await;
-                engine.shutdown().await;
-                r?
+            let resp = match DaemonClient::run_once(repo, DaemonRequest::Apply(req)).await? {
+                DaemonResponse::Apply(response) => response,
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            if !resp.succeeded() {
+                std::process::exit(1);
+            }
         }
         Commands::Verify {
             root,
@@ -2281,7 +1690,7 @@ async fn async_main(command: Commands) -> Result<()> {
             let repo = discover_repo(&root);
             let req = VerifyRequest {
                 worktree_root: Some(repo.worktree_root.clone()),
-                scope: scope.into(),
+                scope,
                 changed_files: changed,
                 commands: cmd,
                 expected_post_apply_hashes: Default::default(),
@@ -2289,21 +1698,9 @@ async fn async_main(command: Commands) -> Result<()> {
                 allow_network,
                 ..Default::default()
             };
-            let sock = repo.socket_path();
-            let resp = if DaemonClient::send(&sock, &DaemonRequest::Ping)
-                .await
-                .is_ok()
-            {
-                match DaemonClient::send(&sock, &DaemonRequest::Verify(req)).await? {
-                    DaemonResponse::Verify(r) => r,
-                    DaemonResponse::Error { message } => anyhow::bail!("{message}"),
-                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
-                }
-            } else {
-                let engine = OlemEngine::open(&root)?;
-                let r = engine.verify(req).await;
-                engine.shutdown().await;
-                r?
+            let resp = match DaemonClient::run_once(repo, DaemonRequest::Verify(req)).await? {
+                DaemonResponse::Verify(response) => response,
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
             if !resp.passed {
@@ -2351,33 +1748,52 @@ async fn async_main(command: Commands) -> Result<()> {
                 olem_proto::JobQuotaLimits::default(),
             );
 
-            let live_tee_path = repo.tee_dir().join("last-fail.log");
-            let output_task = tokio::spawn(capture_exec_pipes(
-                child.stdout.take().context("missing child stdout")?,
-                child.stderr.take().context("missing child stderr")?,
-                stream_live,
-                ExecSink::new(&live_tee_path),
-            ));
-
-            let mut timed_out = false;
-            let exit_code = match tokio::time::timeout(
-                std::time::Duration::from_secs(timeout_secs),
-                child.wait(),
-            )
-            .await
-            {
-                Ok(wait_res) => {
-                    let st = wait_res?;
-                    st.code().unwrap_or(if st.success() { 0 } else { 1 })
-                }
-                Err(_) => {
-                    timed_out = true;
-                    tree_guard.kill_tree();
-                    let _ = child.kill().await;
-                    124
+            // Never let one command's periodic flush or success cleanup touch another's log.
+            let tee_dir = repo.tee_dir();
+            let owner = match olem_proto::try_lock_file(&tee_dir.join("exec.lock")) {
+                Ok(lease) => lease,
+                Err(err) => {
+                    eprintln!("[olem exec] cannot reserve last-fail.log: {err:#}");
+                    None
                 }
             };
-            let mut sink = output_task.await.context("exec output reader failed")?;
+            let live_tee_path = if owner.is_some() {
+                tee_dir.join("last-fail.log")
+            } else {
+                tee_dir
+                    .join(olem_proto::next_unique_id("concurrent-fail"))
+                    .with_extension("log")
+            };
+            let mut sink = ExecSink::new(&live_tee_path);
+            let stdout = child.stdout.take().context("missing child stdout")?;
+            let stderr = child.stderr.take().context("missing child stderr")?;
+            // Descendants may inherit the pipes even if the command has already exited.
+            let run = async {
+                tokio::try_join!(
+                    async { child.wait().await.context("wait for command") },
+                    capture_exec_pipes(stdout, stderr, stream_live, &mut sink)
+                )
+            };
+            let (exit_code, timed_out) =
+                match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run).await
+                {
+                    Ok(Ok((status, ()))) => (
+                        status
+                            .code()
+                            .unwrap_or(if status.success() { 0 } else { 1 }),
+                        false,
+                    ),
+                    failure => {
+                        tree_guard.kill_tree();
+                        let _ = child.kill().await;
+                        if let Ok(Err(err)) = failure {
+                            sink.push_notice(&format!("\n[olem exec] {err:#}\n"));
+                            sink.finish();
+                            return Err(err);
+                        }
+                        (124, true)
+                    }
+                };
             if timed_out {
                 sink.push_notice(&format!(
                     "\n[olem exec] command timed out after {timeout_secs}s and process group was terminated.\n"
@@ -2386,7 +1802,12 @@ async fn async_main(command: Commands) -> Result<()> {
             let (combined, tee_written) = sink.finish();
             let succeeded = exit_code == 0 && !timed_out;
             let tee_path_saved = if succeeded {
-                let _ = std::fs::remove_file(&live_tee_path);
+                if tee_written && let Err(err) = std::fs::remove_file(&live_tee_path) {
+                    eprintln!(
+                        "[olem exec] failed to remove {}: {err}",
+                        live_tee_path.display()
+                    );
+                }
                 None
             } else {
                 tee_written.then_some(live_tee_path)
@@ -2429,7 +1850,7 @@ async fn async_main(command: Commands) -> Result<()> {
                 eprintln!("[olem exec] full output spilled: spill_id={sid}");
             }
             if let Some(tp) = tee_path_saved
-                && (timed_out || combined.len() > processed.text.len())
+                && (owner.is_none() || timed_out || combined.len() > processed.text.len())
             {
                 eprintln!("[olem exec] raw failure log saved: {}", tp.display());
             }
@@ -2532,6 +1953,36 @@ fn run_license_audit(
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn diagnostic_log_tail(path: &Path) -> std::io::Result<Vec<String>> {
+    use std::io::{Seek, SeekFrom};
+
+    // Keep the last 15 complete records. A byte window may start inside a
+    // multibyte character, so locate the first included line before decoding.
+    let mut file = std::fs::File::open(path)?;
+    let end = file.metadata()?.len();
+    let mut window = 8192u64;
+    loop {
+        let start = end.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = vec![0; (end - start) as usize];
+        file.read_exact(&mut bytes)?;
+        let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let boundary = body
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(_, &b)| b == b'\n')
+            .nth(14)
+            .map(|(i, _)| i + 1);
+        if start == 0 || boundary.is_some() {
+            let text = std::str::from_utf8(&bytes[boundary.unwrap_or(0)..])
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(text.lines().map(str::to_owned).collect());
+        }
+        window *= 2;
+    }
 }
 
 fn cli_failure_exit_code(exit_code: i32) -> i32 {
@@ -2677,26 +2128,6 @@ pub(crate) fn rewrite_bash_for_olem(
     }))
 }
 
-fn resolve_effective_hook_host(host: &str, payload: Option<&Value>) -> &'static str {
-    match host {
-        "agy" | "antigravity" => "agy",
-        "claude" => "claude",
-        "codex" => "codex",
-        "pi" => "pi",
-        _ => {
-            if payload.is_some_and(|p| {
-                p.get("workspacePaths").is_some()
-                    || p.get("lastUserInput").is_some()
-                    || p.get("invocationNum").is_some()
-            }) {
-                "agy"
-            } else {
-                "claude"
-            }
-        }
-    }
-}
-
 fn env_workspace_root_hint() -> Option<PathBuf> {
     for key in [
         "ANTIGRAVITY_WORKSPACE_ROOT",
@@ -2742,206 +2173,193 @@ fn extract_hook_payload_root(p: &Value) -> Option<PathBuf> {
 
 // Session metadata is optional. Keep stdout a valid host response even when
 // the store is read-only or another process holds the progress lock.
-fn hook_session_result<T>(event: &str, result: Result<T>) -> Option<T> {
+fn hook_session_result<T>(event: HookEvent, result: Result<T>) -> Option<T> {
     match result {
         Ok(value) => Some(value),
         Err(err) => {
-            eprintln!("[olem] session storage failed during {event}: {err:#}");
+            eprintln!("[olem] session storage failed during {event:?}: {err:#}");
             None
         }
     }
 }
 
-fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Result<()> {
-    let mut stdin_buf = String::new();
-    if !atty_stdin() {
-        let _ = std::io::stdin()
-            .take(64 * 1024)
-            .read_to_string(&mut stdin_buf);
+fn hook_payload() -> Result<Value> {
+    if atty_stdin() {
+        return Ok(Value::Null);
     }
-    let payload: Option<Value> = serde_json::from_str(stdin_buf.trim()).ok();
+    const LIMIT: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    std::io::stdin().take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= LIMIT as usize, "input exceeds {LIMIT} bytes");
+    if bytes.trim_ascii().is_empty() {
+        return Ok(Value::Null);
+    }
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(payload.is_object(), "expected a JSON object");
+    Ok(payload)
+}
 
-    let target_root = if let Some(r) = explicit_root {
-        r.to_path_buf()
-    } else if let Some(ref p) = payload {
-        extract_hook_payload_root(p)
-            .or_else(env_workspace_root_hint)
-            .unwrap_or_else(|| PathBuf::from("."))
-    } else {
-        env_workspace_root_hint().unwrap_or_else(|| PathBuf::from("."))
+fn hook_context(host: HostKind, event: &str, message: String, restart: bool) -> Value {
+    if host == HostKind::Agy {
+        return json!({"injectSteps": [{"systemMessage": {"systemMessage": message}}]});
+    }
+    let mut output = json!({"hookSpecificOutput": {
+        "hookEventName": event,
+        "additionalContext": message,
+    }});
+    if host == HostKind::Pi && restart {
+        output["hookSpecificOutput"]["restartMcp"] = json!(true);
+    }
+    output
+}
+
+fn hook_bash(host: HostKind, root: &Path, payload: &Value) -> Result<Option<Value>> {
+    if !payload["tool_name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bash"))
+    {
+        return Ok(None);
+    }
+    let Some(input) = payload["tool_input"].as_object() else {
+        return Ok(None);
     };
-
-    // Handle PreToolUse: intercept noisy standalone Bash test/check invocations (< 2 ms)
-    if event.eq_ignore_ascii_case("pre-tool-use") || event.eq_ignore_ascii_case("PreToolUse") {
-        if host == "claude" {
-            let root = discover_repo_fast(&target_root).worktree_root;
-            let rewrite = match installer::effective_installation(&root, "claude") {
-                Ok(Some((settings, _))) => settings.policy.rewrite,
-                Ok(None) => true, // A legacy Bash hook opted into rewriting on installation.
-                Err(err) => {
-                    eprintln!("[olem] leaving Bash command unchanged: {err:#}");
-                    false
-                }
-            };
-            if !rewrite {
-                println!("{{}}");
-                return Ok(());
-            }
-        }
-        if let Some(ref p) = payload
-            && p.get("tool_name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| n.eq_ignore_ascii_case("bash"))
-            && let Some(tool_input) = p.get("tool_input").and_then(Value::as_object)
-            && let Ok(exe) = std::env::current_exe()
-            && let Some(out) = rewrite_bash_for_olem(&exe, &target_root, tool_input)
+    if host == HostKind::Claude {
+        let repo = discover_repo_fast(root);
+        // Installing the legacy Bash hook was an explicit opt-in.
+        if let Some((settings, _)) =
+            installer::effective_installation(&repo.worktree_root, "claude")?
+            && !settings.policy.rewrite
         {
-            println!("{}", serde_json::to_string(&out)?);
-            return Ok(());
+            return Ok(None);
         }
-        println!("{{}}");
-        return Ok(());
     }
+    Ok(rewrite_bash_for_olem(
+        &std::env::current_exe()?,
+        root,
+        input,
+    ))
+}
 
-    // Handle PostToolUse (Claude Code fast acknowledgement < 2 ms)
-    if event.eq_ignore_ascii_case("post-tool-use") || event.eq_ignore_ascii_case("PostToolUse") {
-        println!("{{}}");
-        return Ok(());
-    }
+fn run_sync_hook(event: HookEvent, mut host: HostKind, explicit_root: Option<&Path>) -> Result<()> {
+    use HookEvent::*;
 
-    let effective_host = resolve_effective_hook_host(host, payload.as_ref());
-    let session_id = payload
-        .as_ref()
-        .and_then(|p| {
-            // Codex reports the parent session ID and the child thread's
-            // agent_id together when compacting a spawned agent.
-            if effective_host == "codex"
-                && let Some(id) = p["agent_id"].as_str().filter(|v| !v.trim().is_empty())
-            {
-                return Some(id);
-            }
-            [
-                "session_id",
-                "sessionId",
-                "conversationId",
-                "conversation_id",
-            ]
-            .into_iter()
-            .find_map(|k| p.get(k)?.as_str().filter(|v| !v.trim().is_empty()))
-        })
-        .map(str::to_owned)
-        .or_else(|| {
-            olem_host::session::host_session_id(match effective_host {
-                "agy" => HostKind::Agy,
-                "codex" => HostKind::Codex,
-                "pi" => HostKind::Pi,
-                _ => HostKind::Claude,
-            })
-        });
-    let session_for = |repo: &olem_proto::RepoIdentity| {
-        session_id
-            .as_deref()
-            .map(|id| olem_host::session::Session::new(repo, effective_host, id))
-    };
-    let reset_anonymous = |repo: &olem_proto::RepoIdentity| {
-        if effective_host != "pi" {
-            hook_session_result(
-                event,
-                olem_host::session::reset_anonymous(repo, effective_host),
-            );
-        }
-    };
-
-    if event.eq_ignore_ascii_case("session-end") || event.eq_ignore_ascii_case("SessionEnd") {
-        if effective_host == "claude"
-            && payload.as_ref().is_some_and(|p| p["reason"] == "clear")
-            && let Some(session) = session_for(&discover_repo_fast(&target_root))
-        {
-            hook_session_result(event, session.retire());
-        }
-        println!("{{}}");
-        return Ok(());
-    }
-
-    // Handle Antigravity PreInvocation:
-    // - Skip empty-input subagent invocations cleanly without touching compact markers!
-    // - Match `/^\/compact(?:\s|$)/i` -> clear SessionReadState & arm post-compact marker
-    // - On next non-empty user turn -> consume marker & tail-inject continuity digest
-    if event.eq_ignore_ascii_case("pre-invocation") || event.eq_ignore_ascii_case("PreInvocation") {
-        let prompt_text = payload
-            .as_ref()
-            .and_then(|p| {
-                p.get("lastUserInput")
-                    .or_else(|| p.get("prompt"))
-                    .or_else(|| p.get("userMessage"))
-                    .or_else(|| p.get("input"))
-                    .or_else(|| p.get("query"))
-                    .or_else(|| p.get("message"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("")
-            .trim();
-
-        // Empty prompt = background/subagent invocation -> skip completely!
-        if prompt_text.is_empty() {
+    let payload = match hook_payload() {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[olem] stage=hook_payload event={event:?} ignoring input: {error:#}");
             println!("{{}}");
             return Ok(());
         }
-
-        let repo = discover_repo_fast(&target_root);
-        let is_compact_cmd = {
-            let lower = prompt_text.to_ascii_lowercase();
-            lower == "/compact"
-                || lower
-                    .strip_prefix("/compact")
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        };
-
-        if is_compact_cmd {
-            reset_anonymous(&repo);
-            if let Some(session) = session_for(&repo) {
-                hook_session_result(event, session.before_compact(true));
-            }
-        } else if let Some(session) = session_for(&repo)
-            && let Some(digest) = hook_session_result(event, session.take_pending())
-            && !digest.is_empty()
+    };
+    if host == HostKind::Auto {
+        host = if ["workspacePaths", "lastUserInput", "invocationNum"]
+            .iter()
+            .any(|key| payload.get(key).is_some())
         {
-            let msg = format!("[olem continuity digest]\n{digest}");
-            let out = if effective_host == "agy" {
-                json!({"injectSteps":[{"systemMessage":{"systemMessage":msg}}]})
-            } else {
-                json!({"hookSpecificOutput":{"hookEventName":"PreInvocation","additionalContext":msg}})
-            };
-            println!("{out}");
-            return Ok(());
-        }
-        println!("{{}}");
-        return Ok(());
+            HostKind::Agy
+        } else {
+            HostKind::Claude
+        };
     }
+    let target_root = explicit_root
+        .map(Path::to_owned)
+        .or_else(|| extract_hook_payload_root(&payload))
+        .or_else(env_workspace_root_hint)
+        .unwrap_or_else(|| PathBuf::from("."));
 
-    if event.eq_ignore_ascii_case("clear-reads") || event.eq_ignore_ascii_case("ClearReads") {
-        let repo = discover_repo_fast(&target_root);
-        reset_anonymous(&repo);
-        if let Some(session) = session_for(&repo) {
-            hook_session_result(event, session.switch_branch());
-        }
-        println!("{{}}");
-        return Ok(());
-    }
-    if event.eq_ignore_ascii_case("pre-compact") || event.eq_ignore_ascii_case("PreCompact") {
-        // Pi has a success event. Older installed extensions can still call pre-compact.
-        if effective_host != "pi" {
-            let repo = discover_repo_fast(&target_root);
-            reset_anonymous(&repo);
-            if let Some(session) = session_for(&repo) {
-                hook_session_result(event, session.before_compact(false));
+    if event == PreToolUse {
+        match hook_bash(host, &target_root, &payload) {
+            Ok(Some(output)) => {
+                println!("{output}");
+                return Ok(());
             }
+            Err(error) => eprintln!("[olem] leaving Bash command unchanged: {error:#}"),
+            Ok(None) => {}
         }
+    }
+    if matches!(event, PreToolUse | PostToolUse) || (event == PreCompact && host == HostKind::Pi) {
         println!("{{}}");
         return Ok(());
     }
 
-    if !event.eq_ignore_ascii_case("session-start") && !event.eq_ignore_ascii_case("SessionStart") {
+    // Codex can send both a parent session ID and the spawned agent's ID.
+    let session_id = [
+        "agent_id",
+        "session_id",
+        "sessionId",
+        "conversationId",
+        "conversation_id",
+    ]
+    .into_iter()
+    .filter(|key| *key != "agent_id" || host == HostKind::Codex)
+    .find_map(|key| payload[key].as_str().filter(|id| !id.trim().is_empty()))
+    .map(str::to_owned)
+    .or_else(|| olem_host::session::host_session_id(host));
+    let session_for = |repo: &olem_proto::RepoIdentity| {
+        session_id
+            .as_deref()
+            .map(|id| olem_host::session::Session::new(repo, host.as_str(), id))
+    };
+    let reset_anonymous = |repo: &olem_proto::RepoIdentity| {
+        if host != HostKind::Pi {
+            hook_session_result(
+                event,
+                olem_host::session::reset_anonymous(repo, host.as_str()),
+            );
+        }
+    };
+    if event != SessionStart {
+        let repo = discover_repo_fast(&target_root);
+        let session = session_for(&repo);
+        match event {
+            SessionEnd if host == HostKind::Claude && payload["reason"] == "clear" => {
+                if let Some(session) = session {
+                    hook_session_result(event, session.retire());
+                }
+            }
+            PreInvocation => {
+                let prompt = [
+                    "lastUserInput",
+                    "prompt",
+                    "userMessage",
+                    "input",
+                    "query",
+                    "message",
+                ]
+                .into_iter()
+                .find_map(|key| payload.get(key))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+                // Empty subagent prompts must not consume the pending digest.
+                if let Some(first) = prompt.split_whitespace().next() {
+                    if first.eq_ignore_ascii_case("/compact") {
+                        reset_anonymous(&repo);
+                        if let Some(session) = session {
+                            hook_session_result(event, session.before_compact(true));
+                        }
+                    } else if let Some(session) = session
+                        && let Some(digest) = hook_session_result(event, session.take_pending())
+                        && !digest.is_empty()
+                    {
+                        let msg = format!("[olem continuity digest]\n{digest}");
+                        println!("{}", hook_context(host, "PreInvocation", msg, false));
+                        return Ok(());
+                    }
+                }
+            }
+            ClearReads | PreCompact => {
+                reset_anonymous(&repo);
+                if let Some(session) = session {
+                    let result = if event == ClearReads {
+                        session.switch_branch()
+                    } else {
+                        session.before_compact(false)
+                    };
+                    hook_session_result(event, result);
+                }
+            }
+            _ => {}
+        }
         println!("{{}}");
         return Ok(());
     }
@@ -2958,11 +2376,11 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
     // Otherwise run < 6 ms fast scan, flush JSON to stdout, and spawn detached `olem prewarm`.
     let (mut rendered, repo_fast, pending_prewarm) =
         read_or_build_l0_with_deferred_prewarm(&target_root);
-    if matches!(effective_host, "codex" | "claude") {
-        match installer::effective_installation(&repo_fast.worktree_root, effective_host) {
+    if matches!(host, HostKind::Codex | HostKind::Claude) {
+        match installer::effective_installation(&repo_fast.worktree_root, host.as_str()) {
             Ok(Some((settings, global))) => {
                 let rules = installer::workflow(
-                    effective_host,
+                    host.as_str(),
                     settings.mode,
                     settings.policy.rules,
                     global,
@@ -2976,10 +2394,7 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
             Err(err) => eprintln!("[olem] skipping workflow rules: {err:#}"),
         }
     }
-    let source = payload
-        .as_ref()
-        .and_then(|p| p["source"].as_str())
-        .unwrap_or("");
+    let source = payload["source"].as_str().unwrap_or("");
     use olem_host::session::StartKind;
     let kind = if source.eq_ignore_ascii_case("compact") || source.eq_ignore_ascii_case("resume") {
         StartKind::Restore
@@ -3003,30 +2418,11 @@ fn run_sync_hook(event: &str, host: &str, explicit_root: Option<&Path>) -> Resul
         }
     }
 
-    if effective_host == "agy" {
-        let out = json!({
-            "injectSteps": [
-                {
-                    "systemMessage": {
-                        "systemMessage": rendered
-                    }
-                }
-            ]
-        });
-        println!("{}", serde_json::to_string(&out)?);
-    } else {
-        let mut out = json!({
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": rendered
-            }
-        });
-        if effective_host == "pi" && restart_mcp {
-            out["hookSpecificOutput"]["restartMcp"] = json!(true);
-        }
-        println!("{}", serde_json::to_string(&out)?);
-    }
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+    println!(
+        "{}",
+        hook_context(host, "SessionStart", rendered, restart_mcp)
+    );
+    std::io::Write::flush(&mut std::io::stdout())?;
     if let Some((canon, lpath)) = pending_prewarm {
         spawn_prewarm_if_unlocked(&canon, &lpath);
     }
@@ -3049,61 +2445,34 @@ fn read_or_build_l0_with_deferred_prewarm(
     let allow_external_cache =
         repo.is_git_repo || (!olem_proto::is_user_home_dir(&canon) && canon.parent().is_some());
 
-    let (cache_path, stamp_path, lock_path) = if allow_external_cache {
-        let lock = repo
-            .olem_data_dir()
-            .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
-        (
-            Some(repo.l0_cache_path()),
-            Some(repo.l0_stamp_path()),
-            Some(lock),
-        )
-    } else {
-        (None, None, None)
-    };
-
-    // Only compute the worktree L0 stamp when an existing cache file actually needs validation;
-    // on a true cold miss this eliminates a redundant full-repo walk (~5-6 ms saved!).
-    let mut computed_stamp: Option<Option<String>> = None;
-
-    if let Some(ref cpath) = cache_path
-        && let Ok(cached) = std::fs::read_to_string(cpath)
+    // A cold miss should pay for just the bounded map walk.
+    let mut computed_stamp = None;
+    let cache_path = repo.l0_cache_path();
+    if allow_external_cache
+        && let Ok(cached) = std::fs::read_to_string(&cache_path)
         && !cached.trim().is_empty()
         && !cached.starts_with("[olem L0 map] root=")
     {
-        let current_stamp = compute_worktree_l0_stamp(&canon, &repo.git_dir);
-        let stamp_valid = match (&current_stamp, &stamp_path) {
-            (Some(cur_s), Some(spath)) => std::fs::read_to_string(spath)
-                .ok()
-                .is_some_and(|saved| saved.trim() == cur_s),
-            // Very large repos (>350 files) fall back to comparing cache mtime against `.git/index` & `HEAD`
-            (None, _) => repo.is_git_repo && is_cache_newer_than_git_state(cpath, &repo.git_dir),
-            _ => false,
-        };
-        if stamp_valid {
+        computed_stamp = compute_worktree_l0_stamp(&canon, &repo.git_dir);
+        if let Some(current) = &computed_stamp
+            && std::fs::read_to_string(repo.l0_stamp_path())
+                .is_ok_and(|saved| saved.trim() == current)
+        {
             // For >2500-file repos using a `"partial:"` directory-mtime stamp, schedule a
             // non-blocking background `olem prewarm` when cache is older than 5s so in-place
             // leaf edits revalidate asynchronously without hurting `<12ms` SessionStart SLA.
             // Also retry when a preserved `prewarm-<wt8>.lock` remains on disk from a prior
             // failed/crashed prewarm (subject to `spawn_prewarm_if_unlocked` backoff/locking).
-            let is_partial = current_stamp
-                .as_deref()
-                .is_some_and(|s| s.starts_with("partial:"));
-            let needs_partial_refresh = is_partial
-                && std::fs::metadata(cpath)
+            let needs_partial_refresh = current.starts_with("partial:")
+                && std::fs::metadata(&cache_path)
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|d| d.as_secs() >= 5);
-            let has_pending_lock = lock_path.as_ref().is_some_and(|lp| lp.exists());
-            let deferred = if needs_partial_refresh || has_pending_lock {
-                lock_path.map(|lpath| (canon, lpath))
-            } else {
-                None
-            };
+            let lock = repo.prewarm_lock_path();
+            let deferred = (needs_partial_refresh || lock.exists()).then_some((canon, lock));
             return (cached, repo, deferred);
         }
-        computed_stamp = Some(current_stamp);
     }
 
     // Cold or invalidated repo: build bounded < 6 ms skeleton (sharing `.gitignore` rules,
@@ -3112,22 +2481,15 @@ fn read_or_build_l0_with_deferred_prewarm(
     let map = build_l0_map_fast(&canon, olem_graph::map::DEFAULT_L0_MAX_BYTES, 6);
     let mut deferred_prewarm = None;
     if allow_external_cache && repo.ensure_olem_data_dir_in_place().is_ok() {
-        let cpath = repo.l0_cache_path();
-        let spath = repo.l0_stamp_path();
-        let lpath = repo
-            .olem_data_dir()
-            .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]));
-        if !(map.truncated && map.total_files == 0) {
-            let _ = std::fs::write(&cpath, &map.rendered);
-            if !map.walk_timed_out
-                && let Some(Some(ref cur_s)) = computed_stamp
-            {
-                let _ = std::fs::write(&spath, cur_s);
-            } else {
-                let _ = std::fs::remove_file(&spath);
-            }
+        if map.walk_timed_out {
+            computed_stamp = None;
         }
-        deferred_prewarm = Some((canon, lpath));
+        if !(map.truncated && map.total_files == 0)
+            && let Err(error) = repo.write_l0_cache(&map.rendered, computed_stamp.as_deref())
+        {
+            olem_proto::log_daemon_event("warn", "session_l0_write_failed", &format!("{error:#}"));
+        }
+        deferred_prewarm = Some((canon, repo.prewarm_lock_path()));
     }
     (map.rendered, repo, deferred_prewarm)
 }
@@ -3175,35 +2537,13 @@ const PREWARM_FAIL_BACKOFF_BASE: std::time::Duration = std::time::Duration::from
 const PREWARM_FAIL_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 const PREWARM_LEGACY_STALE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PrewarmLockTtls {
-    spawn_handoff: std::time::Duration,
-    fail_backoff_base: std::time::Duration,
-    fail_backoff_max: std::time::Duration,
-    legacy_stale: std::time::Duration,
-}
-
-impl Default for PrewarmLockTtls {
-    fn default() -> Self {
-        Self {
-            spawn_handoff: PREWARM_SPAWN_HANDOFF_TTL,
-            fail_backoff_base: PREWARM_FAIL_BACKOFF_BASE,
-            fail_backoff_max: PREWARM_FAIL_BACKOFF_MAX,
-            legacy_stale: PREWARM_LEGACY_STALE_TTL,
-        }
-    }
-}
-
-impl PrewarmLockTtls {
-    /// Bounded exponential backoff: 10s -> 30s -> 60s (capped at `fail_backoff_max`).
-    fn fail_backoff_for(self, attempts: u32) -> std::time::Duration {
-        let scaled = match attempts {
-            0 | 1 => self.fail_backoff_base,
-            2 => self.fail_backoff_base.saturating_mul(3),
-            _ => self.fail_backoff_base.saturating_mul(6),
-        };
-        scaled.min(self.fail_backoff_max)
-    }
+fn prewarm_failure_backoff(attempts: u32) -> std::time::Duration {
+    let factor = match attempts {
+        0 | 1 => 1,
+        2 => 3,
+        _ => 6,
+    };
+    (PREWARM_FAIL_BACKOFF_BASE * factor).min(PREWARM_FAIL_BACKOFF_MAX)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3245,25 +2585,6 @@ fn parse_prewarm_lock_state(raw: &str) -> PrewarmLockState<'_> {
     PrewarmLockState::LegacyOrEmpty
 }
 
-fn format_prewarm_running_banner(prev_attempts: u32) -> String {
-    if prev_attempts == 0 {
-        format!("running pid={}\n", std::process::id())
-    } else {
-        format!(
-            "running pid={} attempts={prev_attempts}\n",
-            std::process::id()
-        )
-    }
-}
-
-fn format_prewarm_spawning_banner(token: &str, prev_attempts: u32) -> String {
-    if prev_attempts == 0 {
-        format!("spawning token={token}\n")
-    } else {
-        format!("spawning token={token} attempts={prev_attempts}\n")
-    }
-}
-
 fn next_prewarm_lock_token() -> String {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3282,34 +2603,38 @@ fn rewrite_locked_file(file: &mut std::fs::File, content: &str) -> std::io::Resu
     file.flush()
 }
 
-fn read_locked_file_state(file: &mut std::fs::File) -> (String, Option<std::time::Duration>) {
-    use std::io::{Seek, SeekFrom};
-    let age = file
-        .metadata()
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok());
+fn read_locked_file_state(
+    file: &mut std::fs::File,
+) -> std::io::Result<(String, Option<std::time::Duration>)> {
+    use std::io::Seek;
+    // A timestamp in the future cannot prove that a reservation expired.
+    let age = file.metadata()?.modified()?.elapsed().ok();
     let mut raw = String::new();
-    let _ = file.seek(SeekFrom::Start(0));
-    let _ = file.read_to_string(&mut raw);
-    (raw, age)
+    file.rewind()?;
+    file.read_to_string(&mut raw)?;
+    Ok((raw, age))
 }
 
 #[cfg(unix)]
-fn is_same_file_path(file: &std::fs::File, path: &Path) -> bool {
+fn is_same_file_path(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(f_meta) = file.metadata() else {
-        return false;
+    let current = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
-    let Ok(p_meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    f_meta.dev() == p_meta.dev() && f_meta.ino() == p_meta.ino()
+    let locked = file.metadata()?;
+    Ok(locked.dev() == current.dev() && locked.ino() == current.ino())
 }
 
 #[cfg(not(unix))]
-fn is_same_file_path(_file: &std::fs::File, path: &Path) -> bool {
-    path.exists()
+fn is_same_file_path(_file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    path.try_exists()
+}
+
+enum PrewarmAction<'a> {
+    Run(Option<&'a str>),
+    Reserve(&'a str),
 }
 
 struct PrewarmLock {
@@ -3318,158 +2643,121 @@ struct PrewarmLock {
     prev_attempts: u32,
 }
 
-impl PrewarmLock {
-    fn try_acquire_for_run(path: &Path, inherited_token: Option<&str>) -> Result<Option<Self>> {
-        Self::try_acquire_for_run_with_ttls(path, inherited_token, PrewarmLockTtls::default())
-    }
-
-    fn try_acquire_for_run_with_ttls(
-        path: &Path,
-        inherited_token: Option<&str>,
-        ttls: PrewarmLockTtls,
-    ) -> Result<Option<Self>> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create prewarm lock dir {}", parent.display())
-            })?;
+impl Drop for PrewarmLock {
+    fn drop(&mut self) {
+        // A child starting concurrently can still own a duplicate of this
+        // descriptor. A close alone would leave the lock held until exec.
+        if let Err(e) = self.file.unlock() {
+            eprintln!("stage=prewarm_unlock path={} {e}", self.path.display());
         }
+    }
+}
+
+impl PrewarmLock {
+    fn open(path: &Path, create: bool) -> std::io::Result<Option<(Self, bool)>> {
+        use std::{fs::TryLockError, io::ErrorKind};
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true);
         for _ in 0..4 {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(mut file) => {
-                    let mut locked = false;
-                    for _ in 0..4 {
-                        match file.try_lock() {
-                            Ok(()) => {
-                                locked = true;
-                                break;
-                            }
-                            Err(std::fs::TryLockError::WouldBlock) => {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                            Err(std::fs::TryLockError::Error(err)) => {
-                                return Err(err).with_context(|| {
-                                    format!("failed to lock prewarm lock {}", path.display())
-                                });
-                            }
-                        }
+            let (file, created) = match options.clone().create_new(create).open(path) {
+                Ok(f) => (f, create),
+                Err(e) if create && e.kind() == ErrorKind::AlreadyExists => {
+                    match options.open(path) {
+                        Ok(f) => (f, false),
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
                     }
-                    if !locked {
-                        return Ok(None);
-                    }
-                    if !is_same_file_path(&file, path) {
-                        continue;
-                    }
-                    let running_banner = format_prewarm_running_banner(0);
-                    rewrite_locked_file(&mut file, &running_banner).with_context(|| {
-                        format!("failed to write prewarm lock {}", path.display())
-                    })?;
-                    return Ok(Some(Self {
-                        file,
-                        path: path.to_path_buf(),
-                        prev_attempts: 0,
-                    }));
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let mut file = match std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(path)
-                    {
-                        Ok(f) => f,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!("failed to open prewarm lock {}", path.display())
-                            });
-                        }
-                    };
-                    match file.try_lock() {
-                        Ok(()) => {}
-                        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-                        Err(std::fs::TryLockError::Error(e)) => {
-                            return Err(e).with_context(|| {
-                                format!("failed to lock prewarm lock {}", path.display())
-                            });
-                        }
+                Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            // Only a new file can race a reader inspecting its empty banner.
+            let mut retries = if created { 3 } else { 0 };
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) if retries > 0 => {
+                        retries -= 1;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
-                    if !is_same_file_path(&file, path) {
-                        continue;
-                    }
-                    let (raw, age) = read_locked_file_state(&mut file);
-                    let claimed_prev_attempts = match parse_prewarm_lock_state(&raw) {
-                        PrewarmLockState::Spawning {
-                            token,
-                            prev_attempts,
-                        } => {
-                            if inherited_token == Some(token)
-                                || age.is_some_and(|d| d >= ttls.spawn_handoff)
-                            {
-                                Some(prev_attempts)
-                            } else {
-                                None
-                            }
-                        }
-                        PrewarmLockState::Running { prev_attempts } => {
-                            // Exclusive OS lock succeeded, so the prior holder is no longer alive.
-                            Some(prev_attempts)
-                        }
-                        PrewarmLockState::Failed { attempts } => {
-                            // Manual `olem prewarm` retries immediately after a previous failure;
-                            // hook-spawned retries honor the bounded exponential backoff.
-                            if inherited_token.is_none()
-                                || age.is_some_and(|d| d >= ttls.fail_backoff_for(attempts))
-                            {
-                                Some(attempts)
-                            } else {
-                                None
-                            }
-                        }
-                        PrewarmLockState::LegacyOrEmpty => {
-                            age.is_some_and(|d| d >= ttls.legacy_stale).then_some(0)
-                        }
-                    };
-                    let Some(prev_attempts) = claimed_prev_attempts else {
-                        return Ok(None);
-                    };
-                    let running_banner = format_prewarm_running_banner(prev_attempts);
-                    rewrite_locked_file(&mut file, &running_banner).with_context(|| {
-                        format!("failed to update prewarm lock {}", path.display())
-                    })?;
-                    return Ok(Some(Self {
-                        file,
-                        path: path.to_path_buf(),
-                        prev_attempts,
-                    }));
+                    Err(TryLockError::WouldBlock) => return Ok(None),
+                    Err(TryLockError::Error(e)) => return Err(e),
                 }
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("failed to create prewarm lock {}", path.display())
-                    });
-                }
+            }
+            let lock = Self {
+                file,
+                path: path.to_owned(),
+                prev_attempts: 0,
+            };
+            if is_same_file_path(&lock.file, path)? {
+                return Ok(Some((lock, created)));
             }
         }
         Ok(None)
     }
 
+    fn claim(path: &Path, action: PrewarmAction<'_>) -> std::io::Result<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let Some((mut lock, created)) = Self::open(path, true)? else {
+            return Ok(None);
+        };
+        if !created {
+            let (raw, age) = read_locked_file_state(&mut lock.file)?;
+            let expired = |ttl| age.is_some_and(|d| d >= ttl);
+            lock.prev_attempts = match parse_prewarm_lock_state(&raw) {
+                PrewarmLockState::Spawning {
+                    token,
+                    prev_attempts,
+                } if matches!(action, PrewarmAction::Run(Some(t)) if t == token)
+                    || expired(PREWARM_SPAWN_HANDOFF_TTL) =>
+                {
+                    prev_attempts
+                }
+                // Owning the OS lock proves the previous runner exited.
+                PrewarmLockState::Running { prev_attempts } => prev_attempts,
+                PrewarmLockState::Failed { attempts }
+                    if matches!(action, PrewarmAction::Run(None))
+                        || expired(prewarm_failure_backoff(attempts)) =>
+                {
+                    attempts
+                }
+                PrewarmLockState::LegacyOrEmpty if expired(PREWARM_LEGACY_STALE_TTL) => 0,
+                _ => return Ok(None),
+            };
+        }
+        let mut banner = match action {
+            PrewarmAction::Run(_) => format!("running pid={}", std::process::id()),
+            PrewarmAction::Reserve(token) => format!("spawning token={token}"),
+        };
+        if lock.prev_attempts != 0 {
+            banner.push_str(&format!(" attempts={}", lock.prev_attempts));
+        }
+        banner.push('\n');
+        if let Err(e) = rewrite_locked_file(&mut lock.file, &banner) {
+            if created {
+                lock.remove();
+            }
+            return Err(e);
+        }
+        Ok(Some(lock))
+    }
+
+    fn try_acquire_for_run(path: &Path, inherited_token: Option<&str>) -> Result<Option<Self>> {
+        Self::claim(path, PrewarmAction::Run(inherited_token))
+            .with_context(|| format!("stage=prewarm_lock path={}", path.display()))
+    }
+
+    fn remove(self) {
+        // Rust opens Windows files with FILE_SHARE_DELETE. Request deletion
+        // before unlocking so we cannot erase a successor's failure record.
+        remove_prewarm_file(&self.path);
+    }
+
     fn finish_success(self, legacy_lock: &Path) {
-        let _ = std::fs::remove_file(legacy_lock);
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.path);
-            drop(self.file);
-        }
-        #[cfg(not(unix))]
-        {
-            let PrewarmLock { file, path, .. } = self;
-            let _ = file.unlock();
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-        }
+        remove_prewarm_file(legacy_lock);
+        self.remove();
     }
 
     fn finish_failure(mut self, err_msg: &str) {
@@ -3487,130 +2775,43 @@ impl PrewarmLock {
             .collect();
         let next_attempts = self.prev_attempts.saturating_add(1);
         let body = format!("failed attempts={next_attempts} ts={now_secs} err={summary}\n");
-        let _ = rewrite_locked_file(&mut self.file, &body);
-        let _ = self.file.unlock();
-        // Keep `self.path` (and any `legacy_lock`) on disk so SessionStart hooks wait for the
-        // bounded failure backoff (10s -> 30s -> 60s) before retrying, while releasing the OS
-        // lock so manual `olem prewarm` can retry immediately.
+        if let Err(e) = rewrite_locked_file(&mut self.file, &body) {
+            eprintln!(
+                "stage=prewarm_record_failure path={} {e}",
+                self.path.display()
+            );
+        }
     }
 }
 
-fn try_reserve_prewarm_spawn(lpath: &Path, token: &str) -> bool {
-    try_reserve_prewarm_spawn_with_ttls(lpath, token, PrewarmLockTtls::default())
+fn remove_prewarm_file(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("stage=prewarm_cleanup path={} {e}", path.display());
+    }
 }
 
-fn try_reserve_prewarm_spawn_with_ttls(lpath: &Path, token: &str, ttls: PrewarmLockTtls) -> bool {
-    for _ in 0..4 {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(lpath)
-        {
-            Ok(mut file) => {
-                let mut locked = false;
-                for _ in 0..4 {
-                    match file.try_lock() {
-                        Ok(()) => {
-                            locked = true;
-                            break;
-                        }
-                        Err(std::fs::TryLockError::WouldBlock) => {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        Err(std::fs::TryLockError::Error(_)) => return false,
-                    }
-                }
-                if !locked {
-                    return false;
-                }
-                if !is_same_file_path(&file, lpath) {
-                    continue;
-                }
-                let spawning_banner = format_prewarm_spawning_banner(token, 0);
-                if rewrite_locked_file(&mut file, &spawning_banner).is_err() {
-                    let _ = std::fs::remove_file(lpath);
-                    return false;
-                }
-                let _ = file.unlock();
-                return true;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let mut file = match std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(lpath)
-                {
-                    Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return false,
-                };
-                if file.try_lock().is_err() {
-                    return false;
-                }
-                if !is_same_file_path(&file, lpath) {
-                    continue;
-                }
-                let (raw, age) = read_locked_file_state(&mut file);
-                let reclaimed_attempts = match parse_prewarm_lock_state(&raw) {
-                    PrewarmLockState::Spawning { prev_attempts, .. } => age
-                        .is_some_and(|d| d >= ttls.spawn_handoff)
-                        .then_some(prev_attempts),
-                    PrewarmLockState::Running { prev_attempts } => {
-                        // Exclusive OS lock succeeded, so the prior runner exited/crashed.
-                        Some(prev_attempts)
-                    }
-                    PrewarmLockState::Failed { attempts } => age
-                        .is_some_and(|d| d >= ttls.fail_backoff_for(attempts))
-                        .then_some(attempts),
-                    PrewarmLockState::LegacyOrEmpty => {
-                        age.is_some_and(|d| d >= ttls.legacy_stale).then_some(0)
-                    }
-                };
-                let Some(prev_attempts) = reclaimed_attempts else {
-                    return false;
-                };
-                let spawning_banner = format_prewarm_spawning_banner(token, prev_attempts);
-                if rewrite_locked_file(&mut file, &spawning_banner).is_err() {
-                    return false;
-                }
-                let _ = file.unlock();
-                return true;
-            }
-            Err(_) => return false,
+fn try_reserve_prewarm_spawn(path: &Path, token: &str) -> bool {
+    match PrewarmLock::claim(path, PrewarmAction::Reserve(token)) {
+        Ok(lock) => lock.is_some(),
+        Err(e) => {
+            eprintln!("stage=prewarm_reserve path={} {e}", path.display());
+            false
         }
     }
-    false
 }
 
-fn release_spawn_reservation_if_matching(lpath: &Path, token: &str) {
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(lpath)
-    else {
-        return;
-    };
-    if file.try_lock().is_err() || !is_same_file_path(&file, lpath) {
-        return;
-    }
-    let (raw, _) = read_locked_file_state(&mut file);
-    if matches!(
-        parse_prewarm_lock_state(&raw),
-        PrewarmLockState::Spawning { token: cur, .. } if cur == token
-    ) {
-        #[cfg(unix)]
+fn release_spawn_reservation_if_matching(path: &Path, token: &str) -> std::io::Result<()> {
+    if let Some((mut lock, _)) = PrewarmLock::open(path, false)? {
+        let (raw, _) = read_locked_file_state(&mut lock.file)?;
+        if matches!(parse_prewarm_lock_state(&raw),
+            PrewarmLockState::Spawning { token: current, .. } if current == token)
         {
-            let _ = std::fs::remove_file(lpath);
-            drop(file);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = file.unlock();
-            drop(file);
-            let _ = std::fs::remove_file(lpath);
+            lock.remove();
         }
     }
+    Ok(())
 }
 
 fn spawn_prewarm_if_unlocked(canon: &Path, lpath: &Path) {
@@ -3621,7 +2822,7 @@ fn spawn_prewarm_if_unlocked(canon: &Path, lpath: &Path) {
     if !try_reserve_prewarm_spawn(lpath, &token) {
         return;
     }
-    if let Ok(exe) = std::env::current_exe() {
+    let spawn = std::env::current_exe().and_then(|exe| {
         let mut cmd = Command::new(exe);
         cmd.arg("prewarm")
             .arg("--root")
@@ -3631,26 +2832,14 @@ fn spawn_prewarm_if_unlocked(canon: &Path, lpath: &Path) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         olem_proto::configure_no_window_std(&mut cmd, true);
-        if cmd.spawn().is_err() {
-            release_spawn_reservation_if_matching(lpath, &token);
-        }
-    } else {
-        release_spawn_reservation_if_matching(lpath, &token);
-    }
-}
-
-fn is_cache_newer_than_git_state(cache_path: &Path, git_dir: &Path) -> bool {
-    let Ok(cache_mtime) = std::fs::metadata(cache_path).and_then(|m| m.modified()) else {
-        return false;
-    };
-    for p in [git_dir.join("index"), git_dir.join("HEAD")] {
-        if let Ok(m) = std::fs::metadata(&p).and_then(|x| x.modified())
-            && m > cache_mtime
-        {
-            return false;
+        cmd.spawn()
+    });
+    if let Err(e) = spawn {
+        eprintln!("stage=prewarm_spawn path={} {e}", lpath.display());
+        if let Err(e) = release_spawn_reservation_if_matching(lpath, &token) {
+            eprintln!("stage=prewarm_release path={} {e}", lpath.display());
         }
     }
-    true
 }
 
 fn atty_stdin() -> bool {
@@ -3662,6 +2851,22 @@ fn atty_stdin() -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn exec_tee_does_not_report_a_failed_publish_as_a_saved_log() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut sink = ExecSink::new(&path);
+        sink.push(0, b"cannot persist this line\n");
+        if path.is_file() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+        let (output, saved) = sink.finish();
+        assert_eq!(output, "cannot persist this line\n");
+        assert!(!saved);
+        assert!(path.is_dir());
+    }
 
     #[test]
     fn exec_sink_interleaves_whole_lines_and_keeps_head_plus_tail_within_stream_cap() {
@@ -3763,6 +2968,52 @@ mod tests {
             text.contains(olem_firewall::REDACTED_MARKER),
             "tee was not redacted: {text:?}"
         );
+    }
+
+    #[test]
+    fn exec_cut_inside_a_line_keeps_diagnostics_without_exposing_a_value_suffix() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("failed.log");
+        for (start, private) in [
+            ("password=", true),
+            ("password: |\n  ", true),
+            ("progress=", false),
+        ] {
+            let mut sink = ExecSink::new_with_limits(&log, 6, 128, 4096);
+            sink.push(0, b"start\n");
+            sink.push(0, start.as_bytes());
+            sink.push(0, &vec![b'w'; EXEC_PARTIAL_LINE_BYTES + 1]);
+            sink.push(0, b"retained_value_suffix\nerror: final diagnostic\n");
+            let (summary, _) = sink.finish();
+            assert_eq!(
+                summary.contains("retained_value_suffix"),
+                !private,
+                "{summary}"
+            );
+            assert!(summary.contains("error: final diagnostic"), "{summary}");
+        }
+    }
+
+    #[test]
+    fn truncated_exec_recognizes_colored_credential_headers_and_values() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("failed.log");
+        let value = "fixture_value_for_truncated_output";
+        for (header, indent) in [
+            ("pass\x1b[38:5:123mword: |", "  "),
+            ("password: |", "\x1b[32m  "),
+            ("Authorization: Bea\x1b[0mrer", ""),
+        ] {
+            let tail = format!("{indent}{value}\nerror: expected failure\n");
+            let mut sink = ExecSink::new_with_limits(&log, 6, tail.len(), 4096);
+            sink.push(0, format!("start\n{header}\n{tail}").as_bytes());
+            let (summary, saved) = sink.finish();
+            assert!(saved);
+            for text in [summary, std::fs::read_to_string(&log).unwrap()] {
+                assert!(!text.contains(value), "{text}");
+                assert!(text.contains("error: expected failure"), "{text}");
+            }
+        }
     }
 
     #[test]
@@ -3877,14 +3128,14 @@ mod tests {
             Commands::ExecSlice {
                 root: PathBuf::from("."),
                 path: "a.rs".into(),
-                line: 1,
+                line: std::num::NonZeroUsize::MIN,
                 var: None,
             },
             Commands::Setup {
                 host: vec![],
                 all: false,
                 yes: false,
-                mode: Some(CliMode::Full),
+                mode: Some(OlemMode::Full),
                 policy: Default::default(),
                 binary: None,
                 dsh_profile: None,
@@ -3894,19 +3145,19 @@ mod tests {
                 json: true,
             },
             Commands::Install {
-                host: CliHost::Claude,
+                host: HostKind::Claude,
                 target_dir: None,
                 global: false,
                 repo_root: None,
                 binary: None,
-                mode: Some(CliMode::Full),
+                mode: Some(OlemMode::Full),
                 policy: Default::default(),
                 dsh_profile: None,
                 dsh_home: None,
                 dry_run: true,
             },
             Commands::Uninstall {
-                host: vec![CliHost::Claude],
+                host: vec![HostKind::Claude],
                 all: false,
                 yes: false,
                 target_dir: None,
@@ -3962,48 +3213,30 @@ mod tests {
         let linked_ws = dir.path().join("linked-wt");
         std::fs::create_dir_all(main_ws.join("src")).unwrap();
 
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["config", "user.name", "T"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["config", "user.email", "t@t"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
+        assert!(crate::test_git::run(&main_ws, &["init", "-q"]).success());
+        assert!(crate::test_git::run(&main_ws, &["config", "user.name", "T"]).success());
+        assert!(crate::test_git::run(&main_ws, &["config", "user.email", "t@t"]).success());
         std::fs::write(
             main_ws.join("src/lib.rs"),
             "pub fn original_symbol_alpha() -> i32 { 1 }\n",
         )
         .unwrap();
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args(["commit", "-q", "-m", "init"])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
-        Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "wt-b",
-                linked_ws.to_str().unwrap(),
-            ])
-            .current_dir(&main_ws)
-            .status()
-            .unwrap();
+        assert!(crate::test_git::run(&main_ws, &["add", "."]).success());
+        assert!(crate::test_git::run(&main_ws, &["commit", "-q", "-m", "init"]).success());
+        assert!(
+            crate::test_git::run(
+                &main_ws,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "wt-b",
+                    linked_ws.to_str().unwrap(),
+                ]
+            )
+            .success()
+        );
 
         assert!(linked_ws.join(".git").is_file());
 
@@ -4039,11 +3272,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join("src")).unwrap();
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&ws)
-            .status()
-            .unwrap();
+        assert!(crate::test_git::run(&ws, &["init", "-q"]).success());
         std::fs::write(
             ws.join("src/lib.rs"),
             "pub fn legacy_probe() -> i32 { 1 }\n",
@@ -4166,11 +3395,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .status()
-            .unwrap();
+        assert!(crate::test_git::run(root, &["init", "-q"]).success());
         for i in 0..365 {
             std::fs::write(
                 root.join(format!("src/mod_{i:03}.rs")),
@@ -4210,7 +3435,7 @@ mod tests {
         let mut lock = PrewarmLock::try_acquire_for_run(&wt_lock, None)
             .unwrap()
             .expect("first manual prewarm must acquire lock");
-        let (content, _) = read_locked_file_state(&mut lock.file);
+        let (content, _) = read_locked_file_state(&mut lock.file).unwrap();
         assert!(content.starts_with("running pid="), "unexpected: {content}");
 
         // Concurrent manual run and hook spawn reservation must both skip without deleting the lock.
@@ -4226,6 +3451,29 @@ mod tests {
         lock.finish_success(&legacy_lock);
         assert!(!wt_lock.exists(), "success must delete wt_lock");
         assert!(!legacy_lock.exists(), "success must delete legacy_lock");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prewarm_unlocks_even_while_a_child_still_has_the_descriptor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("prewarm.lock");
+        let first = PrewarmLock::try_acquire_for_run(&path, None)
+            .unwrap()
+            .unwrap();
+        let inherited = first.file.try_clone().unwrap();
+        assert!(
+            PrewarmLock::try_acquire_for_run(&path, None)
+                .unwrap()
+                .is_none()
+        );
+        drop(first);
+        let recovered = PrewarmLock::try_acquire_for_run(&path, None).unwrap();
+        assert!(
+            recovered.is_some(),
+            "a duplicate descriptor held the released lock"
+        );
+        drop(inherited);
     }
 
     #[test]
@@ -4260,35 +3508,37 @@ mod tests {
         };
 
         // Bounded backoff schedule: 10s -> 30s -> 60s (cap).
-        let ttls = PrewarmLockTtls::default();
-        assert_eq!(ttls.fail_backoff_for(1), std::time::Duration::from_secs(10));
-        assert_eq!(ttls.fail_backoff_for(2), std::time::Duration::from_secs(30));
-        assert_eq!(ttls.fail_backoff_for(3), std::time::Duration::from_secs(60));
-        assert_eq!(ttls.fail_backoff_for(9), std::time::Duration::from_secs(60));
+        assert_eq!(
+            prewarm_failure_backoff(1),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            prewarm_failure_backoff(2),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            prewarm_failure_backoff(3),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            prewarm_failure_backoff(9),
+            std::time::Duration::from_secs(60)
+        );
 
         // Attempt 1 -> blocked before 10s, allowed after 10s.
-        assert!(!try_reserve_prewarm_spawn_with_ttls(
-            &wt_lock,
-            "tok-too-soon",
-            ttls
-        ));
+        assert!(!try_reserve_prewarm_spawn(&wt_lock, "tok-too-soon"));
         backdate(12);
-        assert!(try_reserve_prewarm_spawn_with_ttls(
-            &wt_lock,
-            "tok-retry-1",
-            ttls
-        ));
+        assert!(try_reserve_prewarm_spawn(&wt_lock, "tok-retry-1"));
         // Another manual run sees the fresh spawning handoff and skips.
         assert!(
-            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, None, ttls)
+            PrewarmLock::try_acquire_for_run(&wt_lock, None)
                 .unwrap()
                 .is_none()
         );
         // The spawned child with matching token claims ownership and escalates to attempts=2 on failure.
-        let child_lock =
-            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, Some("tok-retry-1"), ttls)
-                .unwrap()
-                .expect("spawned child with matching token must claim lock");
+        let child_lock = PrewarmLock::try_acquire_for_run(&wt_lock, Some("tok-retry-1"))
+            .unwrap()
+            .expect("spawned child with matching token must claim lock");
         child_lock.finish_failure("attempt to write a readonly database");
         let body2 = std::fs::read_to_string(&wt_lock).unwrap();
         assert!(
@@ -4298,21 +3548,12 @@ mod tests {
 
         // Attempt 2 -> 30s backoff: blocked at 15s, allowed at 35s.
         backdate(15);
-        assert!(!try_reserve_prewarm_spawn_with_ttls(
-            &wt_lock,
-            "tok-2-early",
-            ttls
-        ));
+        assert!(!try_reserve_prewarm_spawn(&wt_lock, "tok-2-early"));
         backdate(35);
-        assert!(try_reserve_prewarm_spawn_with_ttls(
-            &wt_lock,
-            "tok-retry-2",
-            ttls
-        ));
-        let child_lock2 =
-            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, Some("tok-retry-2"), ttls)
-                .unwrap()
-                .expect("second spawned retry must claim lock");
+        assert!(try_reserve_prewarm_spawn(&wt_lock, "tok-retry-2"));
+        let child_lock2 = PrewarmLock::try_acquire_for_run(&wt_lock, Some("tok-retry-2"))
+            .unwrap()
+            .expect("second spawned retry must claim lock");
         child_lock2.finish_failure("attempt to write a readonly database");
         let body3 = std::fs::read_to_string(&wt_lock).unwrap();
         assert!(
@@ -4322,25 +3563,16 @@ mod tests {
 
         // Attempt 3+ -> capped at 60s: blocked at 45s, allowed at 65s.
         backdate(45);
-        assert!(!try_reserve_prewarm_spawn_with_ttls(
-            &wt_lock,
-            "tok-3-early",
-            ttls
-        ));
+        assert!(!try_reserve_prewarm_spawn(&wt_lock, "tok-3-early"));
         backdate(65);
-        assert!(try_reserve_prewarm_spawn_with_ttls(
-            &wt_lock,
-            "tok-retry-3",
-            ttls
-        ));
-        let child_lock3 =
-            PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, Some("tok-retry-3"), ttls)
-                .unwrap()
-                .expect("third spawned retry must claim lock");
+        assert!(try_reserve_prewarm_spawn(&wt_lock, "tok-retry-3"));
+        let child_lock3 = PrewarmLock::try_acquire_for_run(&wt_lock, Some("tok-retry-3"))
+            .unwrap()
+            .expect("third spawned retry must claim lock");
         child_lock3.finish_failure("still readonly");
 
         // Manual retry immediately after failure must NOT wait for hook backoff, and success resets lock.
-        let manual_retry = PrewarmLock::try_acquire_for_run_with_ttls(&wt_lock, None, ttls)
+        let manual_retry = PrewarmLock::try_acquire_for_run(&wt_lock, None)
             .unwrap()
             .expect("manual prewarm must retry immediately after failure");
         manual_retry.finish_success(&legacy_lock);
@@ -4380,7 +3612,7 @@ mod tests {
 
         // Crashed `running` lock (OS lock released) is reclaimed immediately by both hook and manual runs.
         assert!(try_reserve_prewarm_spawn(&wt_lock, "tok-after-crash"));
-        release_spawn_reservation_if_matching(&wt_lock, "tok-after-crash");
+        release_spawn_reservation_if_matching(&wt_lock, "tok-after-crash").unwrap();
         assert!(!wt_lock.exists());
     }
 
@@ -4389,11 +3621,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().join("warm-retry-repo");
         std::fs::create_dir_all(root.join("src")).unwrap();
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&root)
-            .status()
-            .unwrap();
+        assert!(crate::test_git::run(&root, &["init", "-q"]).success());
         std::fs::write(
             root.join("Cargo.toml"),
             "[package]\nname = \"warm_retry\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",

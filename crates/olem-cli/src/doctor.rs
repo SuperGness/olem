@@ -1,7 +1,7 @@
 use anyhow::Result;
 use olem_host::{
-    ConflictSeverity, DaemonClient, DetectedConflict, GlobalHostPaths, detect_installed_hosts,
-    extract_managed_block_version, find_olem_in_path, scan_host_conflicts,
+    ConflictSeverity, DaemonClient, DetectedConflict, GlobalHostPaths, detect_host_statuses,
+    extract_managed_block_version, find_olem_in_path, installer, scan_host_conflicts,
     tool_definitions_for_mode, tool_definitions_with_options, tool_definitions_with_sidecar,
 };
 use olem_proto::{DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, OlemMode, discover_repo};
@@ -90,14 +90,13 @@ fn inspect_schema_health() -> SchemaHealth {
     let full_sc = tool_definitions_with_sidecar(OlemMode::Full, true);
     let global_full_sc = tool_definitions_with_options(OlemMode::Full, true, true);
 
-    let lite_bytes = serde_json::to_string(&lite).map(|s| s.len()).unwrap_or(0);
-    let full_bytes = serde_json::to_string(&full).map(|s| s.len()).unwrap_or(0);
-    let full_sidecar_bytes = serde_json::to_string(&full_sc)
-        .map(|s| s.len())
-        .unwrap_or(0);
-    let global_full_sidecar_bytes = serde_json::to_string(&global_full_sc)
-        .map(|s| s.len())
-        .unwrap_or(0);
+    let bytes = |tools| {
+        olem_proto::json_frame::encoded_len(tools).expect("tool schemas contain only JSON values")
+    };
+    let lite_bytes = bytes(&lite);
+    let full_bytes = bytes(&full);
+    let full_sidecar_bytes = bytes(&full_sc);
+    let global_full_sidecar_bytes = bytes(&global_full_sc);
     let array_items_valid = full
         .iter()
         .chain(full_sc.iter())
@@ -138,57 +137,6 @@ fn shared_rules_version(ws: &Path, global: &Path, host: &str) -> Option<String> 
     })
 }
 
-fn json_has_olem_mcp(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("mcpServers")?.get("olem").cloned())
-        .is_some()
-}
-
-fn pi_mcp_exposure(path: &Path) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| {
-            v.get("mcpServers")?
-                .get("olem")?
-                .get("exposure")?
-                .as_str()
-                .map(str::to_string)
-        })
-}
-
-fn toml_has_olem_mcp(path: &Path) -> bool {
-    olem_host::codex_config_has_olem(path)
-}
-
-fn dsh_has_olem_patch(dsh_dir: &Path) -> bool {
-    let profiles_dir = dsh_dir.join("profiles");
-    if let Ok(entries) = fs::read_dir(profiles_dir) {
-        for entry in entries.flatten() {
-            if !entry.path().is_dir() {
-                continue;
-            }
-            if !entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| !n.starts_with('.') && n != "node_modules")
-            {
-                continue;
-            }
-            let patch = entry.path().join("cordis.patch.yml");
-            if fs::read_to_string(&patch)
-                .ok()
-                .is_some_and(|s| s.contains("mcp-olem"))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<DoctorReport> {
     let cur_ver = env!("CARGO_PKG_VERSION").to_string();
     let current_exe = std::env::current_exe().ok();
@@ -200,7 +148,6 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         Some(p) => p,
         None => GlobalHostPaths::from_env()?,
     };
-    let detected_set = detect_installed_hosts(&gp);
     let repo = discover_repo(root);
     let ws = &repo.worktree_root;
     let all_conflicts = scan_host_conflicts(&gp, ws);
@@ -229,35 +176,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         };
 
     let mut settings_healthy = true;
-    let mut settings = |host: &str, workspace: bool, legacy: Option<String>| {
-        let mut advisories = Vec::new();
-        let mut version = legacy;
-        let mut policy = None;
-        for (local, dir, repair) in [
-            (
-                true,
-                olem_host::installer::workspace_config_dir(ws, host),
-                "install",
-            ),
-            (false, gp.config_dir(host), "setup"),
-        ] {
-            match olem_host::installer::installation(&dir) {
-                Ok(Some(saved)) if local == workspace => {
-                    version = Some(saved.version);
-                    policy = Some(saved.policy);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    settings_healthy = false;
-                    advisories.push(format!(
-                        "Cannot read {host} preferences: {err:#}. Review your options and run `olem {repair} --host {host}`."
-                    ));
-                }
-            }
-        }
-        let current = version.as_deref().is_none_or(|v| v == cur_ver);
-        (version, policy, current, advisories)
-    };
+    let mut hooks_healthy = true;
     let mut hosts = Vec::new();
     let mut recommendations = Vec::new();
 
@@ -285,273 +204,175 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         }
     }
 
-    // 1. Google Antigravity
-    {
-        let global_dir = gp.agy_config_dir.join("plugins").join("olem");
-        let ws_dir = ws.join(".agents").join("plugins").join("olem");
-        let global_cfg = global_dir.join("plugin.json").is_file()
-            && json_has_olem_mcp(&global_dir.join("mcp_config.json"));
-        let ws_cfg = ws_dir.join("plugin.json").is_file()
-            && json_has_olem_mcp(&ws_dir.join("mcp_config.json"));
-        let rver = read_rules_version(&[
-            ws_dir.join("rules").join("AGENTS.md"),
-            global_dir.join("rules").join("AGENTS.md"),
-        ]);
-        let (rver, policy, up_to_date, mut advisories) = settings("agy", ws_cfg, rver);
-        if !up_to_date {
-            advisories.push(format!(
-                "Managed Antigravity rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
-                rver.as_deref().unwrap_or("legacy"),
-                cur_ver
-            ));
-        }
-        let is_detected = detected_set.contains(&"agy") || global_cfg || ws_cfg;
-        let conflicts = if is_detected {
-            collect_host_conflicts("agy", &mut advisories)
-        } else {
-            Vec::new()
-        };
-        hosts.push(HostHealth {
-            host: "agy".to_string(),
-            detected: is_detected,
-            global_configured: global_cfg,
-            workspace_configured: ws_cfg,
-            policy,
-            rules_version: rver,
-            rules_up_to_date: up_to_date,
-            conflicts,
-            advisories,
-        });
-    }
-
-    let mut hooks_healthy = true;
-    // 2. Claude Code
-    {
-        let global_cfg = json_has_olem_mcp(&gp.claude_json_path);
-        let ws_cfg = json_has_olem_mcp(&ws.join(".mcp.json"));
-        let rver = read_rules_version(&[ws.join("CLAUDE.md"), gp.claude_dir.join("CLAUDE.md")]);
-        let (rver, policy, up_to_date, mut advisories) = settings("claude", ws_cfg, rver);
-        for (configured, scope, mcp, settings, repair) in [
-            (
-                global_cfg,
-                "global",
-                gp.claude_json_path.clone(),
-                gp.claude_dir.join("settings.json"),
-                "setup",
+    let global_mcp = gp.pi_agent_dir.join("mcp.json");
+    let ws_mcp = ws.join(".pi/mcp.json");
+    let global_server = installer::json_olem_server(&global_mcp);
+    let ws_server = installer::json_olem_server(&ws_mcp);
+    let global_ext =
+        installer::is_managed_pi_extension(&gp.pi_agent_dir.join("extensions/olem.ts"));
+    let ws_ext = installer::is_managed_pi_extension(&ws.join(".pi/extensions/olem.ts"));
+    for info in detect_host_statuses(&gp) {
+        let id = info.id;
+        let global_dir = gp.config_dir(id);
+        let ws_dir = installer::workspace_config_dir(ws, id);
+        let global_cfg = info.configured;
+        // A legacy skill or rules file alone does not provide an MCP connection.
+        let (label, ws_cfg, mut version) = match id {
+            "agy" => (
+                "Antigravity",
+                installer::has_agy_plugin(&ws_dir),
+                read_rules_version(&[
+                    ws_dir.join("rules/AGENTS.md"),
+                    global_dir.join("rules/AGENTS.md"),
+                ]),
             ),
-            (
-                ws_cfg,
-                "workspace",
-                ws.join(".mcp.json"),
-                ws.join(".claude/settings.local.json"),
-                "install",
+            "claude" => (
+                "Claude",
+                installer::json_olem_server(&ws.join(".mcp.json")).is_some(),
+                read_rules_version(&[ws.join("CLAUDE.md"), global_dir.join("CLAUDE.md")]),
             ),
-        ] {
-            if !configured {
-                continue;
-            }
-            match olem_host::installer::has_claude_clear_hook(&mcp, &settings) {
-                Ok(true) => continue,
-                Ok(false) => advisories.push(format!(
-                    "Claude {scope} is missing the Olem SessionEnd hook for /clear in '{}'. Run `olem {repair} --host claude` and restart Claude Code to avoid stale cache hits.",
-                    settings.display()
-                )),
-                Err(err) => advisories.push(format!("Cannot check Claude {scope} hooks: {err:#}")),
-            }
-            hooks_healthy = false;
-        }
-        if !up_to_date {
-            advisories.push(format!(
-                "Managed Claude rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
-                rver.as_deref().unwrap_or("legacy"),
-                cur_ver
-            ));
-        }
-        let is_detected = detected_set.contains(&"claude") || global_cfg || ws_cfg;
-        let conflicts = if is_detected {
-            collect_host_conflicts("claude", &mut advisories)
-        } else {
-            Vec::new()
+            "codex" => (
+                "Codex",
+                olem_host::codex_config_has_olem(&ws_dir.join("config.toml")),
+                shared_rules_version(ws, &global_dir, id),
+            ),
+            "dsh" => (
+                "DSH",
+                installer::has_dsh_patch(&ws_dir.join("olem.patch.yml")),
+                shared_rules_version(ws, &global_dir, id),
+            ),
+            "pi" => (
+                "Pi",
+                ws_ext || ws_server.is_some(),
+                read_rules_version(&[
+                    ws_dir.join("APPEND_SYSTEM.md"),
+                    global_dir.join("AGENTS.md"),
+                ]),
+            ),
+            _ => unreachable!(),
         };
-        hosts.push(HostHealth {
-            host: "claude".to_string(),
-            detected: is_detected,
-            global_configured: global_cfg,
-            workspace_configured: ws_cfg,
-            policy,
-            rules_version: rver,
-            rules_up_to_date: up_to_date,
-            conflicts,
-            advisories,
-        });
-    }
-
-    // 3. Codex CLI
-    {
-        let ws_dir = ws.join(".codex");
-        let global_cfg = toml_has_olem_mcp(&gp.codex_dir.join("config.toml"));
-        let ws_cfg = toml_has_olem_mcp(&ws_dir.join("config.toml"));
-        let rver = shared_rules_version(ws, &gp.codex_dir, "codex");
-        let (rver, policy, up_to_date, mut advisories) = settings("codex", ws_cfg, rver);
+        let detected = info.detected || ws_cfg;
+        let mut advisories = Vec::new();
+        let mut policy = None;
+        for (local, dir, repair) in [(true, &ws_dir, "install"), (false, &global_dir, "setup")] {
+            match installer::installation(dir) {
+                Ok(Some(saved)) if local == ws_cfg => {
+                    version = Some(saved.version);
+                    policy = Some(saved.policy);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    settings_healthy = false;
+                    advisories.push(format!(
+                        "Cannot read {id} preferences: {err:#}. Review your options and run `olem {repair} --host {id}`."
+                    ));
+                }
+            }
+        }
         for (configured, scope, dir, repair) in [
-            (
-                global_cfg,
-                "global",
-                &gp.codex_dir,
-                "olem setup --host codex",
-            ),
-            (ws_cfg, "workspace", &ws_dir, "olem install --host codex"),
+            (global_cfg, "global", &global_dir, "setup"),
+            (ws_cfg, "workspace", &ws_dir, "install"),
         ] {
             if !configured {
                 continue;
             }
-            match olem_host::installer::missing_codex_hooks(dir) {
-                Ok(missing) if missing.is_empty() => continue,
-                Ok(missing) => advisories.push(format!(
-                    "Codex {scope} is missing Olem hooks ({}) in '{}'. Run `{repair}` and review them in /hooks.",
-                    missing.join(", "), dir.display()
-                )),
-                Err(err) => advisories.push(format!("Cannot check Codex {scope} hooks: {err:#}")),
-            }
+            let issue = match id {
+                "claude" => {
+                    let (mcp, settings) = if scope == "global" {
+                        (gp.claude_json_path.clone(), dir.join("settings.json"))
+                    } else {
+                        (ws.join(".mcp.json"), dir.join("settings.local.json"))
+                    };
+                    match installer::has_claude_clear_hook(&mcp, &settings) {
+                        Ok(true) => continue,
+                        Ok(false) => format!(
+                            "Claude {scope} is missing the Olem SessionEnd hook for /clear in '{}'. Run `olem {repair} --host claude` and restart Claude Code to avoid stale cache hits.",
+                            settings.display()
+                        ),
+                        Err(err) => format!("Cannot check Claude {scope} hooks: {err:#}"),
+                    }
+                }
+                "codex" => match installer::missing_codex_hooks(dir) {
+                    Ok(missing) if missing.is_empty() => continue,
+                    Ok(missing) => format!(
+                        "Codex {scope} is missing Olem hooks ({}) in '{}'. Run `olem {repair} --host codex` and review them in /hooks.",
+                        missing.join(", "),
+                        dir.display()
+                    ),
+                    Err(err) => format!("Cannot check Codex {scope} hooks: {err:#}"),
+                },
+                _ => continue,
+            };
             hooks_healthy = false;
+            advisories.push(issue);
         }
+        let up_to_date = version.as_deref().is_none_or(|v| v == cur_ver);
         if !up_to_date {
+            let repair = if id == "pi" {
+                "olem setup --host pi"
+            } else {
+                "olem setup"
+            };
             advisories.push(format!(
-                "Managed Codex rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
-                rver.as_deref().unwrap_or("legacy"),
-                cur_ver
+                "Managed {label} rules version ({}) differs from binary v{cur_ver}; run `{repair}` to refresh.",
+                version.as_deref().unwrap_or("legacy")
             ));
         }
-        let is_detected = detected_set.contains(&"codex") || global_cfg || ws_cfg;
-        let conflicts = if is_detected {
-            collect_host_conflicts("codex", &mut advisories)
-        } else {
-            Vec::new()
-        };
-        hosts.push(HostHealth {
-            host: "codex".to_string(),
-            detected: is_detected,
-            global_configured: global_cfg,
-            workspace_configured: ws_cfg,
-            policy,
-            rules_version: rver,
-            rules_up_to_date: up_to_date,
-            conflicts,
-            advisories,
-        });
-    }
-
-    // 4. DeepSeek Harness (dsh)
-    {
-        let global_cfg = dsh_has_olem_patch(&gp.dsh_dir);
-        let ws_cfg = fs::read_to_string(ws.join(".dsh").join("olem.patch.yml"))
-            .ok()
-            .is_some_and(|s| s.contains("mcp-olem"));
-        let rver = shared_rules_version(ws, &gp.dsh_dir, "dsh");
-        let (rver, policy, up_to_date, mut advisories) = settings("dsh", ws_cfg, rver);
-        if !up_to_date {
-            advisories.push(format!(
-                "Managed DSH rules version ({}) differs from binary v{}; run `olem setup` to refresh.",
-                rver.as_deref().unwrap_or("legacy"),
-                cur_ver
-            ));
-        }
-        let is_detected = detected_set.contains(&"dsh") || global_cfg || ws_cfg;
-        let conflicts = if is_detected {
-            collect_host_conflicts("dsh", &mut advisories)
-        } else {
-            Vec::new()
-        };
-        hosts.push(HostHealth {
-            host: "dsh".to_string(),
-            detected: is_detected,
-            global_configured: global_cfg,
-            workspace_configured: ws_cfg,
-            policy,
-            rules_version: rver,
-            rules_up_to_date: up_to_date,
-            conflicts,
-            advisories,
-        });
-    }
-
-    // 5. Pi Coding Agent
-    {
-        let global_mcp = gp.pi_agent_dir.join("mcp.json");
-        let ws_mcp = ws.join(".pi").join("mcp.json");
-        let global_ext = olem_host::installer::is_managed_pi_extension(
-            &gp.pi_agent_dir.join("extensions/olem.ts"),
-        );
-        let ws_ext =
-            olem_host::installer::is_managed_pi_extension(&ws.join(".pi/extensions/olem.ts"));
-        let global_static = json_has_olem_mcp(&global_mcp);
-        let local_static = json_has_olem_mcp(&ws_mcp);
-        let global_cfg = global_ext || global_static;
-        let ws_cfg = ws_ext || local_static;
-        let rver = read_rules_version(&[
-            ws.join(".pi").join("APPEND_SYSTEM.md"),
-            gp.pi_agent_dir.join("AGENTS.md"),
-        ]);
-        let (rver, policy, up_to_date, mut advisories) = settings("pi", ws_cfg, rver);
-        if !up_to_date {
-            advisories.push(format!(
-                "Managed Pi rules version ({}) differs from binary v{}; run `olem setup --host pi` to refresh.",
-                rver.as_deref().unwrap_or("legacy"),
-                cur_ver
-            ));
-        }
-        if (global_ext || ws_ext) && (global_static || local_static) {
-            advisories.push("A static mcpServers.olem overrides Pi session binding. Inspect the custom registration in mcp.json.".to_owned());
-        }
-        if global_static && pi_mcp_exposure(&global_mcp).as_deref() != Some("direct") {
-            advisories.push(format!(
-                "Pi '{}' mcpServers.olem is not set to exposure=\"direct\" (Pi 1.0 defaults to codemode sandbox); run `olem setup --host pi` so Olem tools are exposed directly.",
-                global_mcp.display()
-            ));
-        }
-        if local_static && pi_mcp_exposure(&ws_mcp).as_deref() != Some("direct") {
-            advisories.push(format!(
-                "Pi '{}' mcpServers.olem is not set to exposure=\"direct\"; re-run `olem install --host pi`.",
-                ws_mcp.display()
-            ));
-        }
-        for (configured, managed, dir) in [
-            (global_cfg, global_ext, &gp.pi_agent_dir),
-            (ws_cfg, ws_ext, &ws.join(".pi")),
-        ] {
-            if configured && !managed {
-                advisories.push(format!("Pi has a static Olem server without a managed extension at {}. Session hooks and per-session registration are unavailable in this scope.",dir.join("extensions/olem.ts").display()));
+        if id == "pi" {
+            let exposure =
+                |server: &Value| server.get("exposure").and_then(Value::as_str) == Some("direct");
+            if (global_ext || ws_ext) && (global_server.is_some() || ws_server.is_some()) {
+                advisories.push("A static mcpServers.olem overrides Pi session binding. Inspect the custom registration in mcp.json.".to_owned());
             }
-        }
-        if ws_cfg {
-            advisories.push(
-                "Pi workspace config (.pi/extensions/olem.ts) requires Project Trust in Pi (approve the directory or run `pi -a`)."
-                    .to_string(),
-            );
-        }
-        let is_detected = detected_set.contains(&"pi") || global_cfg || ws_cfg;
-        if is_detected {
-            let has_root_claude = read_rules_version(&[ws.join("CLAUDE.md")]).is_some();
-            let has_root_agents = read_rules_version(&[ws.join("AGENTS.md")]).is_some();
-            if has_root_claude && has_root_agents {
+            if global_server.as_ref().is_some_and(|s| !exposure(s)) {
+                advisories.push(format!(
+                    "Pi '{}' mcpServers.olem is not set to exposure=\"direct\" (Pi 1.0 defaults to codemode sandbox); run `olem setup --host pi` so Olem tools are exposed directly.",
+                    global_mcp.display()
+                ));
+            }
+            if ws_server.as_ref().is_some_and(|s| !exposure(s)) {
+                advisories.push(format!(
+                    "Pi '{}' mcpServers.olem is not set to exposure=\"direct\"; re-run `olem install --host pi`.",
+                    ws_mcp.display()
+                ));
+            }
+            for (configured, managed, dir) in [
+                (global_cfg, global_ext, &gp.pi_agent_dir),
+                (ws_cfg, ws_ext, &ws_dir),
+            ] {
+                if configured && !managed {
+                    advisories.push(format!("Pi has a static Olem server without a managed extension at {}. Session hooks and per-session registration are unavailable in this scope.", dir.join("extensions/olem.ts").display()));
+                }
+            }
+            if ws_cfg {
                 advisories.push(
-                    "Workspace has Olem managed blocks in both CLAUDE.md and AGENTS.md; Pi loads and concatenates both files, which may duplicate or mix host-specific tool syntax."
+                    "Pi workspace config (.pi/extensions/olem.ts) requires Project Trust in Pi (approve the directory or run `pi -a`)."
                         .to_string(),
                 );
             }
+            if detected {
+                let has_root_claude = read_rules_version(&[ws.join("CLAUDE.md")]).is_some();
+                let has_root_agents = read_rules_version(&[ws.join("AGENTS.md")]).is_some();
+                if has_root_claude && has_root_agents {
+                    advisories.push(
+                        "Workspace has Olem managed blocks in both CLAUDE.md and AGENTS.md; Pi loads and concatenates both files, which may duplicate or mix host-specific tool syntax."
+                            .to_string(),
+                    );
+                }
+            }
         }
-        let conflicts = if is_detected {
-            collect_host_conflicts("pi", &mut advisories)
+        let conflicts = if detected {
+            collect_host_conflicts(id, &mut advisories)
         } else {
             Vec::new()
         };
         hosts.push(HostHealth {
-            host: "pi".to_string(),
-            detected: is_detected,
+            host: id.into(),
+            detected,
             global_configured: global_cfg,
             workspace_configured: ws_cfg,
             policy,
-            rules_version: rver,
+            rules_version: version,
             rules_up_to_date: up_to_date,
             conflicts,
             advisories,

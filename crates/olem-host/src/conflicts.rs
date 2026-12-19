@@ -5,9 +5,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::installer::GlobalHostPaths;
+use crate::installer::{
+    ConfigFile, ConfigTransaction, GlobalHostPaths, MarkedBlock, apply_line_ending,
+    detect_line_ending, format_json_pretty_with_eol,
+};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictSeverity {
     HardConflict,
@@ -229,37 +232,23 @@ const FINGERPRINTS: &[Fingerprint] = &[
     },
 ];
 
-fn is_allowlisted(server_key: &str, cmd_text: &str) -> bool {
-    let key_low = server_key.trim().to_ascii_lowercase();
-    if ALLOWLIST_KEYS.iter().any(|&a| {
-        key_low == a
-            || key_low.starts_with(&format!("{a}-"))
-            || key_low.starts_with(&format!("{a}_"))
-    }) {
-        return true;
-    }
-    let cmd_low = cmd_text.to_ascii_lowercase();
-    key_low == "git" && (cmd_low.contains("github") || cmd_low.contains("gitlab"))
-}
-
 fn match_fingerprint(server_key: &str, cmd_text: &str) -> Option<&'static Fingerprint> {
-    if is_allowlisted(server_key, cmd_text) {
+    let key = server_key.trim().to_ascii_lowercase();
+    let command = cmd_text.to_ascii_lowercase();
+    let matches_key = |names: &[&str]| {
+        names.iter().any(|name| {
+            key.strip_prefix(name)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['-', '_']))
+        })
+    };
+    if matches_key(ALLOWLIST_KEYS)
+        || (key == "git" && (command.contains("github") || command.contains("gitlab")))
+    {
         return None;
     }
-    let key_low = server_key.trim().to_ascii_lowercase();
-    let cmd_low = cmd_text.to_ascii_lowercase();
-    for fp in FINGERPRINTS {
-        let key_hit = fp.key_matches.iter().any(|&k| {
-            key_low == k
-                || key_low.starts_with(&format!("{k}_"))
-                || key_low.starts_with(&format!("{k}-"))
-        });
-        let cmd_hit = fp.cmd_substrings.iter().any(|&sub| cmd_low.contains(sub));
-        if key_hit || cmd_hit {
-            return Some(fp);
-        }
-    }
-    None
+    FINGERPRINTS.iter().find(|fp| {
+        matches_key(fp.key_matches) || fp.cmd_substrings.iter().any(|sub| command.contains(sub))
+    })
 }
 
 fn repo_primarily_non_builtin_lang(ws: &Path) -> bool {
@@ -325,545 +314,323 @@ fn format_summary(fp: &Fingerprint, non_builtin_repo: bool) -> String {
     s
 }
 
-fn extract_json_cmd_text(entry: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(c) = entry.get("command").and_then(Value::as_str) {
-        parts.push(c.to_string());
-    }
-    if let Some(arr) = entry.get("args").and_then(Value::as_array) {
-        for a in arr {
-            if let Some(s) = a.as_str() {
-                parts.push(s.to_string());
-            }
-        }
-    }
-    if let Some(u) = entry.get("url").and_then(Value::as_str) {
-        parts.push(u.to_string());
-    }
-    parts.join(" ")
+fn json_server(key: &str, entry: &Value) -> Option<&'static Fingerprint> {
+    let parts = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .into_iter()
+        .chain(
+            entry
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .chain(entry.get("url").and_then(Value::as_str));
+    match_fingerprint(key, &parts.collect::<Vec<_>>().join(" "))
 }
 
-fn scan_json_mcp_servers(
-    path: &Path,
-    host: &'static str,
-    scope: &'static str,
-    non_builtin_repo: bool,
-    out: &mut Vec<DetectedConflict>,
-) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    let Some(servers) = val.get("mcpServers").and_then(Value::as_object) else {
-        return;
-    };
-    for (key, entry) in servers {
-        if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        push_json_server_conflict(key, entry, path, host, scope, non_builtin_repo, out);
+fn toml_server(key: &str, item: &toml_edit::Item) -> Option<&'static Fingerprint> {
+    if item.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return None;
     }
-}
-
-fn push_json_server_conflict(
-    key: &str,
-    entry: &Value,
-    path: &Path,
-    host: &'static str,
-    scope: &'static str,
-    non_builtin_repo: bool,
-    out: &mut Vec<DetectedConflict>,
-) {
-    let cmd_text = extract_json_cmd_text(entry);
-    if let Some(fp) = match_fingerprint(key, &cmd_text) {
-        out.push(DetectedConflict {
-            host,
-            scope,
-            plugin_id: fp.plugin_id,
-            server_key: Some(key.to_string()),
-            severity: fp.severity,
-            config_path: path.to_path_buf(),
-            kind: "mcp_server",
-            estimated_turn1_tokens: fp.estimated_tokens,
-            summary: format_summary(fp, non_builtin_repo),
-        });
-    }
+    let parts = item
+        .get("command")
+        .and_then(|v| v.as_str())
+        .into_iter()
+        .chain(
+            item.get("args")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str()),
+        );
+    match_fingerprint(key, &parts.collect::<Vec<_>>().join(" "))
 }
 
 fn read_mcp_servers(path: &Path) -> Map<String, Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.get("mcpServers")?.as_object().cloned())
-        .unwrap_or_default()
-}
-
-/// Pi merges `~/.pi/agent/mcp.json` with the project `.pi/mcp.json`: a project entry with a
-/// `command`/`url`/`type` replaces the same-named user entry, while an entry without them only
-/// overrides `enabled`/`exposure` (e.g. `{"enabled": false}` masks a user server for this
-/// project). Only servers that are effectively active are reported, each against the file that
-/// actually defines them, so disabling a conflict can never re-enable a masked server.
-fn scan_pi_mcp_servers(
-    global_path: &Path,
-    ws_path: &Path,
-    non_builtin_repo: bool,
-    out: &mut Vec<DetectedConflict>,
-) {
-    let is_definition = |e: &Value| {
-        ["command", "url", "type"]
-            .iter()
-            .any(|k| e.get(*k).is_some())
+    let Ok(bytes) = fs::read(path) else {
+        return Map::new();
     };
-    let is_enabled = |e: &Value| e.get("enabled").and_then(Value::as_bool) != Some(false);
-    let global = read_mcp_servers(global_path);
-    let project = read_mcp_servers(ws_path);
-    for (key, entry) in &global {
-        let effective_enabled = match project.get(key) {
-            Some(p) if is_definition(p) => continue,
-            Some(p) if p.get("enabled").is_some() => is_enabled(p),
-            _ => is_enabled(entry),
-        };
-        if effective_enabled {
-            push_json_server_conflict(
-                key,
-                entry,
-                global_path,
-                "pi",
-                "global",
-                non_builtin_repo,
-                out,
-            );
-        }
-    }
-    for (key, entry) in &project {
-        if is_definition(entry) && is_enabled(entry) {
-            push_json_server_conflict(
-                key,
-                entry,
-                ws_path,
-                "pi",
-                "workspace",
-                non_builtin_repo,
-                out,
-            );
-        }
+    let Ok(Value::Object(mut doc)) = serde_json::from_slice(&bytes) else {
+        return Map::new();
+    };
+    match doc.remove("mcpServers") {
+        Some(Value::Object(servers)) => servers,
+        _ => Map::new(),
     }
 }
 
-fn scan_codex_toml_servers(
-    path: &Path,
-    scope: &'static str,
-    non_builtin_repo: bool,
-    out: &mut Vec<DetectedConflict>,
-) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
-        return;
-    };
-    let Some(table) = doc.get("mcp_servers").and_then(|v| v.as_table_like()) else {
-        return;
-    };
-    for (key, item) in table.iter() {
-        if item
-            .as_table_like()
-            .and_then(|t| t.get("enabled"))
-            .and_then(|v| v.as_bool())
-            == Some(false)
-        {
-            continue;
-        }
-        let mut parts = Vec::new();
-        if let Some(tbl) = item.as_table_like() {
-            if let Some(c) = tbl.get("command").and_then(|v| v.as_str()) {
-                parts.push(c.to_string());
-            }
-            if let Some(arr) = tbl.get("args").and_then(|v| v.as_array()) {
-                for a in arr.iter() {
-                    if let Some(s) = a.as_str() {
-                        parts.push(s.to_string());
-                    }
-                }
-            }
-        }
-        let cmd_text = parts.join(" ");
-        if let Some(fp) = match_fingerprint(key, &cmd_text) {
-            out.push(DetectedConflict {
-                host: "codex",
-                scope,
-                plugin_id: fp.plugin_id,
-                server_key: Some(key.to_string()),
-                severity: fp.severity,
-                config_path: path.to_path_buf(),
-                kind: "mcp_server",
-                estimated_turn1_tokens: fp.estimated_tokens,
-                summary: format_summary(fp, non_builtin_repo),
-            });
-        }
+fn plugin_fingerprint(dir: &Path, name: &str) -> Option<&'static Fingerprint> {
+    if name.starts_with('.')
+        || name.eq_ignore_ascii_case("olem")
+        || name.ends_with(".olem-disabled")
+        || !dir.join("plugin.json").is_file()
+    {
+        return None;
     }
-}
-
-fn scan_agy_plugins_dir(
-    plugins_dir: &Path,
-    scope: &'static str,
-    non_builtin_repo: bool,
-    out: &mut Vec<DetectedConflict>,
-) {
-    let Ok(entries) = fs::read_dir(plugins_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let dir_name = entry.file_name().to_string_lossy().into_owned();
-        if dir_name.starts_with('.')
-            || dir_name.eq_ignore_ascii_case("olem")
-            || dir_name.ends_with(".olem-disabled")
-        {
-            continue;
-        }
-        let manifest = dir.join("plugin.json");
-        if !manifest.is_file() {
-            continue;
-        }
-        let mut cmd_hint = dir_name.clone();
-        if let Ok(mcp_raw) = fs::read_to_string(dir.join("mcp_config.json")) {
-            cmd_hint.push(' ');
-            cmd_hint.push_str(&mcp_raw);
-        }
-        if let Some(fp) = match_fingerprint(&dir_name, &cmd_hint) {
-            out.push(DetectedConflict {
-                host: "agy",
-                scope,
-                plugin_id: fp.plugin_id,
-                server_key: Some(dir_name),
-                severity: fp.severity,
-                config_path: dir,
-                kind: "agy_plugin",
-                estimated_turn1_tokens: fp.estimated_tokens,
-                summary: format_summary(fp, non_builtin_repo),
-            });
-        }
+    let mut hint = name.to_owned();
+    if let Ok(config) = fs::read_to_string(dir.join("mcp_config.json")) {
+        hint.push(' ');
+        hint.push_str(&config);
     }
+    match_fingerprint(name, &hint)
 }
 
-fn command_mentions_rtk(cmd: &str) -> bool {
-    let low = cmd.to_ascii_lowercase();
-    low.split_whitespace().any(|tok| {
-        let base = Path::new(tok.trim_matches(['"', '\'']))
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(tok);
-        matches!(base, "rtk" | "rtk.exe")
-    })
+fn rtk_hook(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| {
+            cmd.split_whitespace().any(|token| {
+                let name = token
+                    .trim_matches(['"', '\''])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap();
+                name.eq_ignore_ascii_case("rtk") || name.eq_ignore_ascii_case("rtk.exe")
+            })
+        })
 }
 
-fn scan_claude_settings_hooks(path: &Path, scope: &'static str, out: &mut Vec<DetectedConflict>) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    let Some(pre_hooks) = val
-        .get("hooks")
-        .and_then(|h| h.get("PreToolUse"))
-        .and_then(Value::as_array)
+// The same predicate drives the preview and the edit, including nested hook groups.
+fn remove_rtk_hooks(doc: &mut Value) -> bool {
+    let Some(groups) = doc
+        .pointer_mut("/hooks/PreToolUse")
+        .and_then(Value::as_array_mut)
     else {
-        return;
+        return false;
     };
-    let mut found_rtk = false;
-    for group in pre_hooks {
-        if let Some(inner) = group.get("hooks").and_then(Value::as_array) {
-            for h in inner {
-                if let Some(cmd) = h.get("command").and_then(Value::as_str)
-                    && command_mentions_rtk(cmd)
-                {
-                    found_rtk = true;
+    let mut changed = false;
+    groups.retain_mut(|group| {
+        if let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            let before = inner.len();
+            inner.retain(|hook| !rtk_hook(hook));
+            changed |= inner.len() != before;
+            before == 0 || !inner.is_empty()
+        } else {
+            let remove = rtk_hook(group);
+            changed |= remove;
+            !remove
+        }
+    });
+    changed
+}
+
+struct ConflictScan {
+    non_builtin_repo: bool,
+    found: Vec<DetectedConflict>,
+}
+
+impl ConflictScan {
+    fn record(
+        &mut self,
+        kind: &'static str,
+        host: &'static str,
+        scope: &'static str,
+        path: &Path,
+        key: &str,
+        fp: &Fingerprint,
+    ) {
+        self.found.push(DetectedConflict {
+            host,
+            scope,
+            plugin_id: fp.plugin_id,
+            server_key: Some(key.to_owned()),
+            severity: fp.severity,
+            config_path: path.to_owned(),
+            kind,
+            estimated_turn1_tokens: fp.estimated_tokens,
+            summary: format_summary(fp, self.non_builtin_repo),
+        });
+    }
+
+    // Pi project definitions replace global ones. A project containing only settings
+    // can mask or re-enable a global definition without owning it.
+    fn pi(&mut self, global: &Path, project: &Path) {
+        let local = read_mcp_servers(project);
+        let definition = |entry: &Value| {
+            ["command", "url", "type"]
+                .iter()
+                .any(|k| entry.get(*k).is_some())
+        };
+        let enabled = |entry: &Value| entry.get("enabled").and_then(Value::as_bool) != Some(false);
+        for (key, entry) in read_mcp_servers(global) {
+            let active = match local.get(&key) {
+                Some(e) if definition(e) => continue,
+                Some(e) if e.get("enabled").is_some() => enabled(e),
+                _ => enabled(&entry),
+            };
+            if active && let Some(fp) = json_server(&key, &entry) {
+                self.record("mcp_server", "pi", "global", global, &key, fp);
+            }
+        }
+        for (key, entry) in local {
+            if definition(&entry)
+                && enabled(&entry)
+                && let Some(fp) = json_server(&key, &entry)
+            {
+                self.record("mcp_server", "pi", "workspace", project, &key, fp);
+            }
+        }
+    }
+
+    fn dsh(&mut self, scope: &'static str, path: &Path) {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        for line in raw.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
+            if let Some((key, rest)) = line.split_once(':') {
+                let key = key.trim().trim_matches(['"', '\'']);
+                if let Some(fp) = match_fingerprint(key, rest) {
+                    self.record("mcp_server", "dsh", scope, path, key, fp);
                 }
             }
-        } else if let Some(cmd) = group.get("command").and_then(Value::as_str)
-            && command_mentions_rtk(cmd)
-        {
-            found_rtk = true;
         }
     }
-    if found_rtk {
-        out.push(DetectedConflict {
-            host: "claude",
-            scope,
-            plugin_id: "rtk",
-            server_key: None,
-            severity: ConflictSeverity::HardConflict,
-            config_path: path.to_path_buf(),
-            kind: "hook",
-            estimated_turn1_tokens: 900,
-            summary: "PreToolUse(Bash) hook competes with Olem's Bash->olem exec rewrite (~900 Turn-1 tokens)".to_string(),
-        });
+
+    fn rule(&mut self, host: &'static str, scope: &'static str, path: &Path) {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let mut push = |plugin_id, estimated_turn1_tokens, summary: String| {
+            self.found.push(DetectedConflict {
+                host,
+                scope,
+                plugin_id,
+                server_key: None,
+                severity: ConflictSeverity::HardConflict,
+                config_path: path.to_owned(),
+                kind: "managed_rule",
+                estimated_turn1_tokens,
+                summary,
+            });
+        };
+        if raw.contains("<!-- CODEGRAPH_START -->") && raw.contains("<!-- CODEGRAPH_END -->") {
+            let mut summary =
+                "managed rule forces codegraph_explore before Olem tools (~350 Turn-1 tokens)"
+                    .to_string();
+            if self.non_builtin_repo {
+                summary.push_str(" [non-builtin language repo: remove global always-first rule to avoid routing clash]");
+            }
+            push("codegraph", 350, summary);
+        }
+        if raw.contains("@RTK.md") || raw.contains("<!-- RTK_START -->") {
+            push("rtk", 450, "rule instructs routing Bash commands through rtk instead of Olem (~450 Turn-1 tokens)".into());
+        }
     }
 }
 
-fn scan_managed_rule_file(
-    path: &Path,
-    host: &'static str,
-    scope: &'static str,
-    non_builtin_repo: bool,
-    out: &mut Vec<DetectedConflict>,
-) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
+/// Scan host and workspace configurations. Preserve the discovery order of equal-priority findings.
+pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConflict> {
+    let mut scan = ConflictScan {
+        non_builtin_repo: repo_primarily_non_builtin_lang(ws),
+        found: Vec::new(),
     };
-    if raw.contains("<!-- CODEGRAPH_START -->") && raw.contains("<!-- CODEGRAPH_END -->") {
-        let mut summary =
-            "managed rule forces codegraph_explore before Olem tools (~350 Turn-1 tokens)"
-                .to_string();
-        if non_builtin_repo {
-            summary.push_str(" [non-builtin language repo: remove global always-first rule to avoid routing clash]");
-        }
-        out.push(DetectedConflict {
-            host,
-            scope,
-            plugin_id: "codegraph",
-            server_key: None,
-            severity: ConflictSeverity::HardConflict,
-            config_path: path.to_path_buf(),
-            kind: "managed_rule",
-            estimated_turn1_tokens: 350,
-            summary,
-        });
-    }
-    if raw.contains("@RTK.md") || raw.contains("<!-- RTK_START -->") {
-        out.push(DetectedConflict {
-            host,
-            scope,
-            plugin_id: "rtk",
-            server_key: None,
-            severity: ConflictSeverity::HardConflict,
-            config_path: path.to_path_buf(),
-            kind: "managed_rule",
-            estimated_turn1_tokens: 450,
-            summary: "rule instructs routing Bash commands through rtk instead of Olem (~450 Turn-1 tokens)".to_string(),
-        });
-    }
-}
-
-fn scan_dsh_yaml_patch(
-    path: &Path,
-    scope: &'static str,
-    non_builtin_repo: bool,
-    out: &mut Vec<DetectedConflict>,
-) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for (scope, root) in [
+        ("global", gp.agy_config_dir.join("plugins")),
+        ("workspace", ws.join(".agents").join("plugins")),
+    ] {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
-        }
-        if let Some((raw_key, rest)) = trimmed.split_once(':') {
-            let key = raw_key.trim().trim_matches(['"', '\'']);
-            if let Some(fp) = match_fingerprint(key, rest) {
-                out.push(DetectedConflict {
-                    host: "dsh",
-                    scope,
-                    plugin_id: fp.plugin_id,
-                    server_key: Some(key.to_string()),
-                    severity: fp.severity,
-                    config_path: path.to_path_buf(),
-                    kind: "mcp_server",
-                    estimated_turn1_tokens: fp.estimated_tokens,
-                    summary: format_summary(fp, non_builtin_repo),
-                });
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let dir = entry.path();
+            if let Some(fp) = plugin_fingerprint(&dir, &name) {
+                scan.record("agy_plugin", "agy", scope, &dir, &name, fp);
             }
         }
     }
-}
 
-/// Scans all four hosts (global + workspace configs) for MCP servers, plugins, hooks, and rules
-/// that overlap or conflict with Olem. Orthogonal allowlisted plugins are never flagged.
-pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConflict> {
-    let non_builtin_repo = repo_primarily_non_builtin_lang(ws);
-    let mut found = Vec::new();
+    for (host, scope, path) in [
+        ("agy", "global", gp.agy_config_dir.join("mcp_config.json")),
+        (
+            "agy",
+            "global",
+            gp.home_dir
+                .join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
+        ),
+        ("claude", "global", gp.claude_json_path.clone()),
+        ("claude", "global", gp.claude_dir.join("mcp.json")),
+        ("claude", "workspace", ws.join(".mcp.json")),
+    ] {
+        for (key, entry) in read_mcp_servers(&path) {
+            if entry.get("disabled").and_then(Value::as_bool) != Some(true)
+                && let Some(fp) = json_server(&key, &entry)
+            {
+                scan.record("mcp_server", host, scope, &path, &key, fp);
+            }
+        }
+    }
 
-    // 1. Antigravity
-    scan_agy_plugins_dir(
-        &gp.agy_config_dir.join("plugins"),
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_agy_plugins_dir(
-        &ws.join(".agents").join("plugins"),
-        "workspace",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_json_mcp_servers(
-        &gp.agy_config_dir.join("mcp_config.json"),
-        "agy",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_json_mcp_servers(
-        &gp.home_dir
-            .join(".gemini")
-            .join("antigravity")
-            .join("mcp_config.json"),
-        "agy",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &gp.home_dir.join(".gemini").join("GEMINI.md"),
-        "agy",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
+    for (scope, path) in [
+        ("global", gp.claude_dir.join("settings.json")),
+        ("workspace", ws.join(".claude").join("settings.json")),
+        ("workspace", ws.join(".claude").join("settings.local.json")),
+    ] {
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(mut doc) = serde_json::from_slice(&bytes)
+            && remove_rtk_hooks(&mut doc)
+        {
+            scan.found.push(DetectedConflict {
+                host: "claude", scope, plugin_id: "rtk", server_key: None,
+                severity: ConflictSeverity::HardConflict, config_path: path, kind: "hook",
+                estimated_turn1_tokens: 900,
+                summary: "PreToolUse(Bash) hook competes with Olem's Bash->olem exec rewrite (~900 Turn-1 tokens)".to_string(),
+            });
+        }
+    }
 
-    // 2. Claude Code
-    scan_json_mcp_servers(
-        &gp.claude_json_path,
-        "claude",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_json_mcp_servers(
-        &gp.claude_dir.join("mcp.json"),
-        "claude",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_json_mcp_servers(
-        &ws.join(".mcp.json"),
-        "claude",
-        "workspace",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_claude_settings_hooks(&gp.claude_dir.join("settings.json"), "global", &mut found);
-    scan_claude_settings_hooks(
-        &ws.join(".claude").join("settings.json"),
-        "workspace",
-        &mut found,
-    );
-    scan_claude_settings_hooks(
-        &ws.join(".claude").join("settings.local.json"),
-        "workspace",
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &gp.claude_dir.join("CLAUDE.md"),
-        "claude",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &ws.join("CLAUDE.md"),
-        "claude",
-        "workspace",
-        non_builtin_repo,
-        &mut found,
-    );
+    for (scope, path) in [
+        ("global", gp.codex_dir.join("config.toml")),
+        ("workspace", ws.join(".codex").join("config.toml")),
+    ] {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
+            && let Some(table) = doc.get("mcp_servers").and_then(|v| v.as_table_like())
+        {
+            for (key, item) in table.iter() {
+                if let Some(fp) = toml_server(key, item) {
+                    scan.record("mcp_server", "codex", scope, &path, key, fp);
+                }
+            }
+        }
+    }
 
-    // 3. Codex CLI
-    scan_codex_toml_servers(
-        &gp.codex_dir.join("config.toml"),
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_codex_toml_servers(
-        &ws.join(".codex").join("config.toml"),
-        "workspace",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &gp.codex_dir.join("AGENTS.md"),
-        "codex",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &ws.join("AGENTS.md"),
-        "codex",
-        "workspace",
-        non_builtin_repo,
-        &mut found,
-    );
-
-    // 4. DeepSeek Harness (DSH)
     if let Ok(entries) = fs::read_dir(gp.dsh_dir.join("profiles")) {
         for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                scan_dsh_yaml_patch(
-                    &entry.path().join("cordis.patch.yml"),
-                    "global",
-                    non_builtin_repo,
-                    &mut found,
-                );
-            }
+            scan.dsh("global", &entry.path().join("cordis.patch.yml"));
         }
     }
-    scan_dsh_yaml_patch(
-        &ws.join(".dsh").join("olem.patch.yml"),
-        "workspace",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &gp.dsh_dir.join("AGENTS.md"),
-        "dsh",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-
-    // 5. Pi Coding Agent
-    scan_pi_mcp_servers(
+    scan.dsh("workspace", &ws.join(".dsh").join("olem.patch.yml"));
+    scan.pi(
         &gp.pi_agent_dir.join("mcp.json"),
         &ws.join(".pi").join("mcp.json"),
-        non_builtin_repo,
-        &mut found,
     );
-    scan_managed_rule_file(
-        &gp.pi_agent_dir.join("AGENTS.md"),
-        "pi",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &gp.pi_agent_dir.join("APPEND_SYSTEM.md"),
-        "pi",
-        "global",
-        non_builtin_repo,
-        &mut found,
-    );
-    scan_managed_rule_file(
-        &ws.join(".pi").join("APPEND_SYSTEM.md"),
-        "pi",
-        "workspace",
-        non_builtin_repo,
-        &mut found,
-    );
+    for (host, scope, path) in [
+        (
+            "agy",
+            "global",
+            gp.home_dir.join(".gemini").join("GEMINI.md"),
+        ),
+        ("claude", "global", gp.claude_dir.join("CLAUDE.md")),
+        ("claude", "workspace", ws.join("CLAUDE.md")),
+        ("codex", "global", gp.codex_dir.join("AGENTS.md")),
+        ("codex", "workspace", ws.join("AGENTS.md")),
+        ("dsh", "global", gp.dsh_dir.join("AGENTS.md")),
+        ("pi", "global", gp.pi_agent_dir.join("AGENTS.md")),
+        ("pi", "global", gp.pi_agent_dir.join("APPEND_SYSTEM.md")),
+        ("pi", "workspace", ws.join(".pi").join("APPEND_SYSTEM.md")),
+    ] {
+        scan.rule(host, scope, &path);
+    }
 
-    // Deduplicate identical findings
     let mut seen = HashSet::new();
-    found.retain(|c| {
+    scan.found.retain(|c| {
         seen.insert((
             c.host,
             c.plugin_id,
@@ -872,270 +639,231 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
             c.server_key.clone(),
         ))
     });
-    found.sort_by(|a, b| {
-        let sev_rank = |s: ConflictSeverity| match s {
-            ConflictSeverity::HardConflict => 0,
-            ConflictSeverity::SoftOverlap => 1,
-        };
-        sev_rank(a.severity)
-            .cmp(&sev_rank(b.severity))
-            .then_with(|| a.host.cmp(b.host))
-            .then_with(|| b.estimated_turn1_tokens.cmp(&a.estimated_turn1_tokens))
-            .then_with(|| a.plugin_id.cmp(b.plugin_id))
+    scan.found.sort_by_key(|c| {
+        (
+            c.severity,
+            c.host,
+            std::cmp::Reverse(c.estimated_turn1_tokens),
+            c.plugin_id,
+        )
     });
-    found
+    scan.found
 }
 
-fn ensure_backup(path: &Path) -> Result<PathBuf> {
-    let mut bak_os = path.as_os_str().to_os_string();
-    bak_os.push(".olem.bak");
-    let bak = PathBuf::from(bak_os);
-    if !bak.exists() {
-        fs::copy(path, &bak)
-            .with_context(|| format!("failed to create backup '{}'", bak.display()))?;
+fn remove_rule(text: &str, id: &str) -> Result<String> {
+    let (begin, end) = match id {
+        "codegraph" => ("<!-- CODEGRAPH_START -->", "<!-- CODEGRAPH_END -->"),
+        "rtk" => ("<!-- RTK_START -->", "<!-- RTK_END -->"),
+        _ => return Ok(text.to_owned()),
+    };
+    let mut updated = MarkedBlock::parse(text, (begin, end))?.remove();
+    if id == "rtk" {
+        updated = updated
+            .split_inclusive('\n')
+            .filter(|line| line.trim() != "@RTK.md")
+            .collect();
     }
-    Ok(bak)
+    Ok(updated)
 }
 
-fn strip_marked_block(content: &str, start_marker: &str, end_marker: &str) -> Option<String> {
-    let s = content.find(start_marker)?;
-    let e_rel = content[s..].find(end_marker)?;
-    let e = s + e_rel + end_marker.len();
-    let mut out = String::with_capacity(content.len());
-    out.push_str(content[..s].trim_end_matches(['\r', '\n']));
-    let tail = content[e..].trim_start_matches(['\r', '\n']);
-    if !out.is_empty() && !tail.is_empty() {
-        out.push_str("\n\n");
+// Recheck each selected entry in the current document. A command may have been
+// reassigned under the same key while the user was choosing which tools to disable.
+fn edit_conflicts(
+    raw: &str,
+    group: &[(usize, &DetectedConflict)],
+    mut report: impl FnMut(usize, String),
+) -> Result<String> {
+    let first = group[0].1;
+    let eol = detect_line_ending(raw);
+    if first.kind == "managed_rule" {
+        let mut text = raw.to_owned();
+        for &(i, c) in group {
+            let updated = remove_rule(&text, c.plugin_id)?;
+            if updated != text {
+                report(
+                    i,
+                    format!("remove conflicting '{}' rule block", c.plugin_id),
+                );
+                text = updated;
+            }
+        }
+        return Ok(text);
     }
-    out.push_str(tail);
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    let mut changed = false;
+    if first
+        .config_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        let mut doc = raw.parse::<toml_edit::DocumentMut>()?;
+        let mut comments = Vec::new();
+        if let Some(table) = doc
+            .get_mut("mcp_servers")
+            .and_then(|item| item.as_table_like_mut())
+        {
+            for &(i, c) in group {
+                let Some(key) = c.server_key.as_deref() else {
+                    continue;
+                };
+                if table
+                    .get(key)
+                    .and_then(|item| toml_server(key, item))
+                    .is_some_and(|fp| fp.plugin_id == c.plugin_id)
+                    && let Some(item) = table.remove(key)
+                {
+                    if let Some(prefix) = item
+                        .as_table()
+                        .and_then(|t| t.decor().prefix())
+                        .and_then(|p| p.as_str())
+                    {
+                        comments.push(
+                            prefix
+                                .lines()
+                                .filter(|l| l.trim_start().starts_with('#'))
+                                .map(|l| format!("{l}\n"))
+                                .collect::<String>(),
+                        );
+                    }
+                    report(i, format!("remove [mcp_servers.{key}]"));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(raw.to_owned());
+        }
+        let mut text = doc.to_string();
+        for comment in comments {
+            if !text.contains(&comment) {
+                text.insert_str(0, &comment);
+            }
+        }
+        return Ok(apply_line_ending(text, eol));
     }
-    Some(out)
+
+    let mut value: Value = serde_json::from_str(raw)?;
+    for &(i, c) in group {
+        if c.kind == "hook" {
+            if remove_rtk_hooks(&mut value) {
+                report(i, "remove competing rtk PreToolUse(Bash) hook".into());
+                changed = true;
+            }
+        } else if let Some(key) = c.server_key.as_deref()
+            && let Some(servers) = value.get_mut("mcpServers").and_then(Value::as_object_mut)
+            && let Some(entry) = servers.get(key)
+            && (c.host == "pi" || entry.get("disabled").and_then(Value::as_bool) != Some(true))
+            && json_server(key, entry).is_some_and(|fp| fp.plugin_id == c.plugin_id)
+        {
+            servers.remove(key);
+            report(i, format!("remove mcpServers.{key}"));
+            changed = true;
+        }
+    }
+    if changed {
+        format_json_pretty_with_eol(&value, eol)
+    } else {
+        Ok(raw.to_owned())
+    }
 }
 
-/// Safely disables selected `HardConflict` entries after writing a `.olem.bak` backup.
-/// Soft overlaps are ignored so users never lose optional tools unintentionally.
+fn move_plugins(moves: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (i, (source, dest)) in moves.iter().enumerate() {
+        if let Err(err) = fs::rename(source, dest) {
+            let mut reason = format!("failed to disable plugin {}: {err}", source.display());
+            for (prev, backup) in moves[..i].iter().rev() {
+                if let Err(err) = fs::rename(backup, prev) {
+                    reason.push_str(&format!(
+                        ", failed to restore {} from {}: {err}",
+                        prev.display(),
+                        backup.display()
+                    ));
+                }
+            }
+            anyhow::bail!(reason);
+        }
+    }
+    Ok(())
+}
+
+/// Disable only the selected hard conflicts. Parse each file once and preserve
+/// existing backups, including the backup made during setup itself.
 pub fn disable_hard_conflicts(
     conflicts: &[DetectedConflict],
     dry_run: bool,
 ) -> Result<Vec<ConflictDisableAction>> {
-    let mut actions = Vec::new();
-    for c in conflicts {
+    let mut files = std::collections::BTreeMap::<&Path, Vec<_>>::new();
+    let mut moves = Vec::new();
+    let mut actions = vec![None; conflicts.len()];
+    let mut report = |i: usize, action: String, backup_path: Option<PathBuf>, applied: bool| {
+        let c = &conflicts[i];
+        actions[i] = Some(ConflictDisableAction {
+            host: c.host,
+            plugin_id: c.plugin_id,
+            config_path: c.config_path.clone(),
+            backup_path,
+            action,
+            applied,
+        });
+    };
+    for (i, c) in conflicts.iter().enumerate() {
         if c.severity != ConflictSeverity::HardConflict {
             continue;
         }
+        let path = &c.config_path;
         match c.kind {
             "agy_plugin" => {
-                let Some(parent) = c.config_path.parent() else {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let Some(name) = c.config_path.file_name().and_then(|s| s.to_str()) else {
+                if plugin_fingerprint(path, name).is_none_or(|fp| fp.plugin_id != c.plugin_id) {
                     continue;
-                };
-                let disabled_path = parent.join(format!(".{name}.olem-disabled"));
-                if !dry_run && c.config_path.exists() {
-                    if disabled_path.exists() {
-                        let _ = fs::remove_dir_all(&disabled_path);
-                    }
-                    fs::rename(&c.config_path, &disabled_path).with_context(|| {
-                        format!("failed to disable plugin dir '{}'", c.config_path.display())
-                    })?;
                 }
-                actions.push(ConflictDisableAction {
-                    host: c.host,
-                    plugin_id: c.plugin_id,
-                    config_path: c.config_path.clone(),
-                    backup_path: Some(disabled_path),
-                    action: format!("disable Antigravity plugin '{}'", c.plugin_id),
-                    applied: !dry_run,
-                });
+                let mut backup = path.with_file_name(format!(".{name}.olem-disabled"));
+                if backup.try_exists()? {
+                    backup = path.with_file_name(format!(
+                        ".{}.olem-disabled",
+                        olem_proto::next_unique_id(name)
+                    ));
+                }
+                moves.push((path.clone(), backup.clone()));
+                report(
+                    i,
+                    format!("disable Antigravity plugin '{}'", c.plugin_id),
+                    Some(backup),
+                    !dry_run,
+                );
             }
-            "mcp_server" => {
-                let Some(key) = c.server_key.as_deref() else {
-                    continue;
-                };
-                let ext = c
-                    .config_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("");
-                if ext.eq_ignore_ascii_case("json") {
-                    let Ok(raw) = fs::read_to_string(&c.config_path) else {
-                        continue;
-                    };
-                    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
-                        continue;
-                    };
-                    let removed = val
-                        .get_mut("mcpServers")
-                        .and_then(Value::as_object_mut)
-                        .and_then(|m| m.remove(key))
-                        .is_some();
-                    if removed {
-                        let bak = if dry_run {
-                            None
-                        } else {
-                            let b = ensure_backup(&c.config_path)?;
-                            fs::write(
-                                &c.config_path,
-                                format!("{}\n", serde_json::to_string_pretty(&val)?),
-                            )?;
-                            Some(b)
-                        };
-                        actions.push(ConflictDisableAction {
-                            host: c.host,
-                            plugin_id: c.plugin_id,
-                            config_path: c.config_path.clone(),
-                            backup_path: bak,
-                            action: format!("remove mcpServers.{key}"),
-                            applied: !dry_run,
-                        });
-                    }
-                } else if ext.eq_ignore_ascii_case("toml") {
-                    let Ok(raw) = fs::read_to_string(&c.config_path) else {
-                        continue;
-                    };
-                    let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>() else {
-                        continue;
-                    };
-                    let removed_item = doc
-                        .get_mut("mcp_servers")
-                        .and_then(|v| v.as_table_like_mut())
-                        .and_then(|t| t.remove(key));
-                    if let Some(item) = removed_item {
-                        let saved_comments: String = item
-                            .as_table()
-                            .and_then(|t| t.decor().prefix())
-                            .and_then(|p| p.as_str())
-                            .map(|prefix| {
-                                prefix
-                                    .lines()
-                                    .filter(|l| l.trim_start().starts_with('#'))
-                                    .map(|l| format!("{l}\n"))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let mut rendered = doc.to_string();
-                        if !saved_comments.is_empty() && !rendered.contains(&saved_comments) {
-                            rendered = format!("{saved_comments}{rendered}");
-                        }
-                        let bak = if dry_run {
-                            None
-                        } else {
-                            let b = ensure_backup(&c.config_path)?;
-                            fs::write(&c.config_path, rendered)?;
-                            Some(b)
-                        };
-                        actions.push(ConflictDisableAction {
-                            host: c.host,
-                            plugin_id: c.plugin_id,
-                            config_path: c.config_path.clone(),
-                            backup_path: bak,
-                            action: format!("remove [mcp_servers.{key}]"),
-                            applied: !dry_run,
-                        });
-                    }
-                }
+            "mcp_server" if c.host == "dsh" => {
+                // YAML lines identify potential conflicts, not safe block boundaries.
+                report(
+                    i,
+                    "review the matching DSH patch manually".into(),
+                    None,
+                    false,
+                );
             }
-            "managed_rule" => {
-                let Ok(raw) = fs::read_to_string(&c.config_path) else {
-                    continue;
-                };
-                let updated = if c.plugin_id == "codegraph" {
-                    strip_marked_block(&raw, "<!-- CODEGRAPH_START -->", "<!-- CODEGRAPH_END -->")
-                } else if c.plugin_id == "rtk" {
-                    strip_marked_block(&raw, "<!-- RTK_START -->", "<!-- RTK_END -->").or_else(
-                        || {
-                            let filtered: Vec<&str> =
-                                raw.lines().filter(|l| l.trim() != "@RTK.md").collect();
-                            let joined = format!("{}\n", filtered.join("\n"));
-                            (joined != raw).then_some(joined)
-                        },
-                    )
-                } else {
-                    None
-                };
-                if let Some(new_content) = updated {
-                    let bak = if dry_run {
-                        None
-                    } else {
-                        let b = ensure_backup(&c.config_path)?;
-                        fs::write(&c.config_path, new_content)?;
-                        Some(b)
-                    };
-                    actions.push(ConflictDisableAction {
-                        host: c.host,
-                        plugin_id: c.plugin_id,
-                        config_path: c.config_path.clone(),
-                        backup_path: bak,
-                        action: format!("remove conflicting '{}' rule block", c.plugin_id),
-                        applied: !dry_run,
-                    });
-                }
-            }
-            "hook" if c.plugin_id == "rtk" => {
-                let Ok(raw) = fs::read_to_string(&c.config_path) else {
-                    continue;
-                };
-                let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                let mut changed = false;
-                if let Some(pre_hooks) = val
-                    .get_mut("hooks")
-                    .and_then(|h| h.get_mut("PreToolUse"))
-                    .and_then(Value::as_array_mut)
-                {
-                    pre_hooks.retain_mut(|group| {
-                        if let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-                            let before = inner.len();
-                            inner.retain(|h| {
-                                !h.get("command")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(command_mentions_rtk)
-                            });
-                            if inner.len() != before {
-                                changed = true;
-                            }
-                            !inner.is_empty()
-                        } else if group
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(command_mentions_rtk)
-                        {
-                            changed = true;
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                if changed {
-                    let bak = if dry_run {
-                        None
-                    } else {
-                        let b = ensure_backup(&c.config_path)?;
-                        fs::write(
-                            &c.config_path,
-                            format!("{}\n", serde_json::to_string_pretty(&val)?),
-                        )?;
-                        Some(b)
-                    };
-                    actions.push(ConflictDisableAction {
-                        host: c.host,
-                        plugin_id: c.plugin_id,
-                        config_path: c.config_path.clone(),
-                        backup_path: bak,
-                        action: "remove competing rtk PreToolUse(Bash) hook".to_string(),
-                        applied: !dry_run,
-                    });
-                }
-            }
+            "hook" if c.plugin_id != "rtk" => continue,
+            "mcp_server" | "managed_rule" | "hook" => files.entry(path).or_default().push((i, c)),
             _ => {}
         }
     }
-    Ok(actions)
+
+    let mut transaction = ConfigTransaction::default();
+    for (path, group) in files {
+        let file = ConfigFile::read(path.to_owned())?;
+        let Some(raw) = file.text()? else { continue };
+        let updated = edit_conflicts(raw, &group, |i, action| {
+            report(i, action, (!dry_run).then(|| file.backup_path()), !dry_run)
+        })
+        .with_context(|| format!("failed to edit conflicts in {}", path.display()))?;
+        if !dry_run && updated != raw {
+            transaction.write_preserving_backup(file, updated)?;
+        }
+    }
+    if !dry_run {
+        transaction.commit_then(|| move_plugins(&moves))?;
+    }
+    Ok(actions.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
@@ -1143,6 +871,78 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn disabling_a_stale_scan_keeps_a_reassigned_server_and_the_first_backup() {
+        let dir = tempdir().unwrap();
+        let gp = GlobalHostPaths::under_home(dir.path());
+        let path = &gp.claude_json_path;
+        fs::write(
+            path,
+            r#"{"mcpServers":{"custom":{"command":"fastctx"},"serena":{}}}"#,
+        )
+        .unwrap();
+        let found = scan_host_conflicts(&gp, dir.path());
+        assert_eq!(found.len(), 2);
+        fs::write(
+            path,
+            r#"{"mcpServers":{"custom":{"command":"user-tool"},"serena":{}}}"#,
+        )
+        .unwrap();
+        let backup = dir.path().join(".claude.json.olem.bak");
+        fs::write(&backup, "first backup").unwrap();
+        let actions = disable_hard_conflicts(&found, false).unwrap();
+        assert_eq!(actions.len(), 1);
+        let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(value["mcpServers"]["custom"]["command"], "user-tool");
+        assert!(value["mcpServers"].get("serena").is_none());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "first backup");
+    }
+
+    #[test]
+    fn failed_conflict_preflight_preserves_all_original_configs() {
+        let dir = tempdir().unwrap();
+        let gp = GlobalHostPaths::under_home(dir.path());
+        let original = r#"{"mcpServers":{"fastctx":{}}}"#;
+        fs::write(&gp.claude_json_path, original).unwrap();
+        let other = dir.path().join(".mcp.json");
+        fs::write(&other, original).unwrap();
+        let found = scan_host_conflicts(&gp, dir.path());
+        assert_eq!(found.len(), 2);
+        fs::write(&other, "{").unwrap();
+        let err = disable_hard_conflicts(&found, false).unwrap_err();
+        assert!(format!("{err:#}").contains(".mcp.json"));
+        assert_eq!(fs::read_to_string(&gp.claude_json_path).unwrap(), original);
+        assert!(!dir.path().join(".claude.json.olem.bak").exists());
+    }
+
+    #[test]
+    fn disabling_reinstalled_plugin_preserves_the_previous_backup() {
+        let dir = tempdir().unwrap();
+        let gp = GlobalHostPaths::under_home(dir.path());
+        let plugins = gp.agy_config_dir.join("plugins");
+        let plugin = plugins.join("agy-fast");
+        let previous = plugins.join(".agy-fast.olem-disabled");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(plugin.join("plugin.json"), "{}").unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("custom"), "preserve").unwrap();
+        let found = scan_host_conflicts(&gp, dir.path());
+        let actions = disable_hard_conflicts(&found, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(previous.join("custom")).unwrap(),
+            "preserve"
+        );
+        assert!(
+            actions[0]
+                .backup_path
+                .as_ref()
+                .unwrap()
+                .join("plugin.json")
+                .exists()
+        );
+        assert!(!plugin.exists());
+    }
 
     #[test]
     fn scans_hard_and_soft_conflicts_with_zero_allowlist_false_positives() {

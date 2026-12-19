@@ -316,3 +316,144 @@ fn installer_transaction_dry_run_changes_no_config_or_backup() {
         assert!(!root.join(path).exists(), "dry run touched {path}");
     }
 }
+
+#[test]
+fn uninstall_claude_validates_every_config_before_removing_the_server() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    install_claude(&options(root)).unwrap();
+    let mcp = root.join(".mcp.json");
+    let settings = root.join(".claude/settings.local.json");
+    let before = [fs::read(&mcp).unwrap(), fs::read(&settings).unwrap()];
+    arrange(root, ".claude/settings.json", "{broken");
+
+    let error = uninstall_claude(root, false).unwrap_err();
+    assert_eq!(fs::read(&mcp).unwrap(), before[0]);
+    assert_eq!(fs::read(&settings).unwrap(), before[1]);
+    assert!(format!("{error:#}").contains("settings.json"));
+    assert!(!root.join(".mcp.json.olem.bak").exists());
+}
+
+#[test]
+fn uninstall_codex_keeps_config_and_hooks_on_a_late_skill_error() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    install_codex(&options(root)).unwrap();
+    let files = [".codex/config.toml", ".codex/hooks.json"].map(|p| root.join(p));
+    let before = files.each_ref().map(|p| fs::read(p).unwrap());
+    arrange(root, ".agents/skills/olem/SKILL.md", [0xff]);
+
+    let error = uninstall_codex(root, false).unwrap_err();
+    for (path, expected) in files.iter().zip(before) {
+        assert_eq!(fs::read(path).unwrap(), expected, "{}", path.display());
+    }
+    assert!(format!("{error:#}").contains("SKILL.md"));
+}
+
+#[test]
+fn uninstall_dsh_keeps_earlier_profiles_when_a_later_patch_is_invalid() {
+    let dir = tempdir().unwrap();
+    let paths = GlobalHostPaths::under_home(dir.path());
+    let desktop = arrange(
+        dir.path(),
+        ".dsh/profiles/desktop/cordis.patch.yml",
+        dsh_managed_yaml_block("olem", None, OlemMode::Full),
+    );
+    arrange(dir.path(), ".dsh/profiles/web/cordis.patch.yml", [0xff]);
+    let before = fs::read(&desktop).unwrap();
+    let error = uninstall_dsh_global(&paths, None, false).unwrap_err();
+    assert_eq!(fs::read(&desktop).unwrap(), before);
+    assert!(!desktop.with_file_name("cordis.patch.yml.olem.bak").exists());
+    assert!(
+        format!("{error:#}")
+            .replace('\\', "/")
+            .contains("web/cordis.patch.yml")
+    );
+}
+
+#[test]
+fn explicit_dsh_profile_must_be_one_name_before_any_config_write() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("dsh");
+    let options = options(dir.path());
+    for name in ["..", ".", "", "nested/profile"] {
+        let error = install_dsh_with_profile(&options, &home, name).unwrap_err();
+        assert!(format!("{error:#}").contains("profile"));
+        assert!(!dir.path().join(".dsh").exists());
+        assert!(!home.exists());
+    }
+}
+
+#[test]
+fn legacy_skill_migration_preserves_a_file_created_after_planning() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let skill = arrange(
+        root,
+        ".agents/skills/olem/SKILL.md",
+        skill_md(OlemMode::Lite, false),
+    );
+    let mut plan = HostPlan::new("codex", OlemMode::Full, false);
+    plan.remove_workspace_skill(root, true).unwrap();
+    let notes = arrange(root, ".agents/skills/olem/notes.md", "user notes");
+    plan.finish().unwrap();
+    assert!(!skill.exists());
+    assert_eq!(fs::read_to_string(notes).unwrap(), "user notes");
+}
+
+#[test]
+fn dsh_cleanup_removes_only_the_generated_block_from_a_shared_patch() {
+    let dir = tempdir().unwrap();
+    let paths = GlobalHostPaths::under_home(dir.path());
+    let path = arrange(
+        dir.path(),
+        ".dsh/profiles/node_modules/cordis.patch.yml",
+        format!(
+            "- name: keep\n\n{}\n",
+            dsh_managed_yaml_block("olem", None, OlemMode::Full)
+        ),
+    );
+    uninstall_dsh_global(&paths, None, false).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "- name: keep\n");
+}
+
+#[test]
+fn damaged_dsh_markers_stop_install_and_uninstall_before_either_writes() {
+    let dir = tempdir().unwrap();
+    let paths = GlobalHostPaths::under_home(dir.path());
+    let path = ".dsh/profiles/web/cordis.patch.yml";
+    let block = dsh_managed_yaml_block("olem", None, OlemMode::Full);
+    for marker in [DSH_YAML_BLOCK_START, DSH_YAML_BLOCK_END] {
+        let raw = format!("{marker}\n- name: personal\n{block}\n");
+        let patch = arrange(dir.path(), path, &raw);
+        let err = uninstall_dsh_global(&paths, None, false).unwrap_err();
+        assert!(format!("{err:#}").contains("cordis.patch.yml"));
+        assert_eq!(fs::read_to_string(&patch).unwrap(), raw);
+        assert!(install_dsh_with_profile(&options(dir.path()), &paths.dsh_dir, "web").is_err());
+        assert_eq!(fs::read_to_string(patch).unwrap(), raw);
+        assert!(!paths.dsh_dir.join("olem.patch.yml").exists());
+    }
+}
+
+#[test]
+fn upgrading_antigravity_keeps_custom_frontmatter_and_inline_marker_examples() {
+    let dir = tempdir().unwrap();
+    let header = format!(
+        "---\ntrigger: always_on\ndescription: keep me\n---\nExample: {CLAUDE_BLOCK_START}\nPersonal notes\n"
+    );
+    let raw = format!(
+        "{header}{CLAUDE_BLOCK_START}\n## Olem Workflow (Antigravity, mode=full, v0.1.12)\n{CLAUDE_BLOCK_END}\n"
+    );
+    let rules = arrange(dir.path(), ".agents/plugins/olem/rules/AGENTS.md", raw);
+    let mut opts = options(dir.path());
+    opts.policy.rules = RulePolicy::Strict;
+    install_agy(&opts).unwrap();
+    let updated = fs::read_to_string(&rules).unwrap();
+    assert!(updated.starts_with(&header));
+    assert_eq!(
+        extract_managed_block_version(&updated).as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    uninstall_agy(dir.path(), false).unwrap();
+    assert_eq!(fs::read_to_string(rules).unwrap(), header);
+}

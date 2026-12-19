@@ -1,23 +1,24 @@
+#[path = "../../test-support/git.rs"]
+mod test_git;
+
 use olem_host::DaemonClient;
-use olem_proto::{DaemonRequest, discover_repo};
+use olem_proto::{DaemonRequest, DaemonResponse, RepoIdentity, discover_repo};
 use rusqlite::Connection;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
-fn olem_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_olem"))
+fn olem(command: &str, root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_olem"));
+    cmd.args([command, "--root"]).arg(root);
+    cmd
 }
 
-fn make_git_rust_repo(root: &Path) {
+fn make_git_rust_repo(root: &Path) -> RepoIdentity {
     fs::create_dir_all(root.join("src")).unwrap();
-    let st = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(root)
-        .status()
-        .unwrap();
+    let st = test_git::run(root, &["init", "-q"]);
     assert!(st.success(), "git init failed");
     fs::write(
         root.join("Cargo.toml"),
@@ -36,9 +37,7 @@ fn make_git_rust_repo(root: &Path) {
     .unwrap();
 
     // Initialize olem.db without populating ast_blobs (cold AST table, just like issue #3).
-    let out = Command::new(olem_bin())
-        .args(["explore", "--root"])
-        .arg(root)
+    let out = olem("explore", root)
         .args(["--lexical", "__no_match_init_db__"])
         .output()
         .unwrap();
@@ -53,18 +52,18 @@ fn make_git_rust_repo(root: &Path) {
         0,
         "test fixture should start with an empty ast_blobs table"
     );
+    assert_eq!(
+        repo.prewarm_lock_path(),
+        repo.olem_data_dir()
+            .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]))
+    );
+    repo
 }
 
 fn ast_blob_count(db_path: &Path) -> i64 {
     let conn = Connection::open(db_path).unwrap();
     conn.query_row("SELECT COUNT(*) FROM ast_blobs", [], |r| r.get(0))
         .unwrap()
-}
-
-fn prewarm_lock_path(root: &Path) -> PathBuf {
-    let repo = discover_repo(root);
-    repo.olem_data_dir()
-        .join(format!("prewarm-{}.lock", &repo.worktree_id[..8]))
 }
 
 fn hold_sqlite_write_lock(db_path: &Path) -> Connection {
@@ -81,20 +80,15 @@ fn hold_sqlite_write_lock(db_path: &Path) -> Connection {
 fn prewarm_standalone_fails_loudly_when_db_write_lock_held_and_recovers_on_retry() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("pa-standalone");
-    make_git_rust_repo(&root);
-    let repo = discover_repo(&root);
+    let repo = make_git_rust_repo(&root);
     let db_path = repo.db_path();
-    let wt_lock = prewarm_lock_path(&root);
+    let wt_lock = repo.prewarm_lock_path();
     let legacy_lock = repo.olem_data_dir().join("prewarm.lock");
     fs::write(&legacy_lock, "").unwrap();
 
     // Hold SQLite write lock across the entire `olem prewarm` run.
     let lock_conn = hold_sqlite_write_lock(&db_path);
-    let out = Command::new(olem_bin())
-        .args(["prewarm", "--root"])
-        .arg(&root)
-        .output()
-        .unwrap();
+    let out = olem("prewarm", &root).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
@@ -128,11 +122,7 @@ fn prewarm_standalone_fails_loudly_when_db_write_lock_held_and_recovers_on_retry
     assert_eq!(ast_blob_count(&db_path), 0);
 
     // Immediate manual rerun must succeed, populate AST blobs + L0 cache, and clean up locks.
-    let retry = Command::new(olem_bin())
-        .args(["prewarm", "--root"])
-        .arg(&root)
-        .output()
-        .unwrap();
+    let retry = olem("prewarm", &root).output().unwrap();
     assert!(
         retry.status.success(),
         "manual prewarm retry after lock release failed: {}",
@@ -151,15 +141,13 @@ fn prewarm_standalone_fails_loudly_when_db_write_lock_held_and_recovers_on_retry
 async fn prewarm_via_daemon_propagates_error_when_db_write_lock_held() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("pa-daemon");
-    make_git_rust_repo(&root);
-    let repo = discover_repo(&root);
+    let repo = make_git_rust_repo(&root);
     let sock = repo.socket_path();
     let db_path = repo.db_path();
-    let wt_lock = prewarm_lock_path(&root);
+    let wt_lock = repo.prewarm_lock_path();
 
-    let mut daemon = Command::new(olem_bin())
-        .args(["daemon", "--root"])
-        .arg(&root)
+    let mut daemon = tokio::process::Command::from(olem("daemon", &root))
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -186,16 +174,10 @@ async fn prewarm_via_daemon_propagates_error_when_db_write_lock_held() {
 
     // Hold SQLite write lock while running `olem prewarm` through daemon.
     let lock_conn = hold_sqlite_write_lock(&db_path);
-    let root_for_cmd = root.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        Command::new(olem_bin())
-            .args(["prewarm", "--root"])
-            .arg(&root_for_cmd)
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let out = tokio::process::Command::from(olem("prewarm", &root))
+        .output()
+        .await
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
@@ -218,16 +200,10 @@ async fn prewarm_via_daemon_propagates_error_when_db_write_lock_held() {
     assert_eq!(ast_blob_count(&db_path), 0);
 
     // Retry succeeds via daemon and cleans up wt_lock.
-    let root_for_retry = root.clone();
-    let retry = tokio::task::spawn_blocking(move || {
-        Command::new(olem_bin())
-            .args(["prewarm", "--root"])
-            .arg(&root_for_retry)
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
+    let retry = tokio::process::Command::from(olem("prewarm", &root))
+        .output()
+        .await
+        .unwrap();
     assert!(
         retry.status.success(),
         "daemon prewarm retry failed: {}",
@@ -236,15 +212,22 @@ async fn prewarm_via_daemon_propagates_error_when_db_write_lock_held() {
     assert!(ast_blob_count(&db_path) > 0);
     assert!(!wt_lock.exists());
 
-    let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
-    let _ = daemon.wait();
+    let ack = DaemonClient::send(&sock, &DaemonRequest::Shutdown)
+        .await
+        .unwrap();
+    assert!(matches!(ack, DaemonResponse::ShutdownAck), "{ack:?}");
+    let status = tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success(), "daemon failed during shutdown: {status}");
 }
 
 #[cfg(unix)]
 fn set_sqlite_files_mode(db_path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     for suffix in ["", "-wal", "-shm"] {
-        let p = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        let p = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
         if p.exists() {
             fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
         }
@@ -258,20 +241,15 @@ fn prewarm_readonly_db_exits_nonzero_logs_ast_maintain_warning_and_recovers_when
 
     let dir = tempdir().unwrap();
     let root = dir.path().join("pa-readonly");
-    make_git_rust_repo(&root);
-    let repo = discover_repo(&root);
+    let repo = make_git_rust_repo(&root);
     let db_path = repo.db_path();
-    let wt_lock = prewarm_lock_path(&root);
+    let wt_lock = repo.prewarm_lock_path();
 
     // Case C: cold readonly DB fails loudly during AST/overlay write.
     let orig_mode = fs::metadata(&db_path).unwrap().permissions().mode();
     set_sqlite_files_mode(&db_path, 0o444);
 
-    let out = Command::new(olem_bin())
-        .args(["prewarm", "--root"])
-        .arg(&root)
-        .output()
-        .unwrap();
+    let out = olem("prewarm", &root).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
@@ -286,11 +264,7 @@ fn prewarm_readonly_db_exits_nonzero_logs_ast_maintain_warning_and_recovers_when
 
     // Restore write permission -> succeeds and removes wt_lock.
     set_sqlite_files_mode(&db_path, orig_mode);
-    let ok_out = Command::new(olem_bin())
-        .args(["prewarm", "--root"])
-        .arg(&root)
-        .output()
-        .unwrap();
+    let ok_out = olem("prewarm", &root).output().unwrap();
     assert!(
         ok_out.status.success(),
         "prewarm recovery failed: {}",
@@ -313,11 +287,7 @@ fn prewarm_readonly_db_exits_nonzero_logs_ast_maintain_warning_and_recovers_when
     let _ = fs::remove_file(repo.l0_cache_path());
     set_sqlite_files_mode(&db_path, orig_mode & !0o222);
 
-    let warn_out = Command::new(olem_bin())
-        .args(["prewarm", "--root"])
-        .arg(&root)
-        .output()
-        .unwrap();
+    let warn_out = olem("prewarm", &root).output().unwrap();
     set_sqlite_files_mode(&db_path, orig_mode);
 
     let warn_stderr = String::from_utf8_lossy(&warn_out.stderr);
@@ -339,10 +309,9 @@ fn prewarm_readonly_db_exits_nonzero_logs_ast_maintain_warning_and_recovers_when
 fn prewarm_manual_skips_when_lock_already_held_or_fresh_lock_exists() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("pa-locked");
-    make_git_rust_repo(&root);
-    let repo = discover_repo(&root);
+    let repo = make_git_rust_repo(&root);
     let db_path = repo.db_path();
-    let wt_lock = prewarm_lock_path(&root);
+    let wt_lock = repo.prewarm_lock_path();
 
     // 1. Active OS exclusive lock held on prewarm-<wt8>.lock -> manual prewarm skips with rc=0
     //    and neither indexes nor deletes the lock file.
@@ -359,11 +328,7 @@ fn prewarm_manual_skips_when_lock_already_held_or_fresh_lock_exists() {
         writeln!(held, "running pid=99999").unwrap();
         held.flush().unwrap();
 
-        let out = Command::new(olem_bin())
-            .args(["prewarm", "--root"])
-            .arg(&root)
-            .output()
-            .unwrap();
+        let out = olem("prewarm", &root).output().unwrap();
         assert!(
             out.status.success(),
             "manual prewarm must skip cleanly with rc=0 when locked: {}",
@@ -380,11 +345,7 @@ fn prewarm_manual_skips_when_lock_already_held_or_fresh_lock_exists() {
     // 2. Fresh empty prewarm-<wt8>.lock (e.g. `touch`) -> manual prewarm also skips cleanly
     //    without deleting the lock file.
     fs::write(&wt_lock, "").unwrap();
-    let out = Command::new(olem_bin())
-        .args(["prewarm", "--root"])
-        .arg(&root)
-        .output()
-        .unwrap();
+    let out = olem("prewarm", &root).output().unwrap();
     assert!(
         out.status.success(),
         "manual prewarm must skip cleanly on fresh lock file: {}",

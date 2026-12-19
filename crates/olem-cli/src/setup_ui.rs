@@ -2,37 +2,11 @@ use anyhow::Result;
 use olem_host::{DetectedConflict, DetectedHostInfo};
 use std::io::{self, BufRead, IsTerminal, Write};
 
-#[derive(Debug, Clone)]
-pub struct ConflictCheckboxState {
-    pub conflicts: Vec<DetectedConflict>,
-    pub checked: Vec<bool>,
-}
-
-impl ConflictCheckboxState {
-    pub fn new(conflicts: Vec<DetectedConflict>) -> Self {
-        let len = conflicts.len();
-        Self {
-            conflicts,
-            checked: vec![false; len],
-        }
-    }
-
-    pub fn selected(&self) -> Vec<DetectedConflict> {
-        self.conflicts
-            .iter()
-            .zip(self.checked.iter())
-            .filter(|(_, on)| **on)
-            .map(|(c, _)| c.clone())
-            .collect()
-    }
-}
-
 /// Interactive fallback prompt allowing the user to opt in to backing up and disabling detected hard conflicts.
 pub fn prompt_conflict_selection(conflicts: &[DetectedConflict]) -> Result<Vec<DetectedConflict>> {
     if conflicts.is_empty() {
         return Ok(Vec::new());
     }
-    let mut state = ConflictCheckboxState::new(conflicts.to_vec());
     let mut stdout = io::stdout();
     let total_tokens: usize = conflicts.iter().map(|c| c.estimated_turn1_tokens).sum();
     writeln!(
@@ -40,7 +14,7 @@ pub fn prompt_conflict_selection(conflicts: &[DetectedConflict]) -> Result<Vec<D
         "\nDetected {} overlapping hard-conflict plugin/rule entry(ies) (~{total_tokens} Turn-1 tokens):",
         conflicts.len()
     )?;
-    for (i, c) in state.conflicts.iter().enumerate() {
+    for (i, c) in conflicts.iter().enumerate() {
         writeln!(
             stdout,
             "  [{}] ({}/{}) '{}' in {} — {}",
@@ -61,33 +35,27 @@ pub fn prompt_conflict_selection(conflicts: &[DetectedConflict]) -> Result<Vec<D
     let mut line = String::new();
     let stdin = io::stdin();
     let _ = stdin.lock().read_line(&mut line)?;
-    let trimmed = line.trim();
-    if trimmed.is_empty()
-        || matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "n" | "no" | "q" | "skip"
-        )
+    let input = line.trim().to_ascii_lowercase();
+    if matches!(input.as_str(), "a" | "all" | "y" | "yes") {
+        return Ok(conflicts.to_vec());
+    }
+    let mut selected = vec![false; conflicts.len()];
+    for number in input
+        .split([',', ' ', '\t'])
+        .filter_map(|s| s.parse::<usize>().ok())
     {
-        return Ok(Vec::new());
-    }
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "a" | "all" | "y" | "yes"
-    ) {
-        for c in &mut state.checked {
-            *c = true;
-        }
-        return Ok(state.selected());
-    }
-    for tok in trimmed.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
-        if let Ok(num) = tok.parse::<usize>()
-            && num >= 1
-            && num <= state.conflicts.len()
+        if let Some(i) = number.checked_sub(1)
+            && let Some(item) = selected.get_mut(i)
         {
-            state.checked[num - 1] = true;
+            *item = true;
         }
     }
-    Ok(state.selected())
+    Ok(conflicts
+        .iter()
+        .zip(selected)
+        .filter(|(_, keep)| *keep)
+        .map(|(c, _)| c.clone())
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +86,22 @@ pub enum PromptActionMode {
     Uninstall,
 }
 
+impl PromptActionMode {
+    pub fn preselect(self, host: &DetectedHostInfo) -> bool {
+        match self {
+            Self::Install => host.detected,
+            Self::Uninstall => host.configured,
+        }
+    }
+}
+
+fn configured_label(host: &DetectedHostInfo) -> String {
+    match &host.configured_version {
+        Some(version) => format!("configured v{version}"),
+        None => "configured".into(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HostCheckboxState {
     pub hosts: Vec<DetectedHostInfo>,
@@ -133,13 +117,7 @@ impl HostCheckboxState {
     }
 
     pub fn with_mode(hosts: Vec<DetectedHostInfo>, action_mode: PromptActionMode) -> Self {
-        let checked: Vec<bool> = hosts
-            .iter()
-            .map(|h| match action_mode {
-                PromptActionMode::Install => h.detected,
-                PromptActionMode::Uninstall => h.configured,
-            })
-            .collect();
+        let checked: Vec<_> = hosts.iter().map(|h| action_mode.preselect(h)).collect();
         let cursor = checked.iter().position(|&c| c).unwrap_or(0);
         Self {
             hosts,
@@ -151,70 +129,46 @@ impl HostCheckboxState {
 
     pub fn apply(&mut self, action: KeyAction) -> Option<PromptOutcome> {
         let len = self.hosts.len();
-        if len == 0 {
-            return match action {
-                KeyAction::Confirm => Some(PromptOutcome::Confirmed(Vec::new())),
-                KeyAction::Cancel => Some(PromptOutcome::Cancelled),
-                _ => None,
-            };
-        }
-
         match action {
-            KeyAction::Up => {
-                self.cursor = (self.cursor + len - 1) % len;
-                None
-            }
-            KeyAction::Down => {
-                self.cursor = (self.cursor + 1) % len;
-                None
-            }
-            KeyAction::Toggle => {
-                self.checked[self.cursor] = !self.checked[self.cursor];
-                None
-            }
-            KeyAction::ToggleIndex(idx) => {
-                if idx < len {
-                    self.cursor = idx;
-                    self.checked[idx] = !self.checked[idx];
+            KeyAction::Confirm => return Some(PromptOutcome::Confirmed(self.selected_ids())),
+            KeyAction::Cancel => return Some(PromptOutcome::Cancelled),
+            _ if len == 0 => return None,
+            KeyAction::Up => self.cursor = (self.cursor + len - 1) % len,
+            KeyAction::Down => self.cursor = (self.cursor + 1) % len,
+            KeyAction::Toggle => self.checked[self.cursor] = !self.checked[self.cursor],
+            KeyAction::ToggleIndex(i) => {
+                if let Some(value) = self.checked.get_mut(i) {
+                    self.cursor = i;
+                    *value = !*value;
                 }
-                None
             }
             KeyAction::ToggleAll => {
-                let all_checked = self.checked.iter().all(|&c| c);
-                for c in &mut self.checked {
-                    *c = !all_checked;
-                }
-                None
+                let check = self.checked.contains(&false);
+                self.checked.fill(check);
             }
             KeyAction::SelectDetected => {
-                for (c, h) in self.checked.iter_mut().zip(self.hosts.iter()) {
-                    *c = match self.action_mode {
-                        PromptActionMode::Install => h.detected,
-                        PromptActionMode::Uninstall => h.configured,
-                    };
+                for (value, host) in self.checked.iter_mut().zip(&self.hosts) {
+                    *value = self.action_mode.preselect(host);
                 }
-                None
             }
-            KeyAction::Confirm => Some(PromptOutcome::Confirmed(self.selected_ids())),
-            KeyAction::Cancel => Some(PromptOutcome::Cancelled),
-            KeyAction::Ignore => None,
+            KeyAction::Ignore => {}
         }
+        None
+    }
+
+    fn selected(&self) -> impl Iterator<Item = &DetectedHostInfo> {
+        self.hosts
+            .iter()
+            .zip(&self.checked)
+            .filter_map(|(host, checked)| checked.then_some(host))
     }
 
     pub fn selected_ids(&self) -> Vec<&'static str> {
-        self.hosts
-            .iter()
-            .zip(self.checked.iter())
-            .filter_map(|(h, &c)| if c { Some(h.id) } else { None })
-            .collect()
+        self.selected().map(|host| host.id).collect()
     }
 
     pub fn selected_display_names(&self) -> Vec<&'static str> {
-        self.hosts
-            .iter()
-            .zip(self.checked.iter())
-            .filter_map(|(h, &c)| if c { Some(h.display_name) } else { None })
-            .collect()
+        self.selected().map(|host| host.display_name).collect()
     }
 
     pub fn selected_count(&self) -> usize {
@@ -294,46 +248,23 @@ impl HostCheckboxState {
             };
 
             let mut meta_parts = Vec::new();
-            match self.action_mode {
-                PromptActionMode::Install => {
-                    if host.detected {
-                        if host.signals.is_empty() {
-                            meta_parts.push(format!("{green}detected{reset}"));
-                        } else {
-                            let top_signals: Vec<&str> =
-                                host.signals.iter().take(2).map(String::as_str).collect();
-                            meta_parts.push(format!(
-                                "{green}detected{reset} {dim}({}){reset}",
-                                top_signals.join(", ")
-                            ));
-                        }
-                    } else {
-                        meta_parts.push(format!("{dim}not detected{reset}"));
-                    }
-                    if host.configured {
-                        if let Some(ref ver) = host.configured_version {
-                            meta_parts.push(format!("{cyan}configured v{ver}{reset}"));
-                        } else {
-                            meta_parts.push(format!("{cyan}configured{reset}"));
-                        }
-                    }
+            let signals = || host.signals[..host.signals.len().min(2)].join(", ");
+            if self.action_mode == PromptActionMode::Install {
+                meta_parts.push(if !host.detected {
+                    format!("{dim}not detected{reset}")
+                } else if host.signals.is_empty() {
+                    format!("{green}detected{reset}")
+                } else {
+                    format!("{green}detected{reset} {dim}({}){reset}", signals())
+                });
+            }
+            if host.configured {
+                meta_parts.push(format!("{cyan}{}{reset}", configured_label(host)));
+                if self.action_mode == PromptActionMode::Uninstall && !host.signals.is_empty() {
+                    meta_parts.push(format!("{dim}({}){reset}", signals()));
                 }
-                PromptActionMode::Uninstall => {
-                    if host.configured {
-                        if let Some(ref ver) = host.configured_version {
-                            meta_parts.push(format!("{cyan}configured v{ver}{reset}"));
-                        } else {
-                            meta_parts.push(format!("{cyan}configured{reset}"));
-                        }
-                        if !host.signals.is_empty() {
-                            let top_signals: Vec<&str> =
-                                host.signals.iter().take(2).map(String::as_str).collect();
-                            meta_parts.push(format!("{dim}({}){reset}", top_signals.join(", ")));
-                        }
-                    } else {
-                        meta_parts.push(format!("{dim}not configured{reset}"));
-                    }
-                }
+            } else if self.action_mode == PromptActionMode::Uninstall {
+                meta_parts.push(format!("{dim}not configured{reset}"));
             }
 
             lines.push(format!(
@@ -547,43 +478,28 @@ fn prompt_numbered_fallback<R: BufRead, W: Write>(
             let mark = if checked { "x" } else { " " };
             let status = match state.action_mode {
                 PromptActionMode::Install => {
-                    if host.detected {
-                        if host.signals.is_empty() {
-                            "detected".to_string()
-                        } else {
-                            format!("detected: {}", host.signals.join(", "))
-                        }
-                    } else {
+                    let mut status = if !host.detected {
                         "not detected".to_string()
-                    }
-                }
-                PromptActionMode::Uninstall => {
-                    if host.configured {
-                        match &host.configured_version {
-                            Some(v) => format!("configured v{v}"),
-                            None => "configured".to_string(),
-                        }
+                    } else if host.signals.is_empty() {
+                        "detected".to_string()
                     } else {
-                        "not configured".to_string()
+                        format!("detected: {}", host.signals.join(", "))
+                    };
+                    if host.configured {
+                        status.push_str(", ");
+                        status.push_str(&configured_label(host));
                     }
+                    status
                 }
-            };
-            let cfg = if matches!(state.action_mode, PromptActionMode::Install) && host.configured {
-                match &host.configured_version {
-                    Some(v) => format!(", configured v{v}"),
-                    None => ", configured".to_string(),
-                }
-            } else {
-                String::new()
+                PromptActionMode::Uninstall if host.configured => configured_label(host),
+                PromptActionMode::Uninstall => "not configured".to_string(),
             };
             writeln!(
                 out,
-                "  {}) [{}] {:<24} ({}{})",
+                "  {}) [{}] {:<24} ({status})",
                 idx + 1,
                 mark,
-                host.display_name,
-                status,
-                cfg
+                host.display_name
             )?;
         }
         let reset_label = match state.action_mode {
@@ -597,99 +513,80 @@ fn prompt_numbered_fallback<R: BufRead, W: Write>(
         out.flush()?;
 
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            let outcome = PromptOutcome::Cancelled;
-            print_final_summary(out, &outcome, state, false)?;
-            return Ok(outcome);
-        }
-        if let Some(outcome) = parse_numbered_command(&line, state) {
-            print_final_summary(out, &outcome, state, false)?;
-            return Ok(outcome);
+        let outcome = if reader.read_line(&mut line)? == 0 {
+            Some(PromptOutcome::Cancelled)
+        } else {
+            parse_numbered_command(&line, state)
+        };
+        if let Some(done) = outcome {
+            print_final_summary(out, &done, state, false)?;
+            return Ok(done);
         }
     }
 }
 
 pub fn prompt_host_selection(
     hosts: &[DetectedHostInfo],
-    version: &str,
-    mode: &str,
-) -> Result<PromptOutcome> {
-    prompt_host_selection_with_mode(hosts, version, mode, PromptActionMode::Install)
-}
-
-pub fn prompt_uninstall_selection(
-    hosts: &[DetectedHostInfo],
-    version: &str,
-    scope_label: &str,
-) -> Result<PromptOutcome> {
-    prompt_host_selection_with_mode(hosts, version, scope_label, PromptActionMode::Uninstall)
-}
-
-fn prompt_host_selection_with_mode(
-    hosts: &[DetectedHostInfo],
-    version: &str,
     subtitle: &str,
     action_mode: PromptActionMode,
 ) -> Result<PromptOutcome> {
+    let version = env!("CARGO_PKG_VERSION");
     let mut state = HostCheckboxState::with_mode(hosts.to_vec(), action_mode);
-    let dumb = matches!(std::env::var("TERM").ok().as_deref(), Some("dumb"));
-    let use_color = use_ansi_color();
-
+    #[cfg(any(unix, windows))]
+    if std::env::var("TERM").as_deref() != Ok("dumb")
+        && let Some(outcome) =
+            tty::run_interactive(&mut state, version, subtitle, use_ansi_color())?
+    {
+        return Ok(outcome);
+    }
     #[cfg(unix)]
+    if let Ok(mut tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
     {
-        if !dumb
-            && let Some(outcome) =
-                unix_tty::run_interactive(&mut state, version, subtitle, use_color)?
-        {
-            return Ok(outcome);
-        }
-        if let Ok(tty) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-        {
-            let mut reader = io::BufReader::new(tty.try_clone()?);
-            let mut writer = tty;
-            return prompt_numbered_fallback(
-                &mut reader,
-                &mut writer,
-                &mut state,
-                version,
-                subtitle,
-            );
-        }
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        let mut stdout = io::stdout();
-        prompt_numbered_fallback(&mut reader, &mut stdout, &mut state, version, subtitle)
+        let mut reader = io::BufReader::new(tty.try_clone()?);
+        return prompt_numbered_fallback(&mut reader, &mut tty, &mut state, version, subtitle);
     }
+    prompt_numbered_fallback(
+        &mut io::stdin().lock(),
+        &mut io::stdout(),
+        &mut state,
+        version,
+        subtitle,
+    )
+}
 
-    #[cfg(windows)]
-    {
-        if !dumb
-            && let Some(outcome) =
-                windows_tty::run_interactive(&mut state, version, subtitle, use_color)?
-        {
-            return Ok(outcome);
+#[cfg(any(unix, windows))]
+fn select_with_keys(
+    state: &mut HostCheckboxState,
+    version: &str,
+    subtitle: &str,
+    color: bool,
+    out: &mut impl Write,
+    mut read_key: impl FnMut() -> io::Result<KeyAction>,
+) -> io::Result<PromptOutcome> {
+    let mut rows = 0;
+    loop {
+        if rows > 0 {
+            write!(out, "\x1b[{rows}A\r")?;
         }
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        let mut stdout = io::stdout();
-        prompt_numbered_fallback(&mut reader, &mut stdout, &mut state, version, subtitle)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock();
-        let mut stdout = io::stdout();
-        prompt_numbered_fallback(&mut reader, &mut stdout, &mut state, version, subtitle)
+        let lines = state.render_lines(version, subtitle, color);
+        rows = lines.len();
+        for line in lines {
+            write!(out, "\r\x1b[2K{line}\r\n")?;
+        }
+        out.flush()?;
+        if let Some(done) = state.apply(read_key()?) {
+            write!(out, "\x1b[{rows}A\r\x1b[J")?;
+            out.flush()?;
+            return Ok(done);
+        }
     }
 }
 
 #[cfg(unix)]
-mod unix_tty {
+mod tty {
     use super::{HostCheckboxState, KeyAction, PromptOutcome, print_final_summary};
     use anyhow::Result;
     use std::fs::{File, OpenOptions};
@@ -787,17 +684,6 @@ mod unix_tty {
         }
     }
 
-    fn draw_frame(tty: &mut File, lines: &[String], prev_lines: usize) -> io::Result<usize> {
-        if prev_lines > 0 {
-            write!(tty, "\x1b[{prev_lines}A\r")?;
-        }
-        for line in lines {
-            write!(tty, "\r\x1b[2K{line}\r\n")?;
-        }
-        tty.flush()?;
-        Ok(lines.len())
-    }
-
     pub fn run_interactive(
         state: &mut HostCheckboxState,
         version: &str,
@@ -811,21 +697,11 @@ mod unix_tty {
             return Ok(None);
         };
 
-        let mut rendered_lines = 0usize;
-        let outcome = loop {
-            let lines = state.render_lines(version, mode, use_color);
-            rendered_lines = draw_frame(&mut guard.tty, &lines, rendered_lines)?;
-            let action = read_key(&mut guard.tty)?;
-            if let Some(done) = state.apply(action) {
-                break done;
-            }
-        };
-
-        if rendered_lines > 0 {
-            write!(guard.tty, "\x1b[{rendered_lines}A\r\x1b[J")?;
-            guard.tty.flush()?;
-        }
         let mut out_tty = guard.tty.try_clone()?;
+        let outcome =
+            super::select_with_keys(state, version, mode, use_color, &mut out_tty, || {
+                read_key(&mut guard.tty)
+            })?;
         drop(guard);
         print_final_summary(&mut out_tty, &outcome, state, use_color)?;
         Ok(Some(outcome))
@@ -833,7 +709,7 @@ mod unix_tty {
 }
 
 #[cfg(windows)]
-mod windows_tty {
+mod tty {
     use super::{HostCheckboxState, KeyAction, PromptOutcome, print_final_summary};
     use anyhow::Result;
     use std::ffi::c_void;
@@ -1009,28 +885,10 @@ mod windows_tty {
             return Ok(None);
         };
         let mut stdout = io::stdout();
-        let mut rendered_lines = 0usize;
-        let outcome = loop {
-            let lines = state.render_lines(version, mode, use_color);
-            if rendered_lines > 0 {
-                write!(stdout, "\x1b[{rendered_lines}A\r")?;
-            }
-            for line in &lines {
-                write!(stdout, "\r\x1b[2K{line}\r\n")?;
-            }
-            stdout.flush()?;
-            rendered_lines = lines.len();
-
-            let action = read_key(guard.in_handle)?;
-            if let Some(done) = state.apply(action) {
-                break done;
-            }
-        };
-
-        if rendered_lines > 0 {
-            write!(stdout, "\x1b[{rendered_lines}A\r\x1b[J")?;
-            stdout.flush()?;
-        }
+        let outcome =
+            super::select_with_keys(state, version, mode, use_color, &mut stdout, || {
+                read_key(guard.in_handle)
+            })?;
         // Keep VT output mode active while printing the colored summary on legacy conhost.exe.
         let _ = stdout.write_all(b"\x1b[?25h");
         let _ = stdout.flush();

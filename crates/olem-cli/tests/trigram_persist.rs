@@ -1,3 +1,7 @@
+#[path = "../../test-support/process.rs"]
+mod isolated;
+use isolated::rerun_with_env;
+
 use olem_graph::execute_explore;
 use olem_graph::trigram::{
     clear_trigram_memory_cache_for_tests, trigram_index_counters,
@@ -131,6 +135,32 @@ fn persisted_index_round_trips_and_reloads_without_full_build() {
     assert_eq!(builds1, builds0);
 }
 
+#[cfg(unix)]
+#[test]
+fn search_paths_still_identify_the_matched_file_after_reload() {
+    let _g = lock();
+    let (_dir, root) = make_fixture(640);
+    fs::create_dir(root.join("src")).unwrap();
+    write_old(&root.join(r"src\data.rs"), "marker_literal_path");
+    write_old(&root.join("src/data.rs"), "marker_nested_path");
+    let request = ExploreRequest {
+        queries: vec![lexical("marker_")],
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        clear_trigram_memory_cache_for_tests();
+        let response = execute_explore(&root, &request).unwrap();
+        wait_for_trigram_persist_for_tests();
+        let ExploreResultItem::Matches { matches, .. } = &response.results[0] else {
+            panic!("expected both marker matches");
+        };
+        assert_eq!(matches.len(), 2);
+        for hit in matches {
+            assert_eq!(fs::read_to_string(root.join(&hit.path)).unwrap(), hit.text);
+        }
+    }
+}
+
 #[test]
 fn reload_reconciles_edits_adds_and_deletes_without_full_build() {
     let _g = lock();
@@ -240,19 +270,52 @@ fn racy_window_files_are_reextracted_after_reload() {
     assert_eq!(count(&root, lexical("RACY_AAAA")), 0);
 }
 
-#[test]
-fn persistence_can_be_disabled_by_env() {
+#[tokio::test]
+async fn persistence_can_be_disabled_by_env() {
+    if rerun_with_env(
+        persistence_can_be_disabled_by_env,
+        &[("OLEM_DISABLE_TRIGRAM_PERSIST", Some("1"))],
+    )
+    .await
+    {
+        return;
+    }
     let _g = lock();
     let (_dir, root) = make_fixture(600);
-    unsafe { std::env::set_var("OLEM_DISABLE_TRIGRAM_PERSIST", "1") };
     clear_trigram_memory_cache_for_tests();
     let res = query_set(&root);
     wait_for_trigram_persist_for_tests();
     let exists = persisted_path(&root).exists();
-    unsafe { std::env::remove_var("OLEM_DISABLE_TRIGRAM_PERSIST") };
     assert_eq!(res[0], 1);
     assert!(
         !exists,
         "no file may be written when persistence is disabled"
     );
+}
+
+#[tokio::test]
+async fn search_sees_immediate_edits_and_creates_without_a_native_watcher() {
+    if rerun_with_env(
+        search_sees_immediate_edits_and_creates_without_a_native_watcher,
+        &[
+            ("OLEM_DISABLE_FSWATCH", Some("1")),
+            ("OLEM_DISABLE_TRIGRAM_PERSIST", Some("1")),
+        ],
+    )
+    .await
+    {
+        return;
+    }
+    let _g = lock();
+    let (_dir, root) = make_fixture(4096);
+    for i in 0..320 {
+        fs::create_dir(root.join(format!("extra_{i}"))).unwrap();
+    }
+    assert_eq!(count(&root, lexical("freshly_written")), 0);
+    assert_eq!(count(&root, lexical("tokfile_0042")), 1);
+    fs::write(file_path(&root, 42), "freshly_written").unwrap();
+    assert_eq!(count(&root, lexical("freshly_written")), 1);
+    fs::write(root.join("extra_2/new.txt"), "freshly_written").unwrap();
+    assert_eq!(count(&root, lexical("freshly_written")), 2);
+    assert_eq!(count(&root, lexical("tokfile_0042")), 0);
 }
