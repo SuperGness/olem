@@ -1,9 +1,10 @@
 use crate::arena_csr::{
-    ArenaBuilder, CompactEdge, CompactExport, CsrDecodeScratch, CsrSemanticGraph,
-    EdgeIdBuildHasher, StringArena, decode_csr_parts_into, encode_csr_parts, norm_rel_path,
-    normalized_path, pack_kind_source, unpack_kind_source,
+    ArenaBuilder, CompactEdge, CompactExport, CsrRecords, CsrSemanticGraph, EdgeSet, StringArena,
+    decode_csr_parts_into, encode_csr_parts, norm_rel_path, norm_rel_path_cow,
 };
-use crate::impact_query::{SymbolQueries, normalized_targets};
+use crate::impact_query::{
+    SymbolQueries, normalized_targets, second_hop_keys, sorted_keys, trait_keys,
+};
 use crate::{
     EdgeKind, ExportedSymbolSig, SemanticDeltaUpdate, SemanticEdge, SemanticIndexSnapshot,
 };
@@ -14,13 +15,6 @@ use std::sync::{Arc, RwLock};
 
 type SegEdgeKey = u64;
 type ReversePostingMap = ChunkedVec<Arc<[SegEdgeKey]>>;
-type LocalSegmentParts = (
-    EncodedSegment,
-    StringArena,
-    Vec<CompactEdge>,
-    Vec<CompactExport>,
-);
-
 const CHUNK_BITS: usize = 8;
 const CHUNK_SIZE: usize = 1 << CHUNK_BITS;
 const CHUNK_MASK: usize = CHUNK_SIZE - 1;
@@ -43,25 +37,9 @@ struct ChunkedVec<T: Clone> {
     len: usize,
 }
 
-impl<T: Clone> Default for ChunkedVec<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<T: Clone> ChunkedVec<T> {
-    fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            len: 0,
-        }
-    }
-
     fn from_vec(items: Vec<T>) -> Self {
         let len = items.len();
-        if len == 0 {
-            return Self::new();
-        }
         let num_chunks = len.div_ceil(CHUNK_SIZE);
         let mut chunks = Vec::with_capacity(num_chunks);
         let mut iter = items.into_iter();
@@ -108,44 +86,21 @@ impl<T: Clone> ChunkedVec<T> {
         if new_len <= self.len {
             return;
         }
-        let need = new_len - self.len;
-        let target_chunks = new_len.div_ceil(CHUNK_SIZE);
-        if self.chunks.capacity() < target_chunks {
-            self.chunks.reserve(target_chunks - self.chunks.len());
-        }
-        let mut rem = need;
-        if self.len & CHUNK_MASK != 0 {
-            let fill = (CHUNK_SIZE - (self.len & CHUNK_MASK)).min(rem);
-            let last = Arc::make_mut(self.chunks.last_mut().expect("non-empty chunks"));
-            last.reserve(fill);
-            for _ in 0..fill {
-                last.push(f());
+        self.chunks
+            .reserve(new_len.div_ceil(CHUNK_SIZE) - self.chunks.len());
+        while self.len < new_len {
+            if self.len & CHUNK_MASK == 0 {
+                self.chunks.push(Arc::new(Vec::new()));
             }
-            rem -= fill;
+            let chunk = Arc::make_mut(self.chunks.last_mut().unwrap());
+            let added = (new_len - self.len).min(CHUNK_SIZE - chunk.len());
+            chunk.resize_with(chunk.len() + added, &mut f);
+            self.len += added;
         }
-        while rem > 0 {
-            let take = rem.min(CHUNK_SIZE);
-            let mut chunk = Vec::with_capacity(take);
-            for _ in 0..take {
-                chunk.push(f());
-            }
-            self.chunks.push(Arc::new(chunk));
-            rem -= take;
-        }
-        self.len = new_len;
     }
 
     fn iter(&self) -> impl Iterator<Item = &T> {
         self.chunks.iter().flat_map(|c| c.iter())
-    }
-}
-
-impl<U: Clone> ChunkedVec<Option<U>> {
-    #[inline]
-    fn take_option(&mut self, idx: usize) -> Option<U> {
-        self.get(idx).and_then(|o| o.as_ref())?;
-        let chunk = Arc::make_mut(&mut self.chunks[idx >> CHUNK_BITS]);
-        chunk[idx & CHUNK_MASK].take()
     }
 }
 
@@ -166,25 +121,91 @@ pub struct SegmentedDeltaPlan {
     pub next_db_seq: i64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CompactSegmentExport {
-    sym_id: u32,
-    kind_id: u32,
-    sig_off: u32,
-    sig_len: u32,
-    hash_off: u32,
-    hash_len: u32,
-    line: u32,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct LoadedSegment {
     file_id: u32,
-    file_path: Arc<str>,
     db_seq: i64,
     segment_hash: Arc<str>,
     edges: Box<[CompactEdge]>,
-    exports: Box<[CompactSegmentExport]>,
+    exports: Box<[CompactExport]>,
+}
+
+impl EncodedSegment {
+    fn new(
+        path: &str,
+        arena: &StringArena,
+        edges: &[CompactEdge],
+        exports: &[CompactExport],
+    ) -> Self {
+        let blob = encode_csr_parts(arena, edges, exports);
+        Self {
+            file_path: path.into(),
+            segment_hash: blob_trailing_blake3_hex(&blob),
+            edge_count: edges.len(),
+            export_count: exports.len(),
+            blob,
+        }
+    }
+}
+
+impl LoadedSegment {
+    // Both compaction and persistence move the same records into a fresh string arena.
+    fn remap(&self, src: &StringArena, dst: &mut ArenaBuilder) -> Self {
+        let file_id = dst.intern_file(src.file_str(self.file_id));
+        let edges = self
+            .edges
+            .iter()
+            .map(|edge| CompactEdge {
+                from_file: file_id,
+                from_sym: dst.intern_sym(src.sym_str(edge.from_sym)),
+                to_file: dst.intern_file(src.file_str(edge.to_file)),
+                to_sym: dst.intern_sym(src.sym_str(edge.to_sym)),
+                detail_id: dst.intern_detail(src.detail_str(edge.detail_id)),
+                ..*edge
+            })
+            .collect();
+        let exports = self
+            .exports
+            .iter()
+            .map(|ex| {
+                let sym = dst.intern_sym(src.sym_str(ex.sym));
+                let kind_id = dst.intern_kind(src.kind_str(ex.kind_id));
+                let (sig_off, sig_len) = dst.push_raw(src.slice(ex.sig_off, ex.sig_len));
+                let (hash_off, hash_len) = dst.push_raw(src.slice(ex.hash_off, ex.hash_len));
+                CompactExport {
+                    file: file_id,
+                    sym,
+                    kind_id,
+                    sig_off,
+                    sig_len,
+                    hash_off,
+                    hash_len,
+                    line: ex.line,
+                }
+            })
+            .collect();
+        Self {
+            file_id,
+            db_seq: self.db_seq,
+            segment_hash: Arc::clone(&self.segment_hash),
+            edges,
+            exports,
+        }
+    }
+
+    fn encode(&self, src: &StringArena) -> Option<EncodedSegment> {
+        if self.edges.is_empty() && self.exports.is_empty() {
+            return None;
+        }
+        let mut local = segment_arena(self.edges.len(), self.exports.len());
+        let mapped = self.remap(src, &mut local);
+        Some(EncodedSegment::new(
+            src.file_str(self.file_id),
+            &local.arena,
+            &mapped.edges,
+            &mapped.exports,
+        ))
+    }
 }
 
 /// Per-file segmented semantic graph sharing an append-only global string interner.
@@ -208,114 +229,93 @@ impl Default for SegmentedSemanticGraph {
     }
 }
 
-fn new_interner() -> Arc<RwLock<ArenaBuilder>> {
-    let mut b = ArenaBuilder::new();
-    let _ = b.intern_detail("");
-    Arc::new(RwLock::new(b))
-}
-
-fn new_interner_with_capacity(
-    files: usize,
-    syms: usize,
-    text_bytes: usize,
-) -> Arc<RwLock<ArenaBuilder>> {
-    let mut b = ArenaBuilder::with_capacity(files, syms, text_bytes);
-    let _ = b.intern_detail("");
-    Arc::new(RwLock::new(b))
-}
-
 fn blob_trailing_blake3_hex(blob: &[u8]) -> String {
     let digest: [u8; 32] = blob[blob.len() - 32..].try_into().unwrap();
     blake3::Hash::from_bytes(digest).to_hex().to_string()
 }
 
-fn build_local_segment_refs(
-    norm_file: &str,
-    edges: &[&SemanticEdge],
-    exports: &[&ExportedSymbolSig],
-) -> Option<LocalSegmentParts> {
-    if edges.is_empty() && exports.is_empty() {
-        return None;
-    }
-    let mut builder = ArenaBuilder::with_capacity(
-        (edges.len() / 4).clamp(4, 64),
-        (edges.len() + exports.len()).min(256),
-        (edges.len() + exports.len()) * 32,
-    );
-    let _ = builder.intern_detail("");
-
-    let mut compact_edges = Vec::with_capacity(edges.len());
-    let mut seen_edges: HashSet<_, EdgeIdBuildHasher> =
-        HashSet::with_capacity_and_hasher(edges.len(), EdgeIdBuildHasher::default());
-    for e in edges {
-        let from_file = builder.intern_file(norm_file);
-        let from_sym = builder.intern_sym(&e.from_symbol);
-        let to_file = builder.intern_file(&e.to_file);
-        let to_sym = builder.intern_sym(&e.to_symbol);
-        let from_line = e.from_line.min(u32::MAX as usize) as u32;
-        let kind_src = pack_kind_source(e.kind, e.source);
-        if !seen_edges.insert((from_file, from_sym, from_line, to_file, to_sym, kind_src)) {
-            continue;
-        }
-        let detail_id = builder.intern_detail(&e.detail);
-        compact_edges.push(CompactEdge {
-            from_file,
-            from_sym,
-            to_file,
-            to_sym,
-            from_line,
-            to_line: e.to_line.min(u32::MAX as usize) as u32,
-            kind_src,
-            detail_id,
-        });
-    }
-
-    let mut compact_exports = Vec::with_capacity(exports.len());
-    for exp in exports {
-        let file = builder.intern_file(norm_file);
-        let sym = builder.intern_sym(&exp.symbol);
-        let kind_id = builder.intern_kind(&exp.kind);
-        let (sig_off, sig_len) = builder.push_raw(&exp.signature);
-        let (hash_off, hash_len) = builder.push_raw(&exp.sig_hash);
-        compact_exports.push(CompactExport {
-            file,
-            sym,
-            kind_id,
-            sig_off,
-            sig_len,
-            hash_off,
-            hash_len,
-            line: exp.line.min(u32::MAX as usize) as u32,
-        });
-    }
-
-    if compact_edges.is_empty() && compact_exports.is_empty() {
-        return None;
-    }
-
-    let blob = encode_csr_parts(&builder.arena, &compact_edges, &compact_exports);
-    let segment_hash = blob_trailing_blake3_hex(&blob);
-    let encoded = EncodedSegment {
-        file_path: norm_file.to_string(),
-        segment_hash,
-        edge_count: compact_edges.len(),
-        export_count: compact_exports.len(),
-        blob,
-    };
-    Some((encoded, builder.arena, compact_edges, compact_exports))
+struct FileGroup<'a> {
+    path: Cow<'a, str>,
+    edges: Vec<&'a SemanticEdge>,
+    exports: Vec<&'a ExportedSymbolSig>,
 }
 
-fn build_local_segment(
-    norm_file: &str,
-    edges: &[SemanticEdge],
-    exports: &[ExportedSymbolSig],
-) -> Option<LocalSegmentParts> {
-    if edges.is_empty() && exports.is_empty() {
+fn group_by_file<'a>(
+    edges: &'a [SemanticEdge],
+    exports: &'a [ExportedSymbolSig],
+) -> Vec<FileGroup<'a>> {
+    let mut index = HashMap::new();
+    let mut groups = Vec::new();
+    let mut slot = |groups: &mut Vec<FileGroup<'a>>, path: &'a str| {
+        let path = norm_rel_path_cow(path);
+        if let Some(&slot) = index.get(&path) {
+            return slot;
+        }
+        let slot = groups.len();
+        index.insert(path.clone(), slot);
+        groups.push(FileGroup {
+            path,
+            edges: Vec::new(),
+            exports: Vec::new(),
+        });
+        slot
+    };
+    for edge in edges {
+        let i = slot(&mut groups, &edge.from_file);
+        groups[i].edges.push(edge);
+    }
+    for export in exports {
+        let i = slot(&mut groups, &export.file);
+        groups[i].exports.push(export);
+    }
+    groups
+}
+
+struct LocalSegment {
+    encoded: EncodedSegment,
+    text: String,
+    records: CsrRecords,
+}
+
+fn segment_arena(edges: usize, exports: usize) -> ArenaBuilder {
+    let count = edges + exports;
+    let mut builder =
+        ArenaBuilder::with_capacity((edges / 4).clamp(4, 64), count.min(256), count * 32);
+    builder.intern_detail("");
+    builder
+}
+
+fn build_local_segment<'a>(
+    path: &str,
+    edges: impl Iterator<Item = &'a SemanticEdge>,
+    exports: impl Iterator<Item = &'a ExportedSymbolSig>,
+) -> Option<LocalSegment> {
+    let edge_count = edges.size_hint().0;
+    if edges.size_hint().1 == Some(0) && exports.size_hint().1 == Some(0) {
         return None;
     }
-    let edge_refs: Vec<&SemanticEdge> = edges.iter().collect();
-    let export_refs: Vec<&ExportedSymbolSig> = exports.iter().collect();
-    build_local_segment_refs(norm_file, &edge_refs, &export_refs)
+    let mut builder = segment_arena(edge_count, exports.size_hint().0);
+    let mut seen = EdgeSet::with_capacity_and_hasher(edge_count, Default::default());
+    let mut compact_edges = Vec::with_capacity(edge_count);
+    compact_edges.extend(edges.filter_map(|edge| builder.compact_edge(path, edge, &mut seen)));
+    let compact_exports: Vec<_> = exports
+        .map(|export| builder.compact_export(path, export))
+        .collect();
+    let arena = builder.arena;
+    let encoded = EncodedSegment::new(path, &arena, &compact_edges, &compact_exports);
+    Some(LocalSegment {
+        encoded,
+        text: arena.text,
+        records: CsrRecords {
+            files: arena.files,
+            syms: arena.syms,
+            tails: arena.tails,
+            details: arena.details,
+            kinds: arena.kinds,
+            edges: compact_edges,
+            exports: compact_exports,
+        },
+    })
 }
 
 pub fn encode_file_segment(
@@ -323,8 +323,8 @@ pub fn encode_file_segment(
     edges: &[SemanticEdge],
     exports: &[ExportedSymbolSig],
 ) -> Option<EncodedSegment> {
-    let norm = normalized_path(norm_file);
-    build_local_segment(&norm, edges, exports).map(|(enc, _, _, _)| enc)
+    build_local_segment(&norm_rel_path_cow(norm_file), edges.iter(), exports.iter())
+        .map(|local| local.encoded)
 }
 
 #[derive(Default)]
@@ -335,83 +335,115 @@ struct InternMapScratch {
     kind_map: Vec<u32>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn intern_local_segment_with_scratch(
-    interner: &mut ArenaBuilder,
-    scratch: &mut InternMapScratch,
-    local_arena: &StringArena,
-    local_edges: &[CompactEdge],
-    local_exports: &[CompactExport],
-    norm_file: &str,
-    db_seq: i64,
-    segment_hash: &str,
-) -> LoadedSegment {
-    let file_id = interner.intern_file(norm_file);
-    scratch.file_map.clear();
-    scratch.file_map.reserve(local_arena.files.len());
-    for &(o, l) in &local_arena.files {
-        scratch
-            .file_map
-            .push(interner.intern_file(local_arena.slice(o, l)));
-    }
-    scratch.sym_map.clear();
-    scratch.sym_map.reserve(local_arena.syms.len());
-    for s in &local_arena.syms {
-        scratch
-            .sym_map
-            .push(interner.intern_sym(local_arena.slice(s.full_off, s.full_len)));
-    }
-    scratch.detail_map.clear();
-    scratch.detail_map.reserve(local_arena.details.len());
-    for &(o, l) in &local_arena.details {
-        scratch
-            .detail_map
-            .push(interner.intern_detail(local_arena.slice(o, l)));
-    }
-    scratch.kind_map.clear();
-    scratch.kind_map.reserve(local_arena.kinds.len());
-    for &(o, l) in &local_arena.kinds {
-        scratch
-            .kind_map
-            .push(interner.intern_kind(local_arena.slice(o, l)));
-    }
+impl InternMapScratch {
+    fn load(
+        &mut self,
+        interner: &mut ArenaBuilder,
+        text: &str,
+        records: &CsrRecords,
+        norm_file: &str,
+        db_seq: i64,
+        segment_hash: &str,
+    ) -> LoadedSegment {
+        // Decoding has already checked the offsets and UTF-8 boundaries.
+        let slice = |off: u32, len: u32| &text[off as usize..off as usize + len as usize];
+        let file_id = interner.intern_file(norm_file);
+        self.file_map.clear();
+        self.file_map.reserve(records.files.len());
+        for &(o, l) in &records.files {
+            self.file_map.push(interner.intern_file(slice(o, l)));
+        }
+        self.sym_map.clear();
+        self.sym_map.reserve(records.syms.len());
+        for s in &records.syms {
+            self.sym_map
+                .push(interner.intern_sym(slice(s.full_off, s.full_len)));
+        }
+        self.detail_map.clear();
+        self.detail_map.reserve(records.details.len());
+        for &(o, l) in &records.details {
+            self.detail_map.push(interner.intern_detail(slice(o, l)));
+        }
+        self.kind_map.clear();
+        self.kind_map.reserve(records.kinds.len());
+        for &(o, l) in &records.kinds {
+            self.kind_map.push(interner.intern_kind(slice(o, l)));
+        }
 
-    let mut edges = Vec::with_capacity(local_edges.len());
-    for e in local_edges {
-        edges.push(CompactEdge {
-            from_file: scratch.file_map[e.from_file as usize],
-            from_sym: scratch.sym_map[e.from_sym as usize],
-            to_file: scratch.file_map[e.to_file as usize],
-            to_sym: scratch.sym_map[e.to_sym as usize],
-            from_line: e.from_line,
-            to_line: e.to_line,
-            kind_src: e.kind_src,
-            detail_id: scratch.detail_map[e.detail_id as usize],
-        });
-    }
+        let mut edges = Vec::with_capacity(records.edges.len());
+        for e in &records.edges {
+            edges.push(CompactEdge {
+                from_file: self.file_map[e.from_file as usize],
+                from_sym: self.sym_map[e.from_sym as usize],
+                to_file: self.file_map[e.to_file as usize],
+                to_sym: self.sym_map[e.to_sym as usize],
+                detail_id: self.detail_map[e.detail_id as usize],
+                ..*e
+            });
+        }
 
-    let mut exports = Vec::with_capacity(local_exports.len());
-    for ex in local_exports {
-        let (sig_off, sig_len) = interner.push_raw(local_arena.slice(ex.sig_off, ex.sig_len));
-        let (hash_off, hash_len) = interner.push_raw(local_arena.slice(ex.hash_off, ex.hash_len));
-        exports.push(CompactSegmentExport {
-            sym_id: scratch.sym_map[ex.sym as usize],
-            kind_id: scratch.kind_map[ex.kind_id as usize],
-            sig_off,
-            sig_len,
-            hash_off,
-            hash_len,
-            line: ex.line,
-        });
-    }
+        let mut exports = Vec::with_capacity(records.exports.len());
+        for ex in &records.exports {
+            let (sig_off, sig_len) = interner.push_raw(slice(ex.sig_off, ex.sig_len));
+            let (hash_off, hash_len) = interner.push_raw(slice(ex.hash_off, ex.hash_len));
+            exports.push(CompactExport {
+                file: file_id,
+                sym: self.sym_map[ex.sym as usize],
+                kind_id: self.kind_map[ex.kind_id as usize],
+                sig_off,
+                sig_len,
+                hash_off,
+                hash_len,
+                line: ex.line,
+            });
+        }
 
-    LoadedSegment {
-        file_id,
-        file_path: Arc::from(norm_file),
-        db_seq,
-        segment_hash: Arc::from(segment_hash),
-        edges: edges.into_boxed_slice(),
-        exports: exports.into_boxed_slice(),
+        LoadedSegment {
+            file_id,
+            db_seq,
+            segment_hash: Arc::from(segment_hash),
+            edges: edges.into_boxed_slice(),
+            exports: exports.into_boxed_slice(),
+        }
+    }
+}
+// A removed segment marks an affected list with no additions. A replacement
+// also contributes new edge keys in insertion order.
+fn mark_postings(
+    arena: &StringArena,
+    segment: &LoadedSegment,
+    new_seq: Option<u32>,
+    tails: &mut HashMap<u32, Vec<SegEdgeKey>>,
+    files: &mut HashMap<u32, Vec<SegEdgeKey>>,
+) {
+    for (i, edge) in segment.edges.iter().enumerate() {
+        let added = new_seq.map(|seq| pack_edge_key(seq, i));
+        if !arena.sym_str(edge.to_sym).trim().is_empty() {
+            tails
+                .entry(arena.sym_tail_id(edge.to_sym))
+                .or_default()
+                .extend(added);
+        }
+        files.entry(edge.to_file).or_default().extend(added);
+    }
+}
+
+fn update_postings(
+    index: &mut ReversePostingMap,
+    changes: HashMap<u32, Vec<SegEdgeKey>>,
+    retired: &HashSet<u32>,
+) {
+    for (id, added) in changes {
+        let previous = index.get(id as usize).expect("index sized for the arena");
+        let mut next = Vec::with_capacity(previous.len() + added.len());
+        next.extend(
+            previous
+                .iter()
+                .copied()
+                .filter(|&key| !retired.contains(&unpack_edge_key(key).0)),
+        );
+        next.extend(added);
+        index.set(id as usize, Arc::from(next));
     }
 }
 
@@ -468,16 +500,14 @@ fn build_reverse_indices(
 /// Streaming zero-copy builder for loading persisted `semantic_csr_segments` rows directly
 /// from SQLite cursor slices without intermediate `Vec<u8>` blob or `String` buffers.
 pub struct SegmentedGraphBuilder {
-    interner: Arc<RwLock<ArenaBuilder>>,
+    interner: ArenaBuilder,
     segs: Vec<Option<Arc<LoadedSegment>>>,
     file_to_seq_vec: Vec<Option<u32>>,
-    decode_scratch: CsrDecodeScratch,
+    decode_scratch: CsrRecords,
     map_scratch: InternMapScratch,
-    live_segments: usize,
     total_edges: usize,
     total_exports: usize,
-    manifest_next_db_seq: i64,
-    max_seen_seq: i64,
+    next_db_seq: i64,
 }
 
 impl SegmentedGraphBuilder {
@@ -487,25 +517,45 @@ impl SegmentedGraphBuilder {
         export_count: usize,
         manifest_next_db_seq: i64,
     ) -> Self {
-        let est_syms = (edge_count / 4)
+        // A manifest is persisted input. A corrupt count must not drive an
+        // unbounded allocation before the segments themselves have been read.
+        let capacity = segment_count.min(65_536);
+        let syms = (edge_count / 4)
             .saturating_add(export_count)
-            .max(segment_count * 2)
+            .max(capacity * 2)
             .min(2_000_000);
-        let est_text = (edge_count.saturating_add(export_count))
+        let text = edge_count
+            .saturating_add(export_count)
             .saturating_mul(24)
             .min(128 * 1024 * 1024);
+        let mut interner = ArenaBuilder::with_capacity(capacity + 16, syms, text);
+        interner.intern_detail("");
+        Self::new(interner, capacity, manifest_next_db_seq)
+    }
+
+    fn new(interner: ArenaBuilder, capacity: usize, next_db_seq: i64) -> Self {
         Self {
-            interner: new_interner_with_capacity(segment_count + 16, est_syms, est_text),
-            segs: Vec::with_capacity(segment_count),
-            file_to_seq_vec: Vec::with_capacity(segment_count + 16),
-            decode_scratch: CsrDecodeScratch::default(),
+            interner,
+            segs: Vec::with_capacity(capacity),
+            file_to_seq_vec: Vec::with_capacity(capacity + 16),
+            decode_scratch: CsrRecords::default(),
             map_scratch: InternMapScratch::default(),
-            live_segments: 0,
             total_edges: 0,
             total_exports: 0,
-            manifest_next_db_seq,
-            max_seen_seq: -1,
+            next_db_seq: next_db_seq.max(0),
         }
+    }
+
+    fn append(&mut self, segment: LoadedSegment) {
+        let file = segment.file_id as usize;
+        if self.file_to_seq_vec.len() <= file {
+            self.file_to_seq_vec.resize(file + 1, None);
+        }
+        self.file_to_seq_vec[file] = Some(self.segs.len() as u32);
+        self.total_edges += segment.edges.len();
+        self.total_exports += segment.exports.len();
+        self.next_db_seq = self.next_db_seq.max(segment.db_seq.saturating_add(1));
+        self.segs.push(Some(Arc::new(segment)));
     }
 
     pub fn push_segment(
@@ -515,7 +565,7 @@ impl SegmentedGraphBuilder {
         stored_hash: &str,
         blob: &[u8],
     ) -> Result<()> {
-        let norm_expected = normalized_path(file_path);
+        let norm_expected = norm_rel_path_cow(file_path);
         let parts = decode_csr_parts_into(blob, &mut self.decode_scratch)?;
         let actual_hash = blake3::Hash::from_bytes(parts.digest).to_hex();
         anyhow::ensure!(
@@ -539,140 +589,50 @@ impl SegmentedGraphBuilder {
             );
         }
 
-        let loaded = {
-            let mut g = self.interner.write().unwrap_or_else(|e| e.into_inner());
-            let file_id = g.intern_file(norm_expected.as_ref());
-
-            self.map_scratch.file_map.clear();
-            self.map_scratch.file_map.reserve(ds.files.len());
-            for &(o, l) in &ds.files {
-                self.map_scratch
-                    .file_map
-                    .push(g.intern_file(parts.slice(o, l)));
-            }
-            self.map_scratch.sym_map.clear();
-            self.map_scratch.sym_map.reserve(ds.syms.len());
-            for s in &ds.syms {
-                self.map_scratch
-                    .sym_map
-                    .push(g.intern_sym(parts.slice(s.full_off, s.full_len)));
-            }
-            self.map_scratch.detail_map.clear();
-            self.map_scratch.detail_map.reserve(ds.details.len());
-            for &(o, l) in &ds.details {
-                self.map_scratch
-                    .detail_map
-                    .push(g.intern_detail(parts.slice(o, l)));
-            }
-            self.map_scratch.kind_map.clear();
-            self.map_scratch.kind_map.reserve(ds.kinds.len());
-            for &(o, l) in &ds.kinds {
-                self.map_scratch
-                    .kind_map
-                    .push(g.intern_kind(parts.slice(o, l)));
-            }
-
-            let mut edges = Vec::with_capacity(ds.edges.len());
-            for e in &ds.edges {
-                edges.push(CompactEdge {
-                    from_file: self.map_scratch.file_map[e.from_file as usize],
-                    from_sym: self.map_scratch.sym_map[e.from_sym as usize],
-                    to_file: self.map_scratch.file_map[e.to_file as usize],
-                    to_sym: self.map_scratch.sym_map[e.to_sym as usize],
-                    from_line: e.from_line,
-                    to_line: e.to_line,
-                    kind_src: e.kind_src,
-                    detail_id: self.map_scratch.detail_map[e.detail_id as usize],
-                });
-            }
-
-            let mut exports = Vec::with_capacity(ds.exports.len());
-            for ex in &ds.exports {
-                let (sig_off, sig_len) = g.push_raw(parts.slice(ex.sig_off, ex.sig_len));
-                let (hash_off, hash_len) = g.push_raw(parts.slice(ex.hash_off, ex.hash_len));
-                exports.push(CompactSegmentExport {
-                    sym_id: self.map_scratch.sym_map[ex.sym as usize],
-                    kind_id: self.map_scratch.kind_map[ex.kind_id as usize],
-                    sig_off,
-                    sig_len,
-                    hash_off,
-                    hash_len,
-                    line: ex.line,
-                });
-            }
-
-            LoadedSegment {
-                file_id,
-                file_path: Arc::from(norm_expected.as_ref()),
-                db_seq,
-                segment_hash: Arc::from(stored_hash),
-                edges: edges.into_boxed_slice(),
-                exports: exports.into_boxed_slice(),
-            }
-        };
-
-        let fid = loaded.file_id as usize;
-        if self.file_to_seq_vec.len() <= fid {
-            self.file_to_seq_vec.resize(fid + 1, None);
-        }
+        let loaded = self.map_scratch.load(
+            &mut self.interner,
+            parts.text,
+            ds,
+            &norm_expected,
+            db_seq,
+            stored_hash,
+        );
         anyhow::ensure!(
-            self.file_to_seq_vec[fid].is_none(),
+            !matches!(
+                self.file_to_seq_vec.get(loaded.file_id as usize),
+                Some(Some(_))
+            ),
             "duplicate segment for file {norm_expected}"
         );
-        let mem_seq = self.segs.len() as u32;
-        self.file_to_seq_vec[fid] = Some(mem_seq);
-        self.live_segments += 1;
-        self.total_edges += loaded.edges.len();
-        self.total_exports += loaded.exports.len();
-        self.segs.push(Some(Arc::new(loaded)));
-        self.max_seen_seq = self.max_seen_seq.max(db_seq);
+        self.append(loaded);
         Ok(())
     }
 
     pub fn finish(mut self) -> SegmentedSemanticGraph {
-        let total_files = {
-            let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
-            g.arena.files.len()
-        };
-        if self.file_to_seq_vec.len() < total_files {
-            self.file_to_seq_vec.resize(total_files, None);
-        }
+        self.file_to_seq_vec
+            .resize(self.interner.arena.files.len(), None);
+        let live_segments = self.segs.len();
         let seg_by_seq = ChunkedVec::from_vec(self.segs);
-        let file_to_seq = ChunkedVec::from_vec(self.file_to_seq_vec);
-        let (rev_tail, rev_file) = {
-            let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
-            build_reverse_indices(&g.arena, &seg_by_seq)
-        };
-        let next_db_seq = self
-            .manifest_next_db_seq
-            .max(self.max_seen_seq.saturating_add(1));
+        let (rev_tail, rev_file) = build_reverse_indices(&self.interner.arena, &seg_by_seq);
         SegmentedSemanticGraph {
-            interner: self.interner,
+            interner: Arc::new(RwLock::new(self.interner)),
             seg_by_seq,
-            file_to_seq,
+            file_to_seq: ChunkedVec::from_vec(self.file_to_seq_vec),
             rev_tail,
             rev_file,
-            live_segments: self.live_segments,
+            live_segments,
             total_edges: self.total_edges,
             total_exports: self.total_exports,
-            next_db_seq,
+            next_db_seq: self.next_db_seq,
         }
     }
 }
 
 impl SegmentedSemanticGraph {
     pub fn empty() -> Self {
-        Self {
-            interner: new_interner(),
-            seg_by_seq: ChunkedVec::new(),
-            file_to_seq: ChunkedVec::new(),
-            rev_tail: ChunkedVec::new(),
-            rev_file: ChunkedVec::new(),
-            live_segments: 0,
-            total_edges: 0,
-            total_exports: 0,
-            next_db_seq: 0,
-        }
+        let mut interner = ArenaBuilder::default();
+        interner.intern_detail("");
+        SegmentedGraphBuilder::new(interner, 0, 0).finish()
     }
 
     #[inline]
@@ -698,105 +658,34 @@ impl SegmentedSemanticGraph {
     pub fn build_and_encode_snapshot(
         snapshot: &SemanticIndexSnapshot,
     ) -> (Self, Vec<(i64, EncodedSegment)>) {
-        let mut group_idx: HashMap<Cow<'_, str>, usize> = HashMap::new();
-        let mut groups: Vec<(Cow<'_, str>, Vec<&SemanticEdge>, Vec<&ExportedSymbolSig>)> =
-            Vec::new();
-
-        for e in &snapshot.edges {
-            let norm = normalized_path(&e.from_file);
-            if let Some(&idx) = group_idx.get(&norm) {
-                groups[idx].1.push(e);
-            } else {
-                let idx = groups.len();
-                group_idx.insert(norm.clone(), idx);
-                groups.push((norm, vec![e], Vec::new()));
-            }
+        let groups = group_by_file(&snapshot.edges, &snapshot.exports);
+        let mut builder = SegmentedGraphBuilder::with_expected_counts(
+            groups.len(),
+            snapshot.edges.len(),
+            snapshot.exports.len(),
+            0,
+        );
+        let mut encoded = Vec::with_capacity(groups.len());
+        for group in groups {
+            let local = build_local_segment(
+                &group.path,
+                group.edges.into_iter(),
+                group.exports.into_iter(),
+            )
+            .expect("each file group contains an edge or export");
+            let seq = builder.next_db_seq;
+            let loaded = builder.map_scratch.load(
+                &mut builder.interner,
+                &local.text,
+                &local.records,
+                &group.path,
+                seq,
+                &local.encoded.segment_hash,
+            );
+            builder.append(loaded);
+            encoded.push((seq, local.encoded));
         }
-        for ex in &snapshot.exports {
-            let norm = normalized_path(&ex.file);
-            if let Some(&idx) = group_idx.get(&norm) {
-                groups[idx].2.push(ex);
-            } else {
-                let idx = groups.len();
-                group_idx.insert(norm.clone(), idx);
-                groups.push((norm, Vec::new(), vec![ex]));
-            }
-        }
-        drop(group_idx);
-
-        let est_syms = (snapshot.edges.len() / 4)
-            .saturating_add(snapshot.exports.len())
-            .max(groups.len() * 2)
-            .min(2_000_000);
-        let est_text = (snapshot.edges.len().saturating_add(snapshot.exports.len()))
-            .saturating_mul(24)
-            .min(128 * 1024 * 1024);
-        let interner = new_interner_with_capacity(groups.len() + 16, est_syms, est_text);
-        let mut segs: Vec<Option<Arc<LoadedSegment>>> = Vec::with_capacity(groups.len());
-        let mut file_to_seq_vec: Vec<Option<u32>> = Vec::with_capacity(groups.len() + 16);
-        let mut encoded_segments: Vec<(i64, EncodedSegment)> = Vec::with_capacity(groups.len());
-        let mut map_scratch = InternMapScratch::default();
-        let mut live_segments = 0usize;
-        let mut total_edges = 0usize;
-        let mut total_exports = 0usize;
-
-        {
-            let mut g = interner.write().unwrap_or_else(|e| e.into_inner());
-            for (norm_file, f_edges, f_exports) in groups {
-                let Some((enc, local_arena, local_edges, local_exports)) =
-                    build_local_segment_refs(&norm_file, &f_edges, &f_exports)
-                else {
-                    continue;
-                };
-                let db_seq = encoded_segments.len() as i64;
-                let mem_seq = segs.len() as u32;
-                let loaded = intern_local_segment_with_scratch(
-                    &mut g,
-                    &mut map_scratch,
-                    &local_arena,
-                    &local_edges,
-                    &local_exports,
-                    &norm_file,
-                    db_seq,
-                    &enc.segment_hash,
-                );
-                let fid = loaded.file_id as usize;
-                if file_to_seq_vec.len() <= fid {
-                    file_to_seq_vec.resize(fid + 1, None);
-                }
-                file_to_seq_vec[fid] = Some(mem_seq);
-                live_segments += 1;
-                total_edges += loaded.edges.len();
-                total_exports += loaded.exports.len();
-                segs.push(Some(Arc::new(loaded)));
-                encoded_segments.push((db_seq, enc));
-            }
-            if file_to_seq_vec.len() < g.arena.files.len() {
-                file_to_seq_vec.resize(g.arena.files.len(), None);
-            }
-        }
-
-        let seg_by_seq = ChunkedVec::from_vec(segs);
-        let file_to_seq = ChunkedVec::from_vec(file_to_seq_vec);
-        let (rev_tail, rev_file) = {
-            let g = interner.read().unwrap_or_else(|e| e.into_inner());
-            build_reverse_indices(&g.arena, &seg_by_seq)
-        };
-        let next_db_seq = encoded_segments.len() as i64;
-        (
-            Self {
-                interner,
-                seg_by_seq,
-                file_to_seq,
-                rev_tail,
-                rev_file,
-                live_segments,
-                total_edges,
-                total_exports,
-                next_db_seq,
-            },
-            encoded_segments,
-        )
+        (builder.finish(), encoded)
     }
 
     pub fn from_stored_segments(
@@ -816,139 +705,38 @@ impl SegmentedSemanticGraph {
     }
 
     pub fn from_legacy_csr(csr: &CsrSemanticGraph) -> Self {
-        let mut file_order: Vec<&str> = Vec::new();
-        let mut edge_groups: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut export_groups: HashMap<&str, Vec<usize>> = HashMap::new();
-
-        for (i, e) in csr.edges.iter().enumerate() {
-            let norm = csr.arena.file_str(e.from_file);
-            if !edge_groups.contains_key(norm) && !export_groups.contains_key(norm) {
-                file_order.push(norm);
+        // The entire legacy graph already uses one set of IDs. Preserve those IDs
+        // and split by file in first-seen order without translating every edge.
+        let files = csr.arena.files.len();
+        let mut builder =
+            SegmentedGraphBuilder::new(ArenaBuilder::from_arena(&csr.arena), files, 0);
+        let mut groups = vec![(Vec::new(), Vec::new()); files];
+        let mut order = Vec::new();
+        for edge in &csr.edges {
+            let (edges, _) = &mut groups[edge.from_file as usize];
+            if edges.is_empty() {
+                order.push(edge.from_file);
             }
-            edge_groups.entry(norm).or_default().push(i);
+            edges.push(*edge);
         }
-        for (i, ex) in csr.exports.iter().enumerate() {
-            let norm = csr.arena.file_str(ex.file);
-            if !edge_groups.contains_key(norm) && !export_groups.contains_key(norm) {
-                file_order.push(norm);
+        for export in &csr.exports {
+            let (edges, exports) = &mut groups[export.file as usize];
+            if edges.is_empty() && exports.is_empty() {
+                order.push(export.file);
             }
-            export_groups.entry(norm).or_default().push(i);
+            exports.push(*export);
         }
-
-        let interner = new_interner_with_capacity(
-            csr.arena.files.len() + 16,
-            csr.arena.syms.len() + 16,
-            csr.arena.files.len() * 24 + csr.arena.syms.len() * 24 + csr.exports.len() * 32,
-        );
-        let mut segs: Vec<Option<Arc<LoadedSegment>>> = Vec::with_capacity(file_order.len());
-        let mut file_to_seq_vec: Vec<Option<u32>> = Vec::with_capacity(csr.arena.files.len() + 16);
-        let mut live_segments = 0usize;
-        let mut total_edges = 0usize;
-        let mut total_exports = 0usize;
-
-        {
-            let mut g = interner.write().unwrap_or_else(|e| e.into_inner());
-            let mut file_map = Vec::with_capacity(csr.arena.files.len());
-            for &(o, l) in &csr.arena.files {
-                file_map.push(g.intern_file(csr.arena.slice(o, l)));
-            }
-            let mut sym_map = Vec::with_capacity(csr.arena.syms.len());
-            for s in &csr.arena.syms {
-                sym_map.push(g.intern_sym(csr.arena.slice(s.full_off, s.full_len)));
-            }
-            let mut detail_map = Vec::with_capacity(csr.arena.details.len());
-            for &(o, l) in &csr.arena.details {
-                detail_map.push(g.intern_detail(csr.arena.slice(o, l)));
-            }
-            let mut kind_map = Vec::with_capacity(csr.arena.kinds.len());
-            for &(o, l) in &csr.arena.kinds {
-                kind_map.push(g.intern_kind(csr.arena.slice(o, l)));
-            }
-
-            for norm_file in file_order {
-                let e_idxs = edge_groups.remove(norm_file).unwrap_or_default();
-                let x_idxs = export_groups.remove(norm_file).unwrap_or_default();
-                if e_idxs.is_empty() && x_idxs.is_empty() {
-                    continue;
-                }
-                let file_id = g.intern_file(norm_file);
-                let edges: Vec<CompactEdge> = e_idxs
-                    .into_iter()
-                    .map(|idx| {
-                        let e = csr.edges[idx];
-                        CompactEdge {
-                            from_file: file_map[e.from_file as usize],
-                            from_sym: sym_map[e.from_sym as usize],
-                            to_file: file_map[e.to_file as usize],
-                            to_sym: sym_map[e.to_sym as usize],
-                            from_line: e.from_line,
-                            to_line: e.to_line,
-                            kind_src: e.kind_src,
-                            detail_id: detail_map[e.detail_id as usize],
-                        }
-                    })
-                    .collect();
-                let exports: Vec<CompactSegmentExport> = x_idxs
-                    .into_iter()
-                    .map(|idx| {
-                        let ex = &csr.exports[idx];
-                        let (sig_off, sig_len) =
-                            g.push_raw(csr.arena.slice(ex.sig_off, ex.sig_len));
-                        let (hash_off, hash_len) =
-                            g.push_raw(csr.arena.slice(ex.hash_off, ex.hash_len));
-                        CompactSegmentExport {
-                            sym_id: sym_map[ex.sym as usize],
-                            kind_id: kind_map[ex.kind_id as usize],
-                            sig_off,
-                            sig_len,
-                            hash_off,
-                            hash_len,
-                            line: ex.line,
-                        }
-                    })
-                    .collect();
-                let db_seq = segs.len() as i64;
-                let mem_seq = segs.len() as u32;
-                let fid = file_id as usize;
-                if file_to_seq_vec.len() <= fid {
-                    file_to_seq_vec.resize(fid + 1, None);
-                }
-                file_to_seq_vec[fid] = Some(mem_seq);
-                live_segments += 1;
-                total_edges += edges.len();
-                total_exports += exports.len();
-                segs.push(Some(Arc::new(LoadedSegment {
-                    file_id,
-                    file_path: Arc::from(norm_file),
-                    db_seq,
-                    segment_hash: Arc::from(""),
-                    edges: edges.into_boxed_slice(),
-                    exports: exports.into_boxed_slice(),
-                })));
-            }
-            if file_to_seq_vec.len() < g.arena.files.len() {
-                file_to_seq_vec.resize(g.arena.files.len(), None);
-            }
+        for file_id in order {
+            let (edges, exports) = std::mem::take(&mut groups[file_id as usize]);
+            builder.append(LoadedSegment {
+                file_id,
+                db_seq: builder.next_db_seq,
+                segment_hash: Arc::from(""),
+                edges: edges.into_boxed_slice(),
+                exports: exports.into_boxed_slice(),
+            });
         }
-
-        let seg_by_seq = ChunkedVec::from_vec(segs);
-        let file_to_seq = ChunkedVec::from_vec(file_to_seq_vec);
-        let (rev_tail, rev_file) = {
-            let g = interner.read().unwrap_or_else(|e| e.into_inner());
-            build_reverse_indices(&g.arena, &seg_by_seq)
-        };
-        let next_db_seq = seg_by_seq.len() as i64;
-        Self {
-            interner,
-            seg_by_seq,
-            file_to_seq,
-            rev_tail,
-            rev_file,
-            live_segments,
-            total_edges,
-            total_exports,
-            next_db_seq,
-        }
+        builder.finish()
     }
 
     pub fn encode_all_segments(&self) -> Vec<(i64, EncodedSegment)> {
@@ -956,28 +744,11 @@ impl SegmentedSemanticGraph {
         let arena = &g.arena;
         let mut out = Vec::with_capacity(self.live_segments);
         for seg in self.seg_by_seq.iter().flatten() {
-            if let Some(enc) = Self::encode_segment_with_arena(arena, seg) {
+            if let Some(enc) = seg.encode(arena) {
                 out.push((seg.db_seq, enc));
             }
         }
         out
-    }
-
-    fn encode_segment_with_arena(
-        arena: &StringArena,
-        seg: &LoadedSegment,
-    ) -> Option<EncodedSegment> {
-        let edges: Vec<SemanticEdge> = seg
-            .edges
-            .iter()
-            .map(|&e| Self::materialize_edge_with_arena(arena, e))
-            .collect();
-        let exports: Vec<ExportedSymbolSig> = seg
-            .exports
-            .iter()
-            .map(|ex| Self::materialize_export_with_arena(arena, &seg.file_path, ex))
-            .collect();
-        encode_file_segment(&seg.file_path, &edges, &exports)
     }
 
     /// Applies an incremental file delta, returning `(prior_touched_exports, next_graph, plan)`
@@ -987,11 +758,11 @@ impl SegmentedSemanticGraph {
         delta: &SemanticDeltaUpdate,
         migrate_all: bool,
     ) -> (Vec<ExportedSymbolSig>, Self, SegmentedDeltaPlan) {
-        let touched_paths: HashSet<String> = delta
+        let touched_paths: HashSet<_> = delta
             .dirty_files
             .iter()
             .chain(&delta.removed_files)
-            .map(|f| norm_rel_path(f))
+            .map(|f| norm_rel_path_cow(f))
             .collect();
 
         // Collect prior exports ONLY for touched files (dirty_files ∪ removed_files), in prior mem_seq order.
@@ -1009,304 +780,145 @@ impl SegmentedSemanticGraph {
             let mut out = Vec::new();
             for seq in touched_seqs {
                 if let Some(seg) = self.seg_by_seq.get(seq as usize).and_then(|o| o.as_ref()) {
-                    out.reserve(seg.exports.len());
-                    for ex in seg.exports.iter() {
-                        out.push(Self::materialize_export_with_arena(
-                            &g.arena,
-                            &seg.file_path,
-                            ex,
-                        ));
-                    }
+                    out.extend(seg.exports.iter().map(|ex| g.arena.materialize_export(ex)));
                 }
             }
             out
         };
 
-        let mut delta_file_order: Vec<String> = Vec::new();
-        let mut delta_edges_by_file: HashMap<String, Vec<SemanticEdge>> = HashMap::new();
-        let mut delta_exports_by_file: HashMap<String, Vec<ExportedSymbolSig>> = HashMap::new();
-
-        for e in &delta.edges {
-            let norm = norm_rel_path(&e.from_file);
-            if !delta_edges_by_file.contains_key(&norm)
-                && !delta_exports_by_file.contains_key(&norm)
-            {
-                delta_file_order.push(norm.clone());
-            }
-            delta_edges_by_file.entry(norm).or_default().push(e.clone());
+        let mut groups = group_by_file(&delta.edges, &delta.exports);
+        // Keep supplied files in input order, followed by emptied files in path order.
+        let mut missing = touched_paths.clone();
+        for group in &groups {
+            missing.remove(&group.path);
         }
-        for ex in &delta.exports {
-            let norm = norm_rel_path(&ex.file);
-            if !delta_edges_by_file.contains_key(&norm)
-                && !delta_exports_by_file.contains_key(&norm)
-            {
-                delta_file_order.push(norm.clone());
-            }
-            delta_exports_by_file
-                .entry(norm)
-                .or_default()
-                .push(ex.clone());
-        }
+        let mut missing: Vec<_> = missing.into_iter().collect();
+        missing.sort_unstable();
+        groups.extend(missing.into_iter().map(|path| FileGroup {
+            path,
+            edges: Vec::new(),
+            exports: Vec::new(),
+        }));
 
-        // Defensive merge: if delta contains edges/exports for a file not listed in dirty/removed,
-        // preserve existing segment contents and append the new delta records (matching build_delta_csr).
+        let mut next_graph = self.clone();
+        let mut upserts = Vec::new();
+        let mut deletes = Vec::new();
+        let mut reused_segments = 0;
+        let mut retired = HashSet::new();
+        let mut tails = HashMap::new();
+        let mut files = HashMap::new();
+        let mut scratch = InternMapScratch::default();
         {
-            let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
-            for norm in &delta_file_order {
-                if touched_paths.contains(norm) {
-                    continue;
-                }
-                if let Some(fid) = g.arena.lookup_file_id(norm)
-                    && let Some(old_seq) = self.file_to_seq.get(fid as usize).copied().flatten()
-                    && let Some(old_seg) = self
-                        .seg_by_seq
-                        .get(old_seq as usize)
-                        .and_then(|o| o.as_ref())
+            let mut arena = self.interner.write().unwrap_or_else(|e| e.into_inner());
+            for group in groups {
+                let path = group.path;
+                let old_seq = arena
+                    .arena
+                    .lookup_file_id(&path)
+                    .and_then(|id| self.file_to_seq.get(id as usize).copied().flatten());
+                let old = old_seq.and_then(|seq| self.seg_by_seq.get(seq as usize)?.as_ref());
+                // A delta can add records to a file it did not mark dirty. Keep its old
+                // records first, including the first copy of any duplicate edge.
+                let mut old_edges = Vec::new();
+                let mut old_exports = Vec::new();
+                if let Some(segment) = old
+                    && !touched_paths.contains(&path)
                 {
-                    let mut merged_edges: Vec<SemanticEdge> = old_seg
-                        .edges
-                        .iter()
-                        .map(|&e| Self::materialize_edge_with_arena(&g.arena, e))
-                        .collect();
-                    if let Some(extra) = delta_edges_by_file.remove(norm) {
-                        merged_edges.extend(extra);
-                    }
-                    delta_edges_by_file.insert(norm.clone(), merged_edges);
-
-                    let mut merged_exports: Vec<ExportedSymbolSig> = old_seg
-                        .exports
-                        .iter()
-                        .map(|ex| {
-                            Self::materialize_export_with_arena(&g.arena, &old_seg.file_path, ex)
-                        })
-                        .collect();
-                    if let Some(extra) = delta_exports_by_file.remove(norm) {
-                        merged_exports.extend(extra);
-                    }
-                    delta_exports_by_file.insert(norm.clone(), merged_exports);
+                    old_edges.extend(
+                        segment
+                            .edges
+                            .iter()
+                            .map(|&e| arena.arena.materialize_edge(e)),
+                    );
+                    old_exports.extend(
+                        segment
+                            .exports
+                            .iter()
+                            .map(|ex| arena.arena.materialize_export(ex)),
+                    );
                 }
-            }
-        }
-
-        let mut files_to_process: Vec<String> = delta_file_order;
-        let seen_delta_files: HashSet<String> = files_to_process.iter().cloned().collect();
-        let mut extra_touched: Vec<String> = touched_paths
-            .iter()
-            .filter(|f| !seen_delta_files.contains(*f))
-            .cloned()
-            .collect();
-        extra_touched.sort_unstable();
-        files_to_process.extend(extra_touched);
-
-        let mut seg_by_seq = self.seg_by_seq.clone();
-        let mut file_to_seq = self.file_to_seq.clone();
-        let mut rev_tail = self.rev_tail.clone();
-        let mut rev_file = self.rev_file.clone();
-        let mut live_segments = self.live_segments;
-        let mut total_edges = self.total_edges;
-        let mut total_exports = self.total_exports;
-        let mut next_db_seq = self.next_db_seq;
-
-        let mut upserts: Vec<(i64, EncodedSegment)> = Vec::new();
-        let mut deletes: Vec<String> = Vec::new();
-        let mut reused_segments = 0usize;
-
-        let mut retired_mem_seqs: HashSet<u32> = HashSet::new();
-        let mut affected_tails: HashSet<u32> = HashSet::new();
-        let mut affected_files: HashSet<u32> = HashSet::new();
-        let mut added_tail_entries: HashMap<u32, Vec<SegEdgeKey>> = HashMap::new();
-        let mut added_file_entries: HashMap<u32, Vec<SegEdgeKey>> = HashMap::new();
-        let mut map_scratch = InternMapScratch::default();
-
-        {
-            let mut g = self.interner.write().unwrap_or_else(|e| e.into_inner());
-
-            for norm_file in files_to_process {
-                let f_edges = delta_edges_by_file.remove(&norm_file).unwrap_or_default();
-                let f_exports = delta_exports_by_file.remove(&norm_file).unwrap_or_default();
-                let old_entry = g.arena.lookup_file_id(&norm_file).and_then(|fid| {
-                    file_to_seq
-                        .get(fid as usize)
-                        .copied()
-                        .flatten()
-                        .map(|seq| (fid, seq))
-                });
-
-                match build_local_segment(&norm_file, &f_edges, &f_exports) {
-                    Some((enc, local_arena, local_edges, local_exports)) => {
-                        if let Some((_old_fid, old_mem_seq)) = old_entry
-                            && let Some(old_seg) = seg_by_seq
-                                .get(old_mem_seq as usize)
-                                .and_then(|o| o.as_ref())
-                            && !old_seg.segment_hash.is_empty()
-                            && old_seg.segment_hash.as_ref() == enc.segment_hash
-                        {
-                            reused_segments += 1;
-                            continue;
-                        }
-
-                        if let Some((old_fid, old_mem_seq)) = old_entry
-                            && let Some(old_seg) = seg_by_seq.take_option(old_mem_seq as usize)
-                        {
-                            retired_mem_seqs.insert(old_mem_seq);
-                            file_to_seq.set(old_fid as usize, None);
-                            live_segments = live_segments.saturating_sub(1);
-                            total_edges = total_edges.saturating_sub(old_seg.edges.len());
-                            total_exports = total_exports.saturating_sub(old_seg.exports.len());
-                            for e in old_seg.edges.iter() {
-                                let tid = g.arena.sym_tail_id(e.to_sym);
-                                if !g.arena.sym_str(e.to_sym).trim().is_empty() {
-                                    affected_tails.insert(tid);
-                                }
-                                affected_files.insert(e.to_file);
-                            }
-                        }
-
-                        let db_seq = next_db_seq;
-                        next_db_seq = next_db_seq.saturating_add(1);
-                        let mem_seq = seg_by_seq.len() as u32;
-                        let loaded = intern_local_segment_with_scratch(
-                            &mut g,
-                            &mut map_scratch,
-                            &local_arena,
-                            &local_edges,
-                            &local_exports,
-                            &norm_file,
-                            db_seq,
-                            &enc.segment_hash,
-                        );
-                        live_segments += 1;
-                        total_edges += loaded.edges.len();
-                        total_exports += loaded.exports.len();
-                        for (local_idx, e) in loaded.edges.iter().enumerate() {
-                            let key = pack_edge_key(mem_seq, local_idx);
-                            let tid = g.arena.sym_tail_id(e.to_sym);
-                            if !g.arena.sym_str(e.to_sym).trim().is_empty() {
-                                affected_tails.insert(tid);
-                                added_tail_entries.entry(tid).or_default().push(key);
-                            }
-                            affected_files.insert(e.to_file);
-                            added_file_entries.entry(e.to_file).or_default().push(key);
-                        }
-                        let new_fid = loaded.file_id as usize;
-                        if file_to_seq.len() <= new_fid {
-                            file_to_seq.resize_with(new_fid + 1, || None);
-                        }
-                        file_to_seq.set(new_fid, Some(mem_seq));
-                        seg_by_seq.push(Some(Arc::new(loaded)));
-                        upserts.push((db_seq, enc));
+                let replacement = build_local_segment(
+                    &path,
+                    old_edges.iter().chain(group.edges),
+                    old_exports.iter().chain(group.exports),
+                );
+                if let (Some(seq), Some(segment)) = (old_seq, old) {
+                    if replacement.as_ref().is_some_and(|new| {
+                        segment.segment_hash.as_ref() == new.encoded.segment_hash
+                    }) {
+                        reused_segments += 1;
+                        continue;
                     }
-                    None => {
-                        if let Some((old_fid, old_mem_seq)) = old_entry
-                            && let Some(old_seg) = seg_by_seq.take_option(old_mem_seq as usize)
-                        {
-                            retired_mem_seqs.insert(old_mem_seq);
-                            file_to_seq.set(old_fid as usize, None);
-                            live_segments = live_segments.saturating_sub(1);
-                            total_edges = total_edges.saturating_sub(old_seg.edges.len());
-                            total_exports = total_exports.saturating_sub(old_seg.exports.len());
-                            for e in old_seg.edges.iter() {
-                                let tid = g.arena.sym_tail_id(e.to_sym);
-                                if !g.arena.sym_str(e.to_sym).trim().is_empty() {
-                                    affected_tails.insert(tid);
-                                }
-                                affected_files.insert(e.to_file);
-                            }
-                            deletes.push(norm_file);
-                        }
+                    retired.insert(seq);
+                    next_graph.seg_by_seq.set(seq as usize, None);
+                    next_graph.file_to_seq.set(segment.file_id as usize, None);
+                    next_graph.live_segments -= 1;
+                    next_graph.total_edges -= segment.edges.len();
+                    next_graph.total_exports -= segment.exports.len();
+                    mark_postings(&arena.arena, segment, None, &mut tails, &mut files);
+                    if replacement.is_none() {
+                        deletes.push(path.into_owned());
+                        continue;
                     }
                 }
+                let Some(local) = replacement else { continue };
+                let db_seq = next_graph.next_db_seq;
+                next_graph.next_db_seq = db_seq.saturating_add(1);
+                let seq = next_graph.seg_by_seq.len() as u32;
+                let segment = scratch.load(
+                    &mut arena,
+                    &local.text,
+                    &local.records,
+                    &path,
+                    db_seq,
+                    &local.encoded.segment_hash,
+                );
+                mark_postings(&arena.arena, &segment, Some(seq), &mut tails, &mut files);
+                next_graph.live_segments += 1;
+                next_graph.total_edges += segment.edges.len();
+                next_graph.total_exports += segment.exports.len();
+                let file = segment.file_id as usize;
+                next_graph.file_to_seq.resize_with(file + 1, || None);
+                next_graph.file_to_seq.set(file, Some(seq));
+                next_graph.seg_by_seq.push(Some(Arc::new(segment)));
+                upserts.push((db_seq, local.encoded));
             }
-
-            let target_tails_len = g.arena.tails.len();
-            if rev_tail.len() < target_tails_len {
-                rev_tail.resize_with(target_tails_len, || Arc::from([]));
-            }
-            let target_files_len = g.arena.files.len();
-            if rev_file.len() < target_files_len {
-                rev_file.resize_with(target_files_len, || Arc::from([]));
-            }
-            if file_to_seq.len() < target_files_len {
-                file_to_seq.resize_with(target_files_len, || None);
-            }
+            next_graph
+                .rev_tail
+                .resize_with(arena.arena.tails.len(), || Arc::from([]));
+            next_graph
+                .rev_file
+                .resize_with(arena.arena.files.len(), || Arc::from([]));
+            next_graph
+                .file_to_seq
+                .resize_with(arena.arena.files.len(), || None);
         }
-
-        for tid in affected_tails {
-            let idx = tid as usize;
-            let added = added_tail_entries.remove(&tid).unwrap_or_default();
-            let prev_slice = rev_tail.get(idx).expect("rev_tail resized");
-            let mut next_vec = Vec::with_capacity(prev_slice.len() + added.len());
-            for &key in prev_slice.iter() {
-                let (seq, _) = unpack_edge_key(key);
-                if !retired_mem_seqs.contains(&seq) {
-                    next_vec.push(key);
-                }
-            }
-            next_vec.extend(added);
-            rev_tail.set(idx, Arc::from(next_vec));
-        }
-
-        for fid in affected_files {
-            let idx = fid as usize;
-            let added = added_file_entries.remove(&fid).unwrap_or_default();
-            let prev_slice = rev_file.get(idx).expect("rev_file resized");
-            let mut next_vec = Vec::with_capacity(prev_slice.len() + added.len());
-            for &key in prev_slice.iter() {
-                let (seq, _) = unpack_edge_key(key);
-                if !retired_mem_seqs.contains(&seq) {
-                    next_vec.push(key);
-                }
-            }
-            next_vec.extend(added);
-            rev_file.set(idx, Arc::from(next_vec));
-        }
-
-        let mut next_graph = Self {
-            interner: Arc::clone(&self.interner),
-            seg_by_seq,
-            file_to_seq,
-            rev_tail,
-            rev_file,
-            live_segments,
-            total_edges,
-            total_exports,
-            next_db_seq,
-        };
+        update_postings(&mut next_graph.rev_tail, tails, &retired);
+        update_postings(&mut next_graph.rev_file, files, &retired);
 
         if migrate_all {
-            let mut all_upserts = Vec::with_capacity(next_graph.live_segments);
-            let mut hash_updates: Vec<(usize, Arc<LoadedSegment>)> = Vec::new();
-            {
-                let g = next_graph
-                    .interner
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                for (seq, slot) in next_graph.seg_by_seq.iter().enumerate() {
-                    let Some(seg) = slot.as_ref() else {
-                        continue;
-                    };
-                    if let Some(enc) = Self::encode_segment_with_arena(&g.arena, seg) {
-                        if seg.segment_hash.as_ref() != enc.segment_hash {
-                            hash_updates.push((
-                                seq,
-                                Arc::new(LoadedSegment {
-                                    file_id: seg.file_id,
-                                    file_path: Arc::clone(&seg.file_path),
-                                    db_seq: seg.db_seq,
-                                    segment_hash: Arc::from(enc.segment_hash.as_str()),
-                                    edges: seg.edges.clone(),
-                                    exports: seg.exports.clone(),
-                                }),
-                            ));
-                        }
-                        all_upserts.push((seg.db_seq, enc));
-                    }
+            // New segments already have their final encoding and follow every original slot.
+            let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+            let mut migrated = Vec::with_capacity(next_graph.live_segments);
+            for (seq, slot) in self.seg_by_seq.iter().enumerate() {
+                let Some(seg) = slot else { continue };
+                if retired.contains(&(seq as u32)) {
+                    continue;
                 }
+                let Some(enc) = seg.encode(&g.arena) else {
+                    continue;
+                };
+                if seg.segment_hash.as_ref() != enc.segment_hash {
+                    let updated = LoadedSegment {
+                        segment_hash: Arc::from(enc.segment_hash.as_str()),
+                        ..(**seg).clone()
+                    };
+                    next_graph.seg_by_seq.set(seq, Some(Arc::new(updated)));
+                }
+                migrated.push((seg.db_seq, enc));
             }
-            for (seq, updated_seg) in hash_updates {
-                next_graph.seg_by_seq.set(seq, Some(updated_seg));
-            }
-            upserts = all_upserts;
+            migrated.append(&mut upserts);
+            upserts = migrated;
             deletes.clear();
         }
 
@@ -1336,132 +948,33 @@ impl SegmentedSemanticGraph {
     }
 
     fn compact_seq_slots(&mut self) {
-        let mut new_segs: Vec<Option<Arc<LoadedSegment>>> = Vec::with_capacity(self.live_segments);
-        let mut seq_remap: HashMap<u32, u32> = HashMap::with_capacity(self.live_segments);
-        let mut new_file_to_seq_vec: Vec<Option<u32>> = vec![None; self.file_to_seq.len()];
-
-        for (old_seq, seg_opt) in self.seg_by_seq.iter().enumerate() {
-            let Some(seg) = seg_opt else {
-                continue;
-            };
-            let new_seq = new_segs.len() as u32;
-            seq_remap.insert(old_seq as u32, new_seq);
-            let fid = seg.file_id as usize;
-            if new_file_to_seq_vec.len() <= fid {
-                new_file_to_seq_vec.resize(fid + 1, None);
-            }
-            new_file_to_seq_vec[fid] = Some(new_seq);
-            new_segs.push(Some(Arc::clone(seg)));
+        let arena = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(self.live_segments);
+        let mut files = vec![None; arena.arena.files.len()];
+        for segment in self.seg_by_seq.iter().flatten() {
+            files[segment.file_id as usize] = Some(live.len() as u32);
+            live.push(Some(Arc::clone(segment)));
         }
-
-        let remap_list = |list: &Arc<[SegEdgeKey]>| -> Arc<[SegEdgeKey]> {
-            if list.is_empty() {
-                return Arc::clone(list);
-            }
-            let mapped: Vec<SegEdgeKey> = list
-                .iter()
-                .filter_map(|&key| {
-                    let (old_seq, local_idx) = unpack_edge_key(key);
-                    seq_remap
-                        .get(&old_seq)
-                        .map(|&new_seq| pack_edge_key(new_seq, local_idx))
-                })
-                .collect();
-            Arc::from(mapped)
-        };
-
-        self.rev_tail = ChunkedVec::from_vec(self.rev_tail.iter().map(remap_list).collect());
-        self.rev_file = ChunkedVec::from_vec(self.rev_file.iter().map(remap_list).collect());
-        self.seg_by_seq = ChunkedVec::from_vec(new_segs);
-        self.file_to_seq = ChunkedVec::from_vec(new_file_to_seq_vec);
+        self.seg_by_seq = ChunkedVec::from_vec(live);
+        self.file_to_seq = ChunkedVec::from_vec(files);
+        (self.rev_tail, self.rev_file) = build_reverse_indices(&arena.arena, &self.seg_by_seq);
     }
 
     fn compact_with_fresh_interner(&mut self) {
         let old_g = self.interner.read().unwrap_or_else(|e| e.into_inner());
         let old_arena = &old_g.arena;
-        let fresh_interner = new_interner_with_capacity(
-            self.live_segments + 16,
-            (self.total_edges / 4)
-                .saturating_add(self.total_exports)
-                .min(2_000_000),
-            (self.total_edges.saturating_add(self.total_exports))
-                .saturating_mul(24)
-                .min(128 * 1024 * 1024),
+        let mut builder = SegmentedGraphBuilder::with_expected_counts(
+            self.live_segments,
+            self.total_edges,
+            self.total_exports,
+            self.next_db_seq,
         );
-        let mut new_segs: Vec<Option<Arc<LoadedSegment>>> = Vec::with_capacity(self.live_segments);
-        let mut new_file_to_seq_vec: Vec<Option<u32>> = Vec::with_capacity(self.live_segments + 16);
-
-        {
-            let mut g = fresh_interner.write().unwrap_or_else(|e| e.into_inner());
-            for seg in self.seg_by_seq.iter().flatten() {
-                let file_id = g.intern_file(&seg.file_path);
-                let edges: Vec<CompactEdge> = seg
-                    .edges
-                    .iter()
-                    .map(|e| CompactEdge {
-                        from_file: g.intern_file(old_arena.file_str(e.from_file)),
-                        from_sym: g.intern_sym(old_arena.sym_str(e.from_sym)),
-                        to_file: g.intern_file(old_arena.file_str(e.to_file)),
-                        to_sym: g.intern_sym(old_arena.sym_str(e.to_sym)),
-                        from_line: e.from_line,
-                        to_line: e.to_line,
-                        kind_src: e.kind_src,
-                        detail_id: g.intern_detail(old_arena.detail_str(e.detail_id)),
-                    })
-                    .collect();
-                let exports: Vec<CompactSegmentExport> = seg
-                    .exports
-                    .iter()
-                    .map(|ex| {
-                        let sym_id = g.intern_sym(old_arena.sym_str(ex.sym_id));
-                        let kind_id = g.intern_kind(old_arena.kind_str(ex.kind_id));
-                        let (sig_off, sig_len) =
-                            g.push_raw(old_arena.slice(ex.sig_off, ex.sig_len));
-                        let (hash_off, hash_len) =
-                            g.push_raw(old_arena.slice(ex.hash_off, ex.hash_len));
-                        CompactSegmentExport {
-                            sym_id,
-                            kind_id,
-                            sig_off,
-                            sig_len,
-                            hash_off,
-                            hash_len,
-                            line: ex.line,
-                        }
-                    })
-                    .collect();
-                let new_seq = new_segs.len() as u32;
-                let fid = file_id as usize;
-                if new_file_to_seq_vec.len() <= fid {
-                    new_file_to_seq_vec.resize(fid + 1, None);
-                }
-                new_file_to_seq_vec[fid] = Some(new_seq);
-                new_segs.push(Some(Arc::new(LoadedSegment {
-                    file_id,
-                    file_path: Arc::clone(&seg.file_path),
-                    db_seq: seg.db_seq,
-                    segment_hash: Arc::clone(&seg.segment_hash),
-                    edges: edges.into_boxed_slice(),
-                    exports: exports.into_boxed_slice(),
-                })));
-            }
-            if new_file_to_seq_vec.len() < g.arena.files.len() {
-                new_file_to_seq_vec.resize(g.arena.files.len(), None);
-            }
+        for seg in self.seg_by_seq.iter().flatten() {
+            let remapped = seg.remap(old_arena, &mut builder.interner);
+            builder.append(remapped);
         }
         drop(old_g);
-
-        let seg_by_seq = ChunkedVec::from_vec(new_segs);
-        let file_to_seq = ChunkedVec::from_vec(new_file_to_seq_vec);
-        let (rev_tail, rev_file) = {
-            let g = fresh_interner.read().unwrap_or_else(|e| e.into_inner());
-            build_reverse_indices(&g.arena, &seg_by_seq)
-        };
-        self.interner = fresh_interner;
-        self.seg_by_seq = seg_by_seq;
-        self.file_to_seq = file_to_seq;
-        self.rev_tail = rev_tail;
-        self.rev_file = rev_file;
+        *self = builder.finish();
     }
 
     #[inline]
@@ -1497,98 +1010,10 @@ impl SegmentedSemanticGraph {
     }
 
     #[inline]
-    fn rev_file_edges(&self, arena: &StringArena, norm_file: &str) -> &[SegEdgeKey] {
-        let Some(fid) = arena.lookup_file_id(norm_file) else {
-            return &[];
-        };
+    fn rev_file_edges(&self, fid: u32) -> &[SegEdgeKey] {
         self.rev_file
             .get(fid as usize)
             .map_or(&[], |list| list.as_ref())
-    }
-
-    fn files_in_scope<'a>(&self, arena: &'a StringArena, paths: &HashSet<&str>) -> Vec<&'a str> {
-        let mut files = Vec::new();
-        let mut directories = HashSet::new();
-        for &path in paths {
-            if !path.is_empty()
-                && let Some(id) = arena.lookup_file_id(path)
-                && self.is_live_file_id(id)
-            {
-                files.push(arena.file_str(id));
-            } else {
-                directories.insert(path);
-            }
-        }
-        if !directories.is_empty() {
-            files.extend(
-                arena
-                    .file_index
-                    .iter()
-                    .filter(|&(file, &fid)| {
-                        self.is_live_file_id(fid)
-                            && !paths.contains(file.as_str())
-                            && file
-                                .match_indices('/')
-                                .any(|(i, _)| directories.contains(&file[..i]))
-                    })
-                    .map(|(file, _)| file.as_str()),
-            );
-        }
-        files
-    }
-
-    fn materialize_edge_with_arena(arena: &StringArena, e: CompactEdge) -> SemanticEdge {
-        let (kind, source) = unpack_kind_source(e.kind_src);
-        SemanticEdge {
-            from_file: arena.file_str(e.from_file).to_string(),
-            from_symbol: arena.sym_str(e.from_sym).to_string(),
-            from_line: e.from_line as usize,
-            to_file: arena.file_str(e.to_file).to_string(),
-            to_symbol: arena.sym_str(e.to_sym).to_string(),
-            to_line: e.to_line as usize,
-            kind,
-            source,
-            detail: arena.detail_str(e.detail_id).to_string(),
-        }
-    }
-
-    fn materialize_export_with_arena(
-        arena: &StringArena,
-        file_path: &str,
-        ex: &CompactSegmentExport,
-    ) -> ExportedSymbolSig {
-        ExportedSymbolSig {
-            file: file_path.to_string(),
-            symbol: arena.sym_str(ex.sym_id).to_string(),
-            kind: arena.kind_str(ex.kind_id).to_string(),
-            signature: arena.slice(ex.sig_off, ex.sig_len).to_string(),
-            sig_hash: arena.slice(ex.hash_off, ex.hash_len).to_string(),
-            line: ex.line as usize,
-        }
-    }
-
-    fn matching_trait_edge_keys(
-        &self,
-        arena: &StringArena,
-        queries: &SymbolQueries<'_>,
-    ) -> Vec<SegEdgeKey> {
-        if queries.is_empty() {
-            return Vec::new();
-        }
-        let mut matched = Vec::new();
-        for tail in queries.tails() {
-            for &key in self.rev_tail_edges(arena, tail) {
-                let edge = self.edge_at(key);
-                if edge.kind() == EdgeKind::ImplementsTrait
-                    && queries.matches(arena.sym_str(edge.to_sym))
-                {
-                    matched.push(key);
-                }
-            }
-        }
-        matched.sort_unstable();
-        matched.dedup();
-        matched
     }
 
     fn second_hop_edge_keys<'a>(
@@ -1596,44 +1021,13 @@ impl SegmentedSemanticGraph {
         arena: &StringArena,
         callers: impl Iterator<Item = (&'a str, &'a str)>,
     ) -> Vec<SegEdgeKey> {
-        let mut by_file = HashMap::<_, SymbolQueries>::new();
-        for (file, symbol) in callers {
-            by_file.entry(file).or_default().insert(symbol);
-        }
-        let mut result = Vec::new();
-        for (file, queries) in by_file {
-            let incoming = self.rev_file_edges(arena, file);
-            if incoming.is_empty() {
-                continue;
-            }
-            let mut collect = |keys: &[SegEdgeKey]| {
-                for &key in keys {
-                    let edge = self.edge_at(key);
-                    if arena.file_str(edge.to_file) != file
-                        || matches!(edge.kind(), EdgeKind::Imports | EdgeKind::ReExports)
-                        || (edge.from_file == edge.to_file && edge.from_sym == edge.to_sym)
-                        || !queries.matches(arena.sym_str(edge.to_sym))
-                    {
-                        continue;
-                    }
-                    result.push(key);
-                }
-            };
-            let count: usize = queries
-                .tails()
-                .map(|t| self.rev_tail_edges(arena, t).len())
-                .sum();
-            if incoming.len() <= count {
-                collect(incoming);
-            } else {
-                for tail in queries.tails() {
-                    collect(self.rev_tail_edges(arena, tail));
-                }
-            }
-        }
-        result.sort_unstable();
-        result.dedup();
-        result
+        second_hop_keys(
+            arena,
+            callers,
+            |file| self.rev_file_edges(file),
+            |tail| self.rev_tail_edges(arena, tail),
+            |key| self.edge_at(key),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1652,7 +1046,7 @@ impl SegmentedSemanticGraph {
 
         let normalized = normalized_targets(paths);
         let scope: HashSet<&str> = normalized.iter().map(|p| p.trim_end_matches('/')).collect();
-        let target_paths = self.files_in_scope(arena, &scope);
+        let target_paths = arena.files_in_scope_if(&scope, |id| self.is_live_file_id(id));
         let target_ids: HashSet<u32> = target_paths
             .iter()
             .filter_map(|p| arena.lookup_file_id(p))
@@ -1693,13 +1087,13 @@ impl SegmentedSemanticGraph {
             for ex in seg.exports.iter() {
                 let matches_target = if has_symbols {
                     seg_may_match
-                        && tails.contains(&arena.sym_tail_id(ex.sym_id))
-                        && seeds.matches(arena.sym_str(ex.sym_id))
+                        && tails.contains(&arena.sym_tail_id(ex.sym))
+                        && seeds.matches(arena.sym_str(ex.sym))
                 } else {
                     seg_may_match
                 };
                 if matches_target {
-                    let symbol = arena.sym_str(ex.sym_id);
+                    let symbol = arena.sym_str(ex.sym);
                     if !has_symbols {
                         seeds.insert(symbol);
                     }
@@ -1707,32 +1101,28 @@ impl SegmentedSemanticGraph {
                 } else if !seg_in_extra {
                     continue;
                 }
-                exports.push(Self::materialize_export_with_arena(
-                    arena,
-                    &seg.file_path,
-                    ex,
-                ));
+                exports.push(arena.materialize_export(ex));
             }
         }
 
-        let mut seen_edges = HashSet::new();
+        let mut edge_keys = Vec::new();
         if !has_symbols {
-            for file in &target_paths {
-                seen_edges.extend(self.rev_file_edges(arena, file).iter().copied());
+            for &file in &target_ids {
+                edge_keys.extend_from_slice(self.rev_file_edges(file));
             }
         }
         for tail in seeds.tails() {
             for &key in self.rev_tail_edges(arena, tail) {
                 let edge = self.edge_at(key);
                 let to_file = arena.file_str(edge.to_file);
-                if (to_file.is_empty() || in_file_scope(edge.to_file))
+                if (to_file.is_empty() || (has_symbols && in_file_scope(edge.to_file)))
                     && seeds.matches(arena.sym_str(edge.to_sym))
                 {
-                    seen_edges.insert(key);
+                    edge_keys.push(key);
                 }
             }
         }
-        let callers = seen_edges.iter().map(|&key| {
+        let callers = edge_keys.iter().map(|&key| {
             let edge = self.edge_at(key);
             let target = arena.sym_str(edge.to_sym);
             if seeds.matches(target) || edge.kind() == EdgeKind::ImplementsTrait {
@@ -1741,10 +1131,14 @@ impl SegmentedSemanticGraph {
             (arena.file_str(edge.from_file), arena.sym_str(edge.from_sym))
         });
         let second = self.second_hop_edge_keys(arena, callers);
-        seen_edges.extend(second);
-        seen_edges.extend(self.matching_trait_edge_keys(arena, &traits));
-        let mut edge_keys: Vec<SegEdgeKey> = seen_edges.into_iter().collect();
-        edge_keys.sort_unstable();
+        edge_keys.extend(second);
+        edge_keys.extend(trait_keys(
+            arena,
+            &traits,
+            |tail| self.rev_tail_edges(arena, tail),
+            |key| self.edge_at(key),
+        ));
+        let edge_keys = sorted_keys(edge_keys);
 
         SemanticIndexSnapshot {
             worktree_id: worktree_id.into(),
@@ -1753,7 +1147,7 @@ impl SegmentedSemanticGraph {
             tree_stamp: tree_stamp.into(),
             edges: edge_keys
                 .into_iter()
-                .map(|key| Self::materialize_edge_with_arena(arena, self.edge_at(key)))
+                .map(|key| arena.materialize_edge(self.edge_at(key)))
                 .collect(),
             exports,
         }
@@ -1775,13 +1169,13 @@ impl SegmentedSemanticGraph {
         let caller_refs = callers
             .iter()
             .map(|(file, symbol)| (file.as_str(), symbol.as_str()));
-        let edge_keys = self.second_hop_edge_keys(arena, caller_refs);
+        let edge_keys = sorted_keys(self.second_hop_edge_keys(arena, caller_refs));
         if edge_keys.is_empty() {
             return None;
         }
         let edges = edge_keys
             .into_iter()
-            .map(|key| Self::materialize_edge_with_arena(arena, self.edge_at(key)))
+            .map(|key| arena.materialize_edge(self.edge_at(key)))
             .collect();
         Some(SemanticIndexSnapshot {
             worktree_id: worktree_id.into(),
@@ -1796,17 +1190,15 @@ impl SegmentedSemanticGraph {
     pub fn all_exports(&self) -> Vec<ExportedSymbolSig> {
         let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
         let arena = &g.arena;
-        let mut out = Vec::with_capacity(self.total_exports);
+        self.collect_exports(arena)
+    }
+
+    fn collect_exports(&self, arena: &StringArena) -> Vec<ExportedSymbolSig> {
+        let mut exports = Vec::with_capacity(self.total_exports);
         for seg in self.seg_by_seq.iter().flatten() {
-            for ex in seg.exports.iter() {
-                out.push(Self::materialize_export_with_arena(
-                    arena,
-                    &seg.file_path,
-                    ex,
-                ));
-            }
+            exports.extend(seg.exports.iter().map(|ex| arena.materialize_export(ex)));
         }
-        out
+        exports
     }
 
     pub fn to_snapshot(
@@ -1819,19 +1211,10 @@ impl SegmentedSemanticGraph {
         let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
         let arena = &g.arena;
         let mut edges = Vec::with_capacity(self.total_edges);
-        let mut exports = Vec::with_capacity(self.total_exports);
         for seg in self.seg_by_seq.iter().flatten() {
-            for &e in seg.edges.iter() {
-                edges.push(Self::materialize_edge_with_arena(arena, e));
-            }
-            for ex in seg.exports.iter() {
-                exports.push(Self::materialize_export_with_arena(
-                    arena,
-                    &seg.file_path,
-                    ex,
-                ));
-            }
+            edges.extend(seg.edges.iter().map(|&e| arena.materialize_edge(e)));
         }
+        let exports = self.collect_exports(arena);
         SemanticIndexSnapshot {
             worktree_id,
             lang,
@@ -1848,38 +1231,10 @@ mod tests {
     use super::*;
     use crate::EdgeSource;
     use crate::impact_query::{matching_trait_edges, second_hop_edges};
+    use crate::test_semantic::{self, mk_export};
 
-    fn mk_edge(
-        ff: &str,
-        fs: &str,
-        fl: usize,
-        tf: &str,
-        ts: &str,
-        tl: usize,
-        kind: EdgeKind,
-    ) -> SemanticEdge {
-        SemanticEdge {
-            from_file: ff.into(),
-            from_symbol: fs.into(),
-            from_line: fl,
-            to_file: tf.into(),
-            to_symbol: ts.into(),
-            to_line: tl,
-            kind,
-            source: EdgeSource::SyntaxInferred,
-            detail: "d".into(),
-        }
-    }
-
-    fn mk_export(file: &str, sym: &str, line: usize) -> ExportedSymbolSig {
-        ExportedSymbolSig {
-            file: file.into(),
-            symbol: sym.into(),
-            kind: "fn".into(),
-            signature: format!("pub fn {sym}()"),
-            sig_hash: format!("h_{sym}"),
-            line,
-        }
+    fn mk_edge(from: (&str, &str, usize), to: (&str, &str, usize), kind: EdgeKind) -> SemanticEdge {
+        SemanticEdge::new(from, to, kind, EdgeSource::SyntaxInferred, "d")
     }
 
     fn query_legacy_csr(
@@ -1982,80 +1337,59 @@ mod tests {
         let mut ids: Vec<u32> = seen.into_iter().collect();
         ids.sort_unstable();
         SemanticIndexSnapshot {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            tree_stamp: "t".into(),
             edges: ids
                 .into_iter()
                 .map(|i| csr.materialize_edge(i as usize))
                 .collect(),
             exports,
+            ..test_semantic::rust_snapshot("t")
         }
     }
 
     #[test]
     fn segmented_graph_matches_monolithic_csr_item_for_item_across_deltas() {
+        let duplicate = mk_edge(
+            ("mid.rs", "B::mid.", 1),
+            ("src/a.rs", "A::run", 1),
+            EdgeKind::Calls,
+        );
         let initial = SemanticIndexSnapshot {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            tree_stamp: "t0".into(),
             edges: vec![
+                duplicate.clone(),
+                duplicate,
                 mk_edge(
-                    "mid.rs",
-                    "B::mid.",
-                    1,
-                    "src/a.rs",
-                    "A::run",
-                    1,
+                    ("top.rs", "top", 2),
+                    ("mid.rs", "B::mid", 1),
                     EdgeKind::Calls,
                 ),
                 mk_edge(
-                    "mid.rs",
-                    "B::mid.",
-                    1,
-                    "src/a.rs",
-                    "A::run",
-                    1,
+                    ("other.rs", "other", 3),
+                    ("other/mid.rs", "B::mid", 1),
                     EdgeKind::Calls,
                 ),
-                mk_edge("top.rs", "top", 2, "mid.rs", "B::mid", 1, EdgeKind::Calls),
+                mk_edge(("client.rs", "call", 4), ("", "A::run", 1), EdgeKind::Calls),
                 mk_edge(
-                    "other.rs",
-                    "other",
-                    3,
-                    "other/mid.rs",
-                    "B::mid",
-                    1,
-                    EdgeKind::Calls,
-                ),
-                mk_edge("client.rs", "call", 4, "", "A::run", 1, EdgeKind::Calls),
-                mk_edge(
-                    "impl.rs",
-                    "Impl",
-                    5,
-                    "trait.rs",
-                    "A",
-                    1,
+                    ("impl.rs", "Impl", 5),
+                    ("trait.rs", "A", 1),
                     EdgeKind::ImplementsTrait,
                 ),
                 mk_edge(
-                    "alt.rs",
-                    "alt",
-                    6,
-                    "src/a.rs",
-                    "A::stop",
-                    1,
+                    ("alt.rs", "alt", 6),
+                    ("src/a.rs", "A::stop", 1),
                     EdgeKind::Calls,
                 ),
-                mk_edge("entry.rs", "entry", 7, "alt.rs", "alt.", 1, EdgeKind::Calls),
+                mk_edge(
+                    ("entry.rs", "entry", 7),
+                    ("alt.rs", "alt.", 1),
+                    EdgeKind::Calls,
+                ),
             ],
             exports: vec![
                 mk_export("src/a.rs", "A::run", 1),
                 mk_export("src/a.rs", "A::stop", 10),
                 mk_export("mid.rs", "B::mid", 1),
             ],
+            ..test_semantic::rust_snapshot("t0")
         };
 
         let legacy = CsrSemanticGraph::from_snapshots([&initial]);
@@ -2108,34 +1442,22 @@ mod tests {
         }
 
         let delta = SemanticDeltaUpdate {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            prev_tree_stamp: "t0".into(),
-            tree_stamp: "t1".into(),
             dirty_files: vec!["mid.rs".into(), "new.rs".into()],
             removed_files: vec!["alt.rs".into()],
             edges: vec![
                 mk_edge(
-                    "mid.rs",
-                    "B::mid_v2",
-                    11,
-                    "src/a.rs",
-                    "A::run",
-                    1,
+                    ("mid.rs", "B::mid_v2", 11),
+                    ("src/a.rs", "A::run", 1),
                     EdgeKind::Calls,
                 ),
                 mk_edge(
-                    "new.rs",
-                    "new_caller",
-                    20,
-                    "mid.rs",
-                    "B::mid_v2",
-                    11,
+                    ("new.rs", "new_caller", 20),
+                    ("mid.rs", "B::mid_v2", 11),
                     EdgeKind::Calls,
                 ),
             ],
             exports: vec![mk_export("mid.rs", "B::mid_v2", 11)],
+            ..test_semantic::rust_delta("t0", "t1")
         };
 
         let (prev_exports, next_seg, plan) = reloaded.apply_delta(&delta, false);
@@ -2157,12 +1479,9 @@ mod tests {
             .collect();
         mon_exports.extend(delta.exports.clone());
         let next_legacy = CsrSemanticGraph::from_snapshots([&SemanticIndexSnapshot {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            tree_stamp: "t1".into(),
             edges: mon_edges,
             exports: mon_exports,
+            ..test_semantic::rust_snapshot("t1")
         }]);
 
         let seg_snap = next_seg.to_snapshot("wt".into(), "rust".into(), "cfg".into(), "t1".into());
@@ -2199,36 +1518,23 @@ mod tests {
     #[test]
     fn compaction_preserves_queries_and_snapshots() {
         let initial = SemanticIndexSnapshot {
-            worktree_id: "wt".into(),
-            lang: "rust".into(),
-            config_hash: "cfg".into(),
-            tree_stamp: "t0".into(),
             edges: vec![
-                mk_edge("a.rs", "fa", 1, "b.rs", "fb", 1, EdgeKind::Calls),
-                mk_edge("c.rs", "fc", 2, "a.rs", "fa", 1, EdgeKind::Calls),
+                mk_edge(("a.rs", "fa", 1), ("b.rs", "fb", 1), EdgeKind::Calls),
+                mk_edge(("c.rs", "fc", 2), ("a.rs", "fa", 1), EdgeKind::Calls),
             ],
             exports: vec![mk_export("b.rs", "fb", 1)],
+            ..test_semantic::rust_snapshot("t0")
         };
         let (mut graph, _) = SegmentedSemanticGraph::build_and_encode_snapshot(&initial);
         for i in 1..=20 {
             let delta = SemanticDeltaUpdate {
-                worktree_id: "wt".into(),
-                lang: "rust".into(),
-                config_hash: "cfg".into(),
-                prev_tree_stamp: format!("t{}", i - 1),
-                tree_stamp: format!("t{i}"),
                 dirty_files: vec!["a.rs".into()],
-                removed_files: vec![],
                 edges: vec![mk_edge(
-                    "a.rs",
-                    "fa",
-                    i + 1,
-                    "b.rs",
-                    "fb",
-                    1,
+                    ("a.rs", "fa", i + 1),
+                    ("b.rs", "fb", 1),
                     EdgeKind::Calls,
                 )],
-                exports: vec![],
+                ..test_semantic::rust_delta(format!("t{}", i - 1), format!("t{i}"))
             };
             let (_, next, _) = graph.apply_delta(&delta, false);
             graph = next;

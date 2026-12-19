@@ -1,23 +1,39 @@
 pub mod arena_csr;
+pub mod binary;
 pub mod encoding;
+pub mod file_meta;
 pub mod flight_log;
 pub mod git;
 pub mod grammar;
 pub mod impact_query;
 pub mod ipc;
+pub mod json_frame;
+#[cfg(target_os = "linux")]
+pub mod landlock;
 pub mod license;
 pub mod proc_exec;
+pub mod protobuf;
 pub mod protocol;
+pub mod query_args;
+#[cfg(target_os = "macos")]
+pub mod seatbelt;
 pub mod segmented_csr;
 pub mod sensitive;
 pub mod subrepo;
 pub mod sync_id;
+#[cfg(test)]
+#[path = "../../test-support/git.rs"]
+mod test_git;
+#[cfg(test)]
+#[path = "../../test-support/semantic.rs"]
+mod test_semantic;
+pub mod toml_fields;
 pub mod workspace_filter;
 
 pub use arena_csr::{
     CompactEdge, CompactExport, CsrSemanticGraph, EncodedSegment, ReadOnlyMmap, SegmentedDeltaPlan,
     SegmentedGraphBuilder, SegmentedSemanticGraph, StringArena, current_live_rss_bytes,
-    current_peak_rss_bytes, norm_rel_path, process_rss_bytes,
+    current_peak_rss_bytes, norm_rel_path, norm_rel_path_cow, process_rss_bytes,
 };
 pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};
 pub use flight_log::{
@@ -36,7 +52,8 @@ pub use git::{
     olem_cache_root, parse_file_uri_or_path, parse_file_uri_str_for_platform, paths_eq_platform,
     query_file_os_identity, remove_file_with_windows_retry, rename_with_windows_retry,
     strip_prefix_platform, strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str,
-    terminate_pid_gracefully, try_normalize_canon_path, user_home_dir,
+    terminate_pid_gracefully, try_lock_file, try_normalize_canon_path, user_home_dir,
+    write_bytes_atomic, write_json_atomic,
 };
 pub use grammar::GrammarId;
 pub use ipc::{
@@ -62,14 +79,15 @@ pub use sensitive::is_sensitive_path;
 pub use subrepo::{
     ContainerTopology, DiscoveredSubrepo, detect_manifest_toolchain, discover_container_topology,
     discover_nested_manifest_roots, invalidate_container_topology_cache,
+    try_discover_nested_manifest_roots,
 };
 pub use sync_id::{Lock, RwLock, TempDirGuard, next_unique_id};
 pub use workspace_filter::{
     VCS_METADATA_DIRS, VcsKind, WorkspaceIgnoreConfig, detect_vcs_kind, has_any_vcs_marker,
     has_cachedir_tag, is_agent_host_dir_name, is_editor_config_dir_name,
     is_fingerprint_candidate_dir_name, is_fingerprint_noise_dir,
-    is_high_confidence_fingerprint_noise_dir, is_junk_file_name,
-    is_olem_internal_dir_name, is_os_or_editor_transient_file_name, is_unambiguous_noise_dir_name,
+    is_high_confidence_fingerprint_noise_dir, is_junk_file_name, is_olem_internal_dir_name,
+    is_os_or_editor_transient_file_name, is_unambiguous_noise_dir_name,
     is_unambiguous_non_editable_dir_name, is_vcs_metadata_dir_name, load_workspace_ignore_config,
     load_workspace_ignore_config_from_paths, path_explicitly_enters, protected_edit_ancestor_dir,
     rel_path_explicitly_enters, resolve_global_gitignore, resolve_global_gitignore_candidates,

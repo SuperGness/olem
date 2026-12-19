@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -23,162 +23,149 @@ fn endpoint_lock_path(endpoint: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-#[cfg(unix)]
-fn try_flock_exclusive(file: &std::fs::File) -> bool {
-    use std::os::fd::AsRawFd;
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+fn frame_len(len: usize, limit: usize, kind: ErrorKind) -> io::Result<usize> {
+    let max = limit.min(u32::MAX as usize).min(usize::MAX - 4);
+    if len == 0 || len > max {
+        return Err(io::Error::new(
+            kind,
+            format!("stage=ipc_header IPC frame length {len} out of bounds (1..={max})"),
+        ));
+    }
+    Ok(len)
 }
 
-/// Writes a length-prefixed `[u32_le_len][payload]` frame synchronously in a single `write_all`.
+fn encode_frame<'a>(
+    payload: &[u8],
+    max_bytes: usize,
+    scratch: &'a mut [u8; STACK_IPC_FRAME_BYTES],
+) -> io::Result<std::borrow::Cow<'a, [u8]>> {
+    use std::borrow::Cow;
+    let len = frame_len(payload.len(), max_bytes, ErrorKind::InvalidInput)?;
+    let header = (len as u32).to_le_bytes();
+    if let Some(buf) = scratch.get_mut(..4 + len) {
+        buf[..4].copy_from_slice(&header);
+        buf[4..].copy_from_slice(payload);
+        Ok(Cow::Borrowed(buf))
+    } else {
+        let mut buf = Vec::with_capacity(4 + len);
+        buf.extend_from_slice(&header);
+        buf.extend_from_slice(payload);
+        Ok(Cow::Owned(buf))
+    }
+}
+
+/// Write one length-prefixed frame in one write_all, then flush.
 pub fn write_ipc_frame_sync(
     writer: &mut impl Write,
     payload: &[u8],
     max_bytes: usize,
-) -> std::io::Result<()> {
-    if payload.is_empty() || payload.len() > max_bytes || payload.len() > u32::MAX as usize {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "IPC frame length {} out of bounds (1..={max_bytes})",
-                payload.len()
-            ),
-        ));
-    }
-    let header = (payload.len() as u32).to_le_bytes();
-    let total = 4 + payload.len();
-    if total <= STACK_IPC_FRAME_BYTES {
-        let mut buf = [0u8; STACK_IPC_FRAME_BYTES];
-        buf[..4].copy_from_slice(&header);
-        buf[4..total].copy_from_slice(payload);
-        writer.write_all(&buf[..total])?;
-    } else {
-        let mut buf = Vec::with_capacity(total);
-        buf.extend_from_slice(&header);
-        buf.extend_from_slice(payload);
-        writer.write_all(&buf)?;
-    }
+) -> io::Result<()> {
+    let mut scratch = [0; STACK_IPC_FRAME_BYTES];
+    writer.write_all(&encode_frame(payload, max_bytes, &mut scratch)?)?;
     writer.flush()
 }
 
-/// Reads a length-prefixed `[u32_le_len][payload]` frame synchronously.
-/// Returns `Ok(None)` ONLY on a clean EOF at byte 0 of the header; any truncated header or
-/// truncated payload returns `Err(UnexpectedEof)`.
-pub fn read_ipc_frame_sync(
-    reader: &mut impl Read,
-    max_bytes: usize,
-) -> std::io::Result<Option<Vec<u8>>> {
-    let mut header = [0u8; 4];
-    let mut filled = 0usize;
-    while filled < 4 {
-        let n = reader.read(&mut header[filled..])?;
-        if n == 0 {
-            if filled == 0 {
-                return Ok(None);
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated IPC frame header",
-            ));
-        }
-        filled += n;
-    }
-    let len = u32::from_le_bytes(header) as usize;
-    if len == 0 || len > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("IPC frame length {len} out of bounds (1..={max_bytes})"),
-        ));
-    }
-    if len <= EAGER_IPC_ALLOC_CAP {
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload)?;
-        return Ok(Some(payload));
-    }
-    let mut payload = Vec::with_capacity(EAGER_IPC_ALLOC_CAP);
-    reader.take(len as u64).read_to_end(&mut payload)?;
-    if payload.len() < len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "truncated IPC frame payload",
-        ));
-    }
-    Ok(Some(payload))
-}
-
-/// Writes a length-prefixed `[u32_le_len][payload]` frame asynchronously in a single `write_all`.
 pub async fn write_ipc_frame_async<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
     max_bytes: usize,
-) -> std::io::Result<()> {
-    if payload.is_empty() || payload.len() > max_bytes || payload.len() > u32::MAX as usize {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "IPC frame length {} out of bounds (1..={max_bytes})",
-                payload.len()
-            ),
-        ));
-    }
-    let header = (payload.len() as u32).to_le_bytes();
-    let total = 4 + payload.len();
-    if total <= STACK_IPC_FRAME_BYTES {
-        let mut buf = [0u8; STACK_IPC_FRAME_BYTES];
-        buf[..4].copy_from_slice(&header);
-        buf[4..total].copy_from_slice(payload);
-        writer.write_all(&buf[..total]).await?;
-    } else {
-        let mut buf = Vec::with_capacity(total);
-        buf.extend_from_slice(&header);
-        buf.extend_from_slice(payload);
-        writer.write_all(&buf).await?;
-    }
+) -> io::Result<()> {
+    let mut scratch = [0; STACK_IPC_FRAME_BYTES];
+    writer
+        .write_all(&encode_frame(payload, max_bytes, &mut scratch)?)
+        .await?;
     writer.flush().await
 }
 
-/// Reads a length-prefixed `[u32_le_len][payload]` frame asynchronously.
-/// Returns `Ok(None)` ONLY on a clean EOF at byte 0 of the header; any partial frame fails
-/// loudly with `ErrorKind::UnexpectedEof`.
+fn frame_error(stage: &str, received: usize, expected: usize, err: io::Error) -> io::Error {
+    let detail = if err.kind() == ErrorKind::UnexpectedEof {
+        "unexpected EOF".to_string()
+    } else {
+        err.to_string()
+    };
+    io::Error::new(
+        err.kind(),
+        format!("stage=ipc_{stage} received={received} expected={expected} error={detail}"),
+    )
+}
+
+fn complete_frame(
+    payload: Vec<u8>,
+    len: usize,
+    result: io::Result<usize>,
+) -> io::Result<Option<Vec<u8>>> {
+    match result {
+        Ok(n) if n == len => Ok(Some(payload)),
+        Ok(n) => Err(frame_error(
+            "payload",
+            n,
+            len,
+            ErrorKind::UnexpectedEof.into(),
+        )),
+        Err(err) => Err(frame_error("payload", payload.len(), len, err)),
+    }
+}
+
+/// Only a clean EOF before byte zero of the header ends a stream.
+fn advance_header(filled: &mut usize, read: io::Result<usize>) -> io::Result<bool> {
+    match read {
+        Ok(0) if *filled == 0 => return Ok(false),
+        Ok(0) => {
+            return Err(frame_error(
+                "header",
+                *filled,
+                4,
+                ErrorKind::UnexpectedEof.into(),
+            ));
+        }
+        Ok(n) => *filled += n,
+        Err(err) if err.kind() == ErrorKind::Interrupted => {}
+        Err(err) => return Err(frame_error("header", *filled, 4, err)),
+    }
+    Ok(true)
+}
+
+fn frame_payload(header: [u8; 4], max_bytes: usize) -> io::Result<(Vec<u8>, usize)> {
+    let len = frame_len(
+        u32::from_le_bytes(header) as usize,
+        max_bytes,
+        ErrorKind::InvalidData,
+    )?;
+    Ok((Vec::with_capacity(len.min(EAGER_IPC_ALLOC_CAP)), len))
+}
+
+pub fn read_ipc_frame_sync(
+    reader: &mut impl Read,
+    max_bytes: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0; 4];
+    let mut filled = 0;
+    while filled < header.len() {
+        let read = reader.read(&mut header[filled..]);
+        if !advance_header(&mut filled, read)? {
+            return Ok(None);
+        }
+    }
+    let (mut payload, len) = frame_payload(header, max_bytes)?;
+    let read = reader.take(len as u64).read_to_end(&mut payload);
+    complete_frame(payload, len, read)
+}
+
 pub async fn read_ipc_frame_async<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
-) -> std::io::Result<Option<Vec<u8>>> {
-    let mut header = [0u8; 4];
-    let mut filled = 0usize;
-    while filled < 4 {
-        let n = reader.read(&mut header[filled..]).await?;
-        if n == 0 {
-            if filled == 0 {
-                return Ok(None);
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated IPC frame header",
-            ));
+) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0; 4];
+    let mut filled = 0;
+    while filled < header.len() {
+        let read = reader.read(&mut header[filled..]).await;
+        if !advance_header(&mut filled, read)? {
+            return Ok(None);
         }
-        filled += n;
     }
-    let len = u32::from_le_bytes(header) as usize;
-    if len == 0 || len > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("IPC frame length {len} out of bounds (1..={max_bytes})"),
-        ));
-    }
-    if len <= EAGER_IPC_ALLOC_CAP {
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).await?;
-        return Ok(Some(payload));
-    }
-    let mut payload = Vec::with_capacity(EAGER_IPC_ALLOC_CAP);
-    reader.take(len as u64).read_to_end(&mut payload).await?;
-    if payload.len() < len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "truncated IPC frame payload",
-        ));
-    }
-    Ok(Some(payload))
+    let (mut payload, len) = frame_payload(header, max_bytes)?;
+    let read = reader.take(len as u64).read_to_end(&mut payload).await;
+    complete_frame(payload, len, read)
 }
 
 #[cfg(any(windows, test))]
@@ -273,42 +260,34 @@ impl AsyncRead for IpcStream {
     }
 }
 
+impl IpcStream {
+    fn writer(self: Pin<&mut Self>) -> Pin<&mut (dyn AsyncWrite + Unpin)> {
+        match self.get_mut() {
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s),
+            #[cfg(windows)]
+            Self::NamedPipeServer(s) => Pin::new(s),
+            #[cfg(windows)]
+            Self::NamedPipeClient(s) => Pin::new(s),
+        }
+    }
+}
+
 impl AsyncWrite for IpcStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            #[cfg(unix)]
-            IpcStream::Unix(s) => Pin::new(s).poll_write(cx, buf),
-            #[cfg(windows)]
-            IpcStream::NamedPipeServer(s) => Pin::new(s).poll_write(cx, buf),
-            #[cfg(windows)]
-            IpcStream::NamedPipeClient(s) => Pin::new(s).poll_write(cx, buf),
-        }
+    ) -> Poll<io::Result<usize>> {
+        self.writer().poll_write(cx, buf)
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            #[cfg(unix)]
-            IpcStream::Unix(s) => Pin::new(s).poll_flush(cx),
-            #[cfg(windows)]
-            IpcStream::NamedPipeServer(s) => Pin::new(s).poll_flush(cx),
-            #[cfg(windows)]
-            IpcStream::NamedPipeClient(s) => Pin::new(s).poll_flush(cx),
-        }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.writer().poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            #[cfg(unix)]
-            IpcStream::Unix(s) => Pin::new(s).poll_shutdown(cx),
-            #[cfg(windows)]
-            IpcStream::NamedPipeServer(s) => Pin::new(s).poll_shutdown(cx),
-            #[cfg(windows)]
-            IpcStream::NamedPipeClient(s) => Pin::new(s).poll_shutdown(cx),
-        }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.writer().poll_shutdown(cx)
     }
 }
 
@@ -316,7 +295,9 @@ pub struct IpcListener {
     #[cfg(unix)]
     inner: tokio::net::UnixListener,
     #[cfg(unix)]
-    _socket_lock: Option<(std::fs::File, PathBuf)>,
+    _socket_lock: crate::LeaderLock,
+    #[cfg(unix)]
+    endpoint: PathBuf,
     #[cfg(windows)]
     pipe_name: String,
     #[cfg(windows)]
@@ -328,9 +309,11 @@ pub struct IpcListener {
 #[cfg(unix)]
 impl Drop for IpcListener {
     fn drop(&mut self) {
-        if let Some((_, lock_path)) = self._socket_lock.take() {
-            let _ = std::fs::remove_file(lock_path);
+        // Unlink while the companion lock is still held.
+        if is_socket(&self.endpoint) {
+            let _ = std::fs::remove_file(&self.endpoint);
         }
+        let _ = std::fs::remove_file(endpoint_lock_path(&self.endpoint));
     }
 }
 
@@ -338,19 +321,10 @@ impl IpcListener {
     pub fn bind(endpoint: &Path) -> Result<Self> {
         #[cfg(unix)]
         {
-            if let Some(parent) = endpoint.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let lock_path = endpoint_lock_path(endpoint);
-            let socket_lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)
-                .ok()
-                .filter(try_flock_exclusive)
-                .map(|f| (f, lock_path));
+            let socket_lock =
+                crate::try_lock_file(&endpoint_lock_path(endpoint))?.with_context(|| {
+                    format!("daemon socket {} is already in use", endpoint.display())
+                })?;
             let inner = tokio::net::UnixListener::bind(endpoint).with_context(|| {
                 format!(
                     "failed to bind Olem daemon Unix socket {}",
@@ -360,6 +334,7 @@ impl IpcListener {
             Ok(Self {
                 inner,
                 _socket_lock: socket_lock,
+                endpoint: endpoint.to_owned(),
             })
         }
         #[cfg(windows)]
@@ -434,64 +409,58 @@ pub fn endpoint_exists(endpoint: &Path) -> bool {
     }
 }
 
-pub fn cleanup_endpoint_file(endpoint: &Path) {
-    #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(endpoint);
-        let _ = std::fs::remove_file(endpoint_lock_path(endpoint));
-    }
-    #[cfg(windows)]
-    {
-        let _ = endpoint;
-    }
+#[cfg(unix)]
+fn is_socket(endpoint: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    endpoint
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket())
 }
 
-/// Cleans up abandoned `olem-*.sock` files in `temp_dir()` left behind by SIGKILLed processes
-/// using non-blocking `flock` on the companion `.sock.lock` file — never probing live sockets.
+/// Remove a stale endpoint only while its companion is locked by this process.
+#[cfg(unix)]
+fn remove_stale_socket(endpoint: &Path) -> bool {
+    if !is_socket(endpoint) {
+        return false;
+    }
+    let path = endpoint_lock_path(endpoint);
+    let Ok(Some(_lease)) = crate::try_lock_file(&path) else {
+        return false;
+    };
+    if std::fs::remove_file(endpoint).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(path);
+    true
+}
+
+pub fn cleanup_endpoint_file(endpoint: &Path) {
+    #[cfg(unix)]
+    remove_stale_socket(endpoint);
+    #[cfg(windows)]
+    let _ = endpoint;
+}
+
+/// Sweep only Olem endpoints with a companion lock. Never connect to a live listener.
 pub fn sweep_stale_ipc_endpoints() -> usize {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileTypeExt;
-        let tmp = std::env::temp_dir();
-        let Ok(entries) = std::fs::read_dir(&tmp) else {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
             return 0;
         };
-        let mut removed = 0usize;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_s) = name.to_str() else {
-                continue;
-            };
-            if !name_s.starts_with("olem-") || !name_s.ends_with(".sock") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.file_type().is_socket() {
-                continue;
-            }
-            let p = entry.path();
-            let lock_p = endpoint_lock_path(&p);
-            if lock_p.exists() {
-                let Ok(lf) = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&lock_p)
-                else {
-                    continue;
+        entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return false;
                 };
-                if !try_flock_exclusive(&lf) {
-                    // Companion lock is actively held by a live daemon; never probe the socket.
-                    continue;
-                }
-                if std::fs::remove_file(&p).is_ok() {
-                    let _ = std::fs::remove_file(&lock_p);
-                    removed += 1;
-                }
-            }
-        }
-        removed
+                name.starts_with("olem-")
+                    && name.ends_with(".sock")
+                    && endpoint_lock_path(&entry.path()).exists()
+                    && remove_stale_socket(&entry.path())
+            })
+            .count()
     }
     #[cfg(not(unix))]
     {
@@ -503,27 +472,22 @@ fn encode_framed_ipc_request(req: &DaemonRequest) -> Result<Vec<u8>> {
     let mut framed = Vec::with_capacity(256);
     framed.extend_from_slice(&[0u8; 4]);
     serde_json::to_writer(&mut framed, req)?;
-    let payload_len = framed.len() - 4;
-    if payload_len == 0 || payload_len > MAX_IPC_REQUEST_BYTES || payload_len > u32::MAX as usize {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("IPC frame length {payload_len} out of bounds (1..={MAX_IPC_REQUEST_BYTES})"),
-        )
-        .into());
-    }
+    let payload_len = frame_len(
+        framed.len() - 4,
+        MAX_IPC_REQUEST_BYTES,
+        ErrorKind::InvalidInput,
+    )?;
     framed[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
     Ok(framed)
 }
 
 const SYNC_CANCEL_POLL_SLICE: Duration = Duration::from_millis(25);
 
-fn check_sync_deadline(
-    deadline: Instant,
-    cancel: Option<&AtomicBool>,
-) -> std::io::Result<Duration> {
+fn sync_wait_slice(deadline: Instant, cancel: Option<&AtomicBool>) -> std::io::Result<Duration> {
     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
+            // read_to_end, read_exact and write_all retry Interrupted forever.
+            ErrorKind::ConnectionAborted,
             "daemon IPC cancelled at cooperative deadline",
         ));
     }
@@ -534,7 +498,13 @@ fn check_sync_deadline(
             "daemon IPC deadline expired",
         ));
     }
-    Ok(remaining)
+    let slice = if cancel.is_some() {
+        remaining.min(SYNC_CANCEL_POLL_SLICE)
+    } else {
+        remaining
+    };
+    // A sub-microsecond timeout can round to zero (infinite) on a Unix socket.
+    Ok(slice.max(Duration::from_millis(1)))
 }
 
 #[cfg(unix)]
@@ -546,68 +516,65 @@ struct UnixTimedStream<'a> {
 
 #[cfg(unix)]
 impl UnixTimedStream<'_> {
-    fn next_slice(&self) -> std::io::Result<Duration> {
-        let remaining = check_sync_deadline(self.deadline, self.cancel)?;
-        let slice = if self.cancel.is_some() {
-            remaining.min(SYNC_CANCEL_POLL_SLICE)
-        } else {
-            remaining
-        };
-        // Avoid sub-microsecond durations rounding to 0 (infinite timeout in SO_RCVTIMEO/SO_SNDTIMEO).
-        Ok(slice.max(Duration::from_millis(1)))
+    fn transfer(
+        &mut self,
+        mut op: impl FnMut(&mut std::os::unix::net::UnixStream, Duration) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            let slice = sync_wait_slice(self.deadline, self.cancel)?;
+            match op(&mut self.stream, slice) {
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
     }
 }
 
 #[cfg(unix)]
 impl Read for UnixTimedStream<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let slice = self.next_slice()?;
-            let _ = self.stream.set_read_timeout(Some(slice));
-            match self.stream.read(buf) {
-                Ok(n) => return Ok(n),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.transfer(|stream, timeout| {
+            stream.set_read_timeout(Some(timeout))?;
+            stream.read(buf)
+        })
     }
 }
 
 #[cfg(unix)]
 impl Write for UnixTimedStream<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        loop {
-            let slice = self.next_slice()?;
-            let _ = self.stream.set_write_timeout(Some(slice));
-            match self.stream.write(buf) {
-                Ok(n) => return Ok(n),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.transfer(|stream, timeout| {
+            stream.set_write_timeout(Some(timeout))?;
+            stream.write(buf)
+        })
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
     }
+}
+
+#[cfg(unix)]
+fn connect_sync<'a>(
+    endpoint: &Path,
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+) -> Result<UnixTimedStream<'a>> {
+    sync_wait_slice(deadline, cancel)?;
+    let stream = std::os::unix::net::UnixStream::connect(endpoint)
+        .with_context(|| format!("failed to connect daemon socket {}", endpoint.display()))?;
+    Ok(UnixTimedStream {
+        stream,
+        deadline,
+        cancel,
+    })
 }
 
 /// Synchronous single-request IPC helper used inside QuickJS `olem-sandbox` worker and sync CLI hooks.
@@ -627,19 +594,7 @@ pub fn send_daemon_sync_cancellable(
     deadline: Instant,
     cancel: Option<&AtomicBool>,
 ) -> Result<DaemonResponse> {
-    check_sync_deadline(deadline, cancel)?;
-    #[cfg(unix)]
-    let mut stream = {
-        let stream = std::os::unix::net::UnixStream::connect(endpoint)
-            .with_context(|| format!("failed to connect daemon socket {}", endpoint.display()))?;
-        UnixTimedStream {
-            stream,
-            deadline,
-            cancel,
-        }
-    };
-    #[cfg(windows)]
-    let mut stream = open_windows_pipe_sync(endpoint, deadline, cancel)?;
+    let mut stream = connect_sync(endpoint, deadline, cancel)?;
     let mut exchange = |request: &DaemonRequest| -> Result<DaemonResponse> {
         stream.write_all(&encode_framed_ipc_request(request)?)?;
         stream.flush()?;
@@ -650,7 +605,7 @@ pub fn send_daemon_sync_cancellable(
     };
     let mut response = exchange(req)?;
     if let Some(ack) = response.take_explore_ack(req)
-        && check_sync_deadline(deadline, cancel).is_ok()
+        && sync_wait_slice(deadline, cancel).is_ok()
     {
         match exchange(&ack) {
             Ok(DaemonResponse::SessionAck { .. }) => {}
@@ -667,139 +622,118 @@ pub fn send_daemon_sync_cancellable(
 
 /// Fire-and-forget synchronous IPC notification used by `<12ms` PreCompact hooks.
 pub fn send_daemon_oneway_sync(endpoint: &Path, req: &DaemonRequest, timeout: Duration) {
-    let Ok(framed) = encode_framed_ipc_request(req) else {
-        return;
+    let send = || -> Result<()> {
+        let frame = encode_framed_ipc_request(req)?;
+        let mut stream = connect_sync(endpoint, Instant::now() + timeout, None)?;
+        stream.write_all(&frame)?;
+        stream.flush()?;
+        Ok(())
     };
-    #[cfg(unix)]
-    {
-        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(endpoint) {
-            let _ = stream.set_write_timeout(Some(timeout));
-            let _ = stream.write_all(&framed);
-            let _ = stream.flush();
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(mut file) = open_windows_pipe_sync(endpoint, Instant::now() + timeout, None) {
-            let _ = file.write_all(&framed);
-            let _ = file.flush();
-        }
+    if let Err(err) = send() {
+        crate::log_daemon_event(
+            "warn",
+            "ipc_notification_failed",
+            &format!("endpoint={} error={err:#}", endpoint.display()),
+        );
     }
 }
 
 #[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
+use windows_sys::Win32::System::IO::OVERLAPPED;
+
+#[cfg(windows)]
 struct WindowsTimedPipe<'a> {
-    handle: windows_sys::Win32::Foundation::HANDLE,
+    handle: OwnedHandle,
     deadline: Instant,
     cancel: Option<&'a AtomicBool>,
 }
 
 #[cfg(windows)]
-impl Drop for WindowsTimedPipe<'_> {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.handle);
-            }
-            self.handle = std::ptr::null_mut();
-        }
-    }
-}
-
-#[cfg(windows)]
 impl WindowsTimedPipe<'_> {
-    fn wait_overlapped(
-        &self,
-        ov: &mut windows_sys::Win32::System::IO::OVERLAPPED,
-        event: windows_sys::Win32::Foundation::HANDLE,
-    ) -> std::io::Result<usize> {
+    fn wait_overlapped(&self, ov: &mut OVERLAPPED) -> io::Result<usize> {
         use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
         use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-        loop {
-            let slice = match check_sync_deadline(self.deadline, self.cancel) {
-                Ok(remaining) => {
-                    if self.cancel.is_some() {
-                        remaining.min(SYNC_CANCEL_POLL_SLICE)
-                    } else {
-                        remaining
-                    }
-                }
-                Err(err) => {
-                    unsafe {
-                        let _ = CancelIoEx(self.handle, ov);
-                        let mut ignored: u32 = 0;
-                        let _ = GetOverlappedResult(self.handle, ov, &mut ignored, 1);
-                    }
-                    return Err(err);
-                }
+        let handle = self.handle.as_raw_handle();
+        let mut transferred = 0;
+        let error = loop {
+            let slice = match sync_wait_slice(self.deadline, self.cancel) {
+                Ok(slice) => slice,
+                Err(err) => break err,
             };
-            let wait_ms = slice.as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
-            let wait_res = unsafe { WaitForSingleObject(event, wait_ms) };
-            if wait_res == WAIT_OBJECT_0 {
-                let mut transferred: u32 = 0;
-                let ok = unsafe { GetOverlappedResult(self.handle, ov, &mut transferred, 0) };
-                return if ok != 0 {
-                    Ok(transferred as usize)
-                } else {
-                    Err(std::io::Error::last_os_error())
-                };
-            } else if wait_res == WAIT_TIMEOUT {
-                continue;
-            } else {
-                let os_err = std::io::Error::last_os_error();
-                unsafe {
-                    let _ = CancelIoEx(self.handle, ov);
-                    let mut ignored: u32 = 0;
-                    let _ = GetOverlappedResult(self.handle, ov, &mut ignored, 1);
+            let wait_ms = slice.as_millis().min(u32::MAX as u128 - 1) as u32;
+            match unsafe { WaitForSingleObject(ov.hEvent, wait_ms) } {
+                WAIT_TIMEOUT => continue,
+                WAIT_OBJECT_0 => {
+                    let ok = unsafe { GetOverlappedResult(handle, ov, &mut transferred, 0) };
+                    return if ok != 0 {
+                        Ok(transferred as usize)
+                    } else {
+                        Err(io::Error::last_os_error())
+                    };
                 }
-                return Err(os_err);
+                _ => break io::Error::last_os_error(),
             }
+        };
+        // CancelIoEx only requests cancellation. Wait until Windows releases the
+        // buffer and OVERLAPPED before either can go out of scope.
+        unsafe {
+            CancelIoEx(handle, ov);
+            GetOverlappedResult(handle, ov, &mut transferred, 1);
         }
+        Err(error)
+    }
+
+    fn transfer(
+        &self,
+        len: usize,
+        start: impl FnOnce(u32, &mut u32, &mut OVERLAPPED) -> i32,
+    ) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        if len == 0 {
+            return Ok(0);
+        }
+        sync_wait_slice(self.deadline, self.cancel)?;
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let mut ov = OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..Default::default()
+        };
+        let mut bytes = 0;
+        if start(len.min(u32::MAX as usize) as u32, &mut bytes, &mut ov) != 0 {
+            return Ok(bytes as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            return Err(err);
+        }
+        self.wait_overlapped(&mut ov)
     }
 }
 
 #[cfg(windows)]
 impl Read for WindowsTimedPipe<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GetLastError,
-        };
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
-        use windows_sys::Win32::System::IO::OVERLAPPED;
-        use windows_sys::Win32::System::Threading::CreateEventW;
-
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        check_sync_deadline(self.deadline, self.cancel)?;
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if event.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = event;
-        let to_read = buf.len().min(u32::MAX as usize) as u32;
-        let mut read_now: u32 = 0;
-        let ok = unsafe { ReadFile(self.handle, buf.as_mut_ptr(), to_read, &mut read_now, &mut ov) };
-        let res = if ok != 0 {
-            Ok(read_now as usize)
-        } else {
-            let code = unsafe { GetLastError() };
-            if code == ERROR_IO_PENDING {
-                self.wait_overlapped(&mut ov, event)
-            } else if code == ERROR_BROKEN_PIPE {
-                Ok(0)
-            } else {
-                Err(std::io::Error::from_raw_os_error(code as i32))
-            }
-        };
-        unsafe {
-            let _ = CloseHandle(event);
-        }
-        match res {
+        let result = self.transfer(buf.len(), |len, bytes, ov| unsafe {
+            ReadFile(
+                self.handle.as_raw_handle(),
+                buf.as_mut_ptr(),
+                len,
+                bytes,
+                ov,
+            )
+        });
+        match result {
             Err(err) if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => Ok(0),
             other => other,
         }
@@ -808,49 +742,20 @@ impl Read for WindowsTimedPipe<'_> {
 
 #[cfg(windows)]
 impl Write for WindowsTimedPipe<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, GetLastError};
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::WriteFile;
-        use windows_sys::Win32::System::IO::OVERLAPPED;
-        use windows_sys::Win32::System::Threading::CreateEventW;
-
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        check_sync_deadline(self.deadline, self.cancel)?;
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if event.is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        ov.hEvent = event;
-        let to_write = buf.len().min(u32::MAX as usize) as u32;
-        let mut written_now: u32 = 0;
-        let ok =
-            unsafe { WriteFile(self.handle, buf.as_ptr(), to_write, &mut written_now, &mut ov) };
-        let res = if ok != 0 {
-            Ok(written_now as usize)
-        } else {
-            let code = unsafe { GetLastError() };
-            if code == ERROR_IO_PENDING {
-                self.wait_overlapped(&mut ov, event)
-            } else {
-                Err(std::io::Error::from_raw_os_error(code as i32))
-            }
-        };
-        unsafe {
-            let _ = CloseHandle(event);
-        }
-        res
+        self.transfer(buf.len(), |len, bytes, ov| unsafe {
+            WriteFile(self.handle.as_raw_handle(), buf.as_ptr(), len, bytes, ov)
+        })
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
 #[cfg(windows)]
-fn open_windows_pipe_sync<'a>(
+fn connect_sync<'a>(
     endpoint: &Path,
     deadline: Instant,
     cancel: Option<&'a AtomicBool>,
@@ -865,15 +770,14 @@ fn open_windows_pipe_sync<'a>(
     };
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
-    let remaining = check_sync_deadline(deadline, cancel)?;
     let pipe_name = to_windows_pipe_name(endpoint);
     let wide: Vec<u16> = OsStr::new(&pipe_name)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let connect_deadline = deadline.min(Instant::now() + remaining.min(Duration::from_millis(250)));
+    let connect_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
     loop {
-        check_sync_deadline(deadline, cancel)?;
+        sync_wait_slice(deadline, cancel)?;
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -887,7 +791,7 @@ fn open_windows_pipe_sync<'a>(
         };
         if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
             return Ok(WindowsTimedPipe {
-                handle,
+                handle: unsafe { OwnedHandle::from_raw_handle(handle) },
                 deadline,
                 cancel,
             });
@@ -916,6 +820,28 @@ fn open_windows_pipe_sync<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_socket_cleanup_preserves_live_endpoints_and_non_socket_files() {
+        let dir = crate::TempDirGuard::new("ipc-ownership").unwrap();
+        let path = dir.path().join("custom.sock");
+        let listener = IpcListener::bind(&path).unwrap();
+        cleanup_endpoint_file(&path);
+        assert!(tokio::net::UnixStream::connect(&path).await.is_ok());
+        drop(listener);
+        cleanup_endpoint_file(&path);
+        assert!(!path.exists());
+        std::fs::write(&path, "project data").unwrap();
+        let companion = endpoint_lock_path(&path);
+        std::fs::write(&companion, "unrelated lock").unwrap();
+        cleanup_endpoint_file(&path);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "project data");
+        assert_eq!(
+            std::fs::read_to_string(companion).unwrap(),
+            "unrelated lock"
+        );
+    }
     use std::future::Future;
     use std::task::Waker;
 
@@ -1048,6 +974,27 @@ mod tests {
     }
 
     #[test]
+    fn partial_header_and_payload_errors_identify_the_exact_disconnect() {
+        let frame = [3u8, 0, 0, 0, 10, 20, 30];
+        for cut in 1..frame.len() {
+            let bytes = &frame[..cut];
+            let sync = read_ipc_frame_sync(&mut &*bytes, 3).unwrap_err();
+            let asynchronous = block_on_ready(read_ipc_frame_async(&mut &*bytes, 3)).unwrap_err();
+            let (stage, received, expected) = if cut < 4 {
+                ("header", cut, 4)
+            } else {
+                ("payload", cut - 4, 3)
+            };
+            assert_eq!(sync.kind(), ErrorKind::UnexpectedEof);
+            assert_eq!(asynchronous.kind(), sync.kind());
+            assert_eq!(asynchronous.to_string(), sync.to_string());
+            assert!(sync.to_string().contains(&format!(
+                "stage=ipc_{stage} received={received} expected={expected}"
+            )));
+        }
+    }
+
+    #[test]
     fn windows_pipe_name_normalizes_prefix_case_and_separators() {
         assert_eq!(
             normalize_windows_pipe_name_str(r"\\.\PIPE\olem-p3-abc"),
@@ -1063,6 +1010,57 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(b, c);
         assert!(a.starts_with(r"\\.\pipe\olem-ep-"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_a_fragmented_header_stops_small_and_large_payload_reads() {
+        for len in [48u32, 128 * 1024] {
+            let dir = tempfile::tempdir().unwrap();
+            let endpoint = dir.path().join("ipc.sock");
+            let mut listener = IpcListener::bind(&endpoint).unwrap();
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = cancel.clone();
+            let ep = endpoint.clone();
+            let mut client = tokio::task::spawn_blocking(move || {
+                send_daemon_sync_cancellable(
+                    &ep,
+                    &DaemonRequest::Ping,
+                    Instant::now() + Duration::from_secs(5),
+                    Some(&flag),
+                )
+            });
+            let mut peer = listener.accept().await.unwrap();
+            let request = read_ipc_frame_async(&mut peer, MAX_IPC_REQUEST_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                serde_json::from_slice(&request),
+                Ok(DaemonRequest::Ping)
+            ));
+            let header = len.to_le_bytes();
+            for part in [&header[..1], &header[1..3], &header[3..], b"abc"] {
+                peer.write_all(part).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel.store(true, Ordering::Release);
+            let response = tokio::time::timeout(Duration::from_millis(600), &mut client).await;
+            // Release a regressed client even if it is retrying Interrupted.
+            cancel.store(false, Ordering::Release);
+            drop(peer);
+            cleanup_endpoint_file(&endpoint);
+            let err = response
+                .expect("cancellation stalled in payload read")
+                .unwrap()
+                .unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("cancelled")
+                    && message.contains(&format!("received=3 expected={len}")),
+                "{message}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1085,13 +1083,9 @@ mod tests {
         });
 
         // Already-expired deadline fails immediately without waiting.
-        let expired_err = send_daemon_sync_cancellable(
-            &endpoint,
-            &DaemonRequest::Ping,
-            Instant::now(),
-            None,
-        )
-        .unwrap_err();
+        let expired_err =
+            send_daemon_sync_cancellable(&endpoint, &DaemonRequest::Ping, Instant::now(), None)
+                .unwrap_err();
         assert!(
             format!("{expired_err:#}").contains("deadline"),
             "unexpected expired error: {expired_err:#}"

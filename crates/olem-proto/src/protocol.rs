@@ -98,7 +98,7 @@ pub struct SliceRequest {
     pub fallback_ranges: Vec<(usize, usize)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileSliceResult {
     pub path: String,
     pub start_line: usize,
@@ -230,37 +230,37 @@ pub enum ReadContext {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExploreRequest {
-    #[serde(default)]
     pub read_context: ReadContext,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub queries: Vec<ExploreQuery>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outline_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read_slices: Vec<SliceRequest>,
     /// Compact shorthand file/range list (e.g. `["src/lib.rs", "src/coupon.rs:10-60"]`)
     /// resolved in one Rust batch with automatic `SessionReadMap` deduplication.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub read_files: Vec<String>,
     /// Optional total rendered-text budget for the whole explore response (queries, outlines and slices combined).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_inline_bytes: Option<usize>,
     /// Optional WarpGrep search pruning when an inference sidecar is configured and healthy.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub warp_grep: bool,
     /// Host-internal reads that must not arm or trigger the session dedup insist logic.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub internal_peek: bool,
     /// Enables MCP soft economic caps on speculative co-requested outlines and unranged whole-file
     /// reads without restricting explicit line ranges or raw CLI/library calls.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub economic_budget: bool,
     /// Defers committing loaded slice spans into `SessionReadMap` until the caller trims/selects
     /// the slices that are actually delivered in the final bounded response.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub defer_session_commit: bool,
 }
 
@@ -673,14 +673,16 @@ impl<'de> Deserialize<'de> for FileEdit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyScope {
+    #[default]
     Affected,
     Full,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplyRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
@@ -775,58 +777,79 @@ pub struct ApplyResponse {
     pub verify_report: Option<VerifyResponse>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ApplyResponse {
+    pub fn aborted(
+        op_id: Option<String>,
+        verify: bool,
+        edit_status: EditStatus,
+        error: String,
+    ) -> Self {
+        Self {
+            op_id,
+            edit_status,
+            verify_status: if verify {
+                VerifyStatus::SkippedEditAborted
+            } else {
+                VerifyStatus::NotRequested
+            },
+            files: vec![],
+            failed_files: vec![],
+            ast_diagnostics: vec![],
+            error: Some(error),
+            verify_report: None,
+        }
+    }
+
+    pub fn wrote_files(&self) -> bool {
+        matches!(
+            self.edit_status,
+            EditStatus::Committed | EditStatus::PartiallyCommitted
+        )
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.edit_status == EditStatus::Committed
+            && matches!(
+                self.verify_status,
+                VerifyStatus::NotRequested | VerifyStatus::Passed
+            )
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct VerifyRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
-    #[serde(default = "default_verify_scope")]
     pub scope: VerifyScope,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
     /// Full blake3 hashes written by an immediately preceding `olem_apply` transaction,
     /// verified against the frozen snapshot to detect concurrent external edits (`tainted_by_concurrent_edit`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub expected_post_apply_hashes: BTreeMap<String, String>,
     /// Explicitly request mutation testing after a passing baseline verification.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub mutate: bool,
     /// Current runtime mode (`Ultra` automatically enables mutation testing on passing runs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<OlemMode>,
     /// Optional core directory prefixes that auto-trigger mutation testing when modified.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mutation_core_dirs: Vec<String>,
     /// Optional committed apply `op_id` associated with this verification so background daemon
     /// completion persists the final verify outcome even if the client times out waiting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub op_id: Option<String>,
     /// Client-captured toolchain environment variables (`PATH`, `CARGO_HOME`, `RUSTUP_HOME`, etc.)
     /// forwarded so a detached daemon always resolves the caller's active toolchain.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub client_env: BTreeMap<String, String>,
     /// Optional opt-in to allow external network access inside the verification sandbox (default: false).
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub allow_network: bool,
-}
-
-impl Default for VerifyRequest {
-    fn default() -> Self {
-        Self {
-            worktree_root: None,
-            scope: VerifyScope::Affected,
-            changed_files: Vec::new(),
-            commands: Vec::new(),
-            expected_post_apply_hashes: BTreeMap::new(),
-            mutate: false,
-            mode: None,
-            mutation_core_dirs: Vec::new(),
-            op_id: None,
-            client_env: BTreeMap::new(),
-            allow_network: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -972,10 +995,6 @@ impl SidecarBackend {
     }
 }
 
-fn default_verify_scope() -> VerifyScope {
-    VerifyScope::Affected
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellCheckResult {
     pub command: String,
@@ -1091,6 +1110,20 @@ pub struct VerifyResponse {
     pub phase_timings: Option<VerifyPhaseTimings>,
 }
 
+impl VerifyResponse {
+    pub fn status(&self) -> VerifyStatus {
+        if self.tainted_by_concurrent_edit {
+            VerifyStatus::TaintedByConcurrentEdit
+        } else if self.passed {
+            VerifyStatus::Passed
+        } else if self.zero_tests_executed {
+            VerifyStatus::UncoveredZeroTests
+        } else {
+            VerifyStatus::Failed
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeIndexStats {
     pub worktree_id: String,
@@ -1111,13 +1144,15 @@ pub struct WorktreeIndexStats {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// These numeric codes are part of the persisted CSR format.
+#[repr(u8)]
 pub enum EdgeKind {
-    Calls,
-    References,
-    ImplementsTrait,
-    Imports,
-    ReExports,
-    TypeRef,
+    Calls = 0,
+    References = 1,
+    ImplementsTrait = 2,
+    Imports = 3,
+    ReExports = 4,
+    TypeRef = 5,
 }
 
 impl EdgeKind {
@@ -1132,28 +1167,34 @@ impl EdgeKind {
         }
     }
 
+    pub(crate) const BY_CODE: [Self; 6] = [
+        Self::Calls,
+        Self::References,
+        Self::ImplementsTrait,
+        Self::Imports,
+        Self::ReExports,
+        Self::TypeRef,
+    ];
+
     pub fn from_db_str(s: &str) -> Self {
-        match s {
-            "calls" => Self::Calls,
-            "references" => Self::References,
-            "implements_trait" => Self::ImplementsTrait,
-            "imports" => Self::Imports,
-            "re_exports" => Self::ReExports,
-            "type_ref" => Self::TypeRef,
-            _ => Self::References,
-        }
+        Self::BY_CODE
+            .into_iter()
+            .find(|value| value.as_str() == s)
+            .unwrap_or(Self::References)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// These numeric codes are part of the persisted CSR format.
+#[repr(u8)]
 pub enum EdgeSource {
-    Scip,
-    RustAnalyzer,
-    TypeScriptCompiler,
-    SyntaxInferred,
-    DynamicCandidate,
-    GitCoChange,
+    Scip = 0,
+    RustAnalyzer = 1,
+    TypeScriptCompiler = 2,
+    SyntaxInferred = 3,
+    DynamicCandidate = 4,
+    GitCoChange = 5,
 }
 
 impl EdgeSource {
@@ -1175,16 +1216,20 @@ impl EdgeSource {
         }
     }
 
+    pub(crate) const BY_CODE: [Self; 6] = [
+        Self::Scip,
+        Self::RustAnalyzer,
+        Self::TypeScriptCompiler,
+        Self::SyntaxInferred,
+        Self::DynamicCandidate,
+        Self::GitCoChange,
+    ];
+
     pub fn from_db_str(s: &str) -> Self {
-        match s {
-            "scip" => Self::Scip,
-            "rust_analyzer" => Self::RustAnalyzer,
-            "typescript_compiler" => Self::TypeScriptCompiler,
-            "syntax_inferred" => Self::SyntaxInferred,
-            "dynamic_candidate" => Self::DynamicCandidate,
-            "git_co_change" => Self::GitCoChange,
-            _ => Self::SyntaxInferred,
-        }
+        Self::BY_CODE
+            .into_iter()
+            .find(|value| value.as_str() == s)
+            .unwrap_or(Self::SyntaxInferred)
     }
 }
 
@@ -1200,6 +1245,30 @@ pub struct SemanticEdge {
     pub source: EdgeSource,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+}
+
+impl SemanticEdge {
+    /// Each endpoint is a (file, symbol, line) tuple. Keep origin and destination
+    /// together when building edges from either parsed source or stored records.
+    pub fn new(
+        (from_file, from_symbol, from_line): (impl Into<String>, impl Into<String>, usize),
+        (to_file, to_symbol, to_line): (impl Into<String>, impl Into<String>, usize),
+        kind: EdgeKind,
+        source: EdgeSource,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            from_file: from_file.into(),
+            from_symbol: from_symbol.into(),
+            from_line,
+            to_file: to_file.into(),
+            to_symbol: to_symbol.into(),
+            to_line,
+            kind,
+            source,
+            detail: detail.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1324,20 +1393,21 @@ pub struct HistoricalFixHint {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ImpactRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub var: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_hint: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub run_checks: bool,
 }
 
@@ -1385,6 +1455,7 @@ pub enum CodeModeStatus {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CodeModeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
@@ -1559,6 +1630,13 @@ pub enum DaemonResponse {
 }
 
 impl DaemonResponse {
+    pub fn into_result(self) -> anyhow::Result<Self> {
+        match self {
+            Self::Error { message } => anyhow::bail!(message),
+            response => Ok(response),
+        }
+    }
+
     /// Acknowledge a complete, decoded response on the stream that carried it.
     pub fn take_explore_ack(&mut self, request: &DaemonRequest) -> Option<DaemonRequest> {
         let (DaemonRequest::ExploreSession { session_id, .. }, Self::Explore(response)) =
@@ -1697,18 +1775,8 @@ mod file_edit_inference_tests {
             std::mem::size_of::<DaemonResponse>()
         );
         let resp = DaemonResponse::Impact(Box::new(ImpactResponse {
-            exact_edges: vec![],
-            inferred_edges: vec![],
-            dynamic_candidates: vec![],
-            co_changes: vec![],
             signature_changes: vec!["fn foo()".into()],
-            slice: None,
-            caller_slices: vec![],
             affected_tests: vec!["tests/it.rs".into()],
-            suggested_checks: vec![],
-            historical_hints: vec![],
-            verify_report: None,
-            warnings: vec![],
             duration_ms: 17,
             ..Default::default()
         }));

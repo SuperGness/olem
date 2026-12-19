@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -7,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::git::normalize_canon_path;
 use crate::sync_id::Lock;
 use crate::workspace_filter::{
-    VcsKind, WorkspaceIgnoreConfig, detect_vcs_kind, has_any_vcs_marker,
-    load_workspace_ignore_config, should_prune_walk_dir_with_config,
+    VcsKind, detect_vcs_kind, has_any_vcs_marker, load_workspace_ignore_config,
+    should_prune_walk_dir_with_config,
 };
 
 const MAX_TOP_ENTRIES: usize = 256;
@@ -52,27 +53,22 @@ impl ContainerTopology {
     /// Finds the deepest discovered subrepo enclosing `rel` (slash or backslash separated) and
     /// returns `(&subrepo, path_relative_to_subrepo)`.
     pub fn subrepo_for_rel_path(&self, rel: &str) -> Option<(&DiscoveredSubrepo, String)> {
-        let norm = rel.replace('\\', "/");
-        let trimmed = norm.trim_start_matches("./").trim_end_matches('/');
-        let mut best: Option<(&DiscoveredSubrepo, String)> = None;
-        for sub in &self.subrepos {
-            if trimmed == sub.rel_prefix {
-                if best
-                    .as_ref()
-                    .is_none_or(|(b, _)| sub.rel_prefix.len() > b.rel_prefix.len())
-                {
-                    best = Some((sub, String::new()));
-                }
-            } else if let Some(rest) = trimmed.strip_prefix(&sub.rel_prefix)
-                && let Some(inner) = rest.strip_prefix('/')
-                && best
-                    .as_ref()
-                    .is_none_or(|(b, _)| sub.rel_prefix.len() > b.rel_prefix.len())
-            {
-                best = Some((sub, inner.to_string()));
-            }
-        }
-        best
+        let path = crate::norm_rel_path_cow(rel);
+        let path = path.trim_end_matches('/');
+        self.subrepos
+            .iter()
+            .rev()
+            .filter_map(|sub| {
+                let suffix = path.strip_prefix(&sub.rel_prefix)?;
+                let inner = if suffix.is_empty() {
+                    suffix
+                } else {
+                    suffix.strip_prefix('/')?
+                };
+                Some((sub, inner))
+            })
+            .max_by_key(|(sub, _)| sub.rel_prefix.len())
+            .map(|(sub, inner)| (sub, inner.to_owned()))
     }
 }
 
@@ -89,13 +85,14 @@ pub fn detect_manifest_toolchain(dir: &Path) -> Option<&'static str> {
         Some("python")
     } else if dir.join("go.mod").is_file() {
         Some("go")
-    } else if dir.join("pom.xml").is_file() {
-        Some("maven")
-    } else if dir.join("build.gradle").is_file() || dir.join("build.gradle.kts").is_file() {
-        Some("gradle")
+    } else if let Some(name) = crate::proc_exec::java_manifest(dir) {
+        Some(if name == "pom.xml" { "maven" } else { "gradle" })
     } else if dir.join("CMakeLists.txt").is_file() {
         Some("cpp")
-    } else if dir.join("composer.json").is_file() {
+    } else if dir.join("composer.json").is_file()
+        || dir.join("phpunit.xml").is_file()
+        || dir.join("phpunit.xml.dist").is_file()
+    {
         Some("php")
     } else if dir.join("Gemfile").is_file() {
         Some("ruby")
@@ -149,15 +146,6 @@ fn is_standard_code_dir_name(name: &str) -> bool {
             | "proto"
             | "tools"
     )
-}
-
-fn should_skip_probe_dir(
-    canon_root: &Path,
-    dir: &Path,
-    name: &str,
-    extra_ignore: &WorkspaceIgnoreConfig,
-) -> bool {
-    should_prune_walk_dir_with_config(canon_root, dir, name, canon_root, false, Some(extra_ignore))
 }
 
 #[derive(Clone)]
@@ -227,161 +215,131 @@ pub fn discover_container_topology(root: &Path) -> Arc<ContainerTopology> {
     topology
 }
 
-fn scan_container_topology_uncached(canon_root: &Path) -> ContainerTopology {
+fn scan_container_topology_uncached(root: &Path) -> ContainerTopology {
     let deadline = Instant::now() + Duration::from_millis(DISCOVERY_BUDGET_MS);
-    let extra_ignore = load_workspace_ignore_config(canon_root);
-    let Ok(rd) = fs::read_dir(canon_root) else {
-        return ContainerTopology::default();
-    };
-
-    let mut top_dirs: Vec<(String, PathBuf)> = Vec::new();
-    let mut scan_capped = false;
-    let mut seen_entries = 0usize;
-    for entry in rd.flatten() {
-        seen_entries += 1;
-        if seen_entries > MAX_TOP_ENTRIES || Instant::now() >= deadline {
-            scan_capped = true;
-            break;
-        }
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if should_skip_probe_dir(canon_root, &path, &name, &extra_ignore) {
-            continue;
-        }
-        top_dirs.push((name, path));
-    }
-    top_dirs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut subrepos: Vec<DiscoveredSubrepo> = Vec::new();
-    let mut candidate_unmanaged: Vec<String> = Vec::new();
-    let mut total_subdirs_probed = top_dirs.len();
-
-    for (top_name, top_path) in top_dirs {
-        if Instant::now() >= deadline {
-            scan_capped = true;
-            break;
-        }
-        if let Some(vcs) = detect_vcs_kind(&top_path) {
-            subrepos.push(DiscoveredSubrepo {
-                rel_prefix: top_name,
-                abs_root: top_path.clone(),
+    let mut topology = ContainerTopology::default();
+    let result = visit_projects(root, Some(deadline), |name, path, vcs, nested| {
+        if let Some(vcs) = vcs {
+            topology.subrepos.push(DiscoveredSubrepo {
+                rel_prefix: name,
+                toolchain: detect_manifest_toolchain(&path).unwrap_or("generic"),
+                abs_root: path,
                 vcs,
-                toolchain: detect_manifest_toolchain(&top_path).unwrap_or("generic"),
             });
-            continue;
-        }
-
-        // Probe depth-2 for nested subrepos (e.g. `services/auth/.git` or `apps/web/.git`).
-        let mut found_nested = false;
-        if total_subdirs_probed < MAX_TOTAL_SUBDIRS
-            && let Ok(sub_rd) = fs::read_dir(&top_path)
+        } else if !nested
+            && detect_manifest_toolchain(&path).is_none()
+            && !path.join(".gitignore").is_file()
+            && !path.join(".ignore").is_file()
+            && !is_standard_code_dir_name(&name)
         {
-            let mut children: Vec<(String, PathBuf)> = Vec::new();
-            for child in sub_rd.flatten() {
-                total_subdirs_probed += 1;
-                if total_subdirs_probed > MAX_TOTAL_SUBDIRS || Instant::now() >= deadline {
-                    scan_capped = true;
-                    break;
-                }
-                let Ok(ft) = child.file_type() else { continue };
-                if !ft.is_dir() {
-                    continue;
-                }
-                let cname = child.file_name().to_string_lossy().into_owned();
-                let cpath = child.path();
-                if should_skip_probe_dir(canon_root, &cpath, &cname, &extra_ignore) {
-                    continue;
-                }
-                children.push((cname, cpath));
-            }
-            children.sort_by(|a, b| a.0.cmp(&b.0));
-            for (cname, cpath) in children {
-                if let Some(vcs) = detect_vcs_kind(&cpath) {
-                    found_nested = true;
-                    subrepos.push(DiscoveredSubrepo {
-                        rel_prefix: format!("{top_name}/{cname}"),
-                        abs_root: cpath.clone(),
-                        vcs,
-                        toolchain: detect_manifest_toolchain(&cpath).unwrap_or("generic"),
-                    });
-                }
-            }
+            topology.unmanaged_top_dirs.push(name);
         }
-
-        if !found_nested
-            && detect_manifest_toolchain(&top_path).is_none()
-            && !top_path.join(".gitignore").is_file()
-            && !top_path.join(".ignore").is_file()
-            && !is_standard_code_dir_name(&top_name)
-        {
-            candidate_unmanaged.push(top_name);
-        }
+        Ok(())
+    });
+    topology.scan_capped = result.unwrap_or_else(|error| {
+        eprintln!("stage=project_discovery root={root:?} error={error:#}");
+        true
+    });
+    if topology.subrepos.is_empty() {
+        topology.unmanaged_top_dirs.clear();
     }
-
-    // Only classify sibling directories as unmanaged misc noise when this root actually acts as
-    // a multi-repo container (has at least one discovered VCS subrepo).
-    let unmanaged_top_dirs = if subrepos.is_empty() {
-        Vec::new()
-    } else {
-        candidate_unmanaged
-    };
-
-    ContainerTopology {
-        subrepos,
-        unmanaged_top_dirs,
-        scan_capped,
-    }
+    topology
 }
 
 /// Discovers direct manifest-bearing project roots (depth 1–2) under `root`, deduplicated and sorted.
 pub fn discover_nested_manifest_roots(root: &Path) -> Vec<(String, &'static str)> {
-    let mut found: Vec<(String, &'static str)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let topo = discover_container_topology(root);
-    for sub in &topo.subrepos {
-        if sub.toolchain != "generic" && seen.insert(sub.rel_prefix.clone()) {
-            found.push((sub.rel_prefix.clone(), sub.toolchain));
+    try_discover_nested_manifest_roots(root).unwrap_or_else(|error| {
+        eprintln!("stage=discover_projects root={root:?} error={error:#}");
+        Vec::new()
+    })
+}
+
+/// Full verification requires a complete list, including any projects beyond
+/// the time and entry limits used by the interactive topology scan.
+pub fn try_discover_nested_manifest_roots(root: &Path) -> Result<Vec<(String, &'static str)>> {
+    let mut found = Vec::new();
+    visit_projects(root, None, |name, path, _, _| {
+        if let Some(toolchain) = detect_manifest_toolchain(&path) {
+            found.push((name, toolchain));
         }
-    }
-    let extra_ignore = load_workspace_ignore_config(root);
-    let Ok(rd) = fs::read_dir(root) else {
-        return found;
-    };
-    let mut top_entries: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .take(MAX_TOP_ENTRIES)
-        .filter_map(|e| {
-            let ft = e.file_type().ok()?;
-            if !ft.is_dir() {
-                return None;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            let path = e.path();
-            if should_skip_probe_dir(root, &path, &name, &extra_ignore) {
-                return None;
-            }
-            Some((name, path))
-        })
-        .collect();
-    top_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, path) in top_entries {
-        if let Some(tc) = detect_manifest_toolchain(&path)
-            && seen.insert(name.clone())
-        {
-            found.push((name, tc));
-        }
-    }
+        Ok(())
+    })?;
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    found
+    Ok(found)
+}
+
+// Full verification and the interactive map use the same project boundaries.
+// Only an interactive scan may return a partial result.
+pub(crate) fn visit_projects(
+    root: &Path,
+    deadline: Option<Instant>,
+    mut visit: impl FnMut(String, PathBuf, Option<VcsKind>, bool) -> Result<()>,
+) -> Result<bool> {
+    let ignored = load_workspace_ignore_config(root);
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
+    let mut capped = false;
+    let mut list = |path: &Path, remaining: &mut usize| -> Result<_> {
+        let mut dirs = Vec::new();
+        let entries =
+            fs::read_dir(path).with_context(|| format!("stage=project_list path={path:?}"))?;
+        for entry in entries {
+            if deadline.is_some() && (*remaining == 0 || expired()) {
+                capped = true;
+                break;
+            }
+            *remaining = remaining.saturating_sub(1);
+            let entry = entry.with_context(|| format!("stage=project_list path={path:?}"))?;
+            if !entry
+                .file_type()
+                .with_context(|| format!("stage=project_stat path={:?}", entry.path()))?
+                .is_dir()
+            {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.path();
+            if !should_prune_walk_dir_with_config(root, &dir, &name, root, false, Some(&ignored)) {
+                dirs.push((name, dir));
+            }
+        }
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(dirs)
+    };
+    let container = !has_any_vcs_marker(root);
+    let mut remaining = MAX_TOP_ENTRIES;
+    let top = list(root, &mut remaining)?;
+    remaining = MAX_TOTAL_SUBDIRS.saturating_sub(top.len());
+    for (name, path) in top {
+        if expired() {
+            return Ok(true);
+        }
+        let vcs = detect_vcs_kind(&path);
+        let mut nested = false;
+        if container && vcs.is_none() {
+            for (child, sub) in list(&path, &mut remaining)? {
+                if let Some(kind) = detect_vcs_kind(&sub) {
+                    visit(format!("{name}/{child}"), sub, Some(kind), false)?;
+                    nested = true;
+                }
+            }
+        }
+        visit(name, path, vcs, nested)?;
+    }
+    Ok(capped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_manifest_discovery_reports_the_unreadable_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("unavailable");
+        let err = try_discover_nested_manifest_roots(&path).unwrap_err();
+        assert!(err.to_string().contains("stage=project_list"));
+        assert!(err.to_string().contains("unavailable"));
+    }
 
     #[test]
     fn discovers_nested_git_and_svn_subrepos_and_unmanaged_siblings() {
@@ -398,7 +356,11 @@ mod tests {
 
         // Managed non-VCS project dir (has Cargo.toml) -> NOT unmanaged
         fs::create_dir_all(root.join("shared-lib")).unwrap();
-        fs::write(root.join("shared-lib/Cargo.toml"), "[package]\nname=\"s\"\n").unwrap();
+        fs::write(
+            root.join("shared-lib/Cargo.toml"),
+            "[package]\nname=\"s\"\n",
+        )
+        .unwrap();
 
         // Standard code dir -> NOT unmanaged
         fs::create_dir_all(root.join("scripts")).unwrap();

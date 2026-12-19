@@ -1,5 +1,5 @@
 //! Shared matching rules for full graphs and persisted impact candidates.
-use crate::{CsrSemanticGraph, EdgeKind, norm_rel_path};
+use crate::{CompactEdge, CsrSemanticGraph, EdgeKind, StringArena, norm_rel_path};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[inline]
@@ -99,24 +99,40 @@ impl<'a> SymbolQueries<'a> {
 }
 
 pub fn matching_trait_edges(csr: &CsrSemanticGraph, queries: &SymbolQueries<'_>) -> Vec<u32> {
-    if queries.by_tail.is_empty() {
-        return Vec::new();
-    }
+    sorted_keys(trait_keys(
+        &csr.arena,
+        queries,
+        |tail| csr.rev_tail_edges_by_name(tail),
+        |id| csr.edges[id as usize],
+    ))
+}
 
-    let mut matched = Vec::new();
+pub(crate) fn sorted_keys<K: Ord>(mut keys: Vec<K>) -> Vec<K> {
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+// The two stores use different keys (edge index or segment and offset).
+// Only the reverse lookup and the final dereference depend on that layout.
+pub(crate) fn trait_keys<'g, K: Copy + 'g>(
+    arena: &StringArena,
+    queries: &SymbolQueries<'_>,
+    by_tail: impl Fn(&str) -> &'g [K],
+    edge_at: impl Fn(K) -> CompactEdge,
+) -> Vec<K> {
+    let mut keys = Vec::new();
     for tail in queries.tails() {
-        for &eid in csr.rev_tail_edges_by_name(tail) {
-            let edge = &csr.edges[eid as usize];
+        for &key in by_tail(tail) {
+            let edge = edge_at(key);
             if edge.kind() == EdgeKind::ImplementsTrait
-                && queries.matches(csr.arena.sym_str(edge.to_sym))
+                && queries.matches(arena.sym_str(edge.to_sym))
             {
-                matched.push(eid);
+                keys.push(key);
             }
         }
     }
-    matched.sort_unstable();
-    matched.dedup();
-    matched
+    keys
 }
 
 pub struct FirstHop<'a> {
@@ -216,48 +232,70 @@ pub fn first_hop_callers(
         .collect()
 }
 
-/// Use the smaller reverse index per caller file. Both branches must enforce
-/// the same file and symbol predicates, even for unresolved targets.
 pub fn second_hop_edges<'a>(
     csr: &CsrSemanticGraph,
     callers: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> Vec<u32> {
-    let mut by_file = HashMap::<_, SymbolQueries>::new();
+    sorted_keys(second_hop_keys(
+        &csr.arena,
+        callers,
+        |file| csr.rev_file_edges(file),
+        |tail| csr.rev_tail_edges_by_name(tail),
+        |id| csr.edges[id as usize],
+    ))
+}
+
+/// Use the smaller reverse index per caller file. Both branches must enforce
+/// the same file and symbol predicates, even for unresolved targets.
+pub(crate) fn second_hop_keys<'a, 'g, K: Copy + 'g>(
+    arena: &StringArena,
+    callers: impl Iterator<Item = (&'a str, &'a str)>,
+    by_file: impl Fn(u32) -> &'g [K],
+    by_tail: impl Fn(&str) -> &'g [K],
+    edge_at: impl Fn(K) -> CompactEdge,
+) -> Vec<K> {
+    let mut groups = HashMap::<_, SymbolQueries>::new();
     for (file, symbol) in callers {
-        by_file.entry(file).or_default().insert(symbol);
+        let Some(id) = arena.lookup_file_id(file) else {
+            continue;
+        };
+        if !by_file(id).is_empty() {
+            groups.entry(id).or_default().insert(symbol);
+        }
     }
     let mut result = Vec::new();
-    for (file, queries) in by_file {
-        let incoming = csr.rev_file_edges_by_name(file);
-        if incoming.is_empty() {
-            continue;
-        }
-        let mut collect = |ids: &[u32]| {
-            for &id in ids {
-                let edge = csr.edges[id as usize];
-                if csr.arena.file_str(edge.to_file) != file
-                    || matches!(edge.kind(), EdgeKind::Imports | EdgeKind::ReExports)
-                    || (edge.from_file == edge.to_file && edge.from_sym == edge.to_sym)
-                    || !queries.matches(csr.arena.sym_str(edge.to_sym))
+    let mut lists = Vec::new();
+    for (file, queries) in groups {
+        let incoming = by_file(file);
+        let mut collect = |keys: &[K]| {
+            for &key in keys {
+                let edge = edge_at(key);
+                if edge.to_file == file
+                    && !matches!(edge.kind(), EdgeKind::Imports | EdgeKind::ReExports)
+                    && (edge.from_file != edge.to_file || edge.from_sym != edge.to_sym)
+                    && queries.matches(arena.sym_str(edge.to_sym))
                 {
-                    continue;
+                    result.push(key);
                 }
-                result.push(id);
             }
         };
-        let count: usize = queries
-            .tails()
-            .map(|t| csr.rev_tail_edges_by_name(t).len())
-            .sum();
-        if incoming.len() <= count {
-            collect(incoming);
-        } else {
-            for tail in queries.tails() {
-                collect(csr.rev_tail_edges_by_name(tail));
+        let mut count = 0;
+        lists.clear();
+        for tail in queries.tails() {
+            let list = by_tail(tail);
+            count += list.len();
+            if count >= incoming.len() {
+                lists.clear();
+                lists.push(incoming);
+                break;
+            }
+            if !list.is_empty() {
+                lists.push(list);
             }
         }
+        for &keys in &lists {
+            collect(keys);
+        }
     }
-    result.sort_unstable();
-    result.dedup();
     result
 }

@@ -1,3 +1,4 @@
+use crate::binary::ByteReader;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -22,6 +23,17 @@ pub fn strip_windows_verbatim_prefix_str(s: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Use slash separators for paths read from the filesystem. On Unix a
+/// backslash belongs to the filename, so replacing it would merge distinct files.
+pub fn slash_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
 }
 
 /// Fallibly canonicalizes `path` and strips Windows verbatim UNC `\\?\` prefixes so
@@ -103,7 +115,11 @@ pub fn has_windows_reserved_device_name(path: &Path) -> bool {
     for comp in path.components() {
         if let std::path::Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
-            let base = s.split(['.', ':']).next().unwrap_or("").trim_end_matches(' ');
+            let base = s
+                .split(['.', ':'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(' ');
             if is_windows_reserved_device_stem(base) {
                 return true;
             }
@@ -183,76 +199,133 @@ pub fn paths_eq_platform(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Renames `src` to `dst`, retrying briefly on Windows transient sharing/AV-scanner violations.
-pub fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn retry_windows_sharing_error(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     #[cfg(windows)]
-    {
+    for delay_ms in [2, 4, 8, 16, 32] {
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-        const BACKOFF_MS: &[u64] = &[2, 4, 8, 16, 32];
-        let mut last_err = None;
-        for (attempt, &delay_ms) in std::iter::once(&0u64).chain(BACKOFF_MS.iter()).enumerate() {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        match op() {
+            Err(err)
+                if matches!(
+                    err.raw_os_error().map(|n| n as u32),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
-            match fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(code)
-                            if code == ERROR_SHARING_VIOLATION as i32
-                                || code == ERROR_ACCESS_DENIED as i32
-                    ) =>
-                {
-                    last_err = Some(err);
-                }
-                Err(err) => return Err(err),
-            }
+            result => return result,
         }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "rename failed")
-        }))
     }
-    #[cfg(not(windows))]
-    {
-        fs::rename(src, dst)
-    }
+    op()
 }
 
-/// Removes `path`, retrying briefly on Windows transient sharing/AV-scanner violations.
+pub fn rename_with_windows_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    retry_windows_sharing_error(|| fs::rename(src, dst))
+}
+
 pub fn remove_file_with_windows_retry(path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
+    retry_windows_sharing_error(|| fs::remove_file(path))
+}
+
+/// Create a new staging file with no interval of broader Unix permissions.
+pub fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
     {
-        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-        const BACKOFF_MS: &[u64] = &[2, 4, 8, 16, 32];
-        let mut last_err = None;
-        for (attempt, &delay_ms) in std::iter::once(&0u64).chain(BACKOFF_MS.iter()).enumerate() {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            match fs::remove_file(path) {
-                Ok(()) => return Ok(()),
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(code)
-                            if code == ERROR_SHARING_VIOLATION as i32
-                                || code == ERROR_ACCESS_DENIED as i32
-                    ) =>
-                {
-                    last_err = Some(err);
-                }
-                Err(err) => return Err(err),
-            }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Publish a complete, user-private file in one rename. A failed write leaves the old file intact.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(crate::next_unique_id(".olem-tmp"));
+    let mut file = create_private_file(&tmp)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    if let Err(err) = result.and_then(|_| rename_with_windows_retry(&tmp, path)) {
+        let _ = remove_file_with_windows_retry(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    write_bytes_atomic(path, &serde_json::to_vec(value)?)
+}
+
+/// Publish an already synced sibling without overwriting a competing creator.
+/// The destination never names a partially written file.
+#[cfg(windows)]
+pub fn publish_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let mut buf: Vec<_> = path.as_os_str().encode_wide().collect();
+        if buf.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "remove_file failed")
-        }))
-    }
-    #[cfg(not(windows))]
+        buf.push(0);
+        Ok(buf)
+    };
+    let (src, dst) = (wide(src)?, wide(dst)?);
+    retry_windows_sharing_error(|| {
+        // Both strings are NUL-terminated. No REPLACE_EXISTING or COPY_ALLOWED.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(windows))]
+pub fn publish_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     {
-        fs::remove_file(path)
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from = CString::new(src.as_os_str().as_bytes())?;
+        let to = CString::new(dst.as_os_str().as_bytes())?;
+        // Both paths are live C strings. Each platform tests absence and
+        // changes the directory entry in the same filesystem operation.
+        #[cfg(target_vendor = "apple")]
+        let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !err.raw_os_error().is_some_and(|code| {
+            [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code)
+        }) {
+            return Err(err);
+        }
     }
+    fs::hard_link(src, dst)?;
+    // The link is already visible. A stale stage must not make the caller
+    // roll back earlier files as though publication had failed.
+    if let Err(err) = fs::remove_file(src) {
+        crate::log_daemon_event(
+            "warn",
+            "apply_temp_cleanup",
+            &format!("path={src:?} error={err}"),
+        );
+    }
+    Ok(())
 }
 
 /// Returns `true` when `path` resolves to the supplied `home` directory after canonical normalization.
@@ -422,7 +495,10 @@ fn is_io_unwritable_error(err: &std::io::Error) -> bool {
 }
 
 fn is_existing_ancestor_unwritable(path: &Path) -> bool {
-    let Some(existing) = path.ancestors().find(|anc| fs::symlink_metadata(anc).is_ok()) else {
+    let Some(existing) = path
+        .ancestors()
+        .find(|anc| fs::symlink_metadata(anc).is_ok())
+    else {
         return false;
     };
     #[cfg(unix)]
@@ -556,12 +632,12 @@ fn write_non_git_workspace_meta(common_dir: &Path, worktree_root: &Path, repo_id
         repo_id: repo_id.to_string(),
         last_used_epoch_secs: current_unix_secs(),
     };
-    if let Ok(bytes) = serde_json::to_vec(&meta) {
-        let tmp = common_dir.join(format!("workspace.json.tmp-{}", std::process::id()));
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = rename_with_windows_retry(&tmp, &meta_path);
-            let _ = fs::remove_file(&tmp);
-        }
+    if let Err(err) = write_json_atomic(&meta_path, &meta) {
+        crate::log_daemon_event(
+            "warn",
+            "workspace_meta_write_failed",
+            &format!("path={} error={err}", meta_path.display()),
+        );
     }
 }
 
@@ -572,12 +648,10 @@ pub fn gc_stale_non_git_workspaces(max_scan: usize, max_age_secs: u64) -> usize 
 }
 
 fn olem_dir_has_active_or_pending_tx(olem_dir: &Path) -> bool {
-    if LeaderLock::is_locked(olem_dir.join("daemon.lock")) {
-        return true;
-    }
-    match TxLock::is_held(olem_dir.join("tx.lock")) {
-        Ok(false) => {}
-        Ok(true) | Err(_) => return true,
+    for lock in ["daemon.lock", "tx.lock"] {
+        if !matches!(TxLock::is_held(olem_dir.join(lock)), Ok(false)) {
+            return true;
+        }
     }
     let tx_dir = olem_dir.join("tx");
     let entries = match fs::read_dir(&tx_dir) {
@@ -644,8 +718,8 @@ pub fn gc_stale_non_git_workspaces_in(
             continue;
         }
         let missing_root = !meta.worktree_root.exists();
-        let expired = max_age_secs > 0
-            && now.saturating_sub(meta.last_used_epoch_secs) > max_age_secs;
+        let expired =
+            max_age_secs > 0 && now.saturating_sub(meta.last_used_epoch_secs) > max_age_secs;
         if (missing_root || expired) && fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
@@ -752,6 +826,32 @@ impl RepoIdentity {
             .join(format!("l0-{}.stamp", &self.worktree_id[..16]))
     }
 
+    pub fn prewarm_lock_path(&self) -> PathBuf {
+        self.olem_data_dir()
+            .join(format!("prewarm-{}.lock", &self.worktree_id[..8]))
+    }
+
+    /// The hook and the daemon can refresh the same map concurrently. Publish the
+    /// stamp last so a failed refresh cannot certify an older or incomplete map.
+    pub fn write_l0_cache(&self, rendered: &str, stamp: Option<&str>) -> Result<()> {
+        let map = self.l0_cache_path();
+        let marker = self.l0_stamp_path();
+        let _writer = try_lock_file(&map.with_extension("lock"))?
+            .with_context(|| format!("another writer is updating {}", map.display()))?;
+        if let Err(error) = remove_file_with_windows_retry(&marker)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).with_context(|| format!("invalidate {}", marker.display()));
+        }
+        write_bytes_atomic(&map, rendered.as_bytes())
+            .with_context(|| format!("write {}", map.display()))?;
+        if let Some(stamp) = stamp {
+            write_bytes_atomic(&marker, stamp.as_bytes())
+                .with_context(|| format!("write {}", marker.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn default_ipc_endpoint(&self) -> PathBuf {
         #[cfg(unix)]
         {
@@ -836,15 +936,9 @@ impl RepoIdentity {
     }
 
     pub fn write_daemon_discovery(&self, rec: &DaemonDiscoveryRecord) -> Result<()> {
-        let info_path = self.daemon_info_path();
-        if let Some(parent) = info_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp_path = info_path.with_extension(format!("json.tmp.{}", std::process::id()));
-        let payload = serde_json::to_vec_pretty(rec)?;
-        fs::write(&tmp_path, payload)?;
-        rename_with_windows_retry(&tmp_path, &info_path)?;
-        Ok(())
+        let info = self.daemon_info_path();
+        write_bytes_atomic(&info, &serde_json::to_vec_pretty(rec)?)
+            .with_context(|| format!("failed to publish daemon discovery at {}", info.display()))
     }
 
     pub fn remove_daemon_discovery_if_pid(&self, expected_pid: u32) {
@@ -885,8 +979,42 @@ impl RepoIdentity {
     }
 }
 
-/// Exclusive non-blocking OS file lock (`flock(LOCK_EX | LOCK_NB)`) held on `<common_dir>/olem/daemon.lock`
-/// for the entire lifetime of the single-writer repository daemon.
+fn open_lock_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create lock dir {}", parent.display()))?;
+    }
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("failed to open lock file {}", path.display()))
+}
+
+#[cfg(not(windows))]
+fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Keep the returned guard for the duration of the lease. Contention returns None.
+/// Unlike daemon and transaction locks, a plain lease never writes to the lock file.
+pub fn try_lock_file(path: &Path) -> Result<Option<LeaderLock>> {
+    let file = open_lock_file(path)?;
+    let acquired =
+        try_lock_exclusive(&file).with_context(|| format!("failed to lock {}", path.display()))?;
+    Ok(acquired.then(|| LeaderLock {
+        file,
+        path: path.to_owned(),
+    }))
+}
+
+/// Exclusive OS lock. Daemon and transaction owners also record a diagnostic PID.
 pub struct LeaderLock {
     file: File,
     path: PathBuf,
@@ -894,266 +1022,133 @@ pub struct LeaderLock {
 
 impl LeaderLock {
     pub fn try_acquire(lock_path: impl AsRef<Path>) -> Result<Option<Self>> {
-        let path = lock_path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create lock dir {}", parent.display()))?;
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("failed to open lock file {}", path.display()))?;
+        Ok(try_lock_file(lock_path.as_ref())?.map(Self::record_pid))
+    }
 
-        #[cfg(unix)]
+    fn record_pid(mut self) -> Self {
+        if let Err(err) = self
+            .file
+            .set_len(0)
+            .and_then(|_| writeln!(self.file, "{}", std::process::id()))
         {
-            use std::os::fd::AsFd;
-            use std::os::fd::AsRawFd;
-            let fd = file.as_fd().as_raw_fd();
-            // SAFETY: fd is a valid open file descriptor owned by `file`.
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || err.raw_os_error() == Some(libc::EAGAIN)
-                {
-                    return Ok(None);
-                }
-                return Err(err).with_context(|| format!("flock failed on {}", path.display()));
-            }
+            crate::log_daemon_event(
+                "warn",
+                "lock_pid_write_failed",
+                &format!("path={} error={err}", self.path.display()),
+            );
         }
-
-        #[cfg(windows)]
-        {
-            if !win_try_lock_exclusive(&file)? {
-                return Ok(None);
-            }
-        }
-
-        let _ = file.set_len(0);
-        let _ = writeln!(file, "{}", std::process::id());
-        let _ = file.sync_all();
-
-        Ok(Some(Self { file, path }))
+        self
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Non-destructively checks whether another handle currently holds the exclusive leader lock.
     pub fn is_locked(lock_path: impl AsRef<Path>) -> bool {
         let path = lock_path.as_ref();
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
-            return false;
-        };
-        #[cfg(unix)]
-        {
-            use std::os::fd::{AsFd, AsRawFd};
-            let fd = file.as_fd().as_raw_fd();
-            // SAFETY: fd is a valid open file descriptor owned by `file`.
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                unsafe {
-                    let _ = libc::flock(fd, libc::LOCK_UN);
-                }
-                false
-            } else {
-                let err = std::io::Error::last_os_error();
-                err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || err.raw_os_error() == Some(libc::EAGAIN)
-            }
-        }
-        #[cfg(windows)]
-        {
-            match win_try_lock_exclusive(&file) {
-                Ok(true) => {
-                    win_unlock_exclusive(&file);
-                    false
-                }
-                Ok(false) => true,
-                Err(_) => false,
-            }
-        }
+        TxLock::is_held(path).unwrap_or_else(|err| {
+            crate::log_daemon_event(
+                "warn",
+                "lock_probe_failed",
+                &format!("path={} error={err}", path.display()),
+            );
+            false
+        })
     }
 }
 
 impl Drop for LeaderLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsFd;
-            use std::os::fd::AsRawFd;
-            let fd = self.file.as_fd().as_raw_fd();
-            unsafe {
-                let _ = libc::flock(fd, libc::LOCK_UN);
-            }
+        #[cfg(not(windows))]
+        if let Err(error) = self.file.unlock() {
+            crate::log_daemon_event(
+                "warn",
+                "lock_release_failed",
+                &format!("path={} error={error}", self.path.display()),
+            );
         }
         #[cfg(windows)]
-        {
-            win_unlock_exclusive(&self.file);
-        }
+        win_unlock_exclusive(&self.file);
     }
 }
 
-/// Exclusive OS file lock (`flock`) protecting `<common_dir>/olem/tx/` so journal recovery
-/// and multi-file edit commits never race across processes or worktrees.
-pub struct TxLock {
-    file: File,
-    path: PathBuf,
-}
+/// Exclusive lease covering journal recovery and multi-file edit commits.
+pub struct TxLock(LeaderLock);
 
 impl TxLock {
     /// Probe an existing lock without creating a file or replacing the owner's PID.
     pub fn is_held(path: impl AsRef<Path>) -> std::io::Result<bool> {
-        let file = match fs::File::open(path) {
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),
         };
-        #[cfg(windows)]
-        {
-            match win_try_lock_exclusive(&file)? {
-                true => {
-                    win_unlock_exclusive(&file);
-                    Ok(false)
-                }
-                false => Ok(true),
-            }
+        let acquired = try_lock_exclusive(&file)?;
+        if acquired {
+            #[cfg(not(windows))]
+            file.unlock()?;
+            #[cfg(windows)]
+            win_unlock_exclusive(&file);
         }
-        #[cfg(not(windows))]
-        {
-            match file.try_lock() {
-                Ok(()) => Ok(false),
-                Err(fs::TryLockError::WouldBlock) => Ok(true),
-                Err(fs::TryLockError::Error(err)) => Err(err),
-            }
-        }
+        Ok(!acquired)
     }
 
-    pub fn acquire(lock_path: impl AsRef<Path>, timeout: std::time::Duration) -> Result<Self> {
+    pub fn acquire(lock_path: impl AsRef<Path>, timeout: Duration) -> Result<Self> {
         Self::acquire_cancellable(lock_path, timeout, None)
     }
 
     pub fn acquire_cancellable(
         lock_path: impl AsRef<Path>,
-        timeout: std::time::Duration,
+        timeout: Duration,
         cancel_state: Option<&std::sync::atomic::AtomicU8>,
     ) -> Result<Self> {
-        use std::sync::atomic::Ordering;
-        if cancel_state.is_some_and(|s| s.load(Ordering::Acquire) == 1) {
-            anyhow::bail!("transaction lock acquisition cancelled because client disconnected");
-        }
-        let path = lock_path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create tx lock dir {}", parent.display()))?;
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("failed to open tx lock file {}", path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::fd::{AsFd, AsRawFd};
-            let fd = file.as_fd().as_raw_fd();
-            let deadline = std::time::Instant::now() + timeout;
-            loop {
-                if cancel_state.is_some_and(|s| s.load(Ordering::Acquire) == 1) {
-                    anyhow::bail!(
-                        "transaction lock acquisition cancelled because client disconnected"
-                    );
-                }
-                // SAFETY: fd is a valid open file descriptor owned by `file`.
-                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                let contended = err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || err.raw_os_error() == Some(libc::EAGAIN);
-                if !contended {
-                    return Err(err)
-                        .with_context(|| format!("flock failed on tx lock {}", path.display()));
-                }
-                if std::time::Instant::now() >= deadline {
-                    anyhow::bail!(
-                        "timed out acquiring transaction lock {} after {}ms",
-                        path.display(),
-                        timeout.as_millis()
-                    );
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+        let check_cancel = || -> Result<()> {
+            anyhow::ensure!(
+                cancel_state.is_none_or(|s| s.load(Ordering::Acquire) != 1),
+                "transaction lock acquisition cancelled because client disconnected"
+            );
+            Ok(())
+        };
+        check_cancel()?;
+        let path = lock_path.as_ref();
+        let file = open_lock_file(path)?;
+        let started = std::time::Instant::now();
+        loop {
+            check_cancel()?;
+            if try_lock_exclusive(&file)
+                .with_context(|| format!("failed to acquire transaction lock {}", path.display()))?
+            {
+                return Ok(Self(
+                    LeaderLock {
+                        file,
+                        path: path.to_owned(),
+                    }
+                    .record_pid(),
+                ));
             }
-        }
-
-        #[cfg(windows)]
-        {
-            let deadline = std::time::Instant::now() + timeout;
-            loop {
-                if cancel_state.is_some_and(|s| s.load(Ordering::Acquire) == 1) {
-                    anyhow::bail!(
-                        "transaction lock acquisition cancelled because client disconnected"
-                    );
-                }
-                if win_try_lock_exclusive(&file)
-                    .with_context(|| format!("LockFileEx failed on tx lock {}", path.display()))?
-                {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    anyhow::bail!(
-                        "timed out acquiring transaction lock {} after {}ms",
-                        path.display(),
-                        timeout.as_millis()
-                    );
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
+            if started.elapsed() >= timeout {
+                anyhow::bail!(
+                    "timed out acquiring transaction lock {} after {}ms",
+                    path.display(),
+                    timeout.as_millis()
+                );
             }
+            std::thread::sleep(Duration::from_millis(2));
         }
-
-        let _ = file.set_len(0);
-        let _ = writeln!(file, "{}", std::process::id());
-
-        Ok(Self { file, path })
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.0.path()
     }
 }
 
-impl Drop for TxLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::fd::{AsFd, AsRawFd};
-            let fd = self.file.as_fd().as_raw_fd();
-            unsafe {
-                let _ = libc::flock(fd, libc::LOCK_UN);
-            }
-        }
-        #[cfg(windows)]
-        {
-            win_unlock_exclusive(&self.file);
-        }
-    }
-}
-
+// Windows locks deny reads in the locked range. Keep the PID readable to other
+// processes and contend on the same sentinel byte as existing daemons.
 #[cfg(windows)]
 const WIN_LOCK_OFFSET_LOW: u32 = 0xFFFF_0000;
 
 #[cfg(windows)]
-fn win_try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1453,115 +1448,110 @@ pub fn terminate_pid_gracefully(pid: u32) -> bool {
     }
 }
 
-/// Zero-`gix` (<0.1ms) Git common_dir & worktree discovery for synchronous `<12ms` CLI hooks,
-/// supporting both main worktrees (`.git` directory) and linked worktrees (`.git` file + `commondir`).
-pub fn discover_repo_fast(start: &Path) -> RepoIdentity {
-    let canonical_start = normalize_canon_path(start);
-    let mut cur: Option<&Path> = Some(canonical_start.as_path());
-    while let Some(dir) = cur {
-        let dot_git = dir.join(".git");
-        if let Ok(meta) = fs::metadata(&dot_git) {
-            if meta.is_dir() {
-                let worktree_root = dir.to_path_buf();
-                let common_dir = normalize_canon_path(&dot_git);
-                let git_dir = common_dir.clone();
-                let repo_id = blake3::hash(common_dir.to_string_lossy().as_bytes())
-                    .to_hex()
-                    .to_string();
-                let worktree_id = blake3::hash(worktree_root.to_string_lossy().as_bytes())
-                    .to_hex()
-                    .to_string();
-                return RepoIdentity {
-                    worktree_root,
-                    common_dir,
-                    git_dir,
-                    repo_id,
-                    worktree_id,
-                    is_git_repo: true,
-                    is_linked_worktree: false,
-                };
-            } else if meta.is_file()
-                && let Ok(raw) = fs::read_to_string(&dot_git)
-                && let Some(rest) = raw.trim().strip_prefix("gitdir:")
-            {
-                let gd_raw = PathBuf::from(rest.trim());
-                let gd_resolved = if gd_raw.is_absolute() {
-                    gd_raw
-                } else {
-                    dir.join(gd_raw)
-                };
-                let git_dir = normalize_canon_path(&gd_resolved);
-                let common_dir = if let Ok(cd_str) = fs::read_to_string(git_dir.join("commondir")) {
-                    let cd_raw = PathBuf::from(cd_str.trim());
-                    let cd_resolved = if cd_raw.is_absolute() {
-                        cd_raw
-                    } else {
-                        git_dir.join(cd_raw)
-                    };
-                    normalize_canon_path(&cd_resolved)
-                } else {
-                    git_dir.clone()
-                };
-                let worktree_root = dir.to_path_buf();
-                let repo_id = blake3::hash(common_dir.to_string_lossy().as_bytes())
-                    .to_hex()
-                    .to_string();
-                let worktree_id = blake3::hash(worktree_root.to_string_lossy().as_bytes())
-                    .to_hex()
-                    .to_string();
-                return RepoIdentity {
-                    worktree_root,
-                    common_dir,
-                    git_dir,
-                    repo_id,
-                    worktree_id,
-                    is_git_repo: true,
-                    is_linked_worktree: true,
-                };
-            }
-        }
-        cur = dir.parent();
+// A .git file can belong to a worktree or a submodule. Only the former
+// normally has a separate commondir. Absolute paths replace the base in join.
+fn git_dirs(root: &Path) -> Option<(PathBuf, PathBuf, bool)> {
+    let dot_git = root.join(".git");
+    let meta = fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        let git_dir = normalize_canon_path(&dot_git);
+        return Some((git_dir.clone(), git_dir, false));
     }
+    if !meta.is_file() {
+        return None;
+    }
+    let marker = fs::read_to_string(dot_git).ok()?;
+    let git_dir = normalize_canon_path(&root.join(marker.trim().strip_prefix("gitdir:")?.trim()));
+    let common = match fs::read_to_string(git_dir.join("commondir")) {
+        Ok(path) => normalize_canon_path(&git_dir.join(path.trim())),
+        Err(_) => git_dir.clone(),
+    };
+    Some((git_dir, common, true))
+}
 
-    let fallback_root = strip_workspace_plugin_dir(&canonical_start);
-    let repo_id = blake3::hash(fallback_root.to_string_lossy().as_bytes())
+/// Looks only at `root`. The search walker already visits each ancestor.
+pub fn git_exclude_path(root: &Path) -> Option<PathBuf> {
+    let (_, common, _) = git_dirs(root)?;
+    Some(common.join("info").join("exclude"))
+}
+
+fn path_id(path: &Path) -> String {
+    blake3::hash(path.to_string_lossy().as_bytes())
         .to_hex()
-        .to_string();
-    let fallback_common = resolve_non_git_workspace_common_dir(&repo_id);
+        .to_string()
+}
+
+/// Resolves the nearest worktree without a subprocess, including linked worktrees.
+pub fn discover_repo_fast(start: &Path) -> RepoIdentity {
+    let start = normalize_canon_path(start);
+    if let Some(repo) = start.ancestors().find_map(git_worktree) {
+        return repo;
+    }
+    let root = strip_workspace_plugin_dir(&start);
+    let repo_id = path_id(root);
+    let common_dir = resolve_non_git_workspace_common_dir(&repo_id);
     RepoIdentity {
-        worktree_root: fallback_root,
-        common_dir: fallback_common.clone(),
-        git_dir: fallback_common,
-        repo_id: repo_id.clone(),
-        worktree_id: repo_id,
+        worktree_root: root.to_owned(),
+        git_dir: common_dir.clone(),
+        common_dir,
+        worktree_id: repo_id.clone(),
+        repo_id,
         is_git_repo: false,
         is_linked_worktree: false,
     }
 }
 
-fn strip_workspace_plugin_dir(path: &Path) -> PathBuf {
-    let Some(plugins_dir) = path.parent() else {
-        return path.to_path_buf();
-    };
-    if plugins_dir.file_name().and_then(|s| s.to_str()) != Some("plugins") {
-        return path.to_path_buf();
-    }
-    let Some(cust_dir) = plugins_dir.parent() else {
-        return path.to_path_buf();
-    };
-    let is_workspace_cust = matches!(
-        cust_dir.file_name().and_then(|s| s.to_str()),
-        Some(".agents" | ".agent" | "_agents" | "_agent")
-    );
-    if !is_workspace_cust {
-        return path.to_path_buf();
-    }
-    if let Some(ws_root) = cust_dir.parent()
-        && ws_root.is_dir()
+pub use discover_repo_fast as discover_repo;
+
+fn git_worktree(root: &Path) -> Option<RepoIdentity> {
+    let (git_dir, common_dir, is_linked_worktree) = git_dirs(root)?;
+    Some(RepoIdentity {
+        worktree_root: root.to_owned(),
+        worktree_id: path_id(root),
+        repo_id: path_id(&common_dir),
+        common_dir,
+        git_dir,
+        is_git_repo: true,
+        is_linked_worktree,
+    })
+}
+
+fn strip_workspace_plugin_dir(path: &Path) -> &Path {
+    if let Some(plugins) = path.parent()
+        && plugins.ends_with("plugins")
+        && let Some(parent) = plugins.parent()
+        && matches!(
+            parent.file_name().and_then(|s| s.to_str()),
+            Some(".agents" | ".agent" | "_agents" | "_agent")
+        )
+        && let Some(root) = parent.parent()
+        && root.is_dir()
     {
-        return ws_root.to_path_buf();
+        return root;
     }
-    path.to_path_buf()
+    path
+}
+
+/// Git hooks can export paths for another repository. Always let Git look up
+/// the worktree, index, object database and history relative to the selected root.
+pub fn git_command(root: &Path) -> std::process::Command {
+    let mut cmd = crate::proc_exec::command_in("git", root);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat");
+    cmd
 }
 
 /// Runs a read-only `git` plumbing command in `workdir` and returns its stdout on success.
@@ -1569,216 +1559,290 @@ fn strip_workspace_plugin_dir(path: &Path) -> PathBuf {
 /// Seatbelt / Landlock that deny `$HOME` never hit `EPERM`), pathspecs are literal, no optional
 /// index locks are taken, and no console window is allocated on Windows.
 pub fn git_readonly(workdir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Option<Vec<u8>> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new("git");
-    cmd.current_dir(workdir)
-        .args(["-c", "safe.directory=*"])
+    read_git(workdir, args, stdin).ok()
+}
+
+fn read_git(workdir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
+    use std::process::Stdio;
+    let mut cmd = git_command(workdir);
+    cmd.args(["-c", "safe.directory=*"])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::proc_exec::configure_no_window_std(&mut cmd, false);
-    let mut child = cmd.spawn().ok()?;
-    let pipe = child.stdin.take();
-    let out = std::thread::scope(|scope| {
-        if let (Some(input), Some(mut pipe)) = (stdin, pipe) {
-            scope.spawn(move || pipe.write_all(input));
-        }
-        child.wait_with_output()
-    })
-    .ok()?;
-    out.status.success().then_some(out.stdout)
-}
-
-/// Discovers Git repository identity using zero-dependency `.git` directory/file resolution,
-/// correctly resolving `common_dir` for both main repos and linked Git worktrees.
-pub fn discover_repo(start: &Path) -> RepoIdentity {
-    discover_repo_fast(start)
-}
-
-fn read_offset_varint(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut c = *buf.first()?;
-    let mut val = usize::from(c & 0x7f);
-    let mut i = 0;
-    while c & 0x80 != 0 {
-        i += 1;
-        if i > 8 {
-            return None;
-        }
-        c = *buf.get(i)?;
-        val = ((val + 1) << 7) | usize::from(c & 0x7f);
-    }
-    Some((val, i + 1))
-}
-
-/// Parses entry paths of a `.git/index` file (`DIRC` v2-v4). Returns `None` for layouts that
-/// need the shared index (split index `link` extension) or for corrupt data.
-fn parse_git_index_paths(data: &[u8], hash_len: usize) -> Option<Vec<Vec<u8>>> {
-    let be32 =
-        |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize);
-    if data.get(..4)? != b"DIRC" {
-        return None;
-    }
-    let version = be32(4)?;
-    if !(2..=4).contains(&version) {
-        return None;
-    }
-    let count = be32(8)?;
-    let mut paths: Vec<Vec<u8>> = Vec::with_capacity(count.min(1 << 20));
-    let mut pos = 12;
-    for _ in 0..count {
-        let flags_at = pos + 40 + hash_len;
-        let flags = u16::from_be_bytes(data.get(flags_at..flags_at + 2)?.try_into().ok()?);
-        let mut p = flags_at + 2;
-        if version >= 3 && flags & 0x4000 != 0 {
-            p += 2;
-        }
-        let mut path = Vec::new();
-        if version == 4 {
-            let (strip, n) = read_offset_varint(data.get(p..)?)?;
-            let prev = paths.last().map_or(&[][..], |v| v.as_slice());
-            path.extend_from_slice(&prev[..prev.len().checked_sub(strip)?]);
-            p += n;
-        }
-        let end = p + data.get(p..)?.iter().position(|&b| b == 0)?;
-        path.extend_from_slice(&data[p..end]);
-        pos = if version == 4 {
-            end + 1
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
         } else {
-            pos + ((end - pos + 8) & !7)
-        };
-        paths.push(path);
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::proc_exec::configure_no_window_std(&mut cmd, false);
+    let mut child = cmd.spawn().context("start git")?;
+    std::thread::scope(|scope| {
+        let writer = stdin
+            .zip(child.stdin.take())
+            .map(|(input, mut pipe)| scope.spawn(move || pipe.write_all(input)));
+        let out = child.wait_with_output().context("read git output")?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {} failed ({}): {}",
+            args.first().unwrap_or(&""),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        if let Some(writer) = writer {
+            writer
+                .join()
+                .expect("git stdin writer panicked")
+                .context("write git input")?;
+        }
+        Ok(out.stdout)
+    })
+}
+
+fn read_offset_varint(input: &mut ByteReader<'_>) -> Option<usize> {
+    let mut byte = input.u8()?;
+    let mut value = usize::from(byte & 0x7f);
+    while byte & 0x80 != 0 {
+        byte = input.u8()?;
+        value = value.checked_add(1)?.checked_mul(128)? | usize::from(byte & 0x7f);
     }
-    while data.len().saturating_sub(pos) > hash_len {
-        if data.get(pos..pos + 4)? == b"link" {
+    Some(value)
+}
+
+/// Read entry paths from a DIRC v2-v4 index. Delegate unknown required
+/// extensions (including split and sparse indexes) and invalid layouts to Git.
+fn parse_git_index_paths(data: &[u8], hash_len: usize) -> Option<Vec<Vec<u8>>> {
+    let mut input = ByteReader(data.get(..data.len().checked_sub(hash_len)?)?);
+    let be32 = |r: &mut ByteReader<'_>| Some(u32::from_be_bytes(r.array()?) as usize);
+    let signature = input.array::<4>()?;
+    let version = be32(&mut input)?;
+    let count = be32(&mut input)?;
+    let fixed = 40 + hash_len;
+    if &signature != b"DIRC" || !(2..=4).contains(&version) || count > input.0.len() / (fixed + 3) {
+        return None;
+    }
+    let mut paths = Vec::<Vec<u8>>::with_capacity(count);
+    for _ in 0..count {
+        let entry_len = input.0.len();
+        input.0.split_off(..fixed)?;
+        let flags = u16::from_be_bytes(input.array()?);
+        if version >= 3 && flags & 0x4000 != 0 {
+            input.array::<2>()?;
+        }
+        let prefix = if version == 4 {
+            let strip = read_offset_varint(&mut input)?;
+            let previous = paths.last().map_or(&[][..], Vec::as_slice);
+            &previous[..previous.len().checked_sub(strip)?]
+        } else {
+            &[]
+        };
+        let end = input.0.iter().position(|&b| b == 0)?;
+        let len = prefix.len() + end;
+        if len == 0 || len.min(0xfff) != usize::from(flags & 0xfff) {
             return None;
         }
-        pos += 8 + be32(pos + 4)?;
+        let mut path = Vec::with_capacity(len);
+        path.extend_from_slice(prefix);
+        path.extend_from_slice(&input.0[..end]);
+        paths.push(path);
+        input.0.split_off(..end + 1)?;
+        if version != 4 {
+            let used = entry_len - input.0.len();
+            input.0.split_off(..used.next_multiple_of(8) - used)?;
+        }
+    }
+    while !input.0.is_empty() {
+        if !input.array::<4>()?[0].is_ascii_uppercase() {
+            return None;
+        }
+        let size = be32(&mut input)?;
+        input.0.split_off(..size)?;
     }
     Some(paths)
 }
 
-fn read_repo_index_paths(repo: &RepoIdentity) -> Vec<Vec<u8>> {
-    let sha256 = fs::read_to_string(repo.common_dir.join("config"))
-        .is_ok_and(|c| c.to_ascii_lowercase().contains("objectformat = sha256"));
-    fs::read(repo.git_dir.join("index"))
-        .ok()
-        .and_then(|data| parse_git_index_paths(&data, if sha256 { 32 } else { 20 }))
-        .or_else(|| {
-            let out = git_readonly(&repo.worktree_root, &["ls-files", "-z"], None)?;
-            Some(
-                out.split(|&b| b == 0)
-                    .filter(|p| !p.is_empty())
-                    .map(<[u8]>::to_vec)
-                    .collect(),
-            )
-        })
-        .unwrap_or_default()
-}
-
-fn collect_repo_index_rel_paths(
-    repo: &RepoIdentity,
-    sub_root: &Path,
-    mount_prefix: Option<&str>,
-    out: &mut Vec<String>,
-) {
-    let canon_workdir = normalize_canon_path(&repo.worktree_root);
-    let sub_prefix: Option<String> = if paths_eq_platform(sub_root, &canon_workdir) {
-        None
-    } else if let Some(sub) = strip_prefix_platform(sub_root, &canon_workdir) {
-        if sub.as_os_str().is_empty() {
-            None
-        } else {
-            Some(format!("{}/", sub.to_string_lossy().replace('\\', "/")))
-        }
-    } else {
-        return;
+fn read_repo_index_paths(repo: &RepoIdentity) -> Result<Vec<Vec<u8>>> {
+    let data = match fs::read(repo.git_dir.join("index")) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
     };
-
-    for p_bytes in read_repo_index_paths(repo) {
-        let Ok(raw_rel) = std::str::from_utf8(&p_bytes) else {
-            continue;
-        };
-        let stripped = match sub_prefix.as_deref() {
-            Some(sp) => match raw_rel.strip_prefix(sp) {
-                Some(rest) => rest,
-                None => continue,
-            },
-            None => raw_rel,
-        };
-        if stripped.is_empty()
-            || stripped.split('/').any(|seg| {
-                seg == ".."
-                    || crate::workspace_filter::is_vcs_metadata_dir_name(seg)
-                    || crate::workspace_filter::is_olem_internal_dir_name(seg)
-            })
-        {
-            continue;
-        }
-        let full_rel = match mount_prefix {
-            Some(mp) => format!("{mp}/{stripped}"),
-            None => stripped.to_string(),
-        };
-        if out.last().is_some_and(|prev| prev == &full_rel) {
-            continue;
-        }
-        out.push(full_rel);
+    // Index versions do not encode the object ID width. Path lengths, padding
+    // and the trailer must all match before accepting either layout.
+    if let Some(paths) =
+        parse_git_index_paths(&data, 20).or_else(|| parse_git_index_paths(&data, 32))
+    {
+        return Ok(paths);
     }
+    let out = read_git(&repo.worktree_root, &["ls-files", "-z"], None)?;
+    Ok(out
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
-/// Returns slash-normalized workspace-relative paths of all files tracked in `.git/index`
-/// under `canon_root` (supporting both direct Git repos / subdirectories and multi-repo
-/// containers with nested Git subrepos). Excludes VCS metadata and `.olem-data` segments.
-pub fn collect_git_tracked_rel_paths(canon_root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let repo = discover_repo_fast(canon_root);
-    if repo.is_git_repo {
-        collect_repo_index_rel_paths(&repo, canon_root, None, &mut out);
-        return out;
+// Git reports paths relative to its worktree. A workspace can start below
+// the worktree root or contain several independent worktrees.
+fn visit_git_projects(
+    root: &Path,
+    mut visit: impl FnMut(&RepoIdentity, &Path, &str) -> Result<()>,
+) -> Result<()> {
+    if let Some(repo) = root.ancestors().find_map(git_worktree) {
+        return visit(&repo, root, "");
     }
-    let topo = crate::subrepo::discover_container_topology(canon_root);
-    for sub in &topo.subrepos {
-        if sub.vcs == crate::workspace_filter::VcsKind::Git {
-            let sub_repo = discover_repo_fast(&sub.abs_root);
-            if sub_repo.is_git_repo {
-                collect_repo_index_rel_paths(
-                    &sub_repo,
-                    &normalize_canon_path(&sub.abs_root),
-                    Some(&sub.rel_prefix),
-                    &mut out,
-                );
+    if crate::has_any_vcs_marker(root) {
+        return Ok(());
+    }
+    crate::subrepo::visit_projects(root, None, |name, path, vcs, _| {
+        if vcs == Some(crate::VcsKind::Git) {
+            let repo = git_worktree(&path)
+                .with_context(|| format!("stage=git_index invalid .git in {path:?}"))?;
+            visit(&repo, &path, &format!("{name}/"))?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub fn detect_git_changed_files(root: &Path) -> Result<Vec<String>> {
+    let root = normalize_canon_path(root);
+    let mut files = Vec::new();
+    visit_git_projects(&root, |repo, dir, _| {
+        // A rename counts as both a deletion and an addition.
+        let raw = read_git(
+            dir,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--",
+                ".",
+            ],
+            None,
+        )
+        .with_context(|| format!("git status failed in {}", dir.display()))?;
+        for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let path = std::str::from_utf8(entry.get(3..).context("truncated git status entry")?)
+                .context("non-UTF-8 path in git status")?;
+            let absolute = repo.worktree_root.join(path);
+            let rel = strip_prefix_platform(&absolute, &root)
+                .with_context(|| format!("git path outside project: {}", absolute.display()))?;
+            files.push(slash_path(&rel));
+        }
+        Ok(())
+    })?;
+    Ok(files)
+}
+
+/// Complete tracked inputs for verification, including files excluded by ignore rules.
+pub fn try_collect_git_tracked_rel_paths(root: &Path) -> Result<Vec<String>> {
+    let root = normalize_canon_path(root);
+    let mut out = Vec::new();
+    visit_git_projects(&root, |repo, dir, mount| {
+        let sub =
+            strip_prefix_platform(dir, &repo.worktree_root).context("project outside worktree")?;
+        let mut prefix = slash_path(&sub);
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        let paths = read_repo_index_paths(repo)
+            .with_context(|| format!("stage=git_index path={:?}", repo.git_dir.join("index")))?;
+        for path in paths {
+            if !path.starts_with(prefix.as_bytes()) {
+                continue;
+            }
+            let mut rel = String::from_utf8(path)
+                .with_context(|| format!("stage=git_index non-UTF-8 path in {:?}", repo.git_dir))?;
+            rel.drain(..prefix.len());
+            if rel.is_empty()
+                || rel.split('/').any(|seg| {
+                    seg == ".."
+                        || crate::is_vcs_metadata_dir_name(seg)
+                        || crate::is_olem_internal_dir_name(seg)
+                })
+            {
+                continue;
+            }
+            rel.insert_str(0, mount);
+            if out.last() != Some(&rel) {
+                out.push(rel);
             }
         }
-    }
-    out
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Returns workspace-relative paths for directly tracked files and nested Git projects.
+pub fn collect_git_tracked_rel_paths(root: &Path) -> Vec<String> {
+    try_collect_git_tracked_rel_paths(root).unwrap_or_else(|error| {
+        eprintln!("stage=git_index root={root:?} error={error:#}");
+        Vec::new()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn plain_lease_releases_a_forked_descriptor_without_rewriting_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exec.lock");
+        fs::write(&path, "owner").unwrap();
+        let lock = try_lock_file(&path).unwrap().unwrap();
+        let _inherited = lock.file.try_clone().unwrap();
+        assert!(try_lock_file(&path).unwrap().is_none());
+        drop(lock);
+        assert!(try_lock_file(&path).unwrap().is_some());
+        assert_eq!(fs::read_to_string(path).unwrap(), "owner");
+    }
+
+    #[test]
+    fn probes_and_contended_lock_attempts_never_replace_the_owners_pid() {
+        let dir = crate::TempDirGuard::new("pid-lock").unwrap();
+        let path = dir.path().join("shared.lock");
+        assert!(!TxLock::is_held(&path).unwrap());
+        assert!(!path.exists());
+        let owner = TxLock::acquire(&path, Duration::ZERO).unwrap();
+        fs::write(&path, "1234\n").unwrap();
+        assert!(LeaderLock::is_locked(&path));
+        assert!(LeaderLock::try_acquire(&path).unwrap().is_none());
+        assert!(TxLock::acquire(&path, Duration::ZERO).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1234\n");
+        drop(owner);
+        let leader = LeaderLock::try_acquire(&path).unwrap().unwrap();
+        assert!(TxLock::is_held(&path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        drop(leader);
+        assert!(!LeaderLock::is_locked(&path));
+    }
+
     #[test]
     fn index_parser_matches_git_ls_files_for_all_index_versions() {
         let dir = tempfile::tempdir().unwrap();
         let root = normalize_canon_path(dir.path());
         let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .status()
-                .unwrap()
-                .success();
+            let ok = crate::test_git::run(&root, args).success();
             assert!(ok, "git {args:?}");
         };
         git(&["init", "-q"]);
-        for rel in ["a.rs", "src/deep/b.rs", "src/deep/c.rs", "src/e f.txt", "z/\u{4e2d}.md"] {
+        for rel in [
+            "a.rs",
+            "src/deep/b.rs",
+            "src/deep/c.rs",
+            "src/e f.txt",
+            "z/\u{4e2d}.md",
+        ] {
             let p = root.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, rel).unwrap();
@@ -1794,8 +1858,15 @@ mod tests {
             let data = fs::read(repo.git_dir.join("index")).unwrap();
             let got = parse_git_index_paths(&data, 20).unwrap();
             assert_eq!(got, want, "index v{version}");
+            assert!(parse_git_index_paths(&data[..data.len() - 1], 20).is_none());
+            let mut overrun = data.clone();
+            overrun.splice(data.len() - 20..data.len() - 20, *b"TREE\0\0\0\x10");
+            assert!(parse_git_index_paths(&overrun, 20).is_none());
         }
-        assert_eq!(collect_git_tracked_rel_paths(&root.join("src")), ["deep/b.rs", "deep/c.rs", "e f.txt"]);
+        assert_eq!(
+            collect_git_tracked_rel_paths(&root.join("src")),
+            ["deep/b.rs", "deep/c.rs", "e f.txt"]
+        );
     }
 
     #[test]
@@ -1902,7 +1973,7 @@ mod tests {
         );
         assert_eq!(
             windows_filetime_100ns_to_unix(
-                116_444_736_000_000_000 + 1_700_000_000 * 10_000_000 + 123_456_7
+                116_444_736_000_000_000 + 1_700_000_000 * 10_000_000 + 1_234_567
             ),
             Some((1_700_000_000, 123_456_700))
         );
@@ -1923,13 +1994,28 @@ mod tests {
         assert!(!has_ntfs_ads_str(r"\\?\C:\repo\src\lib.rs"));
         assert!(!has_ntfs_ads_str(r"\\?\UNC\server\share\lib.rs"));
 
-        for bad in ["CON", "con.txt", "NUL", "aux.rs", "PRN ", "COM1", "lpt9.log", "src/nul.txt"] {
+        for bad in [
+            "CON",
+            "con.txt",
+            "NUL",
+            "aux.rs",
+            "PRN ",
+            "COM1",
+            "lpt9.log",
+            "src/nul.txt",
+        ] {
             assert!(
                 has_windows_reserved_device_name(Path::new(bad)),
                 "{bad} should be rejected as reserved device name"
             );
         }
-        for ok in ["src/console.rs", "src/null.rs", "com10.txt", "lpt0.rs", "config.toml"] {
+        for ok in [
+            "src/console.rs",
+            "src/null.rs",
+            "com10.txt",
+            "lpt0.rs",
+            "config.toml",
+        ] {
             assert!(
                 !has_windows_reserved_device_name(Path::new(ok)),
                 "{ok} should be allowed"
@@ -2046,7 +2132,10 @@ mod tests {
             TxLock::acquire(locked_expired.join("olem/tx.lock"), Duration::from_secs(2)).unwrap();
 
         let removed = gc_stale_non_git_workspaces_in(&gc_base, None, 32, 30 * 86_400);
-        assert_eq!(removed, 1, "only the clean expired workspace should be pruned");
+        assert_eq!(
+            removed, 1,
+            "only the clean expired workspace should be pruned"
+        );
         assert!(!clean_expired.exists());
         assert!(
             journal_expired.exists(),
@@ -2106,9 +2195,7 @@ mod tests {
             fb_a.display()
         );
         assert!(
-            unwritable_workspace_common_dirs()
-                .lock()
-                .contains(&state_a),
+            unwritable_workspace_common_dirs().lock().contains(&state_a),
             "workspace A state dir must be recorded individually"
         );
         assert!(

@@ -100,9 +100,17 @@ impl TempDirGuard {
     pub fn new_in(base: impl AsRef<Path>, prefix: &str) -> std::io::Result<Self> {
         let base = base.as_ref();
         fs::create_dir_all(base)?;
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut private = builder;
+            private.mode(0o700);
+            private
+        };
         for _ in 0..32 {
             let candidate = base.join(next_unique_id(prefix));
-            match fs::create_dir(&candidate) {
+            match builder.create(&candidate) {
                 Ok(()) => {
                     return Ok(Self {
                         path: candidate,

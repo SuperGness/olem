@@ -1,9 +1,98 @@
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub enum JavaRunner {
+    Maven(&'static str),
+    Gradle {
+        command: &'static str,
+        manifest: &'static str,
+    },
+}
+
+pub(crate) fn java_manifest(root: &Path) -> Option<&'static str> {
+    ["pom.xml", "build.gradle", "build.gradle.kts"]
+        .into_iter()
+        .find(|name| root.join(name).is_file())
+}
+
+impl JavaRunner {
+    pub fn detect(root: &Path) -> Option<Self> {
+        let wrapper = |unix, windows, fallback| {
+            let path = if cfg!(windows) { windows } else { unix };
+            if root.join(path).is_file() {
+                path
+            } else {
+                fallback
+            }
+        };
+        Some(match java_manifest(root)? {
+            "pom.xml" => Self::Maven(wrapper("./mvnw", r".\mvnw.cmd", "mvn")),
+            manifest => Self::Gradle {
+                command: wrapper("./gradlew", r".\gradlew.bat", "gradle"),
+                manifest,
+            },
+        })
+    }
+}
+
+/// Quote one argument for the shell that will execute a verification command.
+pub fn quote_shell_arg(arg: &str) -> String {
+    quote_shell_arg_for_platform(arg, cfg!(windows))
+}
+
+pub fn quote_shell_arg_for_platform(arg: &str, windows: bool) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+    {
+        return arg.to_owned();
+    }
+    if !windows {
+        return format!("'{}'", arg.replace('\'', "'\\''"));
+    }
+    // cmd.exe parses quote parity before the CRT interprets backslashes.
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut slashes = 0;
+    let mut quoted = true;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        let count = match ch {
+            '"' => slashes * 2 + 1,
+            '%' if quoted => slashes * 2,
+            _ => slashes,
+        };
+        out.extend(std::iter::repeat_n('\\', count));
+        slashes = 0;
+        match ch {
+            '%' if quoted => out.push_str(r#""^%""#),
+            '%' => out.push_str("^%"),
+            '"' => {
+                quoted = !quoted;
+                out.push('"');
+            }
+            _ => {
+                if !quoted && matches!(ch, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '!') {
+                    out.push('^');
+                }
+                out.push(ch);
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
 
 /// Captures essential client toolchain environment variables so a detached long-lived daemon
 /// always executes verification commands with the caller's active `PATH` and language toolchains.
@@ -113,9 +202,7 @@ impl ProcessTreeGuard {
         proc_raw_handle: std::os::windows::io::RawHandle,
         quotas: JobQuotaLimits,
     ) -> Self {
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle,
-        };
+        use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
@@ -165,8 +252,9 @@ impl ProcessTreeGuard {
             if let Some(cpu_ms) = quotas.cpu_time_limit_ms {
                 flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
                 // PerProcessUserTimeLimit is in 100-nanosecond ticks (1 ms = 10_000 ticks).
-                ext.BasicLimitInformation.PerProcessUserTimeLimit =
-                    i64::try_from(cpu_ms).unwrap_or(i64::MAX / 10_000).saturating_mul(10_000);
+                ext.BasicLimitInformation.PerProcessUserTimeLimit = i64::try_from(cpu_ms)
+                    .unwrap_or(i64::MAX / 10_000)
+                    .saturating_mul(10_000);
             }
             ext.BasicLimitInformation.LimitFlags = flags;
 
@@ -415,7 +503,10 @@ pub(crate) fn build_mount_point_reparse_buffer(target: &Path) -> std::io::Result
     })?;
     let path_buf_bytes = sub_bytes + 2 + print_bytes + 2;
     let reparse_data_len = 8 + path_buf_bytes;
-    if reparse_data_len > u16::MAX as usize || sub_bytes > u16::MAX as usize || print_bytes > u16::MAX as usize {
+    if reparse_data_len > u16::MAX as usize
+        || sub_bytes > u16::MAX as usize
+        || print_bytes > u16::MAX as usize
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "junction target exceeds reparse buffer limit",
@@ -518,33 +609,33 @@ pub struct BoundedOutput {
     pub truncated_bytes: usize,
 }
 
-fn read_sync_pipe_bounded<R: Read>(
-    mut reader: R,
-    max_bytes: usize,
-    sink: &std::sync::Mutex<(Vec<u8>, usize)>,
-) {
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Ok(mut guard) = sink.lock() {
-                    let (out, omitted) = &mut *guard;
-                    if out.len() + n <= max_bytes {
-                        out.extend_from_slice(&buf[..n]);
-                    } else {
-                        let remain = max_bytes.saturating_sub(out.len());
-                        if remain > 0 {
-                            out.extend_from_slice(&buf[..remain]);
-                        }
-                        *omitted += n - remain;
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
+fn capture_pipe(
+    mut reader: impl Read + Send + 'static,
+    stream: &'static str,
+    limit: usize,
+    done: mpsc::Sender<Result<()>>,
+) -> Arc<crate::Lock<(Vec<u8>, usize)>> {
+    // A descendant can outlive the process group and retain a pipe. Keep the
+    // partial output available without waiting indefinitely for EOF.
+    let sink = Arc::new(crate::Lock::new((Vec::with_capacity(limit.min(8192)), 0)));
+    let capture = Arc::clone(&sink);
+    std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        let result = loop {
+            let count = match reader.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(count) => count,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err).context(stream),
+            };
+            let (bytes, omitted) = &mut *capture.lock();
+            let keep = count.min(limit - bytes.len());
+            bytes.extend_from_slice(&buf[..keep]);
+            *omitted += count - keep;
+        };
+        let _ = done.send(result);
+    });
+    sink
 }
 
 /// Runs a synchronous external command (`git`, `rust-analyzer scip`, etc.) in an isolated
@@ -557,7 +648,14 @@ pub fn run_command_bounded_sync(
     timeout: Duration,
     max_stream_bytes: usize,
 ) -> Result<BoundedOutput> {
-    run_command_bounded_inner(program, args, cwd, envs, timeout, max_stream_bytes, None)
+    run_bounded(
+        command_in(program, cwd)
+            .args(args)
+            .envs(envs.iter().copied()),
+        timeout,
+        max_stream_bytes,
+        None,
+    )
 }
 
 /// Same as [`run_command_bounded_sync`], but pipes `stdin_bytes` to the child's stdin from a
@@ -571,195 +669,134 @@ pub fn run_command_bounded_sync_with_stdin(
     max_stream_bytes: usize,
     stdin_bytes: &[u8],
 ) -> Result<BoundedOutput> {
-    run_command_bounded_inner(
-        program,
-        args,
-        cwd,
-        envs,
+    run_bounded(
+        command_in(program, cwd)
+            .args(args)
+            .envs(envs.iter().copied()),
         timeout,
         max_stream_bytes,
         Some(stdin_bytes.to_vec()),
     )
 }
 
-fn run_command_bounded_inner(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    envs: &[(&str, &str)],
+pub(crate) fn command_in(program: &str, cwd: &Path) -> StdCommand {
+    let mut cmd = match resolve_windows_command_program(program, cwd) {
+        Some(path) => StdCommand::new(path),
+        None => StdCommand::new(program),
+    };
+    cmd.current_dir(cwd);
+    cmd
+}
+
+/// Runs a prepared command with the same timeout, output limits and process
+/// group cleanup as run_command_bounded_sync. Replaces all three standard streams.
+pub fn run_bounded(
+    cmd: &mut StdCommand,
     timeout: Duration,
     max_stream_bytes: usize,
     stdin_bytes: Option<Vec<u8>>,
 ) -> Result<BoundedOutput> {
-    let resolved_prog = resolve_windows_command_program(program, cwd);
-    let mut cmd = match resolved_prog.as_deref() {
-        Some(p) => StdCommand::new(p),
-        None => StdCommand::new(program),
-    };
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    configure_no_window_std(&mut cmd, true);
+    configure_no_window_std(cmd, true);
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn `{program}`"))?;
     let tree_guard = ProcessTreeGuard::attach_std_child(&child, JobQuotaLimits::default());
 
-    let stdin_handle = match (child.stdin.take(), stdin_bytes) {
-        (Some(mut pipe), Some(bytes)) => Some(std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = pipe.write_all(&bytes);
-        })),
-        _ => None,
-    };
-
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_sink = std::sync::Arc::new(std::sync::Mutex::new((
-        Vec::with_capacity(max_stream_bytes.min(8192)),
-        0usize,
-    )));
-    let err_sink = std::sync::Arc::new(std::sync::Mutex::new((
-        Vec::with_capacity(max_stream_bytes.min(8192)),
-        0usize,
-    )));
-    let out_tx = done_tx.clone();
-    let out_sink_bg = std::sync::Arc::clone(&out_sink);
-    let out_handle = std::thread::spawn(move || {
-        if let Some(s) = stdout_pipe {
-            read_sync_pipe_bounded(s, max_stream_bytes, &out_sink_bg);
-        }
-        let _ = out_tx.send(());
-    });
-    let err_sink_bg = std::sync::Arc::clone(&err_sink);
-    let err_handle = std::thread::spawn(move || {
-        if let Some(s) = stderr_pipe {
-            read_sync_pipe_bounded(s, max_stream_bytes, &err_sink_bg);
-        }
-        let _ = done_tx.send(());
-    });
-
     let deadline = Instant::now() + timeout;
-    let mut readers_remaining = 2usize;
-    let mut status: Option<std::process::ExitStatus> = None;
-    let mut timed_out = false;
+    let (tx, rx) = mpsc::channel();
+    let mut pending = 2;
+    let out = capture_pipe(
+        child.stdout.take().unwrap(),
+        "stdout",
+        max_stream_bytes,
+        tx.clone(),
+    );
+    let err = capture_pipe(
+        child.stderr.take().unwrap(),
+        "stderr",
+        max_stream_bytes,
+        tx.clone(),
+    );
+    if let Some(bytes) = stdin_bytes {
+        pending += 1;
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&bytes).context("stdin");
+            drop(stdin);
+            let _ = tx.send(result);
+        });
+    }
 
-    let drain_readers_until =
-        |rx: &std::sync::mpsc::Receiver<()>, rem: &mut usize, until: Instant| {
-            while *rem > 0 {
-                let slice = until.saturating_duration_since(Instant::now());
-                if slice.is_zero() {
-                    break;
-                }
-                match rx.recv_timeout(slice) {
-                    Ok(()) => *rem -= 1,
-                    Err(_) => break,
-                }
+    let mut failure = None;
+    let mut drain = |until: Instant| {
+        while pending > 0 {
+            let Ok(result) = rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+            else {
+                return false;
+            };
+            if let Err(err) = result {
+                failure.get_or_insert(err);
             }
-        };
-
-    loop {
-        while readers_remaining > 0 && done_rx.try_recv().is_ok() {
-            readers_remaining -= 1;
+            pending -= 1;
         }
-        if status.is_none() {
-            status = child.try_wait()?;
-        }
-        if status.is_some() {
-            if readers_remaining > 0 {
-                // Leader exited, but a descendant still holds stdout/stderr open: allow a short
-                // drain window, then sweep the process group so lingering children don't turn a
-                // clean exit into a false timeout or leak orphans.
-                let grace = (Instant::now() + Duration::from_millis(80)).min(deadline);
-                drain_readers_until(&done_rx, &mut readers_remaining, grace);
-            }
-            tree_guard.kill_tree();
-            if readers_remaining > 0 {
-                drain_readers_until(
-                    &done_rx,
-                    &mut readers_remaining,
-                    Instant::now() + Duration::from_millis(50),
-                );
-            }
-            break;
-        }
-        if readers_remaining == 0 {
-            // Both pipes closed; poll leader exit briefly up to deadline.
-            loop {
-                match child.try_wait()? {
-                    Some(st) => {
-                        status = Some(st);
-                        tree_guard.kill_tree();
-                        break;
-                    }
-                    None if Instant::now() >= deadline => break,
-                    None => std::thread::sleep(Duration::from_millis(1)),
-                }
-            }
-            if status.is_some() {
-                break;
-            }
+        true
+    };
+    let mut drained = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            // Let readers finish before sweeping descendants of an exited leader.
+            drained = drain(deadline.min(Instant::now() + Duration::from_millis(80)));
+            break Some(status);
         }
         let now = Instant::now();
         if now >= deadline {
-            timed_out = true;
-            tree_guard.kill_tree();
-            let _ = child.kill();
-            let _ = child.wait();
-            drain_readers_until(
-                &done_rx,
-                &mut readers_remaining,
-                Instant::now() + Duration::from_millis(100),
-            );
-            break;
+            break None;
         }
-        let poll_slice = deadline
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(5));
-        if done_rx.recv_timeout(poll_slice).is_ok() {
-            readers_remaining = readers_remaining.saturating_sub(1);
+        if drained {
+            std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+        } else {
+            drained = drain(deadline.min(now + Duration::from_millis(5)));
         }
+    };
+    tree_guard.kill_tree();
+    let timed_out = status.is_none();
+    if timed_out {
+        let _ = child.kill();
+        child
+            .wait()
+            .with_context(|| format!("failed to reap {program} after timeout"))?;
     }
-
-    // Join finished helpers; detach any helper still blocked on a pipe held open by a
-    // session-escaped (`setsid`) descendant so bounded commands never hang indefinitely.
-    if out_handle.is_finished() {
-        let _ = out_handle.join();
+    if !drained {
+        let grace = Duration::from_millis(if timed_out { 100 } else { 50 });
+        drained = drain(Instant::now() + grace);
     }
-    if err_handle.is_finished() {
-        let _ = err_handle.join();
+    if let Some(exit) = status {
+        if let Some(error) = failure {
+            return Err(error).with_context(|| format!("stage=child_io program={program} {exit}"));
+        }
+        anyhow::ensure!(
+            drained,
+            "stage=child_io program={program} {exit} pipes still open after process cleanup"
+        );
     }
-    if let Some(h) = stdin_handle
-        && h.is_finished()
-    {
-        let _ = h.join();
-    }
-    let (stdout, out_omitted) = out_sink
-        .lock()
-        .map(|mut g| (std::mem::take(&mut g.0), g.1))
-        .unwrap_or_default();
-    let (stderr, err_omitted) = err_sink
-        .lock()
-        .map(|mut g| (std::mem::take(&mut g.0), g.1))
-        .unwrap_or_default();
+    let (stdout, out_omitted) = std::mem::take(&mut *out.lock());
+    let (stderr, err_omitted) = std::mem::take(&mut *err.lock());
     let (success, exit_code) = match status {
-        Some(st) => (st.success() && !timed_out, st.code().unwrap_or(-1)),
+        Some(st) => (st.success(), st.code().unwrap_or(-1)),
         None => (false, 124),
     };
 
@@ -917,6 +954,21 @@ mod tests {
         .unwrap();
         assert!(out.success);
         assert_eq!(out.stdout, payload);
+    }
+
+    #[test]
+    fn early_success_cannot_hide_a_partial_stdin_batch() {
+        let result = run_command_bounded_sync_with_stdin(
+            "sh",
+            &["-c".into(), "exec 0<&-; printf done".into()],
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(2),
+            1024,
+            &vec![b'x'; 2 * 1024 * 1024],
+        );
+        let err = result.expect_err("the child did not receive the input batch");
+        assert!(format!("{err:#}").contains("stdin"), "{err:#}");
     }
 
     #[test]
