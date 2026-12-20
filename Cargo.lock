@@ -514,7 +514,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "olem-cli"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "clap",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "olem-edit"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "blake3",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "olem-firewall"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "olem-proto",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "olem-graph"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "olem-host"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "blake3",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "olem-proto"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "blake3",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "olem-sandbox"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "libc",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "olem-store"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "blake3",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "olem-verify"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "blake3",
