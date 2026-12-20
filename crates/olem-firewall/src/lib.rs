@@ -602,11 +602,8 @@ fn build_bounded_summary(
 
     if let Some((spill_id, total_chunks)) = spill_meta {
         top_sections.push(format!(
-            "[Spill Summary] Output ({} bytes) exceeded 8 KB and was stored in FTS5 as spill_id=\"{}\" ({} chunks). Use olem_explore(kind=\"spill\", spill_id=\"{}\", query=..., offset=..., limit=...) to inspect details.",
-            folded_text.len(),
-            spill_id,
-            total_chunks,
-            spill_id
+            r#"[Spill Summary] Stored {} bytes in {total_chunks} chunks. Use olem_explore with {{"queries":[{{"kind":"spill","spill_id":"{spill_id}"}}]}}. Add query=..., offset=..., limit=... to the spill item to filter and page by chunk (offset starts at 0)."#,
+            folded_text.len()
         ));
     }
 
@@ -910,6 +907,8 @@ mod tests {
         };
         let summary =
             build_bounded_summary(&body, Some((&rrf.spill_id, rrf.total_chunks)), &rrf.chunks);
+        assert!(summary.contains(r#"{"queries":[{"kind":"spill","spill_id":"sp-1"}]}"#));
+        assert!(summary.contains("query=..., offset=..., limit=..."));
         assert!(
             summary.contains("--- File Skeleton (80 files, lossless) ---"),
             "{summary}"

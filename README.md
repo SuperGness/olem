@@ -229,6 +229,12 @@ return olem.callPath({from: "checkout", to: "load_order", includeContracts: true
 - **构建噪音蒸馏与 FTS5 溢出存储**：自动折叠编译进度、已通过测试用例及近似重复日志，仅围绕 `panic`、断言失败与编译错误保留上下文窗口；超过 `8 KB` 的大输出转存本地 SQLite FTS5，仅向模型返回精简摘要与检索句柄 `spill_id`。
 - **U 型注意力重排**：依据长上下文首尾注意力分布特征，将高置信度匹配与关键故障诊断重排至响应首尾区域。
 
+拿到 `spill_id` 后，可用 `olem_explore` 分页读取日志。将示例中的 ID 替换为本次返回的值。`query` 可省略，`offset` 从 0 开始，`limit` 指定每页的分块数，默认 5，最多 50。下面的请求读取第二个包含 `error` 的分块。
+
+```json
+{"queries":[{"kind":"spill","spill_id":"spill-example","query":"error","offset":1,"limit":1}]}
+```
+
 ---
 
 ## 系统架构

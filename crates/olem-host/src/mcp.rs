@@ -581,7 +581,7 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
         ),
         "spill" => (
             &["kind", "spill_id", "query", "offset", "limit"],
-            r#"{"kind":"spill","spill_id":"spill-...","pattern":"error"}"#,
+            r#"{"kind":"spill","spill_id":"spill-...","query":"error","offset":0,"limit":5}"#,
         ),
         "files" => (
             &["kind", "pattern", "path", "glob", "max_results"],
@@ -958,7 +958,6 @@ pub fn tool_definitions_with_options(
     let mut explore = json!({
         "queries": {
             "type": "array",
-            "description": "git: args; outline: paths",
             "items": {
                 "type": "object",
                 "properties": {
@@ -969,6 +968,9 @@ pub fn tool_definitions_with_options(
                     "args": string,
                     "paths": strings,
                     "spill_id": string,
+                    "query": string,
+                    "offset": integer,
+                    "limit": integer,
                     "max_results": integer
                 }
             }
@@ -1008,13 +1010,13 @@ pub fn tool_definitions_with_options(
     let mut tools = vec![
         McpToolDef::new(
             "olem_explore",
-            "Search/outlines/slices.",
+            "Search/read. git args, outline paths",
             json!({ "type": "object", "properties": explore }),
         )
         .read_only(),
         McpToolDef::new(
             "olem_apply",
-            "AST edits by line, target or blocks.",
+            "AST edits",
             json!({
                 "type": "object",
                 "required": ["edits"],
@@ -1031,7 +1033,7 @@ pub fn tool_definitions_with_options(
         ),
         McpToolDef::new(
             "olem_verify",
-            "Snapshot test/check.",
+            "Test snapshot",
             json!({
                 "type": "object",
                 "properties": {
@@ -1047,7 +1049,7 @@ pub fn tool_definitions_with_options(
     if mode != OlemMode::Lite {
         tools.push(McpToolDef::new(
             "olem_impact",
-            "Calls or impact.",
+            "Calls/impact",
             json!({
                 "type": "object",
                 "properties": {
@@ -1063,7 +1065,7 @@ pub fn tool_definitions_with_options(
         ));
         tools.push(McpToolDef::new(
             "olem_code_mode",
-            "TS: olem.explore/search,olem.outline,callers/callees/callChain/callPath,tests/changes.",
+            "TS olem.explore/search,olem.outline,callers/callees/callChain/callPath,tests/changes",
             json!({
                 "type": "object",
                 "required": ["code"],
@@ -4953,7 +4955,19 @@ mod tests {
                 "5-tool schema (sidecar={sidecar}, dynamic={dynamic_root}) must be <= 2700 bytes, got {}",
                 serialized.len()
             );
-            assert!(!serialized.contains("\"query\"") && !serialized.contains("read_slices"));
+            assert!(!serialized.contains("read_slices"));
+            let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
+            let props = &explore.input_schema["properties"];
+            let fields = &props["queries"]["items"]["properties"];
+            for (name, ty) in [
+                ("spill_id", "string"),
+                ("query", "string"),
+                ("offset", "integer"),
+                ("limit", "integer"),
+            ] {
+                assert_eq!(fields[name]["type"], ty);
+                assert!(props.get(name).is_none());
+            }
             for t in &tools {
                 assert_eq!(
                     t.annotations,
@@ -5132,6 +5146,11 @@ mod tests {
         assert!(
             matches!(one(json!({"kind":"outline","path":"a.rs","max_results":1})), Q::Outline { paths } if paths == ["a.rs"])
         );
+        assert!(matches!(
+            one(json!({"kind":"spill","spill_id":"s","query":"err","offset":1,"limit":2})),
+            Q::Spill { spill_id, query, offset: Some(1), limit: Some(2) }
+                if spill_id == "s" && query.as_deref() == Some("err")
+        ));
         assert!(matches!(
             one(json!({"kind":"spill","spill_id":"s","pattern":"err","max_results":3})),
             Q::Spill { query, limit, .. } if query.as_deref() == Some("err") && limit == Some(3)
