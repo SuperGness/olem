@@ -9233,17 +9233,18 @@ mod tests {
         let state = Path::new("web/node_modules/.pnpm-workspace-state-v1.json");
         let outside = root.with_extension("sibling").join("shared.patch");
         let expected = |base: &Path| {
+            let web = base.join("web");
             serde_json::json!({
                 "projects": {
-                    (base.join("web").to_str().unwrap()): {"name": "root"},
-                    (base.join("web/packages/a").to_str().unwrap()): {"name": "a"},
+                    (web.to_str().unwrap()): {"name": "root"},
+                    (web.join("packages").join("a").to_str().unwrap()): {"name": "a"},
                 },
                 "settings": {"patchedDependencies": {
-                    "a": base.join("web/patches/a.patch"),
+                    "a": web.join("patches").join("a.patch"),
                     "b": "patches/relative.patch",
                     "c": outside,
                 }},
-                "pnpmfiles": [base.join("web/.pnpmfile.cjs")],
+                "pnpmfiles": [web.join(".pnpmfile.cjs")],
                 "lastValidatedTimestamp": 123,
                 "other": root,
             })
