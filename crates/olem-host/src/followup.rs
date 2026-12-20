@@ -1143,6 +1143,15 @@ pub(crate) fn is_real_slice(s: &FileSliceResult) -> bool {
             .any(|p| s.content.starts_with(p))
 }
 
+// A gap between cached ranges can contain just numbered blank lines.
+// Leave explicit reads unchanged and confirm only useful attachments.
+pub(crate) fn has_slice_content(content: &str) -> bool {
+    content.lines().any(|line| match line.split_once('|') {
+        Some((number, code)) if number.trim().parse::<usize>().is_ok() => !code.trim().is_empty(),
+        _ => !line.trim().is_empty(),
+    })
+}
+
 pub(crate) fn attachable_slices(resp: ExploreResponse) -> Vec<FileSliceResult> {
     resp.results
         .into_iter()
@@ -1152,6 +1161,7 @@ pub(crate) fn attachable_slices(resp: ExploreResponse) -> Vec<FileSliceResult> {
         })
         .flatten()
         .filter(is_real_slice)
+        .filter(|s| has_slice_content(&s.content))
         .collect()
 }
 
@@ -1196,6 +1206,32 @@ mod tests {
             persistence_warning: None,
             phase_timings: None,
         }
+    }
+
+    #[test]
+    fn followups_omit_only_blank_windows_and_keep_source_line_numbers() {
+        let slices = [
+            "99|",
+            "99| \r\n100|\t",
+            "99|\n100|    return a | b",
+            "101||",
+        ]
+        .map(|content| FileSliceResult {
+            path: "links.py".into(),
+            content: content.into(),
+            ..Default::default()
+        });
+        assert!(is_real_slice(&slices[0]));
+        let response = ExploreResponse {
+            results: vec![ExploreResultItem::Slices {
+                slices: slices.to_vec(),
+            }],
+            ..Default::default()
+        };
+        let kept = attachable_slices(response);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].content, slices[2].content);
+        assert_eq!(kept[1].content, slices[3].content);
     }
 
     #[test]

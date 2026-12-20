@@ -142,6 +142,8 @@ Rust 分析器会识别 `assert_eq!`、`debug_assert!`、`matches!`、`vec!` 和
 
 ### 控制输出和查看测试依据
 
+`olem_impact` 输出较长时会优先缩短关联测试和建议命令列表，保留总数和示例，给调用关系、动态候选和 Git 共变记录留出空间。如果调用列表本身超出预算，会优先展示测试目录和测试文件以外的调用。Python 测试按 pytest 默认文件名 `test_*.py` 和 `*_test.py` 筛选。`tests/` 里的辅助模块仍参与调用分析。
+
 ```ts
 return olem.callers("OrderService.create", {
   depth: 2, compact: true, includeTests: false, maxTokens: 800

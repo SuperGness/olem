@@ -82,7 +82,7 @@ pub fn related_tests(
         }
     }
     for pair in &response.co_changes {
-        if crate::impact::is_test_path(&pair.co_file) {
+        if crate::impact::is_test_target(&pair.co_file) {
             rows.entry(&pair.co_file)
                 .or_default()
                 .insert(Reason::CoChange);

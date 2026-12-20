@@ -33,7 +33,8 @@ pub struct ImpactInput<'a, S = SemanticIndexSnapshot> {
     pub var: Option<&'a str>,
 }
 
-pub(crate) fn is_test_path(rel: &str) -> bool {
+/// Includes support code under test directories as well as runnable tests.
+pub fn is_test_path(rel: &str) -> bool {
     let lower = crate::map::lowercase(rel);
     if rel.ends_with("IT.java") || lower.ends_with(".spec.tsx") {
         return true;
@@ -74,6 +75,17 @@ pub(crate) fn is_test_path(rel: &str) -> bool {
     }
 }
 
+// Test support modules belong to the test tree for call filtering, but pytest
+// collects files by basename, including tests outside a tests/ directory.
+pub(crate) fn is_test_target(rel: &str) -> bool {
+    if rel.ends_with(".py") {
+        let name = rel.rsplit(['/', '\\']).next().unwrap();
+        name.starts_with("test_") || name.ends_with("_test.py")
+    } else {
+        is_test_path(rel)
+    }
+}
+
 fn is_schema_or_migration_path(rel: &str) -> bool {
     let path = crate::map::lowercase(rel);
     [".sql", ".prisma", ".proto", ".graphql"]
@@ -103,7 +115,7 @@ fn discover_affected_tests(
     // 1. Any directly touched file that is itself a test file or contains Rust `#[test]`
     let mut rs_candidates: Vec<&String> = Vec::new();
     for rel in touched_files {
-        if is_test_path(rel) {
+        if is_test_target(rel) {
             found.insert(rel.clone());
         } else if rel.ends_with(".rs") {
             rs_candidates.push(rel);
@@ -160,7 +172,7 @@ fn discover_affected_tests(
     });
     let matching_test = |entry: &WalkedFileEntry| {
         let rel = norm_rel_path_cow(&entry.rel_path);
-        if !is_test_path(&rel) || found.contains(rel.as_ref()) {
+        if !is_test_target(&rel) || found.contains(rel.as_ref()) {
             return None;
         }
         match try_load_search_text(&entry.abs_path) {
@@ -1276,15 +1288,17 @@ fn build_offline_suggested_checks(
         );
     }
 
-    let pytest = [
-        r".\.venv\Scripts\pytest.exe",
-        r".\venv\Scripts\pytest.exe",
-        "./.venv/bin/pytest",
-        "./venv/bin/pytest",
-    ]
-    .into_iter()
-    .find(|p| (cfg!(windows) || !p.ends_with(".exe")) && root.join(p).is_file())
-    .unwrap_or("pytest");
+    let pytest = std::sync::LazyLock::new(|| {
+        [
+            r".\.venv\Scripts\pytest.exe",
+            r".\venv\Scripts\pytest.exe",
+            "./.venv/bin/pytest",
+            "./venv/bin/pytest",
+        ]
+        .into_iter()
+        .find(|p| (cfg!(windows) || !p.ends_with(".exe")) && root.join(p).is_file())
+        .unwrap_or("pytest")
+    });
     for test in affected_tests {
         let mut reason = "affected test referencing target or 1-hop callers";
         let stem = || Path::new(test).file_stem().and_then(|s| s.to_str());
@@ -1322,7 +1336,7 @@ fn build_offline_suggested_checks(
                 _ => None,
             }
         } else if test.ends_with(".py") {
-            Some(format!("{pytest} -q {}", quote_shell_arg(test)))
+            Some(format!("{} -q {}", *pytest, quote_shell_arg(test)))
         } else if test.ends_with(".gd") {
             probe.godot_test(test)
         } else if has_any_ext(test, &[".c", ".cc", ".cpp", ".cxx"])
@@ -2109,6 +2123,51 @@ version = "1.0.0"
         let sl = resp.slice.expect("expected backward slice");
         assert_eq!(sl.rev.as_deref(), Some(expected_rev.as_str()));
         assert_eq!(sl.total_lines, Some(4));
+    }
+
+    #[test]
+    fn impact_pytest_targets_follow_collection_names_even_under_tests() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for path in [
+            "tests/bot_fixtures.py",
+            "tests/conftest.py",
+            "tests/__init__.py",
+            "tests/nested/test_links.py",
+            "pkg/links_test.py",
+            "test_helpers/utils.py",
+        ] {
+            write_file(
+                root.join(path),
+                "from links import positive_id\npositive_id(1)\n",
+            );
+        }
+        let resp = impact(
+            root,
+            &[],
+            &["positive_id".into()],
+            &[
+                "tests/bot_fixtures.py".into(),
+                "tests/nested/test_links.py".into(),
+            ],
+        );
+        assert_eq!(
+            resp.affected_tests,
+            ["pkg/links_test.py", "tests/nested/test_links.py"]
+        );
+        let checks: Vec<_> = resp
+            .suggested_checks
+            .iter()
+            .filter(|c| c.kind == "test")
+            .collect();
+        assert_eq!(checks.len(), 2);
+        for c in checks {
+            assert!(resp.affected_tests.contains(&c.target));
+            assert_eq!(
+                c.command.as_deref(),
+                Some(format!("pytest -q {}", c.target).as_str())
+            );
+        }
     }
 
     #[test]

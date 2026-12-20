@@ -2408,7 +2408,8 @@ fn format_grouped_semantic_edges<'a>(
     prefix: &str,
     edges: impl Iterator<Item = &'a olem_proto::SemanticEdge>,
     hop2_targets: &HashSet<(&'a str, &'a str)>,
-) -> Vec<String> {
+    cap: usize,
+) -> impl Iterator<Item = String> {
     let mut groups = Vec::new();
     let mut index = HashMap::new();
     let mut imports = HashSet::new();
@@ -2462,6 +2463,7 @@ fn format_grouped_semantic_edges<'a>(
     }
 
     let mut out = Vec::with_capacity(groups.len());
+    let mut bytes = 0;
     for (e, sites) in groups {
         let tag = edge_tag(prefix, e.source);
         let (from, to, caller) = (&e.from_file, &e.to_file, &e.from_symbol);
@@ -2470,21 +2472,19 @@ fn format_grouped_semantic_edges<'a>(
         } else {
             format!("{to}:{}", e.to_line)
         };
-        match sites {
+        let line = match sites {
             CallSites::Imports(mut names) => {
                 names.retain(|&name| !covered.contains(&(from, to, name)));
                 let line = e.from_line;
                 match names.as_slice() {
                     [] => continue,
-                    [name] => out.push(format!(
-                        "  {tag}{from}:{line} (<module>) -> {target} ({name})"
-                    )),
+                    [name] => format!("  {tag}{from}:{line} (<module>) -> {target} ({name})"),
                     _ => {
                         let mut list = names[..names.len().min(6)].join(", ");
                         if names.len() > 6 {
                             list.push_str(&format!(", +{} more", names.len() - 6));
                         }
-                        out.push(format!("  {tag}{from}:{line} (<module>) -> {to} ({list})"));
+                        format!("  {tag}{from}:{line} (<module>) -> {to} ({list})")
                     }
                 }
             }
@@ -2521,14 +2521,27 @@ fn format_grouped_semantic_edges<'a>(
                 } else {
                     std::borrow::Cow::Owned(format!(" [{note}]"))
                 };
-                out.push(format!(
+                format!(
                     "  {tag}{from}:{line_str} ({caller}{note}) -> {target} ({})",
                     e.to_symbol
-                ));
+                )
             }
-        }
+        };
+        bytes += line.len() + 1;
+        out.push((e, line));
     }
-    out
+    // Test callers also appear in Associated Tests. Under a tight cap, keep
+    // source callers first without changing the order within either group.
+    if bytes > cap {
+        let tests: Vec<_> = out
+            .extract_if(.., |(e, _)| {
+                e.from_symbol.starts_with("tests::")
+                    || olem_graph::impact::is_test_path(&e.from_file)
+            })
+            .collect();
+        out.extend(tests);
+    }
+    out.into_iter().map(|(_, line)| line)
 }
 
 const UNCOVERED_GUIDANCE: &str =
@@ -2586,6 +2599,14 @@ impl ImpactSection<'_> {
             *header_len = self.text.len();
             return None;
         }
+        if !crate::followup::has_slice_content(body) {
+            // Trimming can also leave only a leading blank line.
+            self.text.clear();
+            *header_len = 0;
+            self.after = 0;
+            self.dropped = 0;
+            return None;
+        }
         let (start, end) = numbered_span(body)?;
         if self.dropped != 0 {
             let header = format!(
@@ -2625,16 +2646,36 @@ impl<'a> ImpactText<'a> {
     }
 
     fn lines(&mut self, title: &str, lines: impl IntoIterator<Item = impl AsRef<str>>) {
+        self.list(title, lines.into_iter(), usize::MAX, |line| line);
+    }
+
+    fn list<T, S: AsRef<str>>(
+        &mut self,
+        title: &str,
+        mut items: impl Iterator<Item = T>,
+        budget: usize,
+        render: impl Fn(T) -> S,
+    ) {
         let mut body = String::new();
-        let mut count = 0;
-        for line in lines {
+        let mut shown = 0;
+        let mut dropped = 0;
+        while let Some(item) = items.next() {
+            let line = render(item);
+            let line = line.as_ref();
+            if shown > 0 && body.len() + 1 + line.len() > budget {
+                // Count the remaining entries without formatting every command.
+                dropped = 1 + items.count();
+                break;
+            }
             body.push('\n');
-            body.push_str(line.as_ref());
-            count += 1;
+            body.push_str(line);
+            shown += 1;
         }
-        if count > 0 {
+        if shown > 0 {
+            let count = shown + dropped;
             body.insert_str(0, &format!("=== {title} ({count}) ==="));
             self.push(body, None);
+            self.sections.last_mut().unwrap().dropped = dropped;
         }
     }
 
@@ -2644,7 +2685,7 @@ impl<'a> ImpactText<'a> {
                 if size <= cap {
                     return;
                 }
-                if !part.text.starts_with(label) || part.dropped != 0 {
+                if !part.text.starts_with(label) {
                     continue;
                 }
                 let body_end = part.text.trim_end_matches('\n').len();
@@ -2652,14 +2693,27 @@ impl<'a> ImpactText<'a> {
                 part.text.truncate(body_end);
                 let header_end = part.source.map_or(0, |(_, end)| end);
                 let lines = part.text[header_end..].matches('\n').count();
-                if lines == 0 {
+                // Keep a sample of each analysis section until all longer lists
+                // have been shortened. The final pass can reclaim these too.
+                let keep = if *label == "=== " || part.source.is_some() {
+                    0
+                } else {
+                    2
+                };
+                if lines <= keep {
                     continue;
                 }
-                // A shortened slice also needs room for its new coverage label.
-                size += impact_more_lines_note(lines).len()
-                    + 1
-                    + if part.source.is_some() { 24 } else { 0 };
-                while size > cap && part.dropped < lines {
+                if part.dropped == 0 {
+                    // A shortened slice also needs room for its new coverage label.
+                    size += impact_more_lines_note(lines).len()
+                        + 1
+                        + if part.source.is_some() { 24 } else { 0 };
+                } else {
+                    // A previously shortened list may gain another count digit.
+                    size += ((part.dropped + lines).ilog10() - part.dropped.ilog10()) as usize;
+                }
+                let max_drop = part.dropped + lines - keep;
+                while size > cap && part.dropped < max_drop {
                     let nl = part.text.rfind('\n').unwrap();
                     size -= part.text.len() - nl;
                     part.text.truncate(nl);
@@ -2735,7 +2789,14 @@ impl<'a> ImpactText<'a> {
             + self
                 .sections
                 .iter()
-                .map(|s| s.text.len() + s.after)
+                .map(|s| {
+                    let note = if s.dropped == 0 {
+                        0
+                    } else {
+                        1 + impact_more_lines_note(s.dropped).len()
+                    };
+                    s.text.len() + s.after + note
+                })
                 .sum::<usize>();
         if size > cap {
             self.fit(size, cap);
@@ -2928,8 +2989,9 @@ fn render_impact_u_shaped_capped_with_delivered(
         ), None);
     }
     if !resp.exact_edges.is_empty() {
-        let lines = format_grouped_semantic_edges("exact", resp.exact_edges.iter(), &hop2_targets);
-        out.lines("Exact Edges", lines);
+        let lines =
+            format_grouped_semantic_edges("exact", resp.exact_edges.iter(), &hop2_targets, cap);
+        out.list("Exact Edges", lines, cap, |line| line);
     }
     if let Some(ref sl) = resp.slice {
         let sl_lines: Vec<String> = sl
@@ -2967,8 +3029,9 @@ fn render_impact_u_shaped_capped_with_delivered(
                 resp.co_changes.is_empty() || e.source != olem_proto::EdgeSource::GitCoChange
             }),
             &hop2_targets,
+            cap,
         );
-        out.lines("Inferred Edges", lines);
+        out.list("Inferred Edges", lines, cap, |line| line);
     }
     out.lines(
         "Dynamic Candidates",
@@ -2992,22 +3055,35 @@ fn render_impact_u_shaped_capped_with_delivered(
             .map(|h| format!("  [{}] {} (basis: {})", h.symbol, h.hint, h.match_basis)),
     );
     out.group_break = true;
-    out.lines(
+    // Render complete lists when they fit. For a large graph, cap the work
+    // spent formatting tests and let fit() reclaim those lines first.
+    let used = out
+        .sections
+        .iter()
+        .map(|s| s.text.len() + s.after)
+        .sum::<usize>();
+    let test_budget = cap.saturating_sub(used).max(cap / 8);
+    out.list(
         "Associated Tests",
-        resp.affected_tests.iter().map(|test| format!("  {test}")),
+        resp.affected_tests.iter(),
+        test_budget,
+        |test| format!("  {test}"),
     );
     let compact = !resp.caller_slices.is_empty();
-    out.lines(
+    out.list(
         "Suggested Checks",
-        resp.suggested_checks.iter().filter_map(|c| {
+        resp.suggested_checks.iter().filter(|c| {
+            !compact || has_cochange_slice || c.command.as_ref().is_some_and(|cmd| !cmd.is_empty())
+        }),
+        test_budget,
+        |c| {
             let label = format!("  [{}] {}", c.kind, c.target);
             match c.command.as_deref().filter(|cmd| !cmd.is_empty()) {
-                Some(cmd) if compact => Some(format!("{label}: `{cmd}`")),
-                Some(cmd) => Some(format!("{label}: `{cmd}` ({})", c.reason)),
-                None if compact && !has_cochange_slice => None,
-                None => Some(format!("{label} ({})", c.reason)),
+                Some(cmd) if compact => format!("{label}: `{cmd}`"),
+                Some(cmd) => format!("{label}: `{cmd}` ({})", c.reason),
+                None => format!("{label} ({})", c.reason),
             }
-        }),
+        },
     );
     if let Some(ref vr) = resp.verify_report {
         out.push(render_verify_mcp_text(vr), None);
@@ -3016,14 +3092,14 @@ fn render_impact_u_shaped_capped_with_delivered(
 }
 
 const IMPACT_SACRIFICE_ORDER: [&str; 8] = [
+    "=== Suggested Checks",
+    "=== Associated Tests",
     "=== Slice ",
     "=== Unresolved Lexical Candidates",
     "=== Inferred Edges",
     "=== Dynamic Candidates",
     "=== Exact Edges",
     "=== Git Co-Changes",
-    "=== Associated Tests",
-    "=== Suggested Checks",
 ];
 
 fn impact_more_lines_note(n: usize) -> String {
@@ -6198,6 +6274,92 @@ export function outer(c:any){dynamic(c);}"#,
     }
 
     #[test]
+    fn impact_budget_retains_source_callers_when_tests_sort_first() {
+        let mut resp = ImpactResponse::default();
+        for path in (0..100)
+            .map(|i| format!("tests/test_{i}.py"))
+            .chain(["tgdl/app.py".into(), "tgdl/web.py".into()])
+        {
+            resp.inferred_edges.push(olem_proto::SemanticEdge::new(
+                (path, "check", 1),
+                ("tgdl/errors.py", "fail", 5),
+                olem_proto::EdgeKind::Calls,
+                olem_proto::EdgeSource::SyntaxInferred,
+                "",
+            ));
+        }
+        let full = render_impact_u_shaped(&resp);
+        assert_eq!(render_impact_u_shaped_capped(&resp, full.len()), full);
+        assert!(full.find("tests/test_0.py").unwrap() < full.find("tgdl/app.py").unwrap());
+        let small = render_impact_u_shaped_capped(&resp, 640);
+        assert!(small.contains("Inferred Edges (102)"));
+        assert!(small.find("tgdl/app.py").unwrap() < small.find("tgdl/web.py").unwrap());
+        assert!(small.find("tgdl/web.py").unwrap() < small.find("tests/test_0.py").unwrap());
+        let shown = small.matches(" -> ").count();
+        assert!(
+            small.contains(&format!("+{} more lines", 102 - shown)),
+            "{small}"
+        );
+    }
+
+    #[test]
+    fn impact_budget_keeps_examples_from_large_sections_before_listing_more_checks() {
+        let mut resp = ImpactResponse::default();
+        for i in 0..144 {
+            let target = format!("tests/test_module_{i}.py");
+            resp.affected_tests.push(target.clone());
+            resp.suggested_checks.push(olem_proto::SuggestedCheck {
+                kind: "test".into(),
+                command: Some(format!("pytest -q {target}")),
+                target,
+                reason: "affected test referencing target or 1-hop callers".into(),
+            });
+        }
+        for i in 0..223 {
+            let edge = olem_proto::SemanticEdge::new(
+                (format!("caller_{i}.py"), format!("caller_{i}"), i + 1),
+                ("errors.py", "fail", 5),
+                olem_proto::EdgeKind::Calls,
+                olem_proto::EdgeSource::SyntaxInferred,
+                "",
+            );
+            if i < 23 {
+                resp.co_changes.push(olem_proto::CoChangeMatch {
+                    target_file: "errors.py".into(),
+                    co_file: format!("related_{i}.py"),
+                    support: 4,
+                    total_target_commits: 5,
+                    confidence: 0.8,
+                    examples: vec![],
+                });
+                resp.dynamic_candidates.push(edge.clone());
+            }
+            resp.inferred_edges.push(edge);
+        }
+        let full = render_impact_u_shaped(&resp);
+        assert!(full.contains("pytest -q tests/test_module_143.py"));
+        assert_eq!(render_impact_u_shaped_capped(&resp, full.len()), full);
+        for cap in [4096, 8192] {
+            let text = render_impact_u_shaped_capped(&resp, cap);
+            assert!(text.len() <= cap);
+            for sample in [
+                "errors.py <-> related_0.py",
+                "caller_0.py:1",
+                "[dynamic] caller_0 -> fail",
+                "Associated Tests (144)",
+                "Suggested Checks (144)",
+                "pytest -q tests/test_module_0.py",
+            ] {
+                assert!(text.contains(sample), "missing {sample}: {text}");
+            }
+            assert!(
+                !text.contains("pytest -q tests/test_module_10.py"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn impact_warnings_render_at_the_top_and_survive_the_cap() {
         let edge = |i: usize| {
             olem_proto::SemanticEdge::new(
@@ -7896,6 +8058,27 @@ export function outer(c:any){dynamic(c);}"#,
         let _ = DaemonClient::send(&sock, &DaemonRequest::Shutdown).await;
         let _ = daemon_task.await;
         engine.shutdown().await;
+    }
+
+    #[test]
+    fn capped_impact_does_not_deliver_a_blank_prefix_as_source() {
+        let response = ImpactResponse {
+            caller_slices: vec![FileSliceResult {
+                path: "links.py".into(),
+                start_line: 99,
+                end_line: 100,
+                total_lines: 191,
+                content: format!("99|\n100|{}", "x".repeat(800)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (text, delivered) = render_impact_u_shaped_capped_with_delivered(&response, 500);
+        assert!(
+            !text.contains("99|") && !text.contains("Slice links.py"),
+            "{text}"
+        );
+        assert!(delivered.is_empty());
     }
 
     #[test]
