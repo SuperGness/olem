@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tree_sitter::Node;
 
+pub(crate) mod test_targets;
+
 use crate::grammars::parse_tree;
 use crate::scip_wire::compiler_scip_edges;
 use crate::search::{WalkedFileEntry, collect_walk_files_cached};
@@ -122,7 +124,7 @@ struct RustCallSite {
 type RustTraitImpl = (String, String, String, usize, Vec<(String, usize)>);
 
 /// Bump whenever Rust semantic resolution rules change so stale SQLite snapshots invalidate.
-pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v16";
+pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v17";
 
 static SEMANTIC_POOL_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -224,8 +226,11 @@ struct CargoTarget {
 #[derive(Default)]
 struct CargoManifest {
     package_name: Option<String>,
+    edition: Option<String>,
+    workspace_edition: Option<String>,
+    is_workspace: bool,
     autolib: bool,
-    auto: [bool; 4],
+    auto: [Option<bool>; 4],
     lib: Option<CargoTarget>,
     targets: Vec<CargoTarget>,
     workspace: Option<Dependencies>,
@@ -240,6 +245,19 @@ const AUTO_TARGETS: [(&str, &str, &str); 4] = [
     ("bench", "autobenches", "benches/"),
 ];
 
+impl CargoManifest {
+    fn auto_targets(&self, workspace_edition: Option<&str>) -> [bool; 4] {
+        // In edition 2015, explicit targets disable discovery for that kind by default.
+        let edition = self.edition.as_deref().or(workspace_edition);
+        std::array::from_fn(|i| {
+            self.auto[i].unwrap_or_else(|| {
+                edition.is_some_and(|e| e != "2015")
+                    || !self.targets.iter().any(|t| t.tag == AUTO_TARGETS[i].0)
+            })
+        })
+    }
+}
+
 fn cargo_key(key: &str) -> String {
     toml_fields::string(key).unwrap_or_else(|| key.to_owned())
 }
@@ -248,12 +266,14 @@ fn parse_cargo_manifest(raw: &str) -> CargoManifest {
     enum Section<'a> {
         Other,
         Package,
+        WorkspacePackage,
         Target(&'a mut CargoTarget),
         Dependencies(&'a mut Dependencies, Option<String>),
     }
     let mut manifest = CargoManifest {
+        // An omitted edition defaults to 2015. Only an inherited edition needs the workspace.
+        edition: Some("2015".into()),
         autolib: true,
-        auto: [true; 4],
         ..Default::default()
     };
     let mut section = Section::Other;
@@ -274,6 +294,7 @@ fn parse_cargo_manifest(raw: &str) -> CargoManifest {
         if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             let parts: Vec<_> = toml_fields::split(header, b'.').map(cargo_key).collect();
             let parts: Vec<_> = parts.iter().map(String::as_str).collect();
+            manifest.is_workspace |= parts.first() == Some(&"workspace");
             let names = match parts.as_slice() {
                 ["target", _, rest @ ..] => rest,
                 all => all,
@@ -298,6 +319,7 @@ fn parse_cargo_manifest(raw: &str) -> CargoManifest {
             } else {
                 match parts.as_slice() {
                     ["package"] => Section::Package,
+                    ["workspace", "package"] => Section::WorkspacePackage,
                     ["lib"] => Section::Target(manifest.lib.get_or_insert_default()),
                     _ => Section::Other,
                 }
@@ -315,13 +337,19 @@ fn parse_cargo_manifest(raw: &str) -> CargoManifest {
                 "name" if keys.next().is_none() => {
                     manifest.package_name = toml_fields::string(value)
                 }
+                "edition" => manifest.edition = toml_fields::string(value),
                 "autolib" => manifest.autolib = value != "false",
                 key => {
                     if let Some(i) = AUTO_TARGETS.iter().position(|(_, field, _)| key == *field) {
-                        manifest.auto[i] = value != "false";
+                        manifest.auto[i] = Some(value != "false");
                     }
                 }
             },
+            Section::WorkspacePackage => {
+                if first == "edition" {
+                    manifest.workspace_edition = toml_fields::string(value);
+                }
+            }
             Section::Target(target) => match first.as_str() {
                 "name" => target.name = toml_fields::string(value),
                 "path" => target.path = toml_fields::string(value),
@@ -362,6 +390,7 @@ fn collect_rust_cargo_pkgs_from_walk(
 ) -> Result<CargoLayout> {
     let mut manifests = Vec::new();
     let mut workspace = HashMap::new();
+    let mut editions = HashMap::new();
     let mut files = HashSet::new();
     for entry in walked {
         let rel = entry.rel_path.as_str();
@@ -372,6 +401,9 @@ fn collect_rust_cargo_pkgs_from_walk(
                 .with_context(|| format!("stage=cargo_manifest path={:?}", entry.abs_path))?;
             let mut manifest = parse_cargo_manifest(&raw);
             let dir = parent_rel_dir(rel);
+            if let Some(edition) = manifest.workspace_edition.take() {
+                editions.insert(dir, edition);
+            }
             if let Some(deps) = manifest.workspace.take() {
                 workspace.insert(dir, deps);
             }
@@ -410,7 +442,11 @@ fn collect_rust_cargo_pkgs_from_walk(
         } else {
             None
         };
-        let main = manifest.auto[0] && target_file(dir, "src/main.rs").is_some();
+        let edition = Path::new(dir)
+            .ancestors()
+            .find_map(|dir| editions.get(dir.to_str()?).map(String::as_str));
+        let auto = manifest.auto_targets(edition);
+        let main = auto[0] && target_file(dir, "src/main.rs").is_some();
         let lib_dir = lib.as_deref().map(parent_rel_dir).map(str::to_owned);
         let default_unit = if lib.is_none() && main {
             format!("{dir}#bin:main")
@@ -428,7 +464,7 @@ fn collect_rust_cargo_pkgs_from_walk(
                 crate_ident,
                 lib_dir,
                 default_unit,
-                auto: manifest.auto,
+                auto,
                 has_any_dep_table: manifest.normal.is_some() || manifest.dev.is_some(),
                 normal_deps: HashMap::new(),
                 dev_deps: HashMap::new(),
@@ -1425,6 +1461,79 @@ fn infer_rust_expr_type(
     }
 }
 
+// Rust macro bodies are token trees. Reparse only macros whose arguments are
+// Rust expressions, keeping their byte offsets for local imports and call sites.
+fn macro_argument_tree(
+    node: Node<'_>,
+    source: &str,
+) -> Option<(tree_sitter::Tree, usize, tree_sitter::Point)> {
+    let name = source[node.child_by_field_name("macro")?.byte_range()]
+        .rsplit("::")
+        .next()?
+        .trim();
+    if !matches!(
+        name,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "matches"
+            | "dbg"
+            | "vec"
+            | "format"
+            | "format_args"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "write"
+            | "writeln"
+            | "panic"
+            | "unreachable"
+            | "unimplemented"
+            | "todo"
+    ) {
+        return None;
+    }
+    let args = node
+        .named_children(&mut node.walk())
+        .find(|child| child.kind() == "token_tree")?;
+    if args.has_error() {
+        return None;
+    }
+    let body = &source[args.start_byte() + 1..args.end_byte() - 1];
+    if !body.contains('(') {
+        return None;
+    }
+    // Array syntax covers comma-separated expressions and vec![value; count].
+    let mut tree = parse_tree(GrammarId::Rust, &format!("[{body}];"))?;
+    let mut start = args.start_byte();
+    let mut position = args.start_position();
+    if name == "matches" {
+        // Parse the second argument as a pattern. The array parser locates
+        // the separator even when the first expression has generic arguments.
+        let array = tree.root_node().named_child(0)?.named_child(0)?;
+        let comma = array
+            .children(&mut array.walk())
+            .find(|n| n.kind() == ",")?;
+        let value = &body[..comma.start_byte() - 1];
+        // A trailing comma or comment belongs outside the synthetic match arm.
+        let last = args
+            .children(&mut args.walk())
+            .filter(|n| !n.is_extra() && !matches!(n.kind(), "," | ")" | "]" | "}"))
+            .last()?;
+        let pattern = source.get(start + comma.end_byte()..last.end_byte())?;
+        let expression = format!("match {value}{{{pattern} => ()}}");
+        tree = parse_tree(GrammarId::Rust, &expression)?;
+        // `match ` replaces the opening delimiter and the preceding five bytes.
+        start -= 5;
+        position.column = position.column.saturating_sub(5);
+    }
+    (!tree.root_node().has_error()).then_some((tree, start, position))
+}
+
 impl RustFileAst<'_> {
     fn collect_calls(
         &mut self,
@@ -1437,6 +1546,18 @@ impl RustFileAst<'_> {
         let source = self.source;
         let mut binding = None;
         match node.kind() {
+            "macro_invocation" => {
+                if let Some((tree, start, position)) = macro_argument_tree(node, source) {
+                    self.collect_calls(
+                        tree.root_node_with_offset(start, position),
+                        module,
+                        owner,
+                        current_fn,
+                        &mut locals.clone(),
+                    );
+                }
+                return;
+            }
             "mod_item" => {
                 if let Some(name) = node.child_by_field_name("name")
                     && let Some(body) = node.child_by_field_name("body")
@@ -3111,6 +3232,106 @@ mod tests {
         assert!(
             matches!(&pkg.dev_deps["other"], CargoDepTarget::WorkspaceLib {pkg_dir, ..} if pkg_dir == "two")
         );
+    }
+
+    #[test]
+    fn macro_calls_keep_source_positions_and_skip_non_expressions() {
+        let source = r#"fn smoke(value: Sample) {
+    std::assert_eq!(
+        combined(), 7, "ignored() {}", dbg!(explain())
+    );
+    debug_assert!(matches!(read::<A, B>(), Some(x) if valid(x)));
+    let _ = vec![value.measure(); count()];
+    println!("{}", format!("{}", crate::detail()));
+    assert_ne! { actual(), expected(), /* hidden() */ }
+    custom!(not_an_expression());
+    stringify!(never_called());
+    assert!(true, "text_only()");
+    assert!(matches!(probe(), Ok(_), // not_called()
+    ));
+}"#;
+        let ast = RustFileAst::parse("src/lib.rs", "crate", source);
+        let calls: Vec<_> = ast
+            .calls
+            .iter()
+            .map(|call| {
+                assert_eq!(call.caller_fn, "smoke");
+                assert_eq!(
+                    call.call_byte,
+                    source
+                        .find(if call.is_method {
+                            "value.measure"
+                        } else {
+                            &call.callee
+                        })
+                        .unwrap()
+                );
+                (
+                    call.callee.as_str(),
+                    call.line,
+                    call.receiver_type.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("combined", 3, None),
+                ("explain", 3, None),
+                ("read", 5, None),
+                ("valid", 5, None),
+                ("measure", 6, Some("Sample")),
+                ("count", 6, None),
+                ("crate::detail", 7, None),
+                ("actual", 8, None),
+                ("expected", 8, None),
+                ("probe", 12, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn macro_callers_resolve_local_imports_in_full_and_delta_indexes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='probe'\nversion='0.1.0'\n",
+        );
+        write_file(root.join("src/util.rs"), "pub fn combined() -> i32 { 7 }\n");
+        let path = root.join("src/lib.rs");
+        let source = "mod util;\n#[test]\nfn smoke() {\n    use crate::util::combined as sum;\n    assert_eq!(sum(), 7);\n}\n";
+        fs::write(&path, source).unwrap();
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "probe", &tracker).unwrap();
+        let assert_caller = |edges: &[SemanticEdge], line| {
+            let calls = edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls)
+                .collect::<Vec<_>>();
+            assert_eq!(calls.len(), 1, "{edges:?}");
+            let call = calls[0];
+            assert_eq!(call.from_symbol, "smoke");
+            assert_eq!(call.from_line, line);
+            assert_eq!(call.to_file, "src/util.rs");
+            assert_eq!(call.to_symbol, "combined");
+        };
+        assert_caller(&before.edges, 5);
+        fs::write(&path, source.replace("sum()", "\n        dbg!(sum())")).unwrap();
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "probe",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        assert_caller(&delta.edges, 6);
+        let full = index_rust_worktree_inner(root, "probe", &tracker).unwrap();
+        assert_eq!(delta.edges, full.edges);
     }
 
     #[test]

@@ -8652,14 +8652,15 @@ export function outer(c:any){dynamic(c);}"#,
             "high-frequency method tail must not claim 0 unshown references:\n{hf_out}"
         );
 
-        // Add a macro-hidden call (`println!("{}", opaque().calc())`) that Tree-sitter cannot parse as call_expression
+        // A standard formatting macro yields an inferred call. An opaque user
+        // macro on the next line must still surface as a lexical candidate.
         write_file(
             root.join("src/lib.rs"),
-            "pub mod a;\npub mod flow;\npub mod other;\npub mod macro_hidden;\n",
+            "macro_rules! custom_log { ($value:expr) => { let _ = $value; } }\npub mod a;\npub mod flow;\npub mod other;\npub mod macro_hidden;\n",
         );
         write_file(
             root.join("src/macro_hidden.rs"),
-            "fn opaque() -> crate::a::A { crate::a::A }\npub fn log_val() {\n    println!(\"{}\", opaque().calc());\n}\n",
+            "fn opaque() -> crate::a::A { crate::a::A }\npub fn log_val() {\n    println!(\"{}\", opaque().calc());\n    custom_log!(opaque().calc());\n}\n",
         );
 
         let srv2 = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
@@ -8677,8 +8678,15 @@ export function outer(c:any){dynamic(c);}"#,
             "must withhold 0-reference claim when unresolved macro call exists:\n{residual_out}"
         );
         assert!(
+            residual_out
+                .lines()
+                .any(|line| line.contains("src/macro_hidden.rs:3 (log_val")
+                    && line.contains("-> src/a.rs:3 (A::calc)")),
+            "println! must contribute a call edge:\n{residual_out}"
+        );
+        assert!(
             residual_out.contains("=== Unresolved Lexical Candidates (1) ===")
-                && residual_out.contains("src/macro_hidden.rs:L3:"),
+                && residual_out.contains("src/macro_hidden.rs:L4:"),
             "must surface macro-hidden call site in Unresolved Lexical Candidates:\n{residual_out}"
         );
     }

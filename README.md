@@ -137,6 +137,8 @@ MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出�
 
 TypeScript 支持类继承、泛型成员返回值、JSDoc 参数和返回类型，以及定时器、Promise 和事件注册中的具名回调。容器传入类或泛型参数时可定位候选类型。PHP 可从 `app(Service::class)` 和 `$container->get(Service::class)` 推断类型。Java 可识别 `getBean(Service.class)` 等调用。参数数量相同的重载只有在实参类型与签名唯一匹配时才会选中，无法确认的调用保留为候选。
 
+Rust 分析器会识别 `assert_eq!`、`debug_assert!`、`matches!`、`vec!` 和 `println!` 等常见宏参数中的调用，保留原始行号。它不会展开任意自定义宏。`olem_impact` 会结合 `Cargo.toml`、目标入口和 `mod` 声明推荐测试。例如，库通过 `mod runtime_tests;` 引入 `src/runtime_tests.rs` 时，可用 `cargo test --lib runtime_tests::` 运行该模块。只有确认存在对应的集成测试目标时才会推荐 `--test`。
+
 ### 控制输出和查看测试依据
 
 ```ts

@@ -212,7 +212,13 @@ fn reject_zero_line_before_analysis() {
 #[test]
 fn suggested_commands_keep_each_test_name_in_one_argument() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname='quoted'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("tests")).unwrap();
+    std::fs::write(dir.path().join("tests/a b.rs"), "#[test] fn check() {}\n").unwrap();
     std::fs::write(dir.path().join("pom.xml"), "").unwrap();
     let paths = ["tests/a b.rs".into(), "tests/Team'sTest.java".into()];
     let commands = || {

@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use crate::cochange::compute_cochanges;
 use crate::search::{WalkedFileEntry, collect_walk_files_cached, try_load_search_text};
-use crate::semantic_rust::diff_exported_signatures_matching;
+use crate::semantic_rust::{diff_exported_signatures_matching, test_targets};
 use crate::slice::backward_slice;
 
 pub struct ImpactInput<'a, S = SemanticIndexSnapshot> {
@@ -853,6 +853,7 @@ struct ProjectTools<'a> {
     root: &'a Path,
     files: HashMap<std::path::PathBuf, bool>,
     packages: HashMap<String, Option<serde_json::Value>>,
+    cargo: HashMap<String, Option<test_targets::Package>>,
     bins: HashMap<(String, String), Option<String>>,
     warnings: &'a mut Vec<String>,
 }
@@ -927,6 +928,37 @@ impl ProjectTools<'_> {
             });
         self.bins.insert(key, found.clone());
         found
+    }
+
+    fn rust_test(&mut self, path: &str, inline: bool) -> Result<String, &'static str> {
+        let (dir, manifest) = self
+            .nearest_config(path, &["Cargo.toml"])
+            .ok_or("not run: no Cargo.toml manifest found for affected Rust test")?;
+        let pkg = self
+            .cargo
+            .entry(dir.clone())
+            .or_insert_with(|| match test_targets::Package::load(self.root, &manifest) {
+                Ok(package) => Some(package),
+                Err(err) => {
+                    self.warnings.push(format!(
+                        "stage=detect_test_runner path={manifest} error={err:#}"
+                    ));
+                    None
+                }
+            })
+            .as_mut()
+            .ok_or("not run: failed to identify Cargo package")?;
+        // Cargo reads .cargo/config.toml from the working directory and its
+        // ancestors. A nested package may also be excluded from a parent workspace.
+        pkg.command(project_file(path, &dir), inline)
+            .map_err(|err| {
+                self.warnings.push(format!(
+                    "stage=detect_test_runner path={path} error={err:#}"
+                ));
+                "not run: failed to read Cargo target modules"
+            })?
+            .map(|cmd| prefix_workdir(&dir, &cmd))
+            .ok_or("not run: could not identify a unique Cargo test target for this file")
     }
 
     fn package_json(&mut self, dir: &str) -> Option<&serde_json::Value> {
@@ -1036,6 +1068,7 @@ fn build_offline_suggested_checks(
         root,
         files: HashMap::new(),
         packages: HashMap::new(),
+        cargo: HashMap::new(),
         bins: HashMap::new(),
         warnings,
     };
@@ -1263,31 +1296,12 @@ fn build_offline_suggested_checks(
         let stem = || Path::new(test).file_stem().and_then(|s| s.to_str());
         let inline = test.strip_suffix(" (inline unit tests)");
         let command = if inline.is_some() || test.ends_with(".rs") {
-            let dir = if root_cargo {
-                Some(String::new())
-            } else {
-                probe
-                    .nearest_config(inline.unwrap_or(test), &["Cargo.toml"])
-                    .map(|(dir, _)| dir)
-            };
-            if let Some(dir) = dir {
-                if inline.is_some() {
-                    Some(prefix_workdir(&dir, "cargo test --lib"))
-                } else {
-                    stem().map(|name| {
-                        prefix_workdir(
-                            &dir,
-                            &format!("cargo test --test {}", quote_shell_arg(name)),
-                        )
-                    })
+            match probe.rust_test(inline.unwrap_or(test), inline.is_some()) {
+                Ok(cmd) => Some(cmd),
+                Err(why) => {
+                    reason = why;
+                    None
                 }
-            } else {
-                reason = if inline.is_some() {
-                    "not run: no Cargo.toml manifest found for affected inline unit tests"
-                } else {
-                    "not run: no Cargo.toml manifest found for affected Rust test"
-                };
-                None
             }
         } else if is_ts_source_file(test) {
             let cmd = probe.js_test(test);
@@ -1561,6 +1575,177 @@ mod tests {
             "{hits}"
         );
         assert!(!hits.contains("example.test.ts"));
+    }
+
+    #[test]
+    fn rust_test_recommendations_distinguish_library_modules_and_cargo_targets() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['core', 'ui']\nresolver='3'\n",
+        );
+        write_file(
+            root.join("core/Cargo.toml"),
+            "[package]\nname='engine-core'\nversion='1.0.0'\nedition='2024'\n[[test]]\nname='api'\npath='qa/api_tests.rs'\n",
+        );
+        write_file(
+            root.join("core/src/lib.rs"),
+            r#"pub fn add_numbers(a:i32, b:i32) -> i32 { a + b }
+#[cfg(test)] mod runtime_tests;
+#[path = "other_tests.rs"] #[cfg(test)] mod renamed;
+"#,
+        );
+        write_file(
+            root.join("core/src/runtime_tests.rs"),
+            "use super::add_numbers;\n#[test] fn arithmetic() { assert_eq!(add_numbers(1,2), 3); }\n",
+        );
+        write_file(
+            root.join("core/src/main.rs"),
+            "fn main() {}\n#[cfg(test)] mod binary_tests;\n",
+        );
+        write_file(root.join("core/tests/suite/main.rs"), "mod helper_tests;\n");
+        write_file(
+            root.join("ui/Cargo.toml"),
+            "[package]\nname='ui'\nversion='1.0.0'\nedition='2024'\nautotests=false\n[[test]]\nname='enabled'\n",
+        );
+        write_file(
+            root.join("ui/src/lib.rs"),
+            "#[cfg(test)] mod runtime_tests;\n",
+        );
+        let cases = [
+            (
+                "core/src/runtime_tests.rs",
+                Some("cd core && cargo test -p engine-core --lib runtime_tests::"),
+            ),
+            (
+                "core/src/other_tests.rs",
+                Some("cd core && cargo test -p engine-core --lib renamed::"),
+            ),
+            (
+                "core/src/binary_tests.rs",
+                Some("cd core && cargo test -p engine-core --bin engine-core binary_tests::"),
+            ),
+            (
+                "core/qa/api_tests.rs",
+                Some("cd core && cargo test -p engine-core --test api"),
+            ),
+            (
+                "core/tests/runtime_tests.rs",
+                Some("cd core && cargo test -p engine-core --test runtime_tests"),
+            ),
+            (
+                "core/tests/suite/main.rs",
+                Some("cd core && cargo test -p engine-core --test suite"),
+            ),
+            (
+                "core/tests/suite/helper_tests.rs",
+                Some("cd core && cargo test -p engine-core --test suite helper_tests::"),
+            ),
+            ("core/tests/common/mod.rs", None),
+            (
+                "ui/src/runtime_tests.rs",
+                Some("cd ui && cargo test -p ui --lib runtime_tests::"),
+            ),
+            (
+                "ui/tests/enabled.rs",
+                Some("cd ui && cargo test -p ui --test enabled"),
+            ),
+            ("ui/tests/disabled.rs", None),
+        ];
+        for (path, _) in cases {
+            if !root.join(path).exists() {
+                write_file(root.join(path), "#[test] fn smoke() {}\n");
+            }
+        }
+        let snap = crate::index_rust_worktree(root, "test-targets").unwrap();
+        let response = impact(
+            root,
+            &[snap],
+            &["add_numbers".into()],
+            &["core/src/lib.rs".into()],
+        );
+        assert!(
+            response
+                .suggested_checks
+                .iter()
+                .any(|c| c.target == cases[0].0 && c.command.as_deref() == cases[0].1),
+            "{:?}",
+            response.suggested_checks
+        );
+        let paths = cases
+            .iter()
+            .map(|(path, _)| path.to_string())
+            .collect::<Vec<_>>();
+        let response = impact(root, &[], &[], &paths);
+        for (path, expected) in cases {
+            let check = response
+                .suggested_checks
+                .iter()
+                .find(|c| c.kind == "test" && c.target.split(", ").any(|name| name == path))
+                .unwrap_or_else(|| panic!("missing {path}: {:?}", response.suggested_checks));
+            assert_eq!(check.command.as_deref(), expected, "{path}");
+            if expected.is_none() {
+                assert!(check.reason.contains("Cargo test target"));
+            }
+        }
+    }
+
+    #[test]
+    fn rust_tests_follow_declared_modules_and_their_own_manifests() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+members = ["member"]
+exclude = ["independent"]
+default-members = ["member"]
+[workspace.package]
+edition = "2015"
+[package]
+name = "root-pkg"
+version = "1.0.0"
+"#,
+        );
+        write_file(root.join("src/lib.rs"), "mod parent;\n");
+        write_file(root.join("src/parent.rs"), "mod nested { mod ok_tests; }\n");
+        write_file(
+            root.join("member/Cargo.toml"),
+            "[package]\nname='member'\nversion='1.0.0'\nedition.workspace=true\n[[test]]\nname='declared'\n",
+        );
+        write_file(root.join("member/src/lib.rs"), "");
+        write_file(
+            root.join("independent/Cargo.toml"),
+            "[package]\nname='separate'\nversion='1.0.0'\n",
+        );
+        write_file(root.join("independent/src/lib.rs"), "mod runtime_tests;\n");
+        let paths = [
+            "src/parent/nested/ok_tests.rs",
+            "src/parent/orphan_tests.rs",
+            "member/tests/declared.rs",
+            "member/tests/implicit.rs",
+            "independent/src/runtime_tests.rs",
+        ]
+        .map(String::from);
+        for path in &paths {
+            write_file(root.join(path), "#[test] fn smoke() {}\n");
+        }
+        let response = impact(root, &[], &[], &paths);
+        let commands = response
+            .suggested_checks
+            .iter()
+            .filter(|c| c.kind == "test")
+            .filter_map(|c| c.command.as_deref())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            commands,
+            BTreeSet::from([
+                "cargo test -p root-pkg --lib parent::nested::ok_tests::",
+                "cd member && cargo test -p member --test declared",
+                "cd independent && cargo test -p separate --lib runtime_tests::",
+            ])
+        );
     }
 
     #[test]
@@ -1849,6 +2034,7 @@ mod tests {
             sub_dir.path().join("Cargo.toml"),
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
         );
+        write_file(sub_dir.path().join("src/lib.rs"), "pub mod a; pub mod b;\n");
         write_file(
             sub_dir.path().join("src/a.rs"),
             "pub fn foo() -> i32 { 1 }\n#[cfg(test)] mod tests { use super::*; #[test] fn t1() { assert_eq!(foo(), 1); } }\n",
