@@ -59,6 +59,131 @@ async fn search(socket: &Path, root: &Path, pattern: &str) -> DaemonResponse {
 }
 
 #[tokio::test]
+async fn issue5_thinkphp_app_propagates_class_tokens_to_all_four_direct_calls() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(
+        root.join("composer.json"),
+        r#"{"autoload":{"psr-4":{"app\\":"app/"}}}"#,
+    );
+    write_file(
+        root.join("app/service/OrderService.php"),
+        r#"<?php
+namespace app\service;
+
+final class OrderService
+{
+    public function __construct(private string $channel = 'default') {}
+
+    public function create(): string
+    {
+        return $this->channel;
+    }
+}
+"#,
+    );
+    write_file(
+        root.join("app/controller/OrderController.php"),
+        r#"<?php
+namespace app\controller;
+
+use app\service\OrderService;
+
+final class OrderController
+{
+    public function chained(): string
+    {
+        return app(OrderService::class)->create();
+    }
+
+    public function assigned(): string
+    {
+        $service = app(OrderService::class);
+        return $service->create();
+    }
+
+    public function withArguments(): string
+    {
+        $service = app(OrderService::class, ['channel' => 'web'], true);
+        return $service->create();
+    }
+
+    public function injected(OrderService $service): string
+    {
+        return $service->create();
+    }
+}
+"#,
+    );
+    let script = r#"
+        const options = {depth:1,compact:true,includeTests:false,includeReferences:false,includeSource:false};
+        const target = "OrderService::create";
+        const up = olem.callers(target,options);
+        const down = ["chained","assigned","withArguments","injected"].map(method =>
+            olem.callees("OrderController::" + method,options).edges.filter(e => e.to[0] === target));
+        return {up,down};
+    "#;
+    let local = local_worker(&root, script, deadlines(12_000, 13_000)).await;
+    assert_eq!(local.status, CodeModeStatus::Ok, "{local:?}");
+    let result: serde_json::Value = serde_json::from_str(&local.output).unwrap();
+    let analysis = &result["up"]["analysis"];
+    assert_eq!(analysis["inferred_calls"], 4, "{result}");
+    assert_eq!(analysis["exact_calls"], 0);
+    assert_eq!(analysis["unresolved_candidates"], 0);
+    assert_eq!(analysis["scan_complete"], true);
+    assert_eq!(analysis["truncated"], false);
+    let edges = result["up"]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 4);
+    for (i, (method, line)) in [
+        ("chained", 10),
+        ("assigned", 16),
+        ("withArguments", 22),
+        ("injected", 27),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let edge = &edges[i];
+        assert_eq!(edge["hop"], 1);
+        assert_eq!(edge["source"], "syntax_inferred");
+        assert_eq!(
+            edge["from"],
+            serde_json::json!([
+                format!("OrderController::{method}"),
+                "app/controller/OrderController.php",
+                line
+            ])
+        );
+        assert_eq!(
+            edge["to"],
+            serde_json::json!(["OrderService::create", "app/service/OrderService.php", 8])
+        );
+        assert_eq!(result["down"][i], serde_json::json!([edge]));
+    }
+
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let sock = root.join("php.sock");
+    let task = start_daemon(engine.clone(), &sock, 30).await;
+    let remote = engine
+        .code_mode(
+            CodeModeRequest {
+                worktree_root: Some(root.clone()),
+                code: script.into(),
+                ..deadlines(12_000, 13_000)
+            },
+            Some(&sock),
+        )
+        .await
+        .unwrap();
+    stop_daemon(&sock, task).await;
+    assert_eq!(remote.status, CodeModeStatus::Ok, "{remote:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&remote.output).unwrap(),
+        result
+    );
+}
+
+#[tokio::test]
 async fn issue5_ambiguous_routes_stop_and_source_is_redacted_before_script_access() {
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
