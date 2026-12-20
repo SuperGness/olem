@@ -8,4 +8,4 @@
 .claude/settings.local.json
 *.olem.bak
 /dist
-
+/desktop/packaging/__pycache__/

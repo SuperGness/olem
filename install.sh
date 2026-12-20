@@ -16,6 +16,7 @@ YES="${OLEM_YES:-0}"
 HOSTS_ARG="${OLEM_HOSTS:-${OLEM_HOST:-}}"
 FROM_ARCHIVE="${OLEM_ARCHIVE:-}"
 FROM_SHA256=""
+NEW_ONLY=0
 
 OLD_STTY=""
 CURSOR_HIDDEN=0
@@ -38,6 +39,7 @@ Options:
                               (agy,claude,codex,dsh,pi, all, or none)
   -y, --yes                   Non-interactive mode: auto-configure detected hosts
   --no-setup                  Only install the binary; skip host configuration
+  --new-only                  Verify the requested version and never replace an existing binary
   --from-archive <path>       Install from a local .tar.gz archive (offline / CI)
   --sha256-file <path>        Optional .sha256 file when using --from-archive
   -h, --help                  Show this help message
@@ -78,6 +80,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     -y|--yes) YES=1 ;;
     --no-setup) NO_SETUP=1 ;;
+    --new-only) NEW_ONLY=1 ;;
     -h|--help)
       usage
       exit 0
@@ -697,6 +700,8 @@ if [ -n "$FROM_ARCHIVE" ]; then
     verify_checksum "$ARCHIVE_PATH" "$FROM_SHA256"
   elif [ -f "${FROM_ARCHIVE}.sha256" ]; then
     verify_checksum "$ARCHIVE_PATH" "${FROM_ARCHIVE}.sha256"
+  elif [ "$NEW_ONLY" = 1 ]; then
+    err "Checksum file not found for $FROM_ARCHIVE"
   fi
 else
   TARGET="$(detect_target)"
@@ -739,7 +744,7 @@ STAGE_BIN="$(mktemp "${INSTALL_DIR}/.olem.XXXXXXXX")"
 
 cp "$BIN_SRC" "$STAGE_BIN"
 chmod 0755 "$STAGE_BIN"
-if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+if [ "$NEW_ONLY" != 1 ] && [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
   xattr -d com.apple.quarantine "$STAGE_BIN" 2>/dev/null || true
 fi
 INSTALLED_VER="$("$STAGE_BIN" --version)" || err "Cannot run the extracted binary. Existing installation unchanged."
@@ -750,7 +755,16 @@ esac
 if [ -z "$FROM_ARCHIVE" ] && [ "${INSTALLED_VER#olem }" != "${TAG#v}" ]; then
   err "Expected $TAG, got $INSTALLED_VER. Existing installation unchanged."
 fi
-mv -f "$STAGE_BIN" "$DEST_BIN"
+if [ "$NEW_ONLY" = 1 ]; then
+  if [ "$VERSION" != latest ] && [ "${INSTALLED_VER#olem }" != "${VERSION#v}" ]; then
+    err "Expected $VERSION, got $INSTALLED_VER. Existing installation unchanged."
+  fi
+  # Both paths live in INSTALL_DIR. Link atomically without replacing a competing install.
+  ln "$STAGE_BIN" "$DEST_BIN" || err "Cannot create $DEST_BIN. Check the directory and existing installations."
+  rm -f "$STAGE_BIN"
+else
+  mv -f "$STAGE_BIN" "$DEST_BIN"
+fi
 STAGE_BIN=""
 log "Installed ${INSTALLED_VER} -> ${DEST_BIN}"
 

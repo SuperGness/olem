@@ -10,6 +10,7 @@ pub mod flight_log;
 pub mod git;
 pub mod grammar;
 pub mod impact_query;
+pub mod installation;
 pub mod ipc;
 pub mod json_frame;
 #[cfg(target_os = "linux")]

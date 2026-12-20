@@ -4,9 +4,12 @@ use olem_proto::protobuf::{
     Field::{Bytes, Number},
     read_field,
 };
+use olem_store::gain::{
+    DEFAULT_INPUT_USD_PER_MTOK, EVENT_LIMIT, EstimatedLocalSavings, LocalOlemGain, MetricProvenance,
+};
+use olem_store::{LogWatermark, StoreHandle};
 #[cfg(test)]
-use olem_store::TelemetryEvent;
-use olem_store::{LogWatermark, StoreHandle, ToolTelemetryTotals};
+use olem_store::{TelemetryEvent, ToolTelemetryTotals};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,8 +22,6 @@ use std::time::UNIX_EPOCH;
 const CHECKPOINT_CONTEXT_OVERHEAD_TOKENS: u64 = 12_800;
 const CACHE_DROP_MIN_PREV_TOKENS: u64 = 4_096;
 const IDLE_TTL_SECS: i64 = 300;
-const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
-const DEFAULT_INPUT_USD_PER_MTOK: f64 = 3.0;
 const DEFAULT_CACHE_READ_USD_PER_MTOK: f64 = 0.30;
 const DEFAULT_CACHE_WRITE_USD_PER_MTOK: f64 = 3.75;
 const DEFAULT_OUTPUT_USD_PER_MTOK: f64 = 15.0;
@@ -34,38 +35,6 @@ pub struct GainOptions {
     pub dsh_dir: Option<PathBuf>,
     pub pi_dir: Option<PathBuf>,
     pub json: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MetricProvenance {
-    Measured,
-    Estimated,
-    Missing,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LocalOlemGain {
-    pub db_path: Option<String>,
-    pub event_count: usize,
-    pub duplicate_read_saved_bytes: u64,
-    pub raw_log_bytes: u64,
-    pub folded_log_bytes: u64,
-    pub log_saved_bytes: u64,
-    pub total_saved_bytes: u64,
-    pub redaction_count: u64,
-    pub by_tool: BTreeMap<String, ToolTelemetryTotals>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EstimatedLocalSavings {
-    pub provenance: MetricProvenance,
-    pub bytes_per_token: u64,
-    pub saved_tokens_duplicate_reads: u64,
-    pub saved_tokens_log_folding: u64,
-    pub total_saved_tokens: u64,
-    pub estimated_cost_saved_usd: f64,
-    pub formula: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,27 +190,7 @@ pub async fn compute_gain_report(
     };
 
     // 2. Estimated local byte->token savings (explicitly labeled `Estimated`, never mixed into `Measured`)
-    let saved_tokens_dedup = local_olem
-        .duplicate_read_saved_bytes
-        .div_ceil(BYTES_PER_TOKEN_ESTIMATE);
-    let saved_tokens_fold = local_olem
-        .log_saved_bytes
-        .div_ceil(BYTES_PER_TOKEN_ESTIMATE);
-    let total_saved_tokens = saved_tokens_dedup + saved_tokens_fold;
-    let estimated_cost_saved_usd =
-        round_usd(total_saved_tokens as f64 * DEFAULT_INPUT_USD_PER_MTOK / 1_000_000.0);
-
-    let estimated = EstimatedLocalSavings {
-        provenance: MetricProvenance::Estimated,
-        bytes_per_token: BYTES_PER_TOKEN_ESTIMATE,
-        saved_tokens_duplicate_reads: saved_tokens_dedup,
-        saved_tokens_log_folding: saved_tokens_fold,
-        total_saved_tokens,
-        estimated_cost_saved_usd,
-        formula: format!(
-            "ceil(saved_bytes / {BYTES_PER_TOKEN_ESTIMATE}) * ${DEFAULT_INPUT_USD_PER_MTOK:.2}/1M input tokens"
-        ),
-    };
+    let estimated = local_olem.estimate();
 
     // 3. Resolve host log directories (explicit flags override default home paths)
     let home = olem_proto::user_home_dir();
@@ -336,26 +285,9 @@ async fn load_local_telemetry(
     worktree_id: Option<&str>,
 ) -> Result<LocalOlemGain> {
     let by_tool = store
-        .load_telemetry_totals(worktree_id.map(str::to_owned), 50_000)
+        .load_telemetry_totals(worktree_id.map(str::to_owned), EVENT_LIMIT)
         .await?;
-    let mut total = ToolTelemetryTotals::default();
-    for tool in by_tool.values() {
-        total.add(tool)?;
-    }
-    Ok(LocalOlemGain {
-        db_path: Some(store.db_path().to_string_lossy().into_owned()),
-        event_count: total.events,
-        duplicate_read_saved_bytes: total.saved_read_bytes,
-        raw_log_bytes: total.raw_bytes,
-        folded_log_bytes: total.folded_bytes,
-        log_saved_bytes: total.saved_log_bytes,
-        redaction_count: total.redaction_count,
-        total_saved_bytes: total
-            .saved_read_bytes
-            .checked_add(total.saved_log_bytes)
-            .context("telemetry_events total saved bytes overflow")?,
-        by_tool,
-    })
+    LocalOlemGain::from_totals(store.db_path(), by_tool)
 }
 
 #[cfg(test)]

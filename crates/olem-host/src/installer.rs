@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+pub use olem_proto::installation::is_ephemeral_exec_path;
 use olem_proto::{HostKind, OlemMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -951,25 +952,6 @@ fn format_shell_hook_cmd(bin_cmd: &str, tail_args: &str) -> String {
     } else {
         format!("'{}' {tail_args}", bin_cmd.replace('\'', "'\\''"))
     }
-}
-
-pub fn is_ephemeral_exec_path(exe: &Path) -> bool {
-    let norm = exe
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase();
-    [
-        "_npx",
-        "/npx-",
-        "/npm-cache/",
-        "/appdata/local/temp/",
-        "/dlx/",
-        "/bunx-",
-    ]
-    .iter()
-    .any(|p| norm.contains(p))
-        || norm.starts_with("/tmp/")
-        || norm.starts_with("/private/tmp/")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

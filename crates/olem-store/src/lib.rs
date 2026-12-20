@@ -1,3 +1,6 @@
+pub mod gain;
+pub mod projects;
+
 use anyhow::{Context, Result};
 use olem_proto::encoding::truncate_chars;
 use olem_proto::{
@@ -1619,24 +1622,8 @@ impl StoreHandle {
         worktree_id: Option<String>,
         limit: usize,
     ) -> Result<BTreeMap<String, ToolTelemetryTotals>> {
-        self.with_reader(move |c| {
-            let mut totals = BTreeMap::<String, ToolTelemetryTotals>::new();
-            read_telemetry(c, worktree_id, limit, |event| {
-                totals
-                    .entry(event.tool)
-                    .or_default()
-                    .add(&ToolTelemetryTotals {
-                        events: 1,
-                        saved_read_bytes: event.saved_read_bytes,
-                        raw_bytes: event.raw_bytes,
-                        folded_bytes: event.folded_bytes,
-                        saved_log_bytes: event.raw_bytes.saturating_sub(event.folded_bytes),
-                        redaction_count: event.redaction_count,
-                    })
-            })?;
-            Ok(totals)
-        })
-        .await
+        self.with_reader(move |c| gain::telemetry_totals(c, worktree_id, limit))
+            .await
     }
 
     pub async fn save_log_watermark(&self, watermark: LogWatermark) -> Result<()> {

@@ -4692,6 +4692,7 @@ impl OlemMcpServer {
             Ok(v) => v,
             Err(err) => return McpCallOutcome::ToolError(redact_secrets(&err.to_string()).0),
         };
+        olem_store::projects::record_tool_use(&effective_root).await;
         let identity = self.call_identity(meta.unwrap_or(&Value::Null));
         match Box::pin(self.dispatch_tool_text(name, &effective_root, args_val, &identity)).await {
             Ok((mut text, is_err)) => {

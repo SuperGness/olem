@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use olem_host::installer::install_checked_binary;
 use olem_host::{GlobalHostPaths, detect_host_statuses, find_executable_in_path};
 use olem_proto::TempDirGuard;
+use olem_proto::installation::{InstallOrigin, classify_install_origin};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::fmt;
@@ -55,62 +56,6 @@ pub struct UpdateReport {
     pub upgrade_command: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstallOrigin {
-    Standalone,
-    Homebrew,
-    Npm,
-    Npx,
-    CargoDevBuild,
-}
-
-impl InstallOrigin {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Standalone => "standalone",
-            Self::Homebrew => "homebrew",
-            Self::Npm => "npm",
-            Self::Npx => "npx",
-            Self::CargoDevBuild => "cargo_dev_build",
-        }
-    }
-
-    pub fn upgrade_hint(self) -> Option<&'static str> {
-        match self {
-            Self::Standalone => None,
-            Self::Homebrew => Some("brew upgrade olem && olem setup --yes"),
-            Self::Npm => Some("npm install -g @olemer/cli@latest && olem setup --yes"),
-            Self::Npx => Some("npx -y @olemer/cli@latest setup"),
-            Self::CargoDevBuild => Some("cargo build --release -p olem-cli"),
-        }
-    }
-}
-
-/// Classifies how the target `olem` binary was installed by checking both raw and canonical paths.
-pub fn classify_install_origin(raw_path: &Path, canonical_path: &Path) -> InstallOrigin {
-    let check_one = |p: &Path| -> Option<InstallOrigin> {
-        let norm = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        if norm.contains("/cellar/") || norm.contains("/homebrew/") || norm.contains("/linuxbrew/")
-        {
-            return Some(InstallOrigin::Homebrew);
-        }
-        if norm.contains("/_npx/") || norm.contains("/npx-") || norm.contains("/npm-cache/") {
-            return Some(InstallOrigin::Npx);
-        }
-        if norm.contains("/node_modules/") || norm.contains("/@olemer/") {
-            return Some(InstallOrigin::Npm);
-        }
-        if norm.contains("/target/debug/") || norm.contains("/target/release/") {
-            return Some(InstallOrigin::CargoDevBuild);
-        }
-        None
-    };
-
-    check_one(canonical_path)
-        .or_else(|| check_one(raw_path))
-        .unwrap_or(InstallOrigin::Standalone)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

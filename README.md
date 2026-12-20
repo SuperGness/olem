@@ -14,7 +14,7 @@
 [![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-64748B)](LICENSE)
 
-[官网与交互式实测面板](https://olemer.com) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [测试方案](docs/benchmark.md)
+[官网与交互式实测面板](https://olemer.com) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [桌面应用预览](docs/desktop.md) · [测试方案](docs/benchmark.md)
 
 </div>
 
@@ -275,6 +275,8 @@ olem install --host codex --rules strict --dry-run
 ---
 
 ## 快速开始
+
+在 macOS 或 Windows 上也可以用[桌面应用预览版](docs/desktop.md)管理全局宿主接入、查看多项目收益和检查运行状态。桌面应用优先使用已有引擎。命令行用户可以直接按下方步骤安装。
 
 ### 1. 安装并引导配置
 

@@ -606,6 +606,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
             let grammar = GrammarId::from_path(&abs);
             let slice =
                 olem_graph::backward_slice(&path, grammar, &text, line.get(), var.as_deref())?;
+            olem_store::projects::record_use(&repo);
             println!("{}", serde_json::to_string_pretty(&slice)?);
             Ok(())
         }
@@ -1645,6 +1646,7 @@ async fn async_main(command: Commands) -> Result<()> {
             }
 
             let repo = discover_repo(&root);
+            olem_store::projects::record_use(&repo);
             let req = ExploreRequest {
                 worktree_root: Some(repo.worktree_root.clone()),
                 queries,
@@ -1674,8 +1676,14 @@ async fn async_main(command: Commands) -> Result<()> {
             let mut req: ApplyRequest = serde_json::from_str(&raw)
                 .with_context(|| format!("stage=apply_request path={request_json:?}"))?;
             let repo = discover_repo(&root);
-            if req.worktree_root.is_none() {
+            if let Some(target) = &req.worktree_root {
+                let effective = discover_repo(target);
+                if target.is_dir() && effective.repo_id == repo.repo_id {
+                    olem_store::projects::record_use(&effective);
+                }
+            } else {
                 req.worktree_root = Some(repo.worktree_root.clone());
+                olem_store::projects::record_use(&repo);
             }
             let resp = match DaemonClient::run_once(repo, DaemonRequest::Apply(req)).await? {
                 DaemonResponse::Apply(response) => response,
@@ -1696,6 +1704,7 @@ async fn async_main(command: Commands) -> Result<()> {
             allow_network,
         } => {
             let repo = discover_repo(&root);
+            olem_store::projects::record_use(&repo);
             let req = VerifyRequest {
                 worktree_root: Some(repo.worktree_root.clone()),
                 scope,
@@ -1724,6 +1733,7 @@ async fn async_main(command: Commands) -> Result<()> {
             use std::io::IsTerminal;
 
             let repo = discover_repo(&root);
+            olem_store::projects::record_use(&repo);
             let cwd = cwd.as_deref().unwrap_or(&repo.worktree_root);
             let stream_live = std::io::stdout().is_terminal()
                 || std::env::var("OLEM_EXEC_STREAM")

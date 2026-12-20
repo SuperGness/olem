@@ -10,6 +10,19 @@ members = [
     "crates/olem-sandbox",
     "crates/olem-host",
     "crates/olem-cli",
+    "crates/olem-desktop",
+]
+# Keep plain cargo build/run on the CLI entry point.
+default-members = [
+    "crates/olem-proto",
+    "crates/olem-store",
+    "crates/olem-graph",
+    "crates/olem-firewall",
+    "crates/olem-edit",
+    "crates/olem-verify",
+    "crates/olem-sandbox",
+    "crates/olem-host",
+    "crates/olem-cli",
 ]
 
 [workspace.package]

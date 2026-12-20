@@ -32,6 +32,7 @@ exceptions = [
     { name = "olem-sandbox", allow = ["AGPL-3.0-only"] },
     { name = "olem-host", allow = ["AGPL-3.0-only"] },
     { name = "olem-cli", allow = ["AGPL-3.0-only"] },
+    { name = "olem-desktop", allow = ["AGPL-3.0-only"] },
 ]
 [bans]
 multiple-versions = "allow"

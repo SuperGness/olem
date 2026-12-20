@@ -18,6 +18,7 @@ param(
     [ValidateNotNullOrEmpty()][string]$Hosts = $(if ($env:OLEM_HOSTS) { $env:OLEM_HOSTS } elseif ($env:OLEM_HOST) { $env:OLEM_HOST } else { '' }),
     [switch]$Yes,
     [switch]$NoSetup,
+    [switch]$NewOnly,
     [string]$FromArchive = $env:OLEM_ARCHIVE,
     [switch]$Help
 )
@@ -47,12 +48,13 @@ Parameters:
                              (agy,claude,codex,dsh,pi, all, or none)
   -Yes                       Non-interactive mode: auto-configure detected hosts
   -NoSetup                   Only install olem.exe; skip host configuration
+  -NewOnly                   Verify the requested version and never replace an existing binary
   -FromArchive <path>        Install from a local .zip archive (offline / CI)
   -Help                      Show this help message
 
 Environment Variables:
   OLEM_VERSION, OLEM_REPO, OLEM_INSTALL_DIR, OLEM_MODE,
-  OLEM_HOSTS / OLEM_HOST, OLEM_YES=1, OLEM_NO_SETUP=1, OLEM_NON_INTERACTIVE=1
+  OLEM_HOSTS / OLEM_HOST, OLEM_YES=1, OLEM_NO_SETUP=1, OLEM_NON_INTERACTIVE=1, OLEM_NO_PATH_UPDATE=1
 "@
     exit 0
 }
@@ -422,6 +424,7 @@ public static extern IntPtr SendMessageTimeout(
 }
 
 function Add-OlemToUserPath([string]$TargetDir) {
+    if ($env:OLEM_NO_PATH_UPDATE -in @('1', 'true', 'yes')) { return $false }
     $normTarget = Normalize-OlemPathEntry $TargetDir
     if (-not $normTarget) { return $false }
 
@@ -514,6 +517,9 @@ try {
     if ($FromArchive) {
         $ZipPath = (Resolve-Path -LiteralPath $FromArchive).ProviderPath
         $ShaPath = "$ZipPath.sha256"
+        if ($NewOnly -and -not (Test-Path -LiteralPath $ShaPath -PathType Leaf)) {
+            throw "Checksum file not found: $ShaPath"
+        }
     } else {
         $Target = Get-OlemTargetTriple
         $Tag = if ($Version -eq 'latest') {
@@ -567,20 +573,30 @@ try {
         throw "Expected a binary path, found a directory: $DestBin"
     }
     $HadExisting = Test-Path -LiteralPath $DestBin
+    if ($NewOnly -and $Version -ne 'latest' -and $VerOut -cne "olem $($Version -replace '^v','')") {
+        throw "Expected $Version, got $VerOut. Existing installation unchanged."
+    }
+    if ($NewOnly -and $HadExisting) { throw "An installation already exists at $DestBin" }
     if ($HadExisting) { Move-Item -LiteralPath $DestBin -Destination $BackupBin }
     try {
-        Move-Item -LiteralPath $StageBin -Destination $DestBin
+        if ($NewOnly) {
+            [IO.File]::Move($StageBin, $DestBin)
+        } else {
+            Move-Item -LiteralPath $StageBin -Destination $DestBin
+        }
     } catch {
         if ($HadExisting -and -not (Test-Path -LiteralPath $DestBin)) {
             Move-Item -LiteralPath $BackupBin -Destination $DestBin
         }
         throw
     }
-    # Keep unrelated user backups and rollback files owned by another active installer.
-    Get-ChildItem -LiteralPath $InstallDir -Filter 'olem.exe.old.*' -File |
-        Where-Object { $_.Name -match '^olem\.exe\.old\.(\d+)\.\d+$' -and
-            ($Matches[1] -eq $PID -or -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+    if (-not $NewOnly) {
+        # Keep unrelated user backups and rollback files owned by another active installer.
+        Get-ChildItem -LiteralPath $InstallDir -Filter 'olem.exe.old.*' -File |
+            Where-Object { $_.Name -match '^olem\.exe\.old\.(\d+)\.\d+$' -and
+                ($Matches[1] -eq $PID -or -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
 
     $NormInstallDir = Normalize-OlemPathEntry $InstallDir
     $WasInCurrentPath = [bool](($env:Path -split ';') | Where-Object { (Normalize-OlemPathEntry $_) -ieq $NormInstallDir })

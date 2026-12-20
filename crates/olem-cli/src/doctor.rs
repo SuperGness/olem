@@ -54,6 +54,7 @@ pub struct RepoDaemonHealth {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorReport {
     pub healthy: bool,
+    pub supports_project_registry: bool,
     pub version: String,
     pub target_os: String,
     pub target_arch: String,
@@ -439,7 +440,10 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         );
     }
 
-    let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
+    // A desktop refresh only inspects state. Keep maintenance on the regular CLI path.
+    if std::env::var("OLEM_SKIP_WORKSPACE_GC").as_deref() != Ok("1") {
+        let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
+    }
 
     let healthy = schema.passed
         && settings_healthy
@@ -449,6 +453,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
 
     Ok(DoctorReport {
         healthy,
+        supports_project_registry: true,
         version: cur_ver,
         target_os: std::env::consts::OS.to_string(),
         target_arch: std::env::consts::ARCH.to_string(),

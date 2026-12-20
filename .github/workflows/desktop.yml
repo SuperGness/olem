@@ -1,0 +1,85 @@
+name: Desktop previews
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "desktop/**"
+      - "Cargo.*"
+      - "install.*"
+      - ".github/workflows/desktop.yml"
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "desktop/**"
+      - "Cargo.*"
+      - "install.*"
+      - ".github/workflows/desktop.yml"
+  workflow_dispatch:
+    inputs:
+      window_smoke:
+        description: Check native window and tray lifecycle in a graphical session
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    name: Desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.96.0"
+      OLEM_NO_PATH_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Check CLI isolation and desktop code
+        shell: bash
+        run: |
+          cargo metadata --format-version 1 --locked > /dev/null
+          cargo tree --locked -p olem-cli -e normal,build > cli-dependencies.txt
+          if grep -E '(eframe|egui|tray-icon|rfd|wgpu) v' cli-dependencies.txt; then exit 1; fi
+          cargo fmt --all -- --check
+          cargo clippy --locked -p olem-desktop --all-targets --no-deps -- -D warnings
+          cargo build --locked -p olem-cli
+          cargo test --locked -p olem-desktop
+      - name: Exercise all five global integrations in an isolated profile
+        env:
+          OLEM_TEST_CLI: ${{ github.workspace }}/target/debug/olem${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: cargo test --locked -p olem-desktop --test local_engine -- --ignored --exact installed_cli_round_trip --nocapture
+      - name: Native tray lifecycle
+        if: inputs.window_smoke
+        timeout-minutes: 5
+        run: cargo run --locked -p olem-desktop --example window_smoke
+      - name: Validate update metadata and bundle an offline preview
+        run: |
+          python -m unittest discover -s desktop/packaging -v
+          python desktop/packaging/package.py --out dist/desktop/preview
+          python desktop/packaging/smoke.py dist/desktop/preview
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-preview-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            dist/desktop/preview/*-preview.dmg*
+            dist/desktop/preview/*-preview.zip*
