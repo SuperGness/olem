@@ -1811,11 +1811,6 @@ fn verification_walker(
         {
             return false;
         }
-        if snapshot && !is_dir && is_legacy_olem_tmp_name(&name) {
-            return path
-                .strip_prefix(&root)
-                .is_ok_and(|rel| is_git_tracked_legacy_tmp(&root, &slash_path(rel)));
-        }
         true
     });
     walker
@@ -4691,15 +4686,6 @@ fn is_legacy_olem_tmp_name(name: &str) -> bool {
         .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn is_git_tracked_legacy_tmp(canon_root: &Path, rel_norm: &str) -> bool {
-    olem_proto::git_readonly(
-        canon_root,
-        &["cat-file", "-e", &format!("HEAD:./{rel_norm}")],
-        None,
-    )
-    .is_some()
-}
-
 enum SnapshotInput {
     Directory,
     Symlink(PathBuf),
@@ -4731,10 +4717,18 @@ fn visit_snapshot_inputs(
         }
         let src = entry.path();
         let rel = slash_path(src.strip_prefix(root)?);
-        extra.remove(&rel);
+        let tracked_or_expected = extra.remove(&rel);
         let Some(ft) = entry.file_type() else {
             continue;
         };
+        // Reuse the index gathered for this scan. Spawning git for each short-lived
+        // staging file can keep a directory walk busy while edits are in flight.
+        if !tracked_or_expected
+            && !ft.is_dir()
+            && is_legacy_olem_tmp_name(&entry.file_name().to_string_lossy())
+        {
+            continue;
+        }
         let kind = if ft.is_dir() {
             SnapshotInput::Directory
         } else if ft.is_symlink() {

@@ -1333,6 +1333,22 @@ async fn index_worktree_preserves_distinct_unix_filenames() {
 }
 
 #[tokio::test]
+async fn index_worktree_skips_installer_staging_files_only() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let staging = ".olem-cfg-tmp-11079-5";
+    let source = ".olem-cfg-tmp-11079-5.rs";
+    fs::write(root.join(staging), "pending config").unwrap();
+    fs::write(root.join(source), "fn visible() {}").unwrap();
+    let engine = OlemEngine::open(root).unwrap();
+    engine.index_worktree(root).await.unwrap();
+    let files = engine.visible_indexed_files(root).await.unwrap();
+    assert!(files.iter().any(|file| file == source), "{files:?}");
+    assert!(!files.iter().any(|file| file == staging), "{files:?}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn index_worktree_does_not_certify_an_unwritten_map() {
     let dir = tempdir().unwrap();
     let root = dir.path();

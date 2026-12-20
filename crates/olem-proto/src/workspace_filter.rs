@@ -212,10 +212,22 @@ pub fn is_os_or_editor_transient_file_name(name: &str) -> bool {
         || name == "Icon\r"
 }
 
-/// Returns `true` if `name` is an OS metadata file or editor swap/autosave/backup artifact
-/// that should never be indexed as source code during workspace walks.
+// Installer transactions rename these files into place while prewarm may be scanning.
+fn is_config_staging_file(name: &str) -> bool {
+    name.strip_prefix(".olem-cfg-tmp-")
+        .and_then(|suffix| suffix.split_once('-'))
+        .is_some_and(|(pid, sequence)| {
+            [pid, sequence]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+/// Files that should never be indexed as source code during workspace walks.
 pub fn is_junk_file_name(name: &str) -> bool {
-    is_os_or_editor_transient_file_name(name) || has_suffix(name, &[".orig", ".bak"])
+    is_config_staging_file(name)
+        || is_os_or_editor_transient_file_name(name)
+        || has_suffix(name, &[".orig", ".bak"])
 }
 
 /// Returns `true` if `name` is one of the ambiguous directory names that require O(1) fingerprint
@@ -908,7 +920,7 @@ pub fn should_prune_walk_entry(
 }
 
 /// Entry pruning predicate for `olem_verify` snapshots: shares the exact same directory pruning
-/// as `should_prune_walk_entry`, while only excluding OS/editor transient files (preserving
+/// as `should_prune_walk_entry`, while excluding installer and OS/editor transient files (preserving
 /// non-Git `*.orig` / `*.bak` test fixtures unless ignored by `.gitignore`/`.ignore`).
 pub fn should_prune_verify_snapshot_entry(
     canon_root: &Path,
@@ -929,7 +941,9 @@ pub fn should_prune_verify_snapshot_entry(
             extra_ignore,
         )
     } else {
-        is_os_or_editor_transient_file_name(name) && !crate::sensitive::is_sensitive_path(path)
+        is_config_staging_file(name)
+            || (is_os_or_editor_transient_file_name(name)
+                && !crate::sensitive::is_sensitive_path(path))
     }
 }
 
@@ -1235,7 +1249,12 @@ mod tests {
                 "verify snapshot should keep {keep_in_verify}"
             );
         }
-        for drop_in_verify in [".DS_Store", "src.rs~", "src.rs.swp"] {
+        for drop_in_verify in [
+            ".DS_Store",
+            "src.rs~",
+            "src.rs.swp",
+            ".olem-cfg-tmp-11079-5",
+        ] {
             let p = tmp.path().join(drop_in_verify);
             assert!(should_prune_verify_snapshot_entry(
                 tmp.path(),
