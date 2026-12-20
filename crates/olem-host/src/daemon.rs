@@ -42,7 +42,7 @@ const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 const ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(5);
 const IDLE_STREAM_TTL: Duration = Duration::from_secs(10);
-const LEGACY_V2_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+const LEGACY_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const LEGACY_RETIRE_WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
 const LEGACY_SIGTERM_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const LEGACY_MAX_LINE_BYTES: usize = 64 * 1024;
@@ -1466,6 +1466,42 @@ where
 
 pub struct DaemonClient;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Upgrade,
+    Stop,
+}
+
+struct LegacyEndpoint {
+    path: PathBuf,
+    protocol: u32,
+    expected_pid: Option<u32>,
+}
+
+impl LegacyEndpoint {
+    async fn send(&self, request: &DaemonRequest) -> Result<DaemonResponse> {
+        DaemonClient::send_legacy(&self.path, self.protocol, request).await
+    }
+
+    async fn ping(&self, repo: &olem_proto::RepoIdentity) -> Option<DaemonResponse> {
+        let response = self.send(&DaemonRequest::Ping).await.ok()?;
+        match &response {
+            DaemonResponse::Pong {
+                pid,
+                repo_id,
+                protocol_version,
+                ..
+            } if *repo_id == repo.repo_id
+                && *protocol_version == self.protocol
+                && self.expected_pid.is_none_or(|expected| expected == *pid) =>
+            {
+                Some(response)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct UnconfirmedVerify(String);
 
@@ -1611,15 +1647,18 @@ impl DaemonClient {
         false
     }
 
-    /// Legacy v2 (newline-delimited JSON) single-request helper used strictly during
-    /// protocol upgrade retirement, `olem stop`, and `olem doctor` inspection.
-    async fn send_legacy_v2(
+    /// Only lifecycle requests are compatible across daemon protocols. Protocol
+    /// 3 uses the current framing, while protocol 2 reads one JSON line.
+    async fn send_legacy(
         socket_path: &Path,
+        protocol: u32,
         request: &DaemonRequest,
-        timeout_dur: Duration,
     ) -> Result<DaemonResponse> {
-        tokio::time::timeout(timeout_dur, async {
+        tokio::time::timeout(LEGACY_PROBE_TIMEOUT, async {
             let mut stream = IpcStream::connect(socket_path).await?;
+            if protocol == 3 {
+                return Self::send_on_stream(&mut stream, request).await;
+            }
             let mut encoded = serde_json::to_string(request)?;
             encoded.push('\n');
             stream.write_all(encoded.as_bytes()).await?;
@@ -1639,37 +1678,45 @@ impl DaemonClient {
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "legacy v2 daemon request timed out after {}ms on {}",
-                timeout_dur.as_millis(),
+                "legacy v{protocol} daemon request timed out after {}ms on {}",
+                LEGACY_PROBE_TIMEOUT.as_millis(),
                 socket_path.display()
             )
         })?
     }
 
-    fn legacy_v2_candidates(
+    fn legacy_candidates(
         repo: &olem_proto::RepoIdentity,
         extra_endpoint: Option<&Path>,
-    ) -> (Vec<PathBuf>, Option<DaemonDiscoveryRecord>) {
+    ) -> (Vec<LegacyEndpoint>, Option<DaemonDiscoveryRecord>) {
         let mut endpoints = Vec::new();
+        let mut add = |path: PathBuf, protocol, expected_pid| {
+            if endpoint_exists(&path)
+                && !endpoints.iter().any(|ep: &LegacyEndpoint| ep.path == path)
+            {
+                endpoints.push(LegacyEndpoint {
+                    path,
+                    protocol,
+                    expected_pid,
+                });
+            }
+        };
         let legacy_disc = repo
             .read_any_live_daemon_discovery()
-            .filter(|rec| rec.protocol_version < DAEMON_PROTOCOL_VERSION);
+            .filter(|rec| matches!(rec.protocol_version, 2 | 3));
         if let Some(ref disc) = legacy_disc {
-            let ep = PathBuf::from(&disc.endpoint);
-            if endpoint_exists(&ep) {
-                endpoints.push(ep);
-            }
+            add(
+                PathBuf::from(&disc.endpoint),
+                disc.protocol_version,
+                Some(disc.pid),
+            );
         }
-        let legacy_default = repo.legacy_v2_ipc_endpoint();
-        if endpoint_exists(&legacy_default) && !endpoints.contains(&legacy_default) {
-            endpoints.push(legacy_default);
-        }
+        add(repo.ipc_endpoint_for_protocol(3), 3, None);
+        add(repo.legacy_v2_ipc_endpoint(), 2, None);
         if let Some(extra) = extra_endpoint
             && extra != repo.default_ipc_endpoint()
-            && endpoint_exists(extra)
-            && !endpoints.iter().any(|p| p == extra)
         {
-            endpoints.push(extra.to_path_buf());
+            add(extra.to_path_buf(), 2, None);
         }
         (endpoints, legacy_disc)
     }
@@ -1681,14 +1728,11 @@ impl DaemonClient {
                 .is_some_and(|d| LeaderLock::is_locked(d.join("daemon.lock")))
     }
 
-    /// Probes whether an older-protocol (v2) daemon is actively serving this repository.
+    /// Probes whether an older daemon is actively serving this repository.
     pub async fn probe_legacy_daemon(repo: &olem_proto::RepoIdentity) -> Option<DaemonResponse> {
-        let (candidates, legacy_disc) = Self::legacy_v2_candidates(repo, None);
+        let (candidates, legacy_disc) = Self::legacy_candidates(repo, None);
         for ep in candidates {
-            if let Ok(resp) =
-                Self::send_legacy_v2(&ep, &DaemonRequest::Ping, LEGACY_V2_PROBE_TIMEOUT).await
-                && matches!(&resp, DaemonResponse::Pong { repo_id, .. } if repo_id == &repo.repo_id)
-            {
+            if let Some(resp) = ep.ping(repo).await {
                 return Some(resp);
             }
         }
@@ -1720,31 +1764,76 @@ impl DaemonClient {
         !Self::is_any_repo_leader_lock_held(repo)
     }
 
+    async fn check_v3_idle(
+        repo: &olem_proto::RepoIdentity,
+        endpoint: &Path,
+        pid: u32,
+    ) -> Result<()> {
+        let status = Self::send_legacy(endpoint, 3, &DaemonRequest::Status)
+            .await
+            .with_context(|| {
+                format!(
+                    "could not check active sessions on Olem daemon (pid={pid}, proto=3) for {} before upgrade",
+                    repo.worktree_root.display()
+                )
+            })?;
+        let DaemonResponse::Status {
+            pid: status_pid,
+            repo_id,
+            active_sessions,
+            diagnostics,
+            ..
+        } = status
+        else {
+            anyhow::bail!(
+                "unexpected status from Olem daemon (pid={pid}, proto=3) on {}",
+                endpoint.display()
+            );
+        };
+        anyhow::ensure!(
+            status_pid == pid && repo_id == repo.repo_id,
+            "Olem daemon identity changed during upgrade on {}",
+            endpoint.display()
+        );
+        let busy = diagnostics.is_some_and(|d| {
+            d.tx_lock_held
+                || d.active_explore_scans != 0
+                || d.heavy_permits_avail < d.heavy_permits_max
+        });
+        anyhow::ensure!(
+            active_sessions == 0 && !busy,
+            "Olem daemon (pid={pid}, proto=3) for {} is in use (active sessions={active_sessions}, work in progress={busy}). Finish pending work and close older Olem clients, then retry the upgrade",
+            repo.worktree_root.display()
+        );
+        Ok(())
+    }
+
     async fn retire_legacy_daemon_for_repo(
         repo: &olem_proto::RepoIdentity,
         extra_endpoint: Option<&Path>,
+        action: Retirement,
     ) -> Result<bool> {
-        let (candidates, legacy_disc) = Self::legacy_v2_candidates(repo, extra_endpoint);
+        let (candidates, legacy_disc) = Self::legacy_candidates(repo, extra_endpoint);
         for ep in candidates {
-            let Ok(DaemonResponse::Pong {
+            let Some(DaemonResponse::Pong {
                 pid,
-                repo_id,
                 version,
                 protocol_version,
                 ..
-            }) = Self::send_legacy_v2(&ep, &DaemonRequest::Ping, LEGACY_V2_PROBE_TIMEOUT).await
+            }) = ep.ping(repo).await
             else {
                 continue;
             };
-            if repo_id != repo.repo_id {
-                continue;
+            if protocol_version == 3 && action == Retirement::Upgrade {
+                Self::check_v3_idle(repo, &ep.path, pid).await?;
             }
-            let _ =
-                Self::send_legacy_v2(&ep, &DaemonRequest::Shutdown, LEGACY_V2_PROBE_TIMEOUT).await;
+            let _ = ep.send(&DaemonRequest::Shutdown).await;
             if Self::wait_for_leader_lock_release(repo, LEGACY_RETIRE_WAIT_TIMEOUT).await {
                 return Ok(true);
             }
-            if olem_proto::is_pid_alive(pid)
+            if protocol_version == 2
+                && repo.read_daemon_lock_pid() == Some(pid)
+                && olem_proto::is_pid_alive(pid)
                 && olem_proto::terminate_pid_gracefully(pid)
                 && Self::wait_for_leader_lock_release(repo, LEGACY_SIGTERM_WAIT_TIMEOUT).await
             {
@@ -1752,7 +1841,7 @@ impl DaemonClient {
             }
             anyhow::bail!(
                 "legacy olem daemon (pid={pid}, version={version}, proto={protocol_version}, endpoint={}) failed to exit and still holds {} for repo {} (repo_id={}); stop pid {pid} and retry",
-                ep.display(),
+                ep.path.display(),
                 repo.lock_path().display(),
                 repo.worktree_root.display(),
                 repo.repo_id,
@@ -1765,7 +1854,7 @@ impl DaemonClient {
             && olem_proto::is_pid_alive(disc.pid)
         {
             anyhow::bail!(
-                "legacy olem daemon (pid={}, version={}, proto={}, endpoint={}) did not respond to v2 upgrade handshake and still holds {} for repo {} (repo_id={}); stop pid {} and retry",
+                "legacy olem daemon (pid={}, version={}, proto={}, endpoint={}) did not complete the upgrade handshake and still holds {} for repo {} (repo_id={}). Check the running daemon and retry",
                 disc.pid,
                 disc.version,
                 disc.protocol_version,
@@ -1773,99 +1862,99 @@ impl DaemonClient {
                 repo.lock_path().display(),
                 repo.worktree_root.display(),
                 repo.repo_id,
-                disc.pid,
             );
         }
         Ok(false)
     }
 
-    pub async fn ensure_running(olem_bin: &Path, root: &Path, socket_path: &Path) -> Result<()> {
-        let mut repo = olem_proto::discover_repo(root);
-        let _ = repo.ensure_olem_data_dir_in_place();
-        let candidate_sock = if socket_path == repo.default_ipc_endpoint() {
-            repo.socket_path()
-        } else if !endpoint_exists(socket_path)
-            && let Some(disc) = repo.read_live_daemon_discovery()
-        {
-            PathBuf::from(disc.endpoint)
-        } else {
-            socket_path.to_path_buf()
-        };
-
-        match Self::send(&candidate_sock, &DaemonRequest::Ping).await {
+    async fn daemon_ready(
+        repo: &olem_proto::RepoIdentity,
+        endpoint: &Path,
+        retire_mismatch: bool,
+    ) -> Result<bool> {
+        match Self::send(endpoint, &DaemonRequest::Ping).await {
             Ok(DaemonResponse::Pong {
+                pid,
+                repo_id,
                 version,
                 protocol_version,
                 ..
             }) => {
+                anyhow::ensure!(
+                    repo_id == repo.repo_id
+                        && (3..=DAEMON_PROTOCOL_VERSION).contains(&protocol_version),
+                    "refusing to replace Olem daemon for repo_id={repo_id}, proto={protocol_version} on {}",
+                    endpoint.display()
+                );
                 if version == env!("CARGO_PKG_VERSION")
                     && protocol_version == DAEMON_PROTOCOL_VERSION
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
-                let _ = Self::send(&candidate_sock, &DaemonRequest::Shutdown).await;
-                let _ = Self::wait_for_leader_lock_release(&repo, Duration::from_secs(3)).await;
+                // A custom socket can also point directly at an older framed daemon.
+                if retire_mismatch {
+                    if protocol_version == 3 {
+                        Self::check_v3_idle(repo, endpoint, pid).await?;
+                    }
+                    let _ = Self::send(endpoint, &DaemonRequest::Shutdown).await;
+                    anyhow::ensure!(
+                        Self::wait_for_leader_lock_release(repo, LEGACY_RETIRE_WAIT_TIMEOUT).await,
+                        "Olem daemon (pid={pid}, proto={protocol_version}) still holds {} after shutdown",
+                        repo.lock_path().display()
+                    );
+                }
             }
             Ok(DaemonResponse::Error { message }) if is_daemon_busy_message(&message) => {
                 anyhow::bail!("{message}")
             }
             _ => {}
         }
+        Ok(false)
+    }
 
+    pub async fn ensure_running(olem_bin: &Path, root: &Path, socket_path: &Path) -> Result<()> {
+        let mut repo = olem_proto::discover_repo(root);
+        repo.ensure_olem_data_dir_in_place()?;
+        let use_default = socket_path == repo.default_ipc_endpoint();
         let active_sock = || {
-            if socket_path == repo.default_ipc_endpoint() {
-                repo.socket_path()
+            if (use_default || !endpoint_exists(socket_path))
+                && let Some(disc) = repo.read_live_daemon_discovery()
+            {
+                PathBuf::from(disc.endpoint)
             } else {
                 socket_path.to_path_buf()
             }
         };
-        if let Ok(Some(_spawn_lock)) = LeaderLock::try_acquire(repo.spawn_lock_path()) {
-            match Self::send(&active_sock(), &DaemonRequest::Ping).await {
-                Ok(DaemonResponse::Pong {
-                    version,
-                    protocol_version,
-                    ..
-                }) if version == env!("CARGO_PKG_VERSION")
-                    && protocol_version == DAEMON_PROTOCOL_VERSION =>
-                {
+
+        // Hold the launch lock until the daemon answers. Waiters can retry the
+        // lock if the first host exits or reports a busy older daemon.
+        let mut spawn_lock = None;
+        let mut deadline = Instant::now() + DAEMON_START_WAIT_TIMEOUT;
+        let mut poll_ms = 5u64;
+        while Instant::now() < deadline {
+            if Self::daemon_ready(&repo, &active_sock(), false).await? {
+                return Ok(());
+            }
+            if spawn_lock.is_none()
+                && let Some(lock) = LeaderLock::try_acquire(repo.spawn_lock_path())?
+            {
+                spawn_lock = Some(lock);
+                IpcListener::prepare_endpoint(socket_path)?;
+                if Self::daemon_ready(&repo, &active_sock(), true).await? {
                     return Ok(());
                 }
-                Ok(DaemonResponse::Error { message }) if is_daemon_busy_message(&message) => {
-                    anyhow::bail!("{message}");
-                }
-                _ => {}
-            }
-            Self::retire_legacy_daemon_for_repo(&repo, Some(socket_path)).await?;
-            if Self::send(&active_sock(), &DaemonRequest::Ping)
-                .await
-                .is_err()
-            {
+                Self::retire_legacy_daemon_for_repo(&repo, Some(socket_path), Retirement::Upgrade)
+                    .await?;
                 olem_proto::spawn_detached_daemon(
                     olem_bin,
                     root,
                     socket_path,
                     &repo.daemon_log_path(),
                 )?;
+                deadline = Instant::now() + DAEMON_START_WAIT_TIMEOUT;
             }
-        }
-
-        let deadline = Instant::now() + DAEMON_START_WAIT_TIMEOUT;
-        let mut poll_ms = 5u64;
-        while Instant::now() < deadline {
-            match Self::send(&active_sock(), &DaemonRequest::Ping).await {
-                Ok(DaemonResponse::Pong {
-                    protocol_version, ..
-                }) if protocol_version == DAEMON_PROTOCOL_VERSION => {
-                    return Ok(());
-                }
-                Ok(DaemonResponse::Error { message }) if is_daemon_busy_message(&message) => {
-                    return Ok(());
-                }
-                _ => {
-                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
-                    poll_ms = (poll_ms * 2).min(30);
-                }
-            }
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(30);
         }
         if Self::is_any_repo_leader_lock_held(&repo) {
             let lock_pid = repo
@@ -1881,9 +1970,10 @@ impl DaemonClient {
             );
         }
         anyhow::bail!(
-            "timed out waiting for olem daemon on {} for repo {}",
+            "timed out waiting for olem daemon on {} for repo {}. Check {} for startup errors",
             socket_path.display(),
-            repo.worktree_root.display()
+            repo.worktree_root.display(),
+            repo.daemon_log_path().display()
         )
     }
 
@@ -1893,16 +1983,11 @@ impl DaemonClient {
                 .await
                 .is_err()
         {
-            let _ = Self::send_legacy_v2(
-                socket_path,
-                &DaemonRequest::Shutdown,
-                LEGACY_V2_PROBE_TIMEOUT,
-            )
-            .await;
+            let _ = Self::send_legacy(socket_path, 2, &DaemonRequest::Shutdown).await;
         }
     }
 
-    /// Stops any active v3 or legacy v2 daemon belonging to `repo` (or listening on `explicit_socket`).
+    /// An explicit stop also retires a legacy daemon with attached clients.
     pub async fn shutdown_for_repo(
         repo: &olem_proto::RepoIdentity,
         explicit_socket: Option<&Path>,
@@ -1912,12 +1997,20 @@ impl DaemonClient {
             let _ = Self::wait_for_leader_lock_release(repo, Duration::from_secs(2)).await;
             return;
         }
-        let v3_sock = repo.socket_path();
-        if endpoint_exists(&v3_sock) {
-            let _ = Self::send(&v3_sock, &DaemonRequest::Shutdown).await;
+        let current_sock = repo.socket_path();
+        if endpoint_exists(&current_sock)
+            && let Ok(DaemonResponse::Pong {
+                repo_id,
+                protocol_version,
+                ..
+            }) = Self::send(&current_sock, &DaemonRequest::Ping).await
+            && repo_id == repo.repo_id
+            && protocol_version == DAEMON_PROTOCOL_VERSION
+        {
+            let _ = Self::send(&current_sock, &DaemonRequest::Shutdown).await;
             let _ = Self::wait_for_leader_lock_release(repo, Duration::from_secs(2)).await;
         }
-        let _ = Self::retire_legacy_daemon_for_repo(repo, None).await;
+        let _ = Self::retire_legacy_daemon_for_repo(repo, None, Retirement::Stop).await;
     }
 
     pub fn is_recoverable_transport_error(err: &anyhow::Error) -> bool {
@@ -2323,7 +2416,7 @@ mod legacy_daemon;
 
 #[cfg(test)]
 mod tests {
-    use super::legacy_daemon::spawn_mock_v2_daemon;
+    use super::legacy_daemon::{spawn_mock_daemon, spawn_mock_v2_daemon};
     use super::*;
     use crate::jsonrpc::McpCallOutcome;
     use crate::mcp::OlemMcpServer;
@@ -2621,7 +2714,7 @@ mod tests {
             spawn_mock_v2_daemon(repo.clone(), Some(Duration::from_millis(150)));
 
         assert!(LeaderLock::is_locked(repo.lock_path()));
-        // New v3 socket_path ignores v2 discovery and points at v3 endpoint.
+        // The current client ignores protocol 2 discovery for normal requests.
         assert_eq!(repo.socket_path(), repo.default_ipc_endpoint());
 
         // Doctor-style probe still detects the running v2 daemon.
@@ -2638,7 +2731,7 @@ mod tests {
         }
 
         // Retiring the legacy daemon sends v2 Shutdown and waits until daemon.lock is truly freed.
-        let retired = DaemonClient::retire_legacy_daemon_for_repo(&repo, None)
+        let retired = DaemonClient::retire_legacy_daemon_for_repo(&repo, None, Retirement::Upgrade)
             .await
             .unwrap();
         assert!(retired);
@@ -2651,6 +2744,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v3_upgrade_preserves_attached_hosts_then_waits_for_the_lock() {
+        let dir = tempdir().unwrap();
+        let repo = olem_proto::discover_repo(dir.path());
+        let sessions = Arc::new(AtomicUsize::new(1));
+        let (task, shutdown) = spawn_mock_daemon(
+            repo.clone(),
+            3,
+            Some(Duration::from_millis(100)),
+            Arc::clone(&sessions),
+        );
+        // A missing discovery file must not hide a daemon at its versioned endpoint.
+        std::fs::remove_file(repo.daemon_info_path()).unwrap();
+        assert!(matches!(
+            DaemonClient::probe_legacy_daemon(&repo).await,
+            Some(DaemonResponse::Pong {
+                protocol_version: 3,
+                ..
+            })
+        ));
+        let upgrade =
+            || DaemonClient::retire_legacy_daemon_for_repo(&repo, None, Retirement::Upgrade);
+        let err = upgrade().await.unwrap_err().to_string();
+        assert!(
+            err.contains("active sessions=1") && err.contains("proto=3"),
+            "{err}"
+        );
+        assert!(!shutdown.load(Ordering::Acquire));
+        assert!(LeaderLock::is_locked(repo.lock_path()));
+
+        sessions.store(0, Ordering::Release);
+        assert!(upgrade().await.unwrap());
+        assert!(shutdown.load(Ordering::Acquire));
+        assert!(!LeaderLock::is_locked(repo.lock_path()));
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overlong_explicit_socket_reports_the_path_before_spawning() {
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("长".repeat(50)).join("custom.sock");
+        let err =
+            DaemonClient::ensure_running(&dir.path().join("missing-bin"), dir.path(), &socket)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("Unix socket") && err.contains("bytes") && err.contains("custom.sock"),
+            "{err}"
+        );
+        assert!(!socket.parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn legacy_stop_checks_the_serving_repository_even_with_live_discovery() {
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        let repo = olem_proto::discover_repo(a.path());
+        let other = olem_proto::discover_repo(b.path());
+        let (task, shutdown) = spawn_mock_daemon(
+            other.clone(),
+            3,
+            Some(Duration::ZERO),
+            Arc::new(AtomicUsize::new(1)),
+        );
+        let mut record = other.read_any_live_daemon_discovery().unwrap();
+        record.repo_id.clone_from(&repo.repo_id);
+        repo.write_daemon_discovery(&record).unwrap();
+        DaemonClient::shutdown_for_repo(&repo, None).await;
+        assert!(!shutdown.load(Ordering::Acquire));
+        assert!(LeaderLock::is_locked(other.lock_path()));
+
+        // An explicit stop of the correct repository may close attached sessions.
+        DaemonClient::shutdown_for_repo(&other, None).await;
+        assert!(shutdown.load(Ordering::Acquire));
+        task.await.unwrap();
+        assert!(!LeaderLock::is_locked(other.lock_path()));
+    }
+
+    #[tokio::test]
     async fn stuck_legacy_v2_daemon_reports_actionable_repo_and_pid_error() {
         let dir = tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -2659,7 +2832,7 @@ mod tests {
 
         // release_lock_delay = None -> mock v2 daemon refuses to exit and keeps daemon.lock held.
         let (task, shutdown_seen) = spawn_mock_v2_daemon(repo.clone(), None);
-        let err = DaemonClient::retire_legacy_daemon_for_repo(&repo, None)
+        let err = DaemonClient::retire_legacy_daemon_for_repo(&repo, None, Retirement::Upgrade)
             .await
             .expect_err("stuck legacy daemon must return diagnostic error");
         let msg = err.to_string();

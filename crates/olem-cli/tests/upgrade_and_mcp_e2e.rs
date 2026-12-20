@@ -4,13 +4,12 @@ mod test_git;
 #[path = "../../test-support/legacy_daemon.rs"]
 mod legacy_daemon;
 
-use legacy_daemon::spawn_mock_v2_daemon;
+use legacy_daemon::{spawn_mock_daemon, spawn_mock_v2_daemon};
 use olem_host::DaemonClient;
 use olem_proto::{
     DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, LeaderLock, discover_repo,
 };
 use serde_json::{Value, json};
-#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -102,7 +101,16 @@ fn explore(pattern: &str) -> Value {
 }
 
 #[tokio::test]
-async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
+async fn global_mcp_retires_v2_daemon_and_runs_single_current_daemon() {
+    check_global_mcp_upgrade(2).await;
+}
+
+#[tokio::test]
+async fn global_mcp_upgrades_v3_on_first_read_even_with_the_same_package_version() {
+    check_global_mcp_upgrade(3).await;
+}
+
+async fn check_global_mcp_upgrade(protocol: u32) {
     let dir = tempdir().unwrap();
     let root = olem_proto::normalize_canon_path(dir.path());
     std::fs::create_dir_all(root.join("src")).unwrap();
@@ -114,11 +122,15 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
     assert!(test_git::run(&root, &["init", "-q"]).success());
 
     let repo = discover_repo(&root);
-    let v2_ep = repo.legacy_v2_ipc_endpoint();
-    let (v2_task, v2_shutdown) =
-        spawn_mock_v2_daemon(repo.clone(), Some(Duration::from_millis(120)));
+    let (old_task, old_shutdown) = spawn_mock_daemon(
+        repo.clone(),
+        protocol,
+        Some(Duration::from_millis(120)),
+        Default::default(),
+    );
+    let old_ep = PathBuf::from(repo.read_any_live_daemon_discovery().unwrap().endpoint);
 
-    // 1. `olem doctor --json` sees the active v2 daemon as outdated rather than offline.
+    // 1. The doctor identifies the running daemon and its wire protocol.
     let doc_out = Command::new(OLEM_BIN)
         .args(["doctor", "--root", root.to_str().unwrap(), "--json"])
         .output()
@@ -131,12 +143,27 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
     );
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).unwrap();
     assert_eq!(doc_json["repository"]["daemon_running"], json!(true));
-    assert_eq!(doc_json["repository"]["daemon_protocol_version"], json!(2));
+    assert_eq!(doc_json["repository"]["daemon_protocol_version"], protocol);
     assert_eq!(doc_json["repository"]["daemon_up_to_date"], json!(false));
 
     // 2. Real `olem mcp --global` stdio session under MCP 2025-11-25.
-    let mut mcp =
-        McpChild::start(Command::new(OLEM_BIN).args(["mcp", "--global", "--host", "claude"]));
+    let mut command = Command::new(OLEM_BIN);
+    command.args([
+        "mcp",
+        "--global",
+        "--host",
+        if protocol == 3 { "codex" } else { "claude" },
+        "--mode",
+        "full",
+    ]);
+    #[cfg(unix)]
+    if protocol == 3 {
+        // The older host may have inherited a different temporary directory.
+        let tmp = root.join("临时".repeat(20));
+        std::fs::create_dir(&tmp).unwrap();
+        command.env("TMPDIR", tmp);
+    }
+    let mut mcp = McpChild::start(&mut command);
 
     // 2a. initialize (2025-11-25)
     mcp.send(&[initialize()]).await;
@@ -154,17 +181,19 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
     let tools = list_resp["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|t| t["name"] == "olem_explore"));
 
-    // 2c. tools/call `olem_explore` triggers v2 retirement + v3 startup on the repo.
+    // 2c. The first call must complete the upgrade and read the repository.
+    let arguments = if protocol == 3 {
+        json!({"cwd": root, "read_files": ["src/lib.rs:1-10"]})
+    } else {
+        json!({"worktree_root": root, "queries": [{"kind": "lexical", "pattern": "upgrade_e2e_needle"}]})
+    };
     let call_req = json!({
         "jsonrpc": "2.0",
         "id": 3,
         "method": "tools/call",
         "params": {
             "name": "olem_explore",
-            "arguments": {
-                "worktree_root": root.to_string_lossy(),
-                "queries": [{ "kind": "lexical", "pattern": "upgrade_e2e_needle" }]
-            }
+            "arguments": arguments
         }
     });
     mcp.send(&[call_req]).await;
@@ -180,22 +209,32 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
         "expected match in olem_explore response: {text}"
     );
 
-    // 3. Verify v2 exited and exactly one v3 daemon is serving this repo.
-    assert!(v2_shutdown.load(Ordering::Acquire));
-    v2_task.await.unwrap();
-    let v2_clean_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while olem_proto::endpoint_exists(&v2_ep) && tokio::time::Instant::now() < v2_clean_deadline {
+    // 3. Verify the old daemon exited and exactly one current daemon is serving this repo.
+    assert!(old_shutdown.load(Ordering::Acquire));
+    old_task.await.unwrap();
+    let clean_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while olem_proto::endpoint_exists(&old_ep) && tokio::time::Instant::now() < clean_deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        !olem_proto::endpoint_exists(&v2_ep),
-        "legacy v2 endpoint should be cleaned up"
+        !olem_proto::endpoint_exists(&old_ep),
+        "legacy endpoint should be cleaned up"
     );
 
     let disc = repo
         .read_any_live_daemon_discovery()
-        .expect("v3 daemon discovery record must exist");
+        .expect("current daemon discovery record must exist");
     assert_eq!(disc.protocol_version, DAEMON_PROTOCOL_VERSION);
+    #[cfg(unix)]
+    if protocol == 3 {
+        let endpoint = std::path::Path::new(&disc.endpoint);
+        assert!(std::os::unix::net::SocketAddr::from_pathname(endpoint).is_ok());
+        assert!(!endpoint.starts_with(&root));
+        assert_eq!(
+            endpoint.file_name(),
+            repo.default_ipc_endpoint().file_name()
+        );
+    }
     match DaemonClient::send(&repo.socket_path(), &DaemonRequest::Ping)
         .await
         .unwrap()
@@ -210,12 +249,12 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
             assert_eq!(repo_id, repo.repo_id);
             assert_eq!(protocol_version, DAEMON_PROTOCOL_VERSION);
         }
-        other => panic!("expected v3 Pong, got {other:?}"),
+        other => panic!("expected current Pong, got {other:?}"),
     }
 
     mcp.close().await;
 
-    // 4. `olem stop` cleanly stops the v3 daemon.
+    // 4. `olem stop` finds the new endpoint via discovery.
     let stop_out = Command::new(OLEM_BIN)
         .args(["stop", "--root", root.to_str().unwrap()])
         .output()
@@ -228,7 +267,7 @@ async fn global_mcp_2025_11_25_retires_v2_daemon_and_runs_single_v3_daemon() {
     }
     assert!(
         !LeaderLock::is_locked(repo.lock_path()),
-        "v3 daemon should release daemon.lock after `olem stop`"
+        "daemon should release daemon.lock after `olem stop`"
     );
 }
 
@@ -250,6 +289,155 @@ async fn olem_stop_retires_running_legacy_v2_daemon() {
     assert!(v2_shutdown.load(Ordering::Acquire));
     v2_task.await.unwrap();
     assert!(!LeaderLock::is_locked(repo.lock_path()));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn global_verify_runs_rustdoc_without_granting_write_access_to_a_nested_home() {
+    use std::fs;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let tmp = dir.path().join("temporary");
+    let home = tmp.join("home");
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    assert!(test_git::run(&root, &["init", "-q"]).success());
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'nested_home'\nversion = '0.1.0'\nedition = '2024'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+/// ```
+/// assert_eq!(nested_home::answer(), 42);
+/// ```
+pub fn answer() -> u32 { 42 }
+
+#[test]
+fn temporary_files_are_isolated() {
+    use std::{env, fs, path::PathBuf};
+    let home = PathBuf::from(env::var_os("HOME").unwrap());
+    let temporary = home.parent().unwrap();
+    let repo = temporary.parent().unwrap().join("repo");
+    fs::write(env::temp_dir().join("scratch"), b"ok").unwrap();
+    for path in [&home, temporary, &repo, &repo.join(".git")] {
+        assert!(fs::write(path.join("forbidden"), b"no").is_err(), "{path:?}");
+    }
+}
+"#,
+    )
+    .unwrap();
+    let host_home = olem_proto::user_home_dir().unwrap();
+    let mut command = Command::new(OLEM_BIN);
+    command
+        .args(["mcp", "--global", "--host", "codex", "--mode", "full"])
+        .env("TMPDIR", &tmp)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("OLEM_CACHE_DIR");
+    for (name, subdir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        command.env(
+            name,
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| host_home.join(subdir)),
+        );
+    }
+    let mut mcp = McpChild::start(&mut command);
+    mcp.send(&[
+        initialize(),
+        initialized(),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "olem_verify", "arguments": {
+                "cwd": root, "scope": "full", "commands": ["cargo test --offline"]
+            }}
+        }),
+    ])
+    .await;
+    assert_eq!(mcp.receive(15).await["id"], 1);
+    let reply = mcp.receive(60).await;
+    mcp.close().await;
+    DaemonClient::shutdown_for_repo(&discover_repo(&root), None).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("2 tests passed") && text.contains("write-fenced"),
+        "{text}"
+    );
+    for path in [&home, &tmp, &root, &root.join(".git")] {
+        assert!(!path.join("forbidden").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn global_clients_with_different_tmpdirs_share_a_cold_start() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.rs"), "fn shared_daemon() {}\n").unwrap();
+    assert!(test_git::run(&root, &["init", "-q"]).success());
+    let repo = discover_repo(&root);
+    let launch = LeaderLock::try_acquire(repo.spawn_lock_path())
+        .unwrap()
+        .unwrap();
+    let mut clients = Vec::new();
+    for subdir in ["short".to_string(), "t".repeat(100)] {
+        let tmp = dir.path().join(subdir);
+        std::fs::create_dir(&tmp).unwrap();
+        let mut client = McpChild::start(
+            Command::new(OLEM_BIN)
+                .args(["mcp", "--global", "--host", "codex", "--mode", "full"])
+                .env("TMPDIR", tmp),
+        );
+        client.send(&[initialize(), initialized()]).await;
+        assert_eq!(client.receive(15).await["id"], 1);
+        clients.push(client);
+    }
+    for client in &mut clients {
+        client
+            .send(&[json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "olem_explore", "arguments": {
+                    "cwd": root, "read_files": ["a.rs:1-10"]
+                }}
+            })])
+            .await;
+    }
+    // Both clients start out waiting for the same launch lock.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(launch);
+    let mut replies = Vec::new();
+    for client in &mut clients {
+        replies.push(client.receive(15).await);
+    }
+    let status = DaemonClient::send(&repo.socket_path(), &DaemonRequest::Status).await;
+    for client in clients {
+        client.close().await;
+    }
+    DaemonClient::shutdown_for_repo(&repo, None).await;
+    for reply in replies {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("shared_daemon")
+        );
+    }
+    assert!(
+        matches!(
+            status,
+            Ok(DaemonResponse::Status {
+                active_sessions: 2,
+                ..
+            })
+        ),
+        "{status:?}"
+    );
 }
 
 #[tokio::test]

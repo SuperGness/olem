@@ -23,6 +23,10 @@
 
 [读取逻辑](../crates/olem-host/src/engine/explore.rs)在同一把锁内检查序号并获取已读记录。序号变大时，清空旧记录。迟到的旧请求只使用临时记录。旧响应的确认无法恢复已失效的记录。仓库模式、全局动态路由和 `--direct` 共用这一机制。内部守护进程协议改为 4，模型调用参数保持不变。
 
+### 从协议 3 升级
+
+即使两个程序都显示 `0.1.12`，守护进程的协议版本也可能不同。可用 `olem doctor --json` 查看 `repository.daemon_protocol_version`。首次访问仓库时，新版会请空闲的协议 3 守护进程退出，等它释放 `daemon.lock` 后再启动协议 4。若旧宿主仍有会话或任务在运行，先等任务结束并关闭旧客户端，再在原来的新版 MCP 连接中重试。需要手动停止时，在对应仓库运行 `olem stop`，这会断开该仓库各工作树的客户端连接。
+
 ### 宿主如何标识会话
 
 - Claude Code 给 stdio 子进程传递 `CLAUDE_CODE_SESSION_ID`。执行 `/clear` 时，`SessionEnd` 用旧 ID 通知 MCP 停止向原会话写进度，随后 `SessionStart` 使用新 ID。继续运行的旧 MCP 子进程按匿名连接处理，直到重新连接。旧安装需要更新 Hook。

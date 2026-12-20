@@ -17,6 +17,54 @@ const STACK_IPC_FRAME_BYTES: usize = 4096;
 const EAGER_IPC_ALLOC_CAP: usize = 64 * 1024;
 
 #[cfg(unix)]
+fn short_socket_dir() -> &'static Path {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        // SAFETY: geteuid has no preconditions.
+        PathBuf::from(format!("/tmp/olem-ipc-{}", unsafe { libc::geteuid() }))
+    });
+    &DIR
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_socket_path(tmp: &Path, name: &str) -> PathBuf {
+    let path = tmp.join(name);
+    // Discovery stores an absolute UTF-8 path. Let the platform check the
+    // full byte length, including the filename and terminating NUL.
+    if path.is_absolute()
+        && path.to_str().is_some()
+        && std::os::unix::net::SocketAddr::from_pathname(&path).is_ok()
+    {
+        path
+    } else {
+        short_socket_dir().join(name)
+    }
+}
+
+#[cfg(unix)]
+fn check_private_socket_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir
+        .symlink_metadata()
+        .with_context(|| format!("failed to inspect Olem socket directory {}", dir.display()))?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+        "unsafe Olem socket directory {} (expected a private directory owned by uid {uid} with mode 0700)",
+        dir.display()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_socket_parent(endpoint: &Path) -> Result<()> {
+    if endpoint.parent() == Some(short_socket_dir()) {
+        check_private_socket_dir(short_socket_dir())?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn endpoint_lock_path(endpoint: &Path) -> PathBuf {
     let mut os = endpoint.as_os_str().to_os_string();
     os.push(".lock");
@@ -202,6 +250,7 @@ impl IpcStream {
     pub async fn connect(endpoint: &Path) -> Result<Self> {
         #[cfg(unix)]
         {
+            check_socket_parent(endpoint)?;
             let s = tokio::net::UnixStream::connect(endpoint)
                 .await
                 .with_context(|| {
@@ -318,7 +367,53 @@ impl Drop for IpcListener {
 }
 
 impl IpcListener {
+    /// Validate before launching a detached daemon so configuration errors
+    /// reach the caller even when the daemon's stderr goes to a log file.
+    pub fn prepare_endpoint(endpoint: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+            std::os::unix::net::SocketAddr::from_pathname(endpoint).map_err(|error| {
+                anyhow::anyhow!(
+                    "invalid Olem daemon Unix socket path ({} bytes) {}: {error}. Use a shorter --socket path",
+                    endpoint.as_os_str().len(), endpoint.display()
+                )
+            })?;
+            if endpoint.parent() == Some(short_socket_dir()) {
+                let dir = short_socket_dir();
+                if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(dir)
+                    && error.kind() != ErrorKind::AlreadyExists
+                {
+                    anyhow::bail!(
+                        "failed to create Olem socket directory {}: {error}",
+                        dir.display()
+                    );
+                }
+                check_private_socket_dir(dir)?;
+            }
+            match endpoint.symlink_metadata() {
+                Ok(meta) if !meta.file_type().is_socket() => {
+                    anyhow::bail!(
+                        "Olem daemon socket path {} already exists and is not a Unix socket",
+                        endpoint.display()
+                    );
+                }
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    anyhow::bail!(
+                        "cannot inspect Olem daemon socket {}: {error}",
+                        endpoint.display()
+                    );
+                }
+                _ => {}
+            }
+        }
+        #[cfg(windows)]
+        let _ = endpoint;
+        Ok(())
+    }
+
     pub fn bind(endpoint: &Path) -> Result<Self> {
+        Self::prepare_endpoint(endpoint)?;
         #[cfg(unix)]
         {
             let socket_lock =
@@ -412,9 +507,10 @@ pub fn endpoint_exists(endpoint: &Path) -> bool {
 #[cfg(unix)]
 fn is_socket(endpoint: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt;
-    endpoint
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_socket())
+    check_socket_parent(endpoint).is_ok()
+        && endpoint
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
 }
 
 /// Remove a stale endpoint only while its companion is locked by this process.
@@ -445,10 +541,13 @@ pub fn cleanup_endpoint_file(endpoint: &Path) {
 pub fn sweep_stale_ipc_endpoints() -> usize {
     #[cfg(unix)]
     {
-        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-            return 0;
-        };
-        entries
+        let tmp = std::env::temp_dir();
+        let short = short_socket_dir();
+        let fallback = (short != tmp && check_private_socket_dir(short).is_ok()).then_some(short);
+        std::iter::once(tmp.as_path())
+            .chain(fallback)
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
             .flatten()
             .filter(|entry| {
                 let name = entry.file_name();
@@ -568,6 +667,7 @@ fn connect_sync<'a>(
     cancel: Option<&'a AtomicBool>,
 ) -> Result<UnixTimedStream<'a>> {
     sync_wait_slice(deadline, cancel)?;
+    check_socket_parent(endpoint)?;
     let stream = std::os::unix::net::UnixStream::connect(endpoint)
         .with_context(|| format!("failed to connect daemon socket {}", endpoint.display()))?;
     Ok(UnixTimedStream {
@@ -822,6 +922,44 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn socket_paths_use_the_platform_byte_limit_and_preserve_the_filename() {
+        use std::os::unix::net::SocketAddr;
+        let name = "olem-p4-0123456789abcdef.sock";
+        let mut dir = PathBuf::from("/tmp/临时");
+        while SocketAddr::from_pathname(dir.join(name)).is_ok() {
+            assert_eq!(unix_socket_path(&dir, name), dir.join(name));
+            dir.as_mut_os_string().push("x");
+        }
+        let too_long = dir.join(name);
+        assert!(too_long.to_str().unwrap().chars().count() < too_long.as_os_str().len());
+        let short = unix_socket_path(&dir, name);
+        assert_eq!(short, short_socket_dir().join(name));
+        assert!(SocketAddr::from_pathname(&short).is_ok());
+        assert_eq!(unix_socket_path(&dir.join("longer"), name), short);
+        let error = IpcListener::prepare_endpoint(&too_long)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Unix socket") && error.contains("bytes") && error.contains("--socket"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_socket_directory_rejects_symlinks_and_shared_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = crate::TempDirGuard::new("ipc-private").unwrap();
+        check_private_socket_dir(dir.path()).unwrap();
+        let link = dir.path().join("link");
+        symlink(dir.path(), &link).unwrap();
+        assert!(check_private_socket_dir(&link).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_private_socket_dir(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn stale_socket_cleanup_preserves_live_endpoints_and_non_socket_files() {
         let dir = crate::TempDirGuard::new("ipc-ownership").unwrap();
@@ -833,6 +971,8 @@ mod tests {
         cleanup_endpoint_file(&path);
         assert!(!path.exists());
         std::fs::write(&path, "project data").unwrap();
+        let err = IpcListener::prepare_endpoint(&path).unwrap_err();
+        assert!(err.to_string().contains("not a Unix socket"));
         let companion = endpoint_lock_path(&path);
         std::fs::write(&companion, "unrelated lock").unwrap();
         cleanup_endpoint_file(&path);

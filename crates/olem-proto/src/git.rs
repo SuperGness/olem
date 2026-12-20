@@ -853,22 +853,19 @@ impl RepoIdentity {
     }
 
     pub fn default_ipc_endpoint(&self) -> PathBuf {
+        self.ipc_endpoint_for_protocol(crate::DAEMON_PROTOCOL_VERSION)
+    }
+
+    /// Versioned endpoints have been used since protocol 3.
+    pub fn ipc_endpoint_for_protocol(&self, protocol: u32) -> PathBuf {
+        let name = format!("olem-p{protocol}-{}", &self.repo_id[..16]);
         #[cfg(unix)]
         {
-            // Keyed by protocol version + common_dir `repo_id` (< 104 bytes Unix socket limit).
-            std::env::temp_dir().join(format!(
-                "olem-p{}-{}.sock",
-                crate::DAEMON_PROTOCOL_VERSION,
-                &self.repo_id[..16]
-            ))
+            crate::ipc::unix_socket_path(&std::env::temp_dir(), &format!("{name}.sock"))
         }
         #[cfg(windows)]
         {
-            PathBuf::from(format!(
-                r"\\.\pipe\olem-p{}-{}",
-                crate::DAEMON_PROTOCOL_VERSION,
-                &self.repo_id[..16]
-            ))
+            PathBuf::from(format!(r"\\.\pipe\{name}"))
         }
     }
 

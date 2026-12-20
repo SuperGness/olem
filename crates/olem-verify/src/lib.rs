@@ -747,7 +747,7 @@ async fn run_verify_with_hook_inner(
         frozen.as_ref().map_or("local", |f| &f.cow_backend),
         effective_allow_network,
         request.client_env.get("HOME").map(String::as_str),
-    );
+    )?;
     sandbox_spec.client_env = request.client_env.clone();
 
     let (frozen, _verify_permit, plan_opt) = {
@@ -2124,6 +2124,8 @@ pub fn compute_verify_plan_id(
 #[derive(Clone, Default)]
 pub(crate) struct SandboxSpec {
     seatbelt_profile: Option<String>,
+    #[cfg(target_os = "macos")]
+    isolated_tmpdir: Option<Arc<TempDirGuard>>,
     #[cfg(target_os = "linux")]
     linux: Option<LinuxSandbox>,
     write_fenced: bool,
@@ -2543,7 +2545,7 @@ pub(crate) fn build_sandbox_spec(
     snap_path: &Path,
     target_dir: &Path,
     cow_backend: &str,
-) -> SandboxSpec {
+) -> Result<SandboxSpec> {
     build_sandbox_spec_with_network(
         orig_root,
         common_dir,
@@ -2563,7 +2565,7 @@ pub(crate) fn build_sandbox_spec_with_network(
     cow_backend: &str,
     allow_network: bool,
     extra_home: Option<&str>,
-) -> SandboxSpec {
+) -> Result<SandboxSpec> {
     #[cfg(target_os = "macos")]
     if Path::new("/usr/bin/sandbox-exec").exists() {
         let mut allow_write = String::from(
@@ -2572,6 +2574,13 @@ pub(crate) fn build_sandbox_spec_with_network(
         let homes = collect_macos_home_variants(extra_home);
         append_macos_toolchain_write_allows(&mut allow_write, orig_root, common_dir, &homes);
 
+        let tmp = std::env::temp_dir();
+        let tmp_paths: Vec<_> = path_raw_and_canon(&tmp).collect();
+        let mut isolate_tmp = tmp_paths.iter().any(|dir| {
+            homes
+                .iter()
+                .any(|home| home.starts_with(dir) || dir.starts_with(home))
+        });
         let mut deny = String::new();
         append_macos_home_allowlist_rules(&mut deny, allow_network, &homes, snap_path, target_dir);
         // A cache under a writable temporary directory still needs protection. Only
@@ -2581,16 +2590,29 @@ pub(crate) fn build_sandbox_spec_with_network(
             .chain([common_dir.to_path_buf(), olem_cache_root()])
         {
             for path in path_raw_and_canon(&root) {
+                isolate_tmp |= tmp_paths.iter().any(|dir| dir.starts_with(&path));
                 let s = escape_sbpl_string(&path);
                 deny.push_str(&format!("(deny file-write* (subpath \"{s}\")) "));
             }
         }
 
+        // A temporary directory containing HOME cannot be granted write access.
+        // Keep scratch files inside the existing target grant for this run only.
+        let isolated_tmpdir = if isolate_tmp {
+            let dir = TempDirGuard::new_in(target_dir, ".olem-tmp")
+                .with_context(|| format!("stage=verify_tmpdir target={}", target_dir.display()))?;
+            Some(Arc::new(dir))
+        } else {
+            None
+        };
+        let effective_tmp = isolated_tmpdir
+            .as_deref()
+            .map_or(tmp.as_path(), TempDirGuard::path);
         let mut net = String::new();
         if !allow_network {
             net.push_str("(deny network*) (allow network-bind (local ip \"localhost:*\")) (allow network-inbound (local ip \"localhost:*\")) (allow network-outbound (remote ip \"localhost:*\")) ");
-            for sock_root in std::iter::once(snap_path.to_path_buf())
-                .chain(path_raw_and_canon(&std::env::temp_dir()))
+            for sock_root in
+                std::iter::once(snap_path.to_path_buf()).chain(path_raw_and_canon(effective_tmp))
             {
                 let s = escape_sbpl_string(&sock_root);
                 net.push_str(&format!("(allow network* (local unix-socket (subpath \"{s}\")) (remote unix-socket (subpath \"{s}\"))) "));
@@ -2608,7 +2630,8 @@ pub(crate) fn build_sandbox_spec_with_network(
         if snap_nm_links_host && host_nm.exists() {
             append_read_directory(&mut final_allows, &host_nm, &homes);
         }
-        return SandboxSpec {
+        return Ok(SandboxSpec {
+            isolated_tmpdir,
             seatbelt_profile: Some(format!(
                 "(version 1) (allow default) (deny file-write*) {allow_write}{deny}{net}{final_allows}"
             )),
@@ -2616,21 +2639,21 @@ pub(crate) fn build_sandbox_spec_with_network(
             network_isolated: !allow_network,
             label: format!("{cow_backend}+seatbelt"),
             ..Default::default()
-        };
+        });
     }
 
     #[cfg(target_os = "linux")]
     {
         let abi = olem_proto::landlock::abi_version();
         if abi >= 1 {
-            return SandboxSpec {
+            return Ok(SandboxSpec {
                 linux: Some(LinuxSandbox::new(
                     abi, orig_root, common_dir, snap_path, target_dir,
                 )),
                 write_fenced: true,
                 label: format!("{cow_backend}+landlock"),
                 ..Default::default()
-            };
+            });
         }
     }
 
@@ -2642,14 +2665,14 @@ pub(crate) fn build_sandbox_spec_with_network(
         allow_network,
         extra_home,
     );
-    SandboxSpec {
+    Ok(SandboxSpec {
         label: if cfg!(windows) {
             format!("{cow_backend}+win32-job")
         } else {
             format!("{cow_backend}+unrestricted-cwd")
         },
         ..Default::default()
-    }
+    })
 }
 
 #[cfg(not(windows))]
@@ -2759,6 +2782,12 @@ pub(crate) fn apply_spec_env(
         cmd.env("GOCACHE", canon_target_dir.join("go-build"));
     }
     cmd.envs(&spec.client_env);
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = &spec.isolated_tmpdir {
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            cmd.env(key, dir.path());
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(iso_tmp) = spec
         .linux
@@ -3853,7 +3882,7 @@ fn build_cargo_metadata_sandbox_and_cmd(
         "metadata",
         request.allow_network || resolve_user_verify_allow_network(),
         request.client_env.get("HOME").map(String::as_str),
-    );
+    )?;
     spec.client_env = request.client_env.clone();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if same_root {
@@ -8194,7 +8223,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let (root, fake_home) = (dir.path(), dir.path().join("fake_home"));
         fs::create_dir_all(&fake_home).unwrap();
-        let profile = build_sandbox_spec_with_network(
+        let spec = build_sandbox_spec_with_network(
             root,
             root,
             &root.join("snap"),
@@ -8203,8 +8232,11 @@ mod tests {
             false,
             Some(fake_home.to_str().unwrap()),
         )
-        .seatbelt_profile
-        .expect("macOS seatbelt profile");
+        .unwrap();
+        let profile = spec
+            .seatbelt_profile
+            .as_ref()
+            .expect("macOS seatbelt profile");
         for needle in [
             "/.m2/repository\")",
             "/.gradle/caches\")",
@@ -8213,6 +8245,12 @@ mod tests {
         ] {
             assert!(profile.contains(needle), "missing {needle}");
         }
+
+        let scratch = spec.isolated_tmpdir.as_ref().unwrap().path().to_owned();
+        assert!(scratch.starts_with(root.join("target")) && scratch.is_dir());
+        fs::write(scratch.join("temporary"), "remove me").unwrap();
+        drop(spec);
+        assert!(!scratch.exists());
     }
 
     #[cfg(unix)]
@@ -9576,7 +9614,7 @@ mod tests {
         for dir in [&repo, &git, &snap, &target] {
             fs::create_dir(dir).unwrap();
         }
-        let spec = build_sandbox_spec(&repo, &git, &snap, &target, "test");
+        let spec = build_sandbox_spec(&repo, &git, &snap, &target, "test").unwrap();
         if !spec.write_fenced {
             return;
         }
@@ -10252,7 +10290,7 @@ mod tests {
     async fn command_sequence_stops_at_overall_deadline_without_running_remaining_commands() {
         let dir = tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
-        let spec = build_sandbox_spec(&root, &root, &root, &root.join("target"), "none");
+        let spec = build_sandbox_spec(&root, &root, &root, &root.join("target"), "none").unwrap();
         let cmds: Vec<String> = (1..=9)
             .map(|i| format!("sleep 0.2 && echo cmd-{i}"))
             .collect();

@@ -416,7 +416,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                 let matches = version == cur_ver && protocol_version == DAEMON_PROTOCOL_VERSION;
                 if !matches {
                     recommendations.push(format!(
-                        "Running daemon (v{}, proto={}) differs from binary (v{}, proto={}); it will auto-retire on the next MCP session or via `olem stop`.",
+                        "Running daemon (v{}, proto={}) differs from binary (v{}, proto={}). Close older clients and retry the MCP request to upgrade an idle daemon, or run `olem stop` in this repository.",
                         version, protocol_version, cur_ver, DAEMON_PROTOCOL_VERSION
                     ));
                 }

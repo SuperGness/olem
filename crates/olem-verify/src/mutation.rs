@@ -317,7 +317,7 @@ pub(crate) async fn run_mutation_testing_inner(
         snap_path,
         canon_target_dir,
         cow_backend,
-    );
+    )?;
     spec.client_env = client_env.clone();
     crate::python::allow_environment(&mut spec, canon_root, canon_root, executed_targets);
     apply_mutant_cargo_thread_caps(&mut spec.client_env);

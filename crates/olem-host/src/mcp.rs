@@ -3630,8 +3630,9 @@ impl DynamicDaemonRouter {
         );
 
         let backend = if let Some(bin) = &self.olem_bin {
+            DaemonClient::ensure_running(bin, &canon, &repo.default_ipc_endpoint()).await?;
+            // Another host can win startup using a different temporary directory.
             let endpoint = repo.socket_path();
-            DaemonClient::ensure_running(bin, &canon, &endpoint).await?;
             match DaemonClient::send(&endpoint, &DaemonRequest::Ping).await? {
                 DaemonResponse::Pong { repo_id, .. } if repo_id == repo.repo_id => {}
                 _ => anyhow::bail!("daemon endpoint does not match workspace repository identity"),
