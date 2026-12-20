@@ -190,7 +190,19 @@ return olem.changes({ since: "previous_revision" })
 return olem.callPath({from: "checkout", to: "load_order", includeContracts: true})
 ```
 
-仅在请求时解析 JavaScript 和 TypeScript 中可静态识别的相对地址 `fetch`、Axios 请求，按方法和路径模板匹配 Python FastAPI 或 Flask 路由。OpenAPI JSON 可提供 `operationId`。外部绝对网址不会自动关联本地路由。同一路由匹配多个处理函数时只列出候选。跨进程关联保留 `contract:` 证据，计入 `analysis.contract_links`，不会增加精确调用数。
+仅在 `includeContracts: true` 时执行跨进程分析。JavaScript 和 TypeScript 的相对地址 `fetch`、Axios 请求按方法和路径模板匹配 FastAPI、Flask 和 Express 路由，包括同一文件中静态挂载的路由前缀。OpenAPI JSON 可提供 `operationId`。外部绝对网址不会自动关联本地路由。多条匹配只列为候选。可遍历的关联带有 `contract:` 证据，计入 `analysis.contract_links`，不会增加精确调用数。
+
+分析器还可从字面量识别 `amqplib` 队列、NATS 主题、Node.js EventEmitter 事件、Moleculer 服务调用，以及 `graphql-request` 与 Apollo 解析器之间的简单 GraphQL 操作。这些关系只列为候选，实际部署和订阅状态需要另行核对。JavaScript、TypeScript、Python 中的简单 SQL 调用可关联到工作区的建表语句或带有 `__tablename__` 的模型。
+
+自定义协议可以在 `olem.contracts.json` 中按调用方式匹配。参数下标从 0 开始，生产端和消费端的键必须是相同的字符串字面量，处理函数必须能在消费端文件中定位。下面的规则关联 `bus.push("invoice")` 和 `pipe.listen("invoice", issue)`。
+
+```json
+{"protocols":[{
+  "protocol":"custom:bus",
+  "producer":{"file":"send.ts","receiver":"bus","method":"push","key_argument":0},
+  "consumer":{"file":"receive.py","receiver":"pipe","method":"listen","key_argument":0,"handler_argument":1}
+}]}
+```
 
 消息队列、事件或 RPC 可在根目录 `olem.contracts.json` 中显式指定调用位置和接收端定义。两端都必须能在工作区源码中定位。
 

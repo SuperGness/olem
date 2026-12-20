@@ -1,8 +1,9 @@
 //! Explicit cross-process contract evidence.
 //!
 //! This index is deliberately opt-in. It reads one repository walk, screens source text for
-//! likely HTTP clients and Python route decorators, then parses only those files. Other protocols
-//! can be linked with a small, validated `olem.contracts.json` declaration.
+//! likely HTTP clients/routes, literal message pairs, SQL use sites, and Python route decorators,
+//! then parses only those files. Other protocols can be linked with a small, validated
+//! `olem.contracts.json` declaration.
 
 use anyhow::{Context, Result, bail, ensure};
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticEdge, SemanticIndexSnapshot};
@@ -19,6 +20,12 @@ use crate::search::{
     WalkedFileEntry, collect_walk_files_cached, is_sensitive_path, try_load_search_text,
 };
 use crate::{grammars::parse_tree, semantic_common::semantic_root};
+
+mod inference;
+use inference::{
+    add_database_contracts, add_message_contracts, collect_db_uses, collect_message_sites,
+    collect_table_definitions,
+};
 
 const CONFIG_NAME: &str = "olem.contracts.json";
 
@@ -43,7 +50,9 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
     let mut sources = Sources::new();
     for file in safe_files.iter() {
         let rel = file.rel_path.as_str();
-        let is_configured = configured_sources.contains(rel) || configured_targets.contains(rel);
+        let is_configured = configured_sources.contains(rel)
+            || configured_targets.contains(rel)
+            || inference::mapping_file(&config.protocols, rel);
         if !is_configured
             && !matches!(
                 file.grammar,
@@ -52,6 +61,7 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
                     | GrammarId::JavaScript
                     | GrammarId::Python
                     | GrammarId::Json
+                    | GrammarId::Sql
             )
         {
             continue;
@@ -64,6 +74,9 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
         let relevant = is_configured
             || rel == CONFIG_NAME
             || is_http_client_candidate(file.grammar, &text)
+            || is_http_server_candidate(file.grammar, &text)
+            || is_message_candidate(file.grammar, &text)
+            || is_database_candidate(file.grammar, &text)
             || is_python_route_candidate(file.grammar, &text)
             || is_openapi_candidate(file.grammar, &text);
         if !relevant {
@@ -117,8 +130,12 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
         });
     }
 
-    let routes = collect_python_routes(&safe_files, &sources);
+    let mut routes = collect_python_routes(&safe_files, &sources);
+    routes.extend(collect_js_routes(&safe_files, &sources));
     let openapi = collect_openapi_operations(&safe_files, &sources);
+    let message_sites = collect_message_sites(&safe_files, &sources, &config.protocols);
+    let table_definitions = collect_table_definitions(&safe_files, &sources);
+    let db_uses = collect_db_uses(&safe_files, &sources);
     let mut edges = Vec::new();
     add_declared_contracts(
         &config,
@@ -175,6 +192,9 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
         }
     }
 
+    add_message_contracts(&message_sites, &mut edges);
+    add_database_contracts(&db_uses, &table_definitions, &mut edges);
+
     deduplicate_edges(&mut edges);
     Ok(SemanticIndexSnapshot {
         worktree_id: root.to_string_lossy().into_owned(),
@@ -191,6 +211,8 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
 struct ContractConfig {
     #[serde(default)]
     contracts: Vec<ContractDeclaration>,
+    #[serde(default)]
+    protocols: Vec<inference::ProtocolMapping>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,6 +319,7 @@ fn read_contract_config(root: &Path, files: &[WalkedFileEntry]) -> Result<Contra
             );
         }
     }
+    inference::validate_mappings(&mut config.protocols, &known)?;
     Ok(config)
 }
 
@@ -328,6 +351,75 @@ fn is_http_client_candidate(grammar: GrammarId, text: &str) -> bool {
         grammar,
         GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript
     ) && (text.contains("fetch") || text.contains("axios"))
+}
+
+fn is_http_server_candidate(grammar: GrammarId, text: &str) -> bool {
+    match grammar {
+        GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript => {
+            [
+                ".get(", ".post(", ".put(", ".patch(", ".delete(", ".route(", ".use(",
+            ]
+            .iter()
+            .any(|needle| text.contains(needle))
+                && (text.contains("express") || text.contains("router") || text.contains("app."))
+        }
+        _ => false,
+    }
+}
+
+fn is_message_candidate(grammar: GrammarId, text: &str) -> bool {
+    matches!(
+        grammar,
+        GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript | GrammarId::Python
+    ) && [
+        ".sendToQueue(",
+        ".basic_publish(",
+        ".basic_consume(",
+        ".createService(",
+        ".emit(",
+        ".on(",
+        ".once(",
+        ".publish(",
+        ".subscribe(",
+        ".consume(",
+        ".send(",
+        ".dispatch(",
+        ".trigger(",
+        ".call(",
+        ".request(",
+        ".handle(",
+        ".listen(",
+        "EventEmitter",
+        "resolvers",
+        "graphql",
+        "gql`",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn is_database_candidate(grammar: GrammarId, text: &str) -> bool {
+    match grammar {
+        GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript | GrammarId::Python => [
+            ".query(",
+            ".execute(",
+            ".executemany(",
+            ".exec(",
+            ".raw(",
+            "SELECT ",
+            "INSERT ",
+            "UPDATE ",
+            "DELETE ",
+            "CREATE TABLE",
+            "__tablename__",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle)),
+        GrammarId::Sql => text
+            .split_ascii_whitespace()
+            .any(|s| s.eq_ignore_ascii_case("CREATE")),
+        _ => false,
+    }
 }
 
 fn is_python_route_candidate(grammar: GrammarId, text: &str) -> bool {
@@ -691,9 +783,136 @@ fn collect_python_routes(files: &[WalkedFileEntry], sources: &Sources) -> Vec<Ro
         let Some(tree) = parse_tree(GrammarId::Python, source) else {
             continue;
         };
-        walk_python_routes(tree.root_node(), source, &file.rel_path, None, &mut routes);
+        let prefixes = collect_python_router_prefixes(tree.root_node(), source);
+        walk_python_routes(
+            tree.root_node(),
+            source,
+            &file.rel_path,
+            None,
+            &prefixes,
+            &mut routes,
+        );
     }
     routes
+}
+
+fn collect_js_routes(files: &[WalkedFileEntry], sources: &Sources) -> Vec<Route> {
+    let mut routes = Vec::new();
+    for file in files.iter().filter(|file| {
+        matches!(
+            file.grammar,
+            GrammarId::TypeScript | GrammarId::Tsx | GrammarId::JavaScript
+        )
+    }) {
+        let Some(source) = sources.get(&file.rel_path) else {
+            continue;
+        };
+        if !is_http_server_candidate(file.grammar, source) {
+            continue;
+        }
+        let Some(tree) = parse_tree(file.grammar, source) else {
+            continue;
+        };
+        let prefixes = collect_js_router_prefixes(tree.root_node(), source);
+        let spans = collect_symbol_spans_with_tree(file.grammar, source, &tree);
+        walk_preorder(tree.root_node(), |node, _| {
+            if node.kind() != "call_expression" {
+                return true;
+            }
+            let Some((object, member)) = call_function_name(node, source) else {
+                return true;
+            };
+            if !prefixes.contains_key(&object) {
+                return true;
+            }
+            let Some(method) = member.as_deref().and_then(http_method_for_name) else {
+                return true;
+            };
+            let args = call_arguments(node);
+            let Some(raw_path) = args.first().and_then(|arg| static_js_string(*arg, source)) else {
+                return true;
+            };
+            let Some(path) = normalize_route_path(&raw_path) else {
+                return true;
+            };
+            let path = join_route_prefixes(prefixes.get(&object), &path);
+            let Some((symbol, line)) = args
+                .get(1..)
+                .and_then(|a| a.last())
+                .and_then(|arg| inference::handler(*arg, source, &spans, file.grammar))
+            else {
+                return true;
+            };
+            routes.push(Route {
+                file: file.rel_path.clone(),
+                symbol,
+                line,
+                method: method.to_owned(),
+                path,
+            });
+            true
+        });
+    }
+    routes
+}
+
+fn collect_js_router_prefixes(root: Node<'_>, source: &str) -> HashMap<String, String> {
+    let mut prefixes = HashMap::new();
+    walk_preorder(root, |node, _| {
+        if node.kind() == "variable_declarator"
+            && let (Some(name), Some(value)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            )
+            && value.kind() == "call_expression"
+            && let Some(factory) = value.child_by_field_name("function")
+            && matches!(
+                &source[factory.byte_range()],
+                "express" | "express.Router" | "Router" | "fastify"
+            )
+        {
+            prefixes
+                .entry(source[name.byte_range()].to_owned())
+                .or_default();
+        }
+        if node.kind() != "call_expression" {
+            return true;
+        }
+        let Some((object, member)) = call_function_name(node, source) else {
+            return true;
+        };
+        if member.as_deref() != Some("use") || !prefixes.contains_key(&object) {
+            return true;
+        }
+        let args = call_arguments(node);
+        let Some(raw_prefix) = args.first().and_then(|arg| static_js_string(*arg, source)) else {
+            return true;
+        };
+        let Some(prefix) = normalize_route_path(&raw_prefix) else {
+            return true;
+        };
+        let Some(router) = args.get(1).and_then(|arg| {
+            (arg.kind() == "identifier").then(|| source[arg.byte_range()].to_owned())
+        }) else {
+            return true;
+        };
+        prefixes.insert(router, prefix);
+        true
+    });
+    prefixes
+}
+
+fn join_route_prefixes(prefix: Option<&String>, path: &str) -> String {
+    let Some(prefix) = prefix.filter(|prefix| !prefix.is_empty()) else {
+        return path.to_owned();
+    };
+    if prefix == "/" {
+        return path.to_owned();
+    }
+    if path == "/" {
+        return prefix.to_owned();
+    }
+    format!("{}{}", prefix.trim_end_matches('/'), path)
 }
 
 fn walk_python_routes(
@@ -701,6 +920,7 @@ fn walk_python_routes(
     source: &str,
     file: &str,
     class: Option<&str>,
+    prefixes: &HashMap<String, String>,
     out: &mut Vec<Route>,
 ) {
     if node.kind() == "class_definition" {
@@ -708,7 +928,7 @@ fn walk_python_routes(
             .child_by_field_name("name")
             .map(|n| source[n.byte_range()].trim());
         if let Some(body) = node.child_by_field_name("body") {
-            walk_python_routes(body, source, file, name, out);
+            walk_python_routes(body, source, file, name, prefixes, out);
         }
         return;
     }
@@ -730,7 +950,7 @@ fn walk_python_routes(
                 .map(|n| source[n.byte_range()].trim());
             if let Some(symbol) = symbol {
                 for decorator in decorators {
-                    for (method, path) in parse_python_route_decorator(decorator, source) {
+                    for (method, path, owner) in parse_python_route_decorator(decorator, source) {
                         out.push(Route {
                             file: file.to_owned(),
                             symbol: class.map_or_else(
@@ -739,13 +959,13 @@ fn walk_python_routes(
                             ),
                             line: definition.start_position().row + 1,
                             method,
-                            path,
+                            path: join_route_prefixes(prefixes.get(&owner), &path),
                         });
                     }
                 }
             }
             if let Some(body) = definition.child_by_field_name("body") {
-                walk_python_routes(body, source, file, class, out);
+                walk_python_routes(body, source, file, class, prefixes, out);
             }
         }
         return;
@@ -753,11 +973,11 @@ fn walk_python_routes(
     let mut cursor = node.walk();
     let children: Vec<_> = node.named_children(&mut cursor).collect();
     for child in children {
-        walk_python_routes(child, source, file, class, out);
+        walk_python_routes(child, source, file, class, prefixes, out);
     }
 }
 
-fn parse_python_route_decorator(node: Node<'_>, source: &str) -> Vec<(String, String)> {
+fn parse_python_route_decorator(node: Node<'_>, source: &str) -> Vec<(String, String, String)> {
     let Some(call) = node.named_child(0) else {
         return Vec::new();
     };
@@ -773,6 +993,10 @@ fn parse_python_route_decorator(node: Node<'_>, source: &str) -> Vec<(String, St
     let Some(attr) = function.child_by_field_name("attribute") else {
         return Vec::new();
     };
+    let owner = function
+        .child_by_field_name("object")
+        .map(|object| source[object.byte_range()].trim().to_owned())
+        .unwrap_or_default();
     let route_kind = source[attr.byte_range()].trim();
     let Some(args_node) = call.child_by_field_name("arguments") else {
         return Vec::new();
@@ -819,8 +1043,97 @@ fn parse_python_route_decorator(node: Node<'_>, source: &str) -> Vec<(String, St
     };
     methods
         .into_iter()
-        .map(|method| (method, path.clone()))
+        .map(|method| (method, path.clone(), owner.clone()))
         .collect()
+}
+
+fn collect_python_router_prefixes(root: Node<'_>, source: &str) -> HashMap<String, String> {
+    let mut prefixes = HashMap::new();
+    walk_preorder(root, |node, _| {
+        if node.kind() != "call" {
+            return true;
+        }
+        let Some(function) = node.child_by_field_name("function") else {
+            return true;
+        };
+        let function_name = if function.kind() == "identifier" {
+            source[function.byte_range()].trim()
+        } else {
+            ""
+        };
+        let args = call_arguments(node);
+        if matches!(function_name, "Blueprint" | "APIRouter") {
+            let Some(prefix) = python_keyword_string(&args, source, ["url_prefix", "prefix"])
+            else {
+                return true;
+            };
+            let Some(alias) = python_assigned_name(node, source) else {
+                return true;
+            };
+            if let Some(prefix) = normalize_route_path(&prefix) {
+                prefixes.insert(alias, prefix);
+            }
+            return true;
+        }
+        if function.kind() != "attribute" {
+            return true;
+        }
+        let Some(attr) = function.child_by_field_name("attribute") else {
+            return true;
+        };
+        let method = source[attr.byte_range()].trim();
+        if !matches!(method, "include_router" | "register_blueprint") {
+            return true;
+        }
+        let Some(alias) = args.first().and_then(|arg| {
+            (arg.kind() == "identifier").then(|| source[arg.byte_range()].trim().to_owned())
+        }) else {
+            return true;
+        };
+        let Some(prefix) = python_keyword_string(&args, source, ["url_prefix", "prefix"]) else {
+            return true;
+        };
+        let Some(prefix) = normalize_route_path(&prefix) else {
+            return true;
+        };
+        let joined = if method == "include_router"
+            && let Some(inner) = prefixes.get(&alias)
+        {
+            join_route_prefixes(Some(&prefix), inner)
+        } else {
+            prefix
+        };
+        prefixes.insert(alias, joined);
+        true
+    });
+    prefixes
+}
+
+fn python_assigned_name(node: Node<'_>, source: &str) -> Option<String> {
+    let parent = node.parent()?;
+    if parent.kind() != "assignment" {
+        return None;
+    }
+    let left = parent.child_by_field_name("left")?;
+    (left.kind() == "identifier").then(|| source[left.byte_range()].trim().to_owned())
+}
+
+fn python_keyword_string<const N: usize>(
+    args: &[Node<'_>],
+    source: &str,
+    names: [&str; N],
+) -> Option<String> {
+    args.iter().find_map(|arg| {
+        if arg.kind() != "keyword_argument" {
+            return None;
+        }
+        let name = arg.child_by_field_name("name")?;
+        if !names.contains(&&source[name.byte_range()]) {
+            return None;
+        }
+        let value = arg.child_by_field_name("value")?;
+        decode_python_string(source[value.byte_range()].trim())
+    })
 }
 
 fn python_route_methods(args: &[Node<'_>], source: &str) -> Vec<String> {
@@ -1091,6 +1404,134 @@ mod tests {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn express_and_fastapi_mounts_use_the_handler_and_ignore_other_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "client.ts",
+            r#"export function send() { fetch('/api/users/5'); fetch('/v2/orders/7'); axios.get('/other'); }"#,
+        );
+        write(
+            dir.path(),
+            "server.ts",
+            r#"import express from 'express';
+const app = express();
+const router = express.Router();
+app.use('/api',router);
+function getUser() {}
+router.get('/users/:id', auth, getUser);
+cache.get('/other', getUser);
+axios.get('/other');"#,
+        );
+        write(
+            dir.path(),
+            "server.py",
+            "router = APIRouter(prefix='/orders')\napp.include_router(router, prefix='/v2')\n@router.get('/{id}')\ndef get_order(id): pass\n",
+        );
+        let s = index_contracts(dir.path()).unwrap();
+        assert_eq!(s.edges.len(), 2, "{:?}", s.edges);
+        assert!(
+            s.edges
+                .iter()
+                .any(|e| e.to_symbol == "getUser" && e.to_line == 5)
+        );
+        assert!(s.edges.iter().any(|e| e.to_symbol == "get_order"));
+    }
+
+    #[test]
+    fn protocols_require_matching_keys_and_real_handlers() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "send.ts",
+            r#"import amqp from 'amqplib';
+import {request} from 'graphql-request';
+import { ServiceBroker } from 'moleculer';
+import { EventEmitter } from 'node:events';
+const events = new EventEmitter();
+function handleEvent() {}
+events.on('changed',handleEvent);
+export function post(name:string) {
+    events.emit('changed');
+    channel.sendToQueue('orders', payload);
+    channel.sendToQueue(name, payload);
+    broker.call('catalog.list');
+    request('/graphql','query Orders { orders { id } }');
+    request('https://outside.test','query Orders { orders { id } }');
+    bus.push('invoice');
+}"#,
+        );
+        write(
+            dir.path(),
+            "receive.ts",
+            r#"import amqp from 'amqplib';
+import { ApolloServer } from '@apollo/server';
+import { ServiceBroker } from 'moleculer';
+function deliver() {}
+function list() {}
+function loadOrders() {}
+channel.consume('orders', deliver);
+channel.consume('ignored', missing);
+broker.createService({name:'catalog',actions:{list:list}});
+const resolvers = {Query: {orders:loadOrders}};"#,
+        );
+        write(
+            dir.path(),
+            "receive.py",
+            "def issue(): pass\npipe.listen('invoice', issue)\n",
+        );
+        write(
+            dir.path(),
+            CONFIG_NAME,
+            r#"{"protocols":[{"protocol":"custom:bus","producer":{"file":"send.ts","receiver":"bus","method":"push","key_argument":0},"consumer":{"file":"receive.py","receiver":"pipe","method":"listen","key_argument":0,"handler_argument":1}}]}"#,
+        );
+        let snap = index_contracts(dir.path()).unwrap();
+        let names: BTreeMap<_, _> = snap
+            .edges
+            .iter()
+            .map(|e| (e.to_symbol.as_str(), e.detail.as_str()))
+            .collect();
+        assert_eq!(snap.edges.len(), 5, "{:?}", snap.edges);
+        assert_eq!(names["deliver"], "contract:queue:amqp:orders");
+        assert_eq!(
+            names["handleEvent"],
+            "contract:event:send.ts:events:changed"
+        );
+        assert_eq!(names["list"], "contract:rpc:moleculer:catalog.list");
+        assert_eq!(names["loadOrders"], "contract:graphql:query.orders");
+        assert_eq!(names["issue"], "contract:custom:bus:invoice");
+        assert!(
+            snap.edges
+                .iter()
+                .all(|e| e.from_symbol == "post" && e.source == EdgeSource::DynamicCandidate)
+        );
+    }
+
+    #[test]
+    fn sql_literals_match_ddl_and_models_without_linking_dynamic_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "schema.sql", "CREATE TABLE orders (id int);\n");
+        write(
+            dir.path(),
+            "app.py",
+            "class User(Base):\n    __tablename__ = 'users'\n\ndef find():\n    db.execute('SELECT id FROM orders JOIN users ON orders.id = users.id')\n    db.execute(f'SELECT id FROM {table}')\n",
+        );
+        write(
+            dir.path(),
+            "data.ts",
+            "export function save() { db.query('UPDATE orders SET status = ?'); }",
+        );
+        let s = index_contracts(dir.path()).unwrap();
+        assert_eq!(s.edges.len(), 3, "{:?}", s.edges);
+        assert!(s.edges.iter().any(|e|e.to_file=="schema.sql" && e.detail=="contract:database:UPDATE orders"));
+        assert!(
+            s.edges
+                .iter()
+                .any(|e| e.to_symbol == "User" && e.detail == "contract:database:SELECT users")
+        );
     }
 
     #[test]
