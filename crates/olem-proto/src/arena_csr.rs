@@ -104,6 +104,13 @@ pub struct CompactEdge {
 
 impl CompactEdge {
     #[inline]
+    pub fn unresolved_call(&self, arena: &StringArena) -> bool {
+        self.kind() == EdgeKind::References
+            && arena.file_str(self.to_file).is_empty()
+            && arena.detail_str(self.detail_id).starts_with("unresolved:")
+    }
+
+    #[inline]
     pub fn kind(&self) -> EdgeKind {
         unpack_kind_source(self.kind_src).0
     }

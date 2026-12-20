@@ -194,7 +194,9 @@ pub fn first_hop<'a>(
             if !file.is_empty() && (paths_only || !in_scope(file)) {
                 continue;
             }
-            if by_name.matches(symbol) {
+            if file.is_empty() && edge.unresolved_call(&csr.arena) {
+                edges.push(id);
+            } else if by_name.matches(symbol) {
                 edges.push(id);
                 if !file.is_empty() {
                     files.insert(file);
@@ -227,6 +229,9 @@ pub fn first_hop_callers(
     let mut callers = BTreeSet::new();
     for id in first_hop(csr, &normalized_targets(paths), &queries).edges {
         let edge = csr.edges[id as usize];
+        if edge.unresolved_call(&csr.arena) {
+            continue;
+        }
         callers.insert((
             csr.arena.file_str(edge.from_file),
             csr.arena.sym_str(edge.from_sym),

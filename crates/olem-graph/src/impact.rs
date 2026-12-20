@@ -298,6 +298,9 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         }
         *word |= mask;
         let mut edge = csr.materialize_edge(idx);
+        if edge.unresolved_reason().is_some() {
+            edge.source = EdgeSource::DynamicCandidate;
+        }
         if edge.detail.is_empty() {
             edge.detail
                 .push_str(if second_hop { "hop2" } else { "hop1" });
@@ -346,6 +349,10 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     for eid in first.edges {
         let idx = eid as usize;
         let e = csr.edges[idx];
+        if e.unresolved_call(&csr.arena) {
+            add_edge(&mut response, idx, false);
+            continue;
+        }
         if e.kind() == EdgeKind::ImplementsTrait {
             traits.insert(csr.arena.sym_str(e.to_sym));
             add_implementation(&mut response, idx, true);

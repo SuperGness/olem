@@ -115,6 +115,11 @@ fn resolve(
 }
 
 fn count(analysis: &mut CallAnalysis, edge: &SemanticEdge) {
+    if let Some(reason) = edge.unresolved_reason() {
+        analysis.unresolved_candidates += 1;
+        analysis.incomplete(reason);
+        return;
+    }
     if edge.kind == EdgeKind::Calls {
         if edge.to_file.is_empty() || edge.source == EdgeSource::DynamicCandidate {
             analysis.unresolved_candidates += 1;
@@ -210,7 +215,11 @@ pub(crate) fn impact_analysis(
         result.unresolved_candidates += response.unresolved_lexical_hits.len();
         result.incomplete("unresolved_lexical_reference");
     }
-    if !response.dynamic_candidates.is_empty() {
+    if response
+        .dynamic_candidates
+        .iter()
+        .any(|e| e.unresolved_reason().is_none())
+    {
         result.incomplete("dynamic_dispatch");
     }
     if unsupported_scope && result.targets.is_empty() {
@@ -276,8 +285,10 @@ fn select(
                     if endpoints.len() > MAX_CANDIDATES {
                         break;
                     }
-                    if (e.kind() != EdgeKind::Calls && !is_contract(arena, e))
-                        || e.source() == EdgeSource::DynamicCandidate
+                    if !is_contract(arena, e)
+                        && !e.unresolved_call(arena)
+                        && (e.kind() != EdgeKind::Calls
+                            || e.source() == EdgeSource::DynamicCandidate)
                     {
                         continue;
                     }
@@ -366,7 +377,8 @@ fn is_contract(arena: &StringArena, e: CompactEdge) -> bool {
     e.kind() == EdgeKind::References && arena.detail_str(e.detail_id).starts_with("contract:")
 }
 
-type SiteKey = (String, String, usize, String, String, usize, EdgeKind);
+// A direct use and a callback/candidate can share a line and destination.
+type SiteKey = (String, String, usize, String, String, usize, EdgeKind, bool);
 
 struct Walk<'a> {
     graphs: &'a [Graph],
@@ -426,14 +438,21 @@ impl Walk<'_> {
         let mut exhausted = false;
         for graph in self.graphs {
             let mut add = |arena: &StringArena, e: CompactEdge| {
-                if e.kind() != EdgeKind::Calls
-                    && !self.query.include_references
-                    && !(self.query.include_contracts && is_contract(arena, e))
+                let unresolved = e.unresolved_call(arena);
+                if !(e.kind() == EdgeKind::Calls
+                    || self.query.include_references
+                    || unresolved
+                    || self.query.include_contracts && is_contract(arena, e))
                 {
                     return true;
                 }
                 let sym = if incoming { e.to_sym } else { e.from_sym };
-                if node_name(&node.file, arena.sym_str(sym)) != node.symbol {
+                let expected = if incoming && unresolved {
+                    olem_proto::symbol_tail_name(&node.symbol)
+                } else {
+                    &node.symbol
+                };
+                if node_name(&node.file, arena.sym_str(sym)) != expected {
                     return true;
                 }
                 let other = arena.file_str(if incoming { e.from_file } else { e.to_file });
@@ -523,7 +542,7 @@ impl Walk<'_> {
                 }
                 break;
             }
-            for edge in self.neighbors(&current, incoming) {
+            for mut edge in self.neighbors(&current, incoming) {
                 let from = self.node(&edge.from_file, &edge.from_symbol, edge.from_line, true);
                 let to = self.node(&edge.to_file, &edge.to_symbol, edge.to_line, false);
                 let (here, next) = if incoming { (to, from) } else { (from, to) };
@@ -538,11 +557,16 @@ impl Walk<'_> {
                     edge.to_symbol.clone(),
                     edge.to_line,
                     edge.kind,
+                    edge.source == EdgeSource::DynamicCandidate,
                 );
                 let fresh = self.emitted.insert(identity);
                 let contract =
                     edge.kind == EdgeKind::References && edge.detail.starts_with("contract:");
-                if edge.kind != EdgeKind::Calls && !(contract && self.query.include_contracts) {
+                if edge.unresolved_reason().is_some() {
+                    edge.source = EdgeSource::DynamicCandidate;
+                } else if edge.kind != EdgeKind::Calls
+                    && !(contract && self.query.include_contracts)
+                {
                     if fresh {
                         self.analysis.references += 1;
                         if self.result.references.len() < self.query.limit {
@@ -563,13 +587,16 @@ impl Walk<'_> {
                 {
                     if fresh {
                         self.analysis.unresolved_candidates += 1;
-                        self.analysis.incomplete(if contract {
-                            "ambiguous_contract"
-                        } else if edge.to_file.is_empty() {
-                            "unknown_target"
-                        } else {
-                            "dynamic_dispatch"
-                        });
+                        self.analysis
+                            .incomplete(if let Some(reason) = edge.unresolved_reason() {
+                                reason
+                            } else if contract {
+                                "ambiguous_contract"
+                            } else if edge.to_file.is_empty() {
+                                "unknown_target"
+                            } else {
+                                "dynamic_dispatch"
+                            });
                         if self.result.candidates.len() < self.query.limit {
                             self.result.candidates.push(edge);
                         } else {

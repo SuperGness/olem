@@ -48,6 +48,7 @@ struct ModuleClause {
 }
 
 struct TsUsage {
+    callback: bool,
     caller: String,
     line: usize,
     kind: EdgeKind,
@@ -64,10 +65,14 @@ enum TsTarget {
     TypedMember {
         owners: Vec<String>,
         member: String,
+        report_unresolved: bool,
+    },
+    UnresolvedMember {
+        member: String,
+        detail: &'static str,
     },
 }
 
-#[derive(Clone)]
 struct TsMethod {
     owner: String,
     name: String,
@@ -78,8 +83,11 @@ struct TsMethod {
 
 #[derive(Default)]
 struct TsTypeFacts {
+    parameters: HashMap<String, Vec<String>>,
     types: HashMap<String, usize>,
     aliases: HashMap<String, Vec<String>>,
+    bases: HashMap<String, Vec<String>>,
+    mixed: HashSet<String>,
     methods: Vec<TsMethod>,
     factories: HashMap<String, Vec<String>>,
     properties: HashMap<(String, String), Vec<String>>,
@@ -310,7 +318,7 @@ pub(crate) fn is_ts_source_file(rel: &str) -> bool {
 }
 
 /// Bump whenever TypeScript/NodeNext/CommonJS resolution rules change so stale SQLite snapshots invalidate.
-pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v9";
+pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v10";
 
 /// Computes `(config_hash, tree_stamp)` for TypeScript/TSX sources and tsconfig/package.json.
 pub fn compute_ts_stamps(root: &Path) -> (String, String) {
@@ -570,34 +578,49 @@ fn ts_type_refs(raw: &str) -> Vec<String> {
                 base,
                 "Array" | "ReadonlyArray" | "Map" | "ReadonlyMap" | "Set" | "ReadonlySet"
             ) {
+                names.push("@builtin".to_owned());
+                continue;
+            }
+            if part.ends_with('>')
+                && base.split('.').all(|s| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                })
+            {
+                names.push(format!("@generic:{part}"));
                 continue;
             }
             part.truncate(open);
         }
         if part.ends_with("[]") {
+            names.push("@builtin".to_owned());
             continue;
         }
         let part = part.trim_matches(['(', ')', '?', '!', '[', ']']).trim();
-        if part.is_empty()
-            || matches!(
-                part,
-                "any"
-                    | "unknown"
-                    | "never"
-                    | "void"
-                    | "undefined"
-                    | "null"
-                    | "string"
-                    | "number"
-                    | "boolean"
-                    | "symbol"
-                    | "bigint"
-                    | "object"
-                    | "this"
-                    | "true"
-                    | "false"
-            )
-        {
+        if part.is_empty() {
+            continue;
+        }
+        if matches!(part, "any" | "unknown" | "object") {
+            names.push("@dynamic".to_owned());
+            continue;
+        }
+        if matches!(
+            part,
+            "never"
+                | "void"
+                | "undefined"
+                | "null"
+                | "string"
+                | "number"
+                | "boolean"
+                | "symbol"
+                | "bigint"
+                | "this"
+                | "true"
+                | "false"
+        ) {
+            names.push("@builtin".to_owned());
             continue;
         }
         // Keep qualified names such as `api.Client`, but reject object literals and
@@ -631,8 +654,44 @@ fn ts_node_name(node: Node<'_>, source: &str) -> Option<String> {
     })
 }
 
-fn callable_return_types(node: Node<'_>, source: &str) -> Vec<String> {
-    node_type_refs(node, "return_type", source)
+fn jsdoc_type(node: Node<'_>, source: &str, param: Option<&str>) -> Option<Vec<String>> {
+    let decl = node
+        .parent()
+        .filter(|n| n.kind() == "export_statement")
+        .unwrap_or(node);
+    let comment = decl
+        .prev_named_sibling()
+        .filter(|n| n.kind() == "comment")?;
+    let doc = text(comment, source).strip_prefix("/**")?;
+    for tag in doc.split('@').skip(1) {
+        let Some((name, body)) = tag.split_once('{') else {
+            continue;
+        };
+        let Some((ty, rest)) = body.split_once('}') else {
+            continue;
+        };
+        let matched = match param {
+            Some(p) => name.trim() == "param" && rest.split_whitespace().next() == Some(p),
+            None => matches!(name.trim(), "returns" | "return"),
+        };
+        if matched {
+            return Some(ts_type_refs(ty));
+        }
+    }
+    None
+}
+
+fn callable_return_types(node: Node<'_>, source: &str, has_docs: bool) -> Vec<String> {
+    field(node, "return_type", source)
+        .map(ts_type_refs)
+        .or_else(|| {
+            if has_docs {
+                jsdoc_type(node, source, None)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
 }
 
 fn direct_new_return_types(node: Node<'_>, source: &str) -> Vec<String> {
@@ -677,6 +736,14 @@ fn direct_new_return_types(node: Node<'_>, source: &str) -> Vec<String> {
 fn parameter_items(params: Node<'_>, source: &str) -> Vec<(String, Vec<String>, bool)> {
     let mut items = Vec::new();
     crate::outline::walk_preorder(params, |node, _| {
+        if node.kind() == "identifier" && node.parent() == Some(params) {
+            items.push((
+                text(node, source).to_owned(),
+                vec!["@dynamic".to_owned()],
+                false,
+            ));
+            return false;
+        }
         if !matches!(
             node.kind(),
             "required_parameter" | "optional_parameter" | "rest_parameter"
@@ -774,6 +841,8 @@ fn assigned_identifier(node: Node<'_>, source: &str) -> Option<String> {
 
 fn collect_type_facts(root: Node<'_>, source: &str) -> TsTypeFacts {
     let mut facts = TsTypeFacts::default();
+    let has_docs = source.contains("/**");
+    let has_generics = source.contains('<');
     let mut classes = Vec::<(u32, String)>::new();
     crate::outline::walk_preorder(root, |node, depth| {
         if !node.is_named() {
@@ -783,6 +852,22 @@ fn collect_type_facts(root: Node<'_>, source: &str) -> TsTypeFacts {
             classes.pop();
         }
         let class = classes.last().map(|(_, name)| name);
+        if has_generics
+            && matches!(
+                node.kind(),
+                "class_declaration" | "interface_declaration" | "type_alias_declaration"
+            )
+            && let Some(params) = node.child_by_field_name("type_parameters")
+            && let Some(name) = ts_node_name(node, source)
+        {
+            facts.parameters.insert(
+                name,
+                params
+                    .named_children(&mut params.walk())
+                    .filter_map(|n| field(n, "name", source).map(str::to_owned))
+                    .collect(),
+            );
+        }
         match node.kind() {
             "class_declaration" | "class" | "interface_declaration" => {
                 if let Some(name) = ts_node_name(node, source) {
@@ -790,6 +875,28 @@ fn collect_type_facts(root: Node<'_>, source: &str) -> TsTypeFacts {
                         .types
                         .insert(name.clone(), node.start_position().row + 1);
                     classes.push((depth, name));
+                }
+            }
+            "extends_clause" | "extends_type_clause" => {
+                if let Some(name) = class {
+                    let bases = facts.bases.entry(name.clone()).or_default();
+                    for base in node
+                        .named_children(&mut node.walk())
+                        .filter(|n| !n.is_extra() && n.kind() != "type_arguments")
+                    {
+                        if base.kind() == "call_expression" {
+                            // A mixin can replace any inherited method.
+                            facts.mixed.insert(name.clone());
+                            if let Some(args) = base.child_by_field_name("arguments")
+                                && args.named_child_count() == 1
+                                && let Some(arg) = args.named_child(0)
+                            {
+                                bases.extend(ts_type_refs(text(arg, source)));
+                            }
+                        } else {
+                            bases.extend(ts_type_refs(text(base, source)));
+                        }
+                    }
                 }
             }
             "type_alias_declaration" => {
@@ -802,7 +909,7 @@ fn collect_type_facts(root: Node<'_>, source: &str) -> TsTypeFacts {
             }
             "method_definition" | "method_signature" => {
                 if let (Some(owner), Some(name)) = (class, ts_node_name(node, source)) {
-                    let mut returns = callable_return_types(node, source);
+                    let mut returns = callable_return_types(node, source, has_docs);
                     if returns.is_empty() {
                         returns = direct_new_return_types(node, source);
                     }
@@ -831,7 +938,7 @@ fn collect_type_facts(root: Node<'_>, source: &str) -> TsTypeFacts {
             }
             "function_declaration" | "function_expression" => {
                 if let Some(name) = ts_node_name(node, source) {
-                    let mut returns = callable_return_types(node, source);
+                    let mut returns = callable_return_types(node, source, has_docs);
                     if returns.is_empty() {
                         returns = direct_new_return_types(node, source);
                     }
@@ -857,7 +964,7 @@ fn collect_type_facts(root: Node<'_>, source: &str) -> TsTypeFacts {
                     parent = current.parent();
                 }
                 if let Some(name) = name {
-                    let mut returns = callable_return_types(node, source);
+                    let mut returns = callable_return_types(node, source, has_docs);
                     if returns.is_empty() {
                         returns = direct_new_return_types(node, source);
                     }
@@ -1045,17 +1152,31 @@ fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize
                 })
         }
         "new_expression" => field(node, "constructor", source)
-            .map(ts_type_refs)
+            .map(|name| match field(node, "type_arguments", source) {
+                Some(args) => ts_type_refs(&format!("{name}{args}")),
+                None => ts_type_refs(name),
+            })
             .unwrap_or_default(),
         "call_expression" => {
             let Some(function) = node.child_by_field_name("function") else {
                 return Vec::new();
             };
             if let Some((object, member)) = member_access(function, source) {
+                let owners = expression_type_refs(object, ctx, depth + 1);
+                if is_di_member(&member)
+                    && !facts
+                        .methods
+                        .iter()
+                        .any(|m| m.name == member && owners.contains(&m.owner))
+                {
+                    let di_types = di_call_types(node, source, facts, imports);
+                    if !di_types.is_empty() {
+                        return di_types;
+                    }
+                }
                 if let Some(factory) = namespace_call_ref(object, &member, source, imports) {
                     vec![factory]
                 } else {
-                    let owners = expression_type_refs(object, ctx, depth + 1);
                     let mut returns = Vec::new();
                     for owner in owners {
                         let methods = facts
@@ -1142,6 +1263,143 @@ fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize
     result.sort();
     result.dedup();
     result
+}
+
+fn owner_is_dynamic(owner: &str, facts: &TsTypeFacts, depth: usize) -> bool {
+    if depth > 8 || owner == "@dynamic" {
+        return owner == "@dynamic";
+    }
+    facts.aliases.get(owner).is_some_and(|types| {
+        types
+            .iter()
+            .any(|ty| owner_is_dynamic(ty, facts, depth + 1))
+    })
+}
+
+fn is_di_member(member: &str) -> bool {
+    matches!(
+        member,
+        "get" | "resolve" | "resolveSync" | "inject" | "locate"
+    )
+}
+
+fn di_call_types(
+    node: Node<'_>,
+    source: &str,
+    facts: &TsTypeFacts,
+    imports: &[ModuleClause],
+) -> Vec<String> {
+    let mut types = node
+        .child_by_field_name("type_arguments")
+        .map(|args| ts_type_refs(text(args, source).trim_matches(['<', '>'])))
+        .unwrap_or_default();
+    let Some(arguments) = node.child_by_field_name("arguments") else {
+        return types;
+    };
+    if types.is_empty()
+        && let Some(token) = arguments.named_child(0)
+    {
+        match token.kind() {
+            "identifier" | "type_identifier" => {
+                let name = text(token, source);
+                if facts.types.contains_key(name)
+                    || facts.aliases.contains_key(name)
+                    || imports
+                        .iter()
+                        .any(|clause| clause.names.iter().any(|binding| binding.local == name))
+                {
+                    types.push(name.to_owned());
+                }
+            }
+            "string" | "string_fragment" | "template_string" => {
+                let token = unquote_js_str(text(token, source));
+                if !token.is_empty() {
+                    types.push(format!("@di-string:{token}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    types.sort();
+    types.dedup();
+    types
+        .into_iter()
+        .map(|ty| {
+            if ty.starts_with("@di-string:") {
+                ty
+            } else {
+                format!("@di:{ty}")
+            }
+        })
+        .collect()
+}
+
+fn unresolved_member_detail(owners: &[String], facts: &TsTypeFacts) -> Option<&'static str> {
+    if owners.iter().any(|owner| owner_is_dynamic(owner, facts, 0)) {
+        Some("unresolved:unknown_receiver_type")
+    } else if owners.iter().any(|owner| {
+        owner.starts_with("@member:") || owner.starts_with("@property:") || owner.starts_with("@di")
+    }) {
+        Some("unresolved:dynamic_dispatch")
+    } else {
+        None
+    }
+}
+
+fn is_unresolved_builtin(receiver: Node<'_>, member: &str, source: &str) -> bool {
+    const RECEIVERS: &[&str] = &[
+        "Array",
+        "Boolean",
+        "Buffer",
+        "Date",
+        "JSON",
+        "Math",
+        "Number",
+        "Object",
+        "Promise",
+        "Reflect",
+        "RegExp",
+        "Set",
+        "String",
+        "Symbol",
+        "console",
+        "document",
+        "globalThis",
+        "Intl",
+        "Map",
+        "process",
+        "window",
+        "WeakMap",
+        "WeakSet",
+    ];
+    const MEMBERS: &[&str] = &[
+        "at",
+        "catch",
+        "concat",
+        "entries",
+        "every",
+        "filter",
+        "finally",
+        "forEach",
+        "includes",
+        "indexOf",
+        "join",
+        "keys",
+        "map",
+        "reduce",
+        "slice",
+        "some",
+        "then",
+        "toLocaleString",
+        "toString",
+        "values",
+        "valueOf",
+    ];
+    let receiver_name = receiver
+        .kind()
+        .eq("identifier")
+        .then(|| text(receiver, source));
+    receiver_name.is_some_and(|name| RECEIVERS.contains(&name)) || MEMBERS.contains(&member)
 }
 
 fn parse_ts_file(grammar: GrammarId, source: &str) -> ParsedTsFile {
@@ -1550,6 +1808,7 @@ fn collect_usages(
                     .to_owned(),
                     line,
                     node.start_byte(),
+                    scope,
                     class.map(str::to_owned),
                     ident.to_owned(),
                     kind,
@@ -1625,7 +1884,12 @@ fn collect_usages(
                 updates.parents.insert(next_scope, scope);
                 scopes.push((depth, next_scope));
                 if let Some(params) = node.child_by_field_name("parameters") {
-                    for (param, types, _) in parameter_items(params, source) {
+                    for (param, mut types, _) in parameter_items(params, source) {
+                        if (types.is_empty() || types == ["@dynamic"])
+                            && let Some(hint) = jsdoc_type(node, source, Some(&param))
+                        {
+                            types = hint;
+                        }
                         bind(&mut updates, next_scope, param, node.start_byte(), types);
                     }
                 }
@@ -1730,12 +1994,46 @@ fn collect_usages(
                 } else {
                     "constructor"
                 };
+                if let Some(function) = field(node, "function", source) {
+                    let callback_arg = match function.rsplit('.').next().unwrap() {
+                        "queueMicrotask"
+                        | "setTimeout"
+                        | "setInterval"
+                        | "setImmediate"
+                        | "requestAnimationFrame"
+                        | "then"
+                        | "catch"
+                        | "finally"
+                        | "forEach"
+                        | "map"
+                        | "filter"
+                        | "reduce" => Some(0),
+                        "on" | "once" | "addEventListener" => Some(1),
+                        _ => None,
+                    };
+                    if let Some(index) = callback_arg
+                        && let Some(args) = node.child_by_field_name("arguments")
+                        && let Some(arg) = args
+                            .named_children(&mut args.walk())
+                            .filter(|n| !n.is_extra())
+                            .nth(index)
+                        && matches!(arg.kind(), "identifier" | "member_expression")
+                    {
+                        usage(&format!("@callback:{}", text(arg, source)), EdgeKind::Calls);
+                    }
+                }
                 if node.kind() == "call_expression"
                     && let Some(function) = node.child_by_field_name("function")
                     && let Some((receiver, member)) = member_access(function, source)
                 {
                     let object = text(receiver, source);
-                    if object == "this"
+                    if (object == "this"
+                        && class.is_some_and(|owner| {
+                            facts
+                                .methods
+                                .iter()
+                                .any(|m| m.owner == owner && m.name == member)
+                        }))
                         || namespace_call_ref(receiver, &member, source, imports).is_some()
                     {
                         usage(&format!("{object}.{member}"), EdgeKind::Calls);
@@ -1750,8 +2048,36 @@ fn collect_usages(
                             node.start_byte(),
                         ));
                     }
+                } else if let Some(function) = node.child_by_field_name(key)
+                    && function.kind() == "subscript_expression"
+                    && let Some(index) = function.child_by_field_name("index")
+                    && index.kind() == "identifier"
+                {
+                    raw_usages.push((
+                        caller.to_owned(),
+                        line,
+                        node.start_byte(),
+                        scope,
+                        class.map(str::to_owned),
+                        format!("@runtime:{}", text(index, source)),
+                        EdgeKind::References,
+                    ));
                 } else if let Some(full) = field(node, key, source) {
                     usage(full, EdgeKind::Calls);
+                }
+            }
+            "jsx_attribute" => {
+                if let Some(attr) = node.named_child(0)
+                    && text(attr, source)
+                        .strip_prefix("on")
+                        .and_then(|s| s.as_bytes().first())
+                        .is_some_and(u8::is_ascii_uppercase)
+                    && let Some(expr) = node.named_child(1).filter(|n| n.kind() == "jsx_expression")
+                    && let Some(arg) = expr
+                        .named_child(0)
+                        .filter(|n| matches!(n.kind(), "identifier" | "member_expression"))
+                {
+                    usage(&format!("@callback:{}", text(arg, source)), EdgeKind::Calls);
                 }
             }
             "jsx_opening_element" | "jsx_self_closing_element" => {
@@ -1778,9 +2104,20 @@ fn collect_usages(
 
     let mut usages = raw_usages
         .into_iter()
-        .filter_map(|(caller, line, pos, class, ident, kind)| {
+        .filter_map(|(caller, line, pos, scope, class, ident, kind)| {
+            let callback = ident.starts_with("@callback:");
+            let ident = if callback {
+                ident["@callback:".len()..].to_owned()
+            } else {
+                ident
+            };
             let root = ident.split('.').next().unwrap();
-            let target = if aliases.contains(root) || aliases.contains(ident.as_str()) {
+            let target = if let Some(member) = ident.strip_prefix("@runtime:") {
+                TsTarget::UnresolvedMember {
+                    member: member.to_owned(),
+                    detail: "unresolved:dynamic_dispatch",
+                }
+            } else if aliases.contains(root) || aliases.contains(ident.as_str()) {
                 TsTarget::Imported(ident)
             } else if kind == EdgeKind::ImplementsTrait {
                 TsTarget::Local {
@@ -1799,7 +2136,25 @@ fn collect_usages(
                     Some(_) => return None,
                     None => (None, ident.as_str(), false),
                 };
-                let (span, target_line) = defs.get(&(owner.clone(), name.to_owned()))?.as_ref()?;
+                let definition = defs
+                    .get(&(owner.clone(), name.to_owned()))
+                    .and_then(Option::as_ref);
+                if definition.is_none()
+                    && owner.is_none()
+                    && latest_variable_types(scope, name, pos, &updates).is_some()
+                {
+                    return Some(TsUsage {
+                        callback,
+                        caller,
+                        line,
+                        kind: EdgeKind::References,
+                        target: TsTarget::UnresolvedMember {
+                            member: name.to_owned(),
+                            detail: "unresolved:dynamic_dispatch",
+                        },
+                    });
+                }
+                let (span, target_line) = definition?;
                 if span.contains(&pos) {
                     return None;
                 }
@@ -1819,6 +2174,7 @@ fn collect_usages(
                 }
             };
             Some(TsUsage {
+                callback,
                 caller,
                 line,
                 kind,
@@ -1841,14 +2197,22 @@ fn collect_usages(
             },
             0,
         );
-        if !owners.is_empty() {
-            usages.push(TsUsage {
-                caller,
-                line,
-                kind: EdgeKind::Calls,
-                target: TsTarget::TypedMember { owners, member },
-            });
-        }
+        usages.push(TsUsage {
+            callback: false,
+            caller,
+            line,
+            kind: EdgeKind::Calls,
+            target: TsTarget::TypedMember {
+                report_unresolved: !is_unresolved_builtin(receiver, &member, source)
+                    && !matches!(
+                        receiver.kind(),
+                        "string" | "array" | "number" | "template_string"
+                    )
+                    && (owners.is_empty() || !owners.iter().all(|owner| owner == "@builtin")),
+                owners,
+                member,
+            },
+        });
     }
     usages
 }
@@ -1966,13 +2330,117 @@ fn resolve_export<'a>(
     Some((path.into(), symbol.into(), line, detail))
 }
 
+fn generic_instance(name: &str) -> Option<(&str, Vec<&str>)> {
+    let (base, inner) = name
+        .strip_prefix("@generic:")?
+        .strip_suffix('>')?
+        .split_once('<')?;
+    let mut depth = 0i32;
+    let args = inner
+        .split(|ch| match ch {
+            '<' | '(' | '[' | '{' => {
+                depth += 1;
+                false
+            }
+            '>' | ')' | ']' | '}' => {
+                depth -= 1;
+                false
+            }
+            ',' => depth == 0,
+            _ => false,
+        })
+        .map(str::trim)
+        .collect();
+    Some((base, args))
+}
+
 struct TypeResolver<'a> {
     files: HashMap<&'a str, &'a ParsedTsFile>,
     modules: HashMap<(&'a str, &'a str), (String, String)>,
     members: HashMap<(&'a str, &'a str, &'a str), Vec<&'a TsMethod>>,
 }
 
-impl TypeResolver<'_> {
+impl<'a> TypeResolver<'a> {
+    fn member_methods(
+        &self,
+        path: &str,
+        owner: &str,
+        member: &str,
+        resolve: &mut impl FnMut(&str, &str, &str) -> Option<TsExportOrigin>,
+        depth: usize,
+        out: &mut Vec<(String, &'a TsMethod)>,
+    ) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        if let Some(methods) = self.members.get(&(path, owner, member)) {
+            out.extend(methods.iter().map(|&method| (path.to_owned(), method)));
+            return false;
+        }
+        let mut uncertain = self.files[path].type_facts.mixed.contains(owner);
+        if let Some(bases) = self.files[path].type_facts.bases.get(owner) {
+            for base in bases {
+                let mut parents = Vec::new();
+                self.expand(path, base, resolve, depth + 1, &mut parents);
+                for (file, name) in parents {
+                    uncertain |= self.member_methods(&file, &name, member, resolve, depth + 1, out);
+                }
+            }
+        }
+        uncertain
+    }
+
+    fn external_type(&self, path: &str, name: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if name == "@builtin" {
+            return true;
+        }
+        let file = self.files[path];
+        if let Some(rest) = name.strip_prefix("@factory:") {
+            let Some((index, _)) = rest.split_once(':') else {
+                return false;
+            };
+            return index
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| file.imports.get(i))
+                .is_some_and(|clause| {
+                    !self
+                        .modules
+                        .contains_key(&(path, clause.specifier.as_str()))
+                });
+        }
+        if let Some(rest) = name
+            .strip_prefix("@member:")
+            .or_else(|| name.strip_prefix("@property:"))
+        {
+            return rest
+                .rsplit_once(':')
+                .is_some_and(|(owner, _)| self.external_type(path, owner, depth + 1));
+        }
+        if let Some(rest) = name
+            .strip_prefix("@di:")
+            .or_else(|| name.strip_prefix("@di-string:"))
+        {
+            return self.external_type(path, rest, depth + 1);
+        }
+        if let Some(alias) = file.type_facts.aliases.get(name) {
+            return !alias.is_empty()
+                && alias
+                    .iter()
+                    .all(|ty| self.external_type(path, ty, depth + 1));
+        }
+        let local = name.split('.').next().unwrap_or(name);
+        file.imports.iter().any(|clause| {
+            clause.names.iter().any(|binding| binding.local == local)
+                && !self
+                    .modules
+                    .contains_key(&(path, clause.specifier.as_str()))
+        })
+    }
+
     fn expand(
         &self,
         path: &str,
@@ -1986,7 +2454,11 @@ impl TypeResolver<'_> {
         }
         let file = self.files[path];
         let mut next = |file: &str, ty: &str| self.expand(file, ty, resolve, depth + 1, out);
-        if let Some(alias) = file.type_facts.aliases.get(name) {
+        if let Some((base, _)) = generic_instance(name) {
+            next(path, base);
+        } else if let Some(token) = name.strip_prefix("@di:") {
+            self.expand(path, token, resolve, depth + 1, out);
+        } else if let Some(alias) = file.type_facts.aliases.get(name) {
             for ty in alias {
                 next(path, ty);
             }
@@ -2014,22 +2486,43 @@ impl TypeResolver<'_> {
             let mut owners = Vec::new();
             self.expand(path, receiver, resolve, depth + 1, &mut owners);
             for (file, owner) in owners {
-                if name.starts_with("@property:") {
+                let instance = generic_instance(receiver);
+                let property = name.starts_with("@property:");
+                let mut methods = Vec::new();
+                if !property
+                    && self.member_methods(&file, &owner, member, resolve, depth + 1, &mut methods)
+                {
+                    continue;
+                }
+                let mut expand_type = |origin: &str, ty: &str| {
+                    if let Some((_, args)) = &instance
+                        && origin == file
+                        && let Some(parameters) =
+                            self.files[origin].type_facts.parameters.get(&owner)
+                        && let Some(index) = parameters.iter().position(|p| p == ty)
+                        && let Some(arg) = args.get(index)
+                    {
+                        for item in ts_type_refs(arg) {
+                            self.expand(path, &item, resolve, depth + 1, out);
+                        }
+                    } else {
+                        self.expand(origin, ty, resolve, depth + 1, out);
+                    }
+                };
+                if property {
                     if let Some(types) = self.files[file.as_str()]
                         .type_facts
                         .properties
-                        .get(&(owner, member.into()))
+                        .get(&(owner.clone(), member.into()))
                     {
                         for ty in types {
-                            self.expand(&file, ty, resolve, depth + 1, out);
+                            expand_type(&file, ty);
                         }
                     }
-                } else if let Some(methods) =
-                    self.members.get(&(file.as_str(), owner.as_str(), member))
-                {
-                    for method in methods {
+                } else {
+                    for (method_file, method) in methods {
                         for ty in &method.return_types {
-                            self.expand(&file, ty, resolve, depth + 1, out);
+                            expand_type(&method_file, ty);
                         }
                     }
                 }
@@ -2198,6 +2691,7 @@ fn index_typescript_worktree_inner(
                 to_symbol.clone(),
                 to_line,
                 kind,
+                source == EdgeSource::DynamicCandidate,
             )) {
                 edges.push(SemanticEdge::new(
                     (rel.clone(), caller, line),
@@ -2279,7 +2773,32 @@ fn index_typescript_worktree_inner(
                             .and_then(|(path, via)| resolve(path, "default", via))
                     }
                 }
-                TsTarget::TypedMember { owners, member } => {
+                TsTarget::TypedMember {
+                    owners,
+                    member,
+                    report_unresolved,
+                } => {
+                    // A single locally declared method needs neither alias expansion
+                    // nor hierarchy lookup. Use the same evidence as the general path.
+                    if let [owner] = owners.as_slice()
+                        && let Some(methods) = types.members.get(&(rel, owner, member))
+                        && let [method] = methods.as_slice()
+                        && !file.type_facts.aliases.contains_key(owner)
+                    {
+                        link(
+                            &usage.caller,
+                            usage.line,
+                            usage.kind,
+                            (
+                                rel.clone(),
+                                format!("{owner}.{member}"),
+                                method.line,
+                                format!("ts_typed_member:{owner}.{member}"),
+                            ),
+                            EdgeSource::SyntaxInferred,
+                        );
+                        continue;
+                    }
                     let declared_alternatives = owners.len();
                     let mut resolved = Vec::new();
                     for owner in owners {
@@ -2287,28 +2806,58 @@ fn index_typescript_worktree_inner(
                     }
                     resolved.sort_unstable();
                     resolved.dedup();
-                    let owners = resolved;
-                    let mut ambiguous = declared_alternatives > 1 || owners.len() > 1;
+                    let mut ambiguous = declared_alternatives > 1
+                        || resolved.len() > 1
+                        || owners
+                            .iter()
+                            .any(|owner| owner.contains("@di:") || owner.contains("@di-string:"));
                     let mut targets = Vec::new();
-                    for (owner_file, owner_type) in owners {
-                        if let Some(methods) = types.members.get(&(
-                            owner_file.as_str(),
-                            owner_type.as_str(),
-                            member.as_str(),
-                        )) {
+                    for (owner_file, owner_type) in resolved {
+                        let mut methods = Vec::new();
+                        ambiguous |= types.member_methods(
+                            &owner_file,
+                            &owner_type,
+                            member,
+                            &mut resolve,
+                            0,
+                            &mut methods,
+                        );
+                        if !methods.is_empty() {
                             ambiguous |= methods.len() > 1;
-                            for method in methods {
+                            for (method_file, method) in methods {
                                 targets.push((
-                                    owner_file.clone(),
-                                    format!("{owner_type}.{member}"),
+                                    method_file,
+                                    format!("{}.{member}", method.owner),
                                     method.line,
-                                    format!("ts_typed_member:{owner_type}.{member}"),
+                                    format!("ts_typed_member:{}.{member}", method.owner),
                                 ));
                             }
                         }
                     }
                     targets.sort();
                     targets.dedup();
+                    if targets.is_empty()
+                        && *report_unresolved
+                        && (owners.is_empty()
+                            || !owners
+                                .iter()
+                                .all(|owner| types.external_type(rel, owner, 0)))
+                    {
+                        let detail = unresolved_member_detail(owners, &file.type_facts).unwrap_or(
+                            if owners.is_empty() {
+                                "unresolved:unknown_receiver_type"
+                            } else {
+                                "unresolved:dynamic_dispatch"
+                            },
+                        );
+                        link(
+                            &usage.caller,
+                            usage.line,
+                            EdgeKind::References,
+                            (String::new(), member.clone(), 0, detail.into()),
+                            EdgeSource::SyntaxInferred,
+                        );
+                    }
                     let source = if ambiguous {
                         EdgeSource::DynamicCandidate
                     } else {
@@ -2319,15 +2868,25 @@ fn index_typescript_worktree_inner(
                     }
                     continue;
                 }
+                TsTarget::UnresolvedMember { member, detail } => {
+                    link(
+                        &usage.caller,
+                        usage.line,
+                        EdgeKind::References,
+                        (String::new(), member.clone(), 0, (*detail).into()),
+                        EdgeSource::SyntaxInferred,
+                    );
+                    continue;
+                }
             };
-            if let Some(target) = target {
-                link(
-                    &usage.caller,
-                    usage.line,
-                    usage.kind,
-                    target,
-                    EdgeSource::SyntaxInferred,
-                );
+            if let Some(mut target) = target {
+                let source = if usage.callback {
+                    target.3.insert_str(0, "ts_callback|");
+                    EdgeSource::DynamicCandidate
+                } else {
+                    EdgeSource::SyntaxInferred
+                };
+                link(&usage.caller, usage.line, usage.kind, target, source);
             }
         }
     }
@@ -2673,6 +3232,160 @@ function stale(value: any) { let local: First = new First(); local = value.creat
                 .iter()
                 .any(|edge| edge.from_symbol == "stale" && edge.to_symbol == "First.act")
         );
+        let unknown = data
+            .edges
+            .iter()
+            .find(|edge| edge.from_symbol == "unknown" && edge.to_symbol == "act")
+            .expect("unknown receiver should leave reference evidence");
+        assert_eq!(unknown.kind, EdgeKind::References);
+        assert_eq!(unknown.source, EdgeSource::SyntaxInferred);
+        assert!(unknown.to_file.is_empty());
+        assert_eq!(unknown.to_line, 0);
+        assert_eq!(unknown.detail, "unresolved:unknown_receiver_type");
+    }
+
+    #[test]
+    fn dynamic_di_calls_and_runtime_member_chains_leave_reference_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("main.ts"),
+            r#"function dynamic(container: any) {
+  const service = container.get('PaymentService');
+  service.pay();
+}
+function runtime(value: unknown) { value.act(); }
+function builtin(value: any) { value.map(String); }
+"#,
+        );
+        let data = index_typescript_worktree(dir.path(), "dynamic-di").unwrap();
+        let evidence: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::References)
+            .map(|edge| {
+                (
+                    edge.from_symbol.as_str(),
+                    edge.to_symbol.as_str(),
+                    edge.to_file.as_str(),
+                    edge.to_line,
+                    edge.detail.as_str(),
+                )
+            })
+            .collect();
+        assert!(evidence.contains(&("dynamic", "get", "", 0, "unresolved:unknown_receiver_type")));
+        assert!(evidence.contains(&("dynamic", "pay", "", 0, "unresolved:dynamic_dispatch")));
+        assert!(evidence.contains(&("runtime", "act", "", 0, "unresolved:unknown_receiver_type")));
+        assert!(
+            !evidence
+                .iter()
+                .any(|(caller, member, ..)| { *caller == "builtin" && *member == "map" })
+        );
+    }
+
+    #[test]
+    fn class_and_generic_di_tokens_resolve_while_string_tokens_remain_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("main.ts"),
+            r#"class PaymentService { pay() {} }
+declare const container: { get<T>(): T; resolve<T>(): T };
+function classToken() { container.get(PaymentService).pay(); }
+function genericToken() { container.get<PaymentService>().pay(); }
+function stringToken() { container.get('PaymentService').pay(); }
+"#,
+        );
+        let data = index_typescript_worktree(dir.path(), "di-tokens").unwrap();
+        let class_calls: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|edge| edge.from_symbol == "classToken" && edge.kind == EdgeKind::Calls)
+            .map(|edge| edge.to_symbol.as_str())
+            .collect();
+        assert!(
+            class_calls.contains(&"PaymentService.pay"),
+            "{class_calls:?}"
+        );
+        let generic_calls: Vec<_> = data
+            .edges
+            .iter()
+            .filter(|edge| edge.from_symbol == "genericToken" && edge.kind == EdgeKind::Calls)
+            .map(|edge| edge.to_symbol.as_str())
+            .collect();
+        assert!(
+            generic_calls.contains(&"PaymentService.pay"),
+            "{generic_calls:?}"
+        );
+        let string_edge = data
+            .edges
+            .iter()
+            .find(|edge| edge.from_symbol == "stringToken" && edge.to_symbol == "pay")
+            .expect("string DI token should remain unresolved evidence");
+        assert_eq!(string_edge.kind, EdgeKind::References);
+        assert_eq!(string_edge.source, EdgeSource::SyntaxInferred);
+        assert_eq!(string_edge.detail, "unresolved:dynamic_dispatch");
+    }
+
+    #[test]
+    fn jsx_and_mixin_calls_are_candidates_but_regular_inheritance_is_inferred() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("view.tsx"),
+            r#"class Base { submit(){} }
+class Plain extends Base {}
+class Mixed extends WithAudit(Base) {}
+function onSave(plain:Plain, mixed:Mixed) { plain.submit(); mixed.submit(); }
+export function Panel() { return <button onClick={onSave} data-label={onSave} />; }
+"#,
+        );
+        let s = index_typescript_worktree(dir.path(), "jsx").unwrap();
+        let has = |from: &str, to: &str, source| {
+            s.edges
+                .iter()
+                .any(|e| e.from_symbol == from && e.to_symbol == to && e.source == source)
+        };
+        assert!(
+            has("Panel", "onSave", EdgeSource::DynamicCandidate),
+            "{:?}",
+            s.edges
+        );
+        assert!(has("onSave", "Base.submit", EdgeSource::SyntaxInferred));
+        assert!(has("onSave", "Base.submit", EdgeSource::DynamicCandidate));
+    }
+
+    #[test]
+    fn generic_returns_jsdoc_and_callback_sites_remain_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("box.ts"),
+            "export class Box<T> { get(): T { throw Error(); } }",
+        );
+        write_file(
+            dir.path().join("main.ts"),
+            r#"import {Box} from './box';
+class Service { pay(){} }
+export function go(box: Box<Service>) { box.get().pay(); }
+/** @param {Service} srv */
+export function documented(srv) { srv.pay(); }
+/** @returns {Service} */
+function create() { return lookup(); }
+export function later() { create().pay(); }
+export function schedule() { queueMicrotask(later); setTimeout(later, 2); }
+"#,
+        );
+        let snap = index_typescript_worktree(dir.path(), "ts-types").unwrap();
+        for caller in ["go", "documented", "later"] {
+            assert!(
+                snap.edges.iter().any(|e| e.from_symbol == caller
+                    && e.to_symbol == "Service.pay"
+                    && e.kind == EdgeKind::Calls),
+                "{caller} {:?}",
+                snap.edges
+            );
+        }
+        assert!(snap.edges.iter().any(|e| e.from_symbol == "schedule"
+            && e.to_symbol == "later"
+            && e.source == EdgeSource::DynamicCandidate
+            && e.detail.starts_with("ts_callback")));
     }
 
     #[test]

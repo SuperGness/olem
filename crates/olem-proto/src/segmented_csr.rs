@@ -1116,20 +1116,23 @@ impl SegmentedSemanticGraph {
                 let edge = self.edge_at(key);
                 let to_file = arena.file_str(edge.to_file);
                 if (to_file.is_empty() || (has_symbols && in_file_scope(edge.to_file)))
-                    && seeds.matches(arena.sym_str(edge.to_sym))
+                    && (seeds.matches(arena.sym_str(edge.to_sym)) || edge.unresolved_call(arena))
                 {
                     edge_keys.push(key);
                 }
             }
         }
-        let callers = edge_keys.iter().map(|&key| {
-            let edge = self.edge_at(key);
-            let target = arena.sym_str(edge.to_sym);
-            if seeds.matches(target) || edge.kind() == EdgeKind::ImplementsTrait {
-                traits.insert_trait_target(target);
-            }
-            (arena.file_str(edge.from_file), arena.sym_str(edge.from_sym))
-        });
+        let callers = edge_keys
+            .iter()
+            .filter(|&&key| !self.edge_at(key).unresolved_call(arena))
+            .map(|&key| {
+                let edge = self.edge_at(key);
+                let target = arena.sym_str(edge.to_sym);
+                if seeds.matches(target) || edge.kind() == EdgeKind::ImplementsTrait {
+                    traits.insert_trait_target(target);
+                }
+                (arena.file_str(edge.from_file), arena.sym_str(edge.from_sym))
+            });
         let second = self.second_hop_edge_keys(arena, callers);
         edge_keys.extend(second);
         edge_keys.extend(trait_keys(

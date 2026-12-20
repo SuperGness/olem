@@ -1325,6 +1325,17 @@ pub struct SemanticEdge {
 }
 
 impl SemanticEdge {
+    /// Unbound calls retain the method name for reverse lookup, never a guessed destination.
+    pub fn unresolved_reason(&self) -> Option<&str> {
+        if self.kind != EdgeKind::References || !self.to_file.is_empty() {
+            return None;
+        }
+        self.detail
+            .strip_prefix("hop2|")
+            .unwrap_or(&self.detail)
+            .strip_prefix("unresolved:")
+    }
+
     /// Each endpoint is a (file, symbol, line) tuple. Keep origin and destination
     /// together when building edges from either parsed source or stored records.
     pub fn new(

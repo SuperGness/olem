@@ -133,6 +133,10 @@ MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出�
 - `edges` 按层级或路径顺序返回调用位置和来源。导入、普通引用和历史共变不会形成调用路径。动态候选单独列在 `candidates` 中。路径查询返回 `path_found`，若搜索受限且未找到路径，则不提供否定结论。
 - `analysis.scan_complete` 只说明指定范围内的静态索引查询是否完成。请同时查看 `scope_limited`、`truncated` 和 `unresolved_reasons`。即使没有返回调用，运行时注入、反射或动态下标仍可能引用目标。删除符号前应核对这些用法。
 
+例如，查询 `PaymentService.pay` 时，`p: PaymentService` 上的 `p.pay()` 可通过类型推断确定目标。若代码从容器按字符串取出服务再调用 `pay()`，分析器会保留调用位置，在 `candidates` 中给出 `dynamic_dispatch` 或 `unknown_receiver_type`，并将 `scan_complete` 设为 `false`。这些候选不会用于推导下一层调用或证明路径存在。仅有方法名时，同名方法的查询都可能看到这条候选。
+
+TypeScript 支持类继承、泛型成员返回值、JSDoc 参数和返回类型，以及定时器、Promise 和事件注册中的具名回调。容器传入类或泛型参数时可定位候选类型。PHP 可从 `app(Service::class)` 和 `$container->get(Service::class)` 推断类型。Java 可识别 `getBean(Service.class)` 等调用。参数数量相同的重载只有在实参类型与签名唯一匹配时才会选中，无法确认的调用保留为候选。
+
 ### 控制输出和查看测试依据
 
 ```ts

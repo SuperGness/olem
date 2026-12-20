@@ -48,6 +48,22 @@ fn run(graph: &Arc<SegmentedSemanticGraph>, name: &str, q: CallQuery) -> ImpactR
 }
 
 #[test]
+fn direct_and_dynamic_calls_on_one_line_preserve_both_kinds_of_evidence() {
+    let direct = edge("A", 2, "B");
+    let mut candidate = direct.clone();
+    candidate.source = EdgeSource::DynamicCandidate;
+    let g = graph(vec![direct, candidate], vec![def("B", 1, "fn B()")]);
+    let result = run(&g, "B", CallQuery::default());
+    let analysis = result.analysis.unwrap();
+    assert_eq!(analysis.inferred_calls, 1);
+    assert_eq!(analysis.unresolved_candidates, 1);
+    assert!(!analysis.scan_complete);
+    let walk = result.traversal.unwrap();
+    assert_eq!(walk.edges.len(), 1);
+    assert_eq!(walk.candidates.len(), 1);
+}
+
+#[test]
 fn compact_budget_preserves_counts_and_keeps_references_out_of_the_walk() {
     let mut edges = (2..42).map(|line| edge("A", line, "B")).collect::<Vec<_>>();
     let mut reference = edge("A", 42, "C");

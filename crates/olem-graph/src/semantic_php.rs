@@ -12,7 +12,7 @@ use crate::semantic_common::{
     optional_file, read_config, relative_source_path,
 };
 
-pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v4";
+pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v5";
 
 pub(crate) fn is_php_source(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
@@ -131,6 +131,7 @@ struct PhpTopConstInfo {
 
 #[derive(Debug, Clone)]
 enum PhpReceiver {
+    Unknown,
     This,
     ThisProp(String),
     Types(Vec<String>),
@@ -1007,21 +1008,48 @@ impl<'s> PhpFileParser<'s> {
         }
         let mut value = self.walk(node, body, locals);
         for (call, object) in chain.into_iter().rev() {
-            value = value.and_then(|receiver| {
+            value = (|| {
                 let name = call
                     .child_by_field_name("name")
                     .filter(|n| n.kind() == "name")?;
-                Some(body.record(
+                let result = body.record(
                     call,
-                    PhpUse::Method(receiver, self.text(name).into(), Dispatch::Instance),
-                ))
-            });
+                    PhpUse::Method(
+                        value.take().unwrap_or(PhpReceiver::Unknown),
+                        self.text(name).into(),
+                        Dispatch::Instance,
+                    ),
+                );
+                Some(self.service_token(call, self.text(name)).unwrap_or(result))
+            })();
             let mut cursor = call.walk();
             for child in call.named_children(&mut cursor).filter(|n| *n != object) {
                 self.walk(child, body, locals);
             }
         }
         value
+    }
+
+    fn service_token(&self, call: Node<'_>, name: &str) -> Option<PhpReceiver> {
+        if !matches!(
+            name.trim_start_matches('\\'),
+            "get" | "make" | "resolve" | "app" | "getInstance"
+        ) {
+            return None;
+        }
+        let token = call
+            .child_by_field_name("arguments")?
+            .named_child(0)?
+            .named_child(0)?;
+        if token.kind() != "class_constant_access_expression"
+            || !self
+                .text(token.named_child(1)?)
+                .eq_ignore_ascii_case("class")
+        {
+            return None;
+        }
+        let class = token.named_child(0)?;
+        is_php_name(class).then(|| PhpReceiver::Types(vec![self.text(class).into()]))
     }
 
     fn function_call(
@@ -1055,7 +1083,8 @@ impl<'s> PhpFileParser<'s> {
                     signature: first_line_header(node, self.source),
                 });
             } else {
-                result = Some(body.record(node, PhpUse::Function(name.into())));
+                let call = body.record(node, PhpUse::Function(name.into()));
+                result = Some(self.service_token(node, name).unwrap_or(call));
             }
         }
         if let Some(args) = args {
@@ -1676,6 +1705,7 @@ fn resolve(
                 let source = EdgeSource::SyntaxInferred;
                 if let PhpUse::Method(receiver, name, dispatch) = site {
                     let mut receiver_types: Vec<&PhpTypeInfo> = match receiver {
+                        PhpReceiver::Unknown => Vec::new(),
                         PhpReceiver::Types(raw) => {
                             raw.iter().filter_map(|raw| class(raw)).collect()
                         }
@@ -1689,7 +1719,17 @@ fn resolve(
                         a.fqn.to_ascii_lowercase().cmp(&b.fqn.to_ascii_lowercase())
                     });
                     receiver_types.dedup_by(|a, b| a.fqn.eq_ignore_ascii_case(&b.fqn));
-                    let dynamic_receiver = receiver_types.len() > 1;
+                    if receiver_types.is_empty() && matches!(dispatch, Dispatch::Instance) {
+                        graph.link(
+                            origin,
+                            ("", name, 0),
+                            EdgeKind::References,
+                            EdgeSource::SyntaxInferred,
+                            "unresolved:unknown_receiver_type".to_string(),
+                        );
+                    }
+                    let dynamic_receiver = receiver_types.len() > 1
+                        || matches!(receiver, PhpReceiver::Types(raw) if raw.len() > 1);
                     let mut result_types = Vec::new();
                     for ty in receiver_types {
                         let Some((owner, method)) = find_member(&ty.fqn, name, true) else {
@@ -2313,6 +2353,39 @@ class CheckoutService {
         let (cfg2, tree2) = compute_php_stamps(root);
         assert_eq!(cfg1, cfg2);
         assert_ne!(tree1, tree2);
+    }
+
+    #[test]
+    fn php_service_tokens_and_unknown_calls_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("services.php"),
+            r#"<?php
+namespace Sales;
+class Payment { function pay() {} }
+function run($container) {
+    $a = $container->get(Payment::class);
+    $a->pay();
+    app(Payment::class)->pay();
+    $container->get($runtime)->pay();
+}"#,
+        )
+        .unwrap();
+        let snap = index_php_worktree(dir.path(), "service-tokens").unwrap();
+        assert_eq!(
+            snap.edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && e.to_symbol == "Payment::pay")
+                .count(),
+            2,
+            "{:?}",
+            snap.edges
+        );
+        assert!(
+            snap.edges.iter().any(|e| e.from_line == 8
+                && e.to_symbol == "pay"
+                && e.unresolved_reason().is_some())
+        );
     }
 
     #[test]
