@@ -1526,6 +1526,9 @@ pub struct ImpactResponse {
     pub caller_slices: Vec<FileSliceResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub affected_tests: Vec<String>,
+    /// Tests linked through resolved module imports outside the projected call graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_imports: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggested_checks: Vec<SuggestedCheck>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

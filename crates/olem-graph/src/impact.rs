@@ -95,6 +95,7 @@ fn discover_affected_tests(
     touched_files: &BTreeSet<String>,
     touched_symbols: &BTreeSet<&str>,
     paths_only: bool,
+    test_imports: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
@@ -164,7 +165,8 @@ fn discover_affected_tests(
         }
         match try_load_search_text(&entry.abs_path) {
             Ok(Some(text)) if needles.iter().any(|n| text.contains(n)) => {
-                let linked = if is_ts_source_file(&rel) && !touched_files.is_empty() {
+                let module_import = is_ts_source_file(&rel) && !touched_files.is_empty();
+                let linked = if module_import {
                     let matched = |specifier: &str| {
                         let (config, known) = &*ts;
                         crate::semantic_ts::resolve_ts_module_specifier(
@@ -185,7 +187,7 @@ fn discover_affected_tests(
                     });
                     linked
                 };
-                linked.then(|| Ok(rel.into_owned()))
+                linked.then(|| Ok((rel.into_owned(), module_import)))
             }
             Err(err) => Some(Err(format!(
                 "affected test discovery incomplete: path={rel} error={err}"
@@ -202,7 +204,10 @@ fn discover_affected_tests(
     };
     for result in matched {
         match result {
-            Ok(path) => {
+            Ok((path, module_import)) => {
+                if module_import {
+                    test_imports.push(path.clone());
+                }
                 found.insert(path);
             }
             Err(err) => warnings.push(err),
@@ -437,6 +442,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         &touched,
         &symbols,
         target_symbols.is_empty(),
+        &mut response.test_imports,
         &mut response.warnings,
     );
     response.suggested_checks = build_offline_suggested_checks(

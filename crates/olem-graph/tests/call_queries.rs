@@ -145,6 +145,9 @@ fn recommendations_merge_evidence_and_count_hidden_tests_once() {
         serde_json::json!(["direct", "dependency", "co_change"])
     );
     let all = report(true);
+    assert!(summary["tests"][0].get("evidence").is_none());
+    assert_eq!(all["tests"][0]["evidence"][2]["confidence"], 0.75);
+    assert_eq!(all["tests"][1]["evidence"][0]["reason"], "indirect");
     assert_eq!(all["tests"][3]["path"], "history.test.ts");
     assert_eq!(all["tests"][4]["path"], "a.test.ts");
 }

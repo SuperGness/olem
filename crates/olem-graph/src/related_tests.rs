@@ -19,6 +19,8 @@ struct Recommendation<'a> {
     path: &'a str,
     rank: Reason,
     reasons: BTreeSet<Reason>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    evidence: Vec<serde_json::Value>,
 }
 
 /// Counts use the strongest reason once per test. Keep weaker evidence on
@@ -29,10 +31,26 @@ pub fn related_tests(
     limit: Option<usize>,
 ) -> anyhow::Result<String> {
     let mut rows = BTreeMap::<&str, BTreeSet<Reason>>::new();
+    let mut evidence = BTreeMap::<&str, Vec<serde_json::Value>>::new();
     for path in &response.affected_tests {
         let reasons = rows.entry(path.as_str()).or_default();
         if path.ends_with(" (inline unit tests)") {
             reasons.insert(Reason::Dependency);
+            if expand {
+                evidence
+                    .entry(path)
+                    .or_default()
+                    .push(serde_json::json!({"kind":"inline_tests"}));
+            }
+        }
+    }
+    for path in &response.test_imports {
+        rows.entry(path).or_default().insert(Reason::Dependency);
+        if expand {
+            evidence
+                .entry(path)
+                .or_default()
+                .push(serde_json::json!({"kind":"module_import"}));
         }
     }
     for edge in response.exact_edges.iter().chain(&response.inferred_edges) {
@@ -52,12 +70,27 @@ pub fn related_tests(
             _ => Reason::Lexical,
         };
         reasons.insert(reason);
+        if expand {
+            evidence
+                .entry(&edge.from_file)
+                .or_default()
+                .push(serde_json::json!({
+                    "kind":edge.kind,"reason":reason,"source":edge.source,
+                    "caller":edge.from_symbol,"line":edge.from_line,
+                    "target":edge.to_symbol,"file":edge.to_file,"target_line":edge.to_line
+                }));
+        }
     }
     for pair in &response.co_changes {
         if crate::impact::is_test_path(&pair.co_file) {
             rows.entry(&pair.co_file)
                 .or_default()
                 .insert(Reason::CoChange);
+            if expand {
+                evidence.entry(&pair.co_file).or_default().push(serde_json::json!({
+                    "kind":"co_change","file":pair.target_file,"support":pair.support,"confidence":pair.confidence
+                }));
+            }
         }
     }
     let mut counts = BTreeMap::<Reason, usize>::new();
@@ -73,6 +106,7 @@ pub fn related_tests(
                 path,
                 rank,
                 reasons,
+                evidence: evidence.remove(path).unwrap_or_default(),
             });
         }
     }
