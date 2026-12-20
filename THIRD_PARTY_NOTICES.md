@@ -4,7 +4,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 
 ## Summary
 
-- **External runtime & build crates audited**: 118
+- **External runtime & build crates audited**: 123
 - **Cargo legacy `/` separator crates parsed as SPDX `OR`**: 6
 - **Multi-license crates with copyleft branch excluded via permissive `OR` selection**: 0
 - **`uluru` (MPL-2.0) present in dependency graph**: No (verified absent)
@@ -52,6 +52,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | `MIT` |
 | `arrayvec` | `0.7.9` | `MIT OR Apache-2.0` | `MIT` |
 | `ast-grep-core` | `0.51.3` | `MIT` | `MIT` |
+| `base64` | `0.23.1` | `MIT OR Apache-2.0` | `MIT` |
 | `bit-set` | `0.11.1` | `Apache-2.0 OR MIT` | `MIT` |
 | `bit-vec` | `0.10.2` | `Apache-2.0 OR MIT` | `MIT` |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | `MIT` |
@@ -114,7 +115,9 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `rquickjs-core` | `0.15.0` | `MIT` | `MIT` |
 | `rquickjs-sys` | `0.15.0` | `MIT` | `MIT` |
 | `rusqlite` | `0.43.0` | `MIT` | `MIT` |
+| `rustc-hash` | `2.1.5` | `Apache-2.0 OR MIT` | `MIT` |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | `MIT` |
+| `ruzstd` | `0.9.1` | `MIT` | `MIT` |
 | `same-file` | `1.0.6` | `Unlicense/MIT` | `MIT` |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` | `MIT` |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | `MIT` |
@@ -131,6 +134,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` | `MIT` |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | `MIT` |
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | `MIT` |
+| `tiktoken` | `3.8.3` | `MIT OR Apache-2.0` | `MIT` |
 | `tokio` | `1.54.1` | `MIT` | `MIT` |
 | `tokio-macros` | `2.7.2` | `MIT` | `MIT` |
 | `toml_datetime` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` | `MIT` |
@@ -150,6 +154,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `tree-sitter-python` | `0.25.0` | `MIT` | `MIT` |
 | `tree-sitter-rust` | `0.24.2` | `MIT` | `MIT` |
 | `tree-sitter-typescript` | `0.23.2` | `MIT` | `MIT` |
+| `twox-hash` | `2.1.5` | `MIT` | `MIT` |
 | `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | `MIT AND Unicode-3.0` |
 | `utf8parse` | `0.2.2` | `Apache-2.0 OR MIT` | `MIT` |
 | `vcpkg` | `0.2.15` | `MIT/Apache-2.0` | `MIT` |
@@ -160,3 +165,29 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | `MIT` |
 | `winnow` | `1.0.5` | `MIT` | `MIT` |
 | `zmij` | `1.0.23` | `MIT` | `MIT` |
+
+## Tokenizer and embedded o200k_base vocabulary
+
+MIT License
+
+Rust tiktoken — Copyright (c) 2023-2026 GOLIA株式会社
+
+[OpenAI tiktoken vocabulary](https://github.com/openai/tiktoken) — Copyright (c) 2022 OpenAI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

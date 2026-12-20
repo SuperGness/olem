@@ -63,5 +63,6 @@ fn workspace_locked_dependency_license_audit_passes() {
     assert!(rendered.contains("fallible-iterator"));
     assert!(rendered.contains("Public Domain"));
     assert!(rendered.contains("self_cell"));
+    assert!(rendered.contains("o200k_base"));
     assert!(rendered.contains("No (verified absent)"));
 }

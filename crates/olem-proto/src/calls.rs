@@ -236,7 +236,20 @@ impl ImpactResponse {
                     traversal,
                 })?
             };
-            if json.len() <= cap {
+            // Keep the existing transport ceiling. Only initialize the offline
+            // vocabulary when a token limit could actually be exceeded.
+            let mut allowed = cap;
+            if json.len() <= cap
+                && let Some(limit) = query.max_tokens.filter(|&n| n < json.len())
+            {
+                static ENCODER: std::sync::LazyLock<tiktoken::CoreBpe> =
+                    std::sync::LazyLock::new(tiktoken::encoding::o200k_base);
+                let count = ENCODER.count(&json);
+                if count > limit {
+                    allowed = json.len() * limit / count;
+                }
+            }
+            if json.len() <= allowed {
                 return Ok(json);
             }
             analysis.truncated = true;
@@ -251,7 +264,8 @@ impl ImpactResponse {
                     .truncate(traversal.candidates.len() / 2);
             } else if !traversal.edges.is_empty() {
                 traversal.edges.truncate(
-                    ((traversal.edges.len() as u128 * cap as u128) / json.len() as u128) as usize,
+                    ((traversal.edges.len() as u128 * allowed as u128) / json.len() as u128)
+                        as usize,
                 );
             } else if let Some(t) = analysis
                 .targets
@@ -261,10 +275,54 @@ impl ImpactResponse {
             {
                 t.candidates.truncate(t.candidates.len() / 2);
             } else {
-                anyhow::bail!("call query metadata exceeds {cap} bytes, narrow the selector");
+                anyhow::bail!("call query metadata exceeds the output budget, narrow the selector");
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn token_budget_checks_dense_json_even_when_the_byte_limit_fits() {
+    let mut response = ImpactResponse {
+        analysis: Some(CallAnalysis {
+            scan_complete: true,
+            inferred_calls: 1,
+            ..Default::default()
+        }),
+        traversal: Some(CallTraversal {
+            edges: vec![CallStep {
+                hop: 1,
+                edge: SemanticEdge::new(
+                    ("a.ts", "start", 1),
+                    ("b.ts", "end", 2),
+                    crate::EdgeKind::Calls,
+                    crate::EdgeSource::SyntaxInferred,
+                    "",
+                ),
+                source_line: Some("支付_9 + 雪_7 < x_2 | A_6".repeat(34)),
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let enc = tiktoken::encoding::o200k_base();
+    let full = response
+        .call_json(usize::MAX, &CallQuery::default())
+        .unwrap();
+    let limit = full.len().div_ceil(4);
+    assert!(enc.count(&full) > limit);
+    let limited = response
+        .call_json(
+            usize::MAX,
+            &CallQuery {
+                max_tokens: Some(limit),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(enc.count(&limited) <= limit);
+    assert!(limited.contains("output_budget"));
 }
 
 fn compact_json(analysis: &CallAnalysis, walk: &CallTraversal) -> Result<String> {

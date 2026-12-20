@@ -143,7 +143,7 @@ return olem.callers("OrderService.create", {
 
 - `format` 可选 `normal`、`compact`、`detailed`。`compact: true` 等同于精简格式，`from` 和 `to` 依次列出符号、文件、行号。`hop: 1` 是直接调用，更大的值表示间接调用。
 - 详细格式默认附带脱敏后的调用行。`includeSource` 可显式开关源码。`includeReferences: true` 单列 `references`，不会沿普通引用继续遍历。
-- `maxTokens` 按每个 Token 约 4 字节估算。超出预算时保留分析状态和计数，标记 `truncated`。如果连元数据也放不下，查询会提示缩小范围。Code Mode 的整个脚本另受 `max_output_bytes` 限制。
+- `maxTokens` 用离线 `o200k_base` 对调用查询返回的 JSON 计数，同时保留原有的每 Token 4 字节上限。仅在设置预算且有必要计数时加载词表。超出预算时保留分析状态和计数，标记 `truncated`。如果连元数据也放不下，查询会提示缩小范围。其他模型的实际计数可能不同。Code Mode 脚本的完整输出另受 `max_output_bytes` 限制。
 - `return olem.tests("OrderService.create")` 按直接调用、间接调用、依赖、历史共变、名称匹配排序。同一文件合并依据，按最强依据计数。默认最多展示前 16 个有调用或依赖证据的测试，`counts` 包含全部分组，`omitted` 是未展示的数量。使用第二个参数 `{expand: true}` 展开全部，或用 `limit` 指定上限。推荐结果不会自动执行。
 
 ### 会话内的结构差异
