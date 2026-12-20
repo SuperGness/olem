@@ -5575,6 +5575,65 @@ mod tests {
         assert!(st.success(), "git {args:?} failed");
     }
 
+    #[tokio::test]
+    async fn ultra_verify_honors_opt_out_and_samples_only_changed_sources() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        write_file(root.join("calc.py"), "def calc(a): return a + 1\n");
+        write_file(root.join("other.py"), "def other(b): return b - 1\n");
+        git_ok(&root, &["init", "-q"]);
+        git_ok(&root, &["add", "."]);
+        git_ok(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let server = OlemMcpServer::direct_with_options(
+            OlemEngine::open_with_db(&root, dir.path().join("index.sqlite")).unwrap(),
+            OlemMode::Ultra,
+            HostKind::Auto,
+        );
+        let args = json!({"commands":["echo baseline"]});
+        let clean = server.expect_ok("olem_verify", args.clone()).await;
+        assert!(
+            clean.contains("verify PASSED")
+                && clean.contains("skipped: no eligible changed source files"),
+            "{clean}"
+        );
+        assert!(!clean.contains("mutation_score="), "{clean}");
+
+        write_file(root.join("calc.py"), "def calc(a): return a + 2\n");
+        let mut disabled = args.clone();
+        disabled["mutate"] = false.into();
+        let text = server.expect_ok("olem_verify", disabled).await;
+        assert!(
+            text.contains("verify PASSED") && !text.contains("[Mutation"),
+            "{text}"
+        );
+        let changed = server.expect_ok("olem_verify", args).await;
+        assert!(
+            changed.contains("trigger=ultra_mode | total=1") && changed.contains("survived=1"),
+            "{changed}"
+        );
+        assert!(
+            changed.contains("[Warning]") && changed.contains("verify PASSED"),
+            "{changed}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("calc.py")).unwrap(),
+            "def calc(a): return a + 2\n"
+        );
+    }
+
     #[test]
     fn unreadable_git_index_cannot_report_a_secret_as_untracked_or_removed() {
         let dir = tempdir().unwrap();

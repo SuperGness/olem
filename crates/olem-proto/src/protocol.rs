@@ -877,10 +877,11 @@ pub struct VerifyRequest {
     /// verified against the frozen snapshot to detect concurrent external edits (`tainted_by_concurrent_edit`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub expected_post_apply_hashes: BTreeMap<String, String>,
-    /// Explicitly request mutation testing after a passing baseline verification.
-    #[serde(skip_serializing_if = "is_false")]
-    pub mutate: bool,
-    /// Current runtime mode (`Ultra` automatically enables mutation testing on passing runs).
+    /// Omit for automatic selection. Explicit true or false overrides both
+    /// Ultra mode and the configured core directories, including across IPC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mutate: Option<bool>,
+    /// Ultra automatically samples changed source files after a passing baseline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<OlemMode>,
     /// Optional core directory prefixes that auto-trigger mutation testing when modified.
@@ -989,6 +990,8 @@ pub struct MutantResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MutationReport {
     pub triggered_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
     pub total_mutants: usize,
     pub killed: usize,
     pub survived: usize,
@@ -1175,7 +1178,7 @@ pub struct VerifyResponse {
     /// Failure diagnostic snapshot (DAP or fallback backtrace + static slice, <= 1.5 KB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_snapshot: Option<FailureDiagnosticSnapshot>,
-    /// Mutation testing report (populated on passing runs in ultra mode or core dirs).
+    /// Mutation results or an explanation of why automatic sampling was skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutation_report: Option<MutationReport>,
     /// Optional persistence warning when verification completed in memory,

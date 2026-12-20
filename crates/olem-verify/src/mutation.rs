@@ -14,6 +14,7 @@ use tree_sitter::Node;
 use crate::{SandboxSpec, build_sandbox_spec, execute_command_unqueued};
 
 pub const MAX_MUTANTS: usize = 4;
+pub(super) const MAX_SAMPLED_FILES: usize = 16;
 pub const MIN_MUTANT_TEST_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_MUTANT_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MUTANT_PRECOMPILE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -160,8 +161,8 @@ pub(super) fn trigger_for_files(
     request: &VerifyRequest,
     changed_files: &[String],
 ) -> Option<(String, Vec<String>)> {
-    if request.mutate {
-        return Some(("explicit_request".into(), Vec::new()));
+    if let Some(enabled) = request.mutate {
+        return enabled.then(|| ("explicit_request".into(), Vec::new()));
     }
     if request.mode == Some(OlemMode::Ultra) {
         return Some(("ultra_mode".into(), Vec::new()));
@@ -195,6 +196,27 @@ pub(super) fn trigger_for_files(
         format!("core_dir:{}", matched.trim_end_matches('/')),
         core_dirs,
     ))
+}
+
+pub(super) fn empty_report(triggered_by: String, skipped_reason: Option<String>) -> MutationReport {
+    MutationReport {
+        triggered_by,
+        skipped_reason,
+        total_mutants: 0,
+        killed: 0,
+        survived: 0,
+        timeout: 0,
+        equivalent_candidates: 0,
+        infra_errors: 0,
+        effective_samples: 0,
+        zero_effective_samples: true,
+        effective_kill_rate: None,
+        mutation_score: None,
+        isolated_replicas_used: 0,
+        timeout_budget_ms: 0,
+        duration_ms: 0,
+        results: Vec::new(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,26 +305,18 @@ pub(crate) async fn run_mutation_testing_inner(
     .context("mutation candidate worker panicked")??;
 
     let mutant_cmds = select_mutant_commands(toolchain, executed_targets);
-    let mut report = MutationReport {
-        triggered_by,
-        total_mutants: 0,
-        killed: 0,
-        survived: 0,
-        timeout: 0,
-        equivalent_candidates: 0,
-        infra_errors: 0,
-        effective_samples: 0,
-        zero_effective_samples: true,
-        effective_kill_rate: None,
-        mutation_score: None,
-        isolated_replicas_used: 0,
-        timeout_budget_ms: test_timeout.as_millis() as u64,
-        duration_ms: started.elapsed().as_millis() as u64,
-        results: Vec::with_capacity(candidates.len()),
-    };
+    let mut report = empty_report(triggered_by, None);
+    report.timeout_budget_ms = test_timeout.as_millis() as u64;
     if candidates.is_empty() || mutant_cmds.is_empty() {
+        report.duration_ms = started.elapsed().as_millis() as u64;
+        report.skipped_reason = Some(if candidates.is_empty() {
+            "no eligible mutation sites in the selected files".into()
+        } else {
+            "no test commands to replay".into()
+        });
         return Ok(report);
     }
+    report.results.reserve(candidates.len());
 
     // Landlock can grant Cargo permission to move artifacts within the target only if it exists.
     fs::create_dir_all(canon_target_dir).with_context(|| {
@@ -638,25 +652,31 @@ fn extract_kill_evidence(combined: &str, exit_code: i32) -> String {
     format!("killed by baseline test suite (exit={exit_code})")
 }
 
+pub(super) fn is_source_file(path: &str) -> bool {
+    let source = Path::new(path);
+    let grammar = GrammarId::from_path(source);
+    grammar != GrammarId::Bash
+        && !is_test_source_path(path)
+        && !is_sensitive_path(source)
+        && olem_graph::ts_language(grammar).is_some()
+}
+
 fn collect_mutation_target_files(
     snap_path: &Path,
     changed_files: &[String],
     core_dir_filters: &[String],
 ) -> Result<Vec<String>> {
-    let mut files: Vec<String> = changed_files
-        .iter()
-        .map(|cf| cf.trim_start_matches("./").to_string())
-        .filter(|norm| {
-            let full = snap_path.join(norm);
-            full.is_file()
-                && !is_sensitive_path(&full)
-                && !is_test_source_path(norm)
-                && supports_mutation_grammar(GrammarId::from_path(&full))
-        })
-        .collect();
-    if !files.is_empty() {
-        return Ok(files);
+    // A caller-supplied scope must never expand to unrelated source files
+    // when it contains only tests, deletions or unsupported languages.
+    if !changed_files.is_empty() {
+        return Ok(changed_files
+            .iter()
+            .map(|cf| cf.trim_start_matches("./"))
+            .filter(|norm| is_source_file(norm) && snap_path.join(norm).is_file())
+            .map(str::to_owned)
+            .collect());
     }
+    let mut files = Vec::new();
     let mut stack = vec![snap_path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let mut entries = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -676,13 +696,10 @@ fn collect_mutation_target_files(
             if kind.is_dir() {
                 stack.push(path);
             } else if kind.is_file()
-                && !is_sensitive_path(&path)
                 && let Ok(rel) = path.strip_prefix(snap_path)
             {
                 let norm = olem_proto::git::slash_path(rel);
-                if is_test_source_path(&norm)
-                    || !supports_mutation_grammar(GrammarId::from_path(&path))
-                {
+                if !is_source_file(&norm) {
                     continue;
                 }
                 if !core_dir_filters.is_empty()
@@ -693,7 +710,7 @@ fn collect_mutation_target_files(
                     continue;
                 }
                 files.push(norm);
-                if files.len() >= 16 {
+                if files.len() >= MAX_SAMPLED_FILES {
                     return Ok(files);
                 }
             }
@@ -718,10 +735,6 @@ fn is_test_source_path(norm: &str) -> bool {
         || ["_test.rs", "_test.go", "_test.py", "_test.cpp", "_test.gd"]
             .iter()
             .any(|p| low.ends_with(p))
-}
-
-fn supports_mutation_grammar(g: GrammarId) -> bool {
-    !matches!(g, GrammarId::Bash | GrammarId::PlainText)
 }
 
 fn collect_changed_line_ranges(
@@ -1054,6 +1067,17 @@ impl CandidateEdit {
 }
 
 pub fn format_mutation_summary_line(report: &MutationReport) -> String {
+    if let Some(reason) = &report.skipped_reason {
+        return format!(
+            "[Mutation | trigger={} | skipped: {reason}]\n",
+            report.triggered_by
+        );
+    }
+    let warning = if report.survived > 0 && report.killed == 0 {
+        "[Warning] Baseline passed, but the tests killed no mutants. Check assertions for the surviving changes.\n"
+    } else {
+        ""
+    };
     let rate = report.effective_kill_rate.map_or_else(
         || "N/A (zero_effective_samples=true)".into(),
         |r| format!("{:.1}%", r * 100.0),
@@ -1062,7 +1086,7 @@ pub fn format_mutation_summary_line(report: &MutationReport) -> String {
         .mutation_score
         .map_or_else(|| "N/A".into(), |s| format!("{:.1}%", s * 100.0));
     format!(
-        "[Mutation | trigger={} | total={} | effective_samples={} | killed={} | survived={} | timeout={} | infra_err={} | equivalent={} | mutation_score={} | effective_kill_rate={} | replicas={} | {}ms]\n",
+        "[Mutation | trigger={} | total={} | effective_samples={} | killed={} | survived={} | timeout={} | infra_err={} | equivalent={} | mutation_score={} | effective_kill_rate={} | replicas={} | {}ms]\n{warning}",
         report.triggered_by,
         report.total_mutants,
         report.effective_samples,
@@ -1082,6 +1106,57 @@ pub fn format_mutation_summary_line(report: &MutationReport) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn explicit_mutation_choice_survives_ipc_and_overrides_auto_triggers() {
+        let root = tempdir().unwrap();
+        for mode in [OlemMode::Ultra, OlemMode::Full] {
+            for choice in [None, Some(false), Some(true)] {
+                let request = VerifyRequest {
+                    mode: Some(mode),
+                    changed_files: vec!["src/calc.py".into()],
+                    mutation_core_dirs: vec!["src".into()],
+                    mutate: choice,
+                    ..Default::default()
+                };
+                let json = serde_json::to_value(&request).unwrap();
+                assert_eq!(json.get("mutate").and_then(|v| v.as_bool()), choice);
+                let decoded: VerifyRequest = serde_json::from_value(json).unwrap();
+                let trigger = resolve_mutation_trigger(root.path(), &decoded);
+                let expected = match choice {
+                    Some(false) => None,
+                    Some(true) => Some("explicit_request"),
+                    None if mode == OlemMode::Ultra => Some("ultra_mode"),
+                    None => Some("core_dir:src"),
+                };
+                assert_eq!(trigger.as_ref().map(|t| t.0.as_str()), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_mutation_does_not_fall_back_to_unrelated_sources() {
+        let snap = tempdir().unwrap();
+        fs::write(snap.path().join("other.py"), "def add(a): return a + 1\n").unwrap();
+        fs::write(snap.path().join("test_other.py"), "assert True\n").unwrap();
+        fs::write(snap.path().join("README.md"), "# Docs\n").unwrap();
+        fs::write(snap.path().join("project.json"), "{}\n").unwrap();
+        let paths = [
+            "test_other.py".into(),
+            "deleted.py".into(),
+            "README.md".into(),
+            "project.json".into(),
+        ];
+        assert!(
+            collect_mutation_target_files(snap.path(), &paths, &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            collect_mutation_target_files(snap.path(), &[], &[]).unwrap(),
+            ["other.py"]
+        );
+    }
 
     #[test]
     fn core_directories_preserve_commas_and_hashes_across_lines() {

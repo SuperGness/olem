@@ -107,7 +107,7 @@
 | `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 只读）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；已交付且未变更行自动去重 |
 | `olem_impact` | `full` / `ultra` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 历史共变文件及变更片段、函数内逆向切片 |
 | `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
-| `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式追加变异测试（cargo 项目合并为一次插桩编译） |
+| `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式默认对有改动的源文件做变异测试 |
 | `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
 
 ### 查询调用关系
@@ -173,6 +173,12 @@ return olem.changes({ paths: ["src"], symbols: ["OrderService.create"], retain: 
 ### 隔离验证中的构建目录和依赖
 
 `olem_verify` 将 Cargo 的最终产物和中间文件都写入验证专用目录，即使项目单独设置了 `build.build-dir`。复制 pnpm 依赖时，Olem 会在快照副本中调整项目、依赖补丁和钩子文件的工作区绝对路径。原项目的状态文件保持不变，pnpm 仍会检查依赖是否需要更新。
+
+### 变异测试
+
+在 `olem_verify` 中，`mutate: false` 会关闭本次变异测试，优先于 `ultra` 模式和核心目录配置。`mutate: true` 会在常规测试通过后主动运行变异测试，即使工作区没有改动也可以使用。
+
+省略 `mutate` 时，`ultra` 优先使用 `changed_files`。未指定文件时，Olem 从 Git 变更中选取最多 16 个适合变异测试的源文件。没有符合条件的文件时会显示跳过原因。如果有变异样本存活且没有任何样本被测试发现，结果会给出警告。常规测试的通过状态保持不变。
 
 ### 项目验证规则
 
@@ -336,7 +342,7 @@ olem update                                   # 校验 SHA-256 自升级二进�
 | :--- | :--- | :---: | :--- |
 | `lite` | `explore` · `apply` · `verify` | `1,905 B` | 追求极致上下文裕度或轻量单点修改 |
 | `full`（默认） | 全部 5 个 MCP 工具 | `2,482 B` | 日常功能研发、跨文件重构与缺陷定位 |
-| `ultra` | 全部 5 个工具 + 核心路径变异测试 | `2,482 B` | 核心模块高可靠变更（验证测试断言有效性） |
+| `ultra` | 全部 5 个工具 + 对改动源文件的变异测试 | `2,482 B` | 核心模块高可靠变更（验证测试断言有效性） |
 
 ### 4. 命令行参考
 

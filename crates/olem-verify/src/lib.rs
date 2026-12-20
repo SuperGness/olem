@@ -750,17 +750,26 @@ async fn run_verify_with_hook_inner(
     )?;
     sandbox_spec.client_env = request.client_env.clone();
 
-    let (frozen, _verify_permit, plan_opt) = {
+    let automatic_ultra =
+        request.mutate.is_none() && request.mode == Some(olem_proto::OlemMode::Ultra);
+    let (frozen, _verify_permit, plan_opt, auto_changes) = {
         let (r, s, req) = (canon_root.clone(), snap_path.clone(), request.clone());
         olem_proto::spawn_blocking_with_disk_io(move || {
-            let plan = resolve_verify_plan_with_hashes(
-                &r,
-                &s,
-                &req,
-                effective_allow_network,
-                frozen.as_ref().map(|f| &f.file_hashes),
-            );
-            plan.map(|plan| (frozen, _verify_permit, plan))
+            // Capture changes before tests run. Share the same Git result with
+            // Cargo without narrowing the baseline chosen by other planners.
+            let mut changes = (frozen.is_some() && automatic_ultra && req.changed_files.is_empty())
+                .then(|| detect_git_changed_files(&r));
+            let files = frozen.as_ref().map(|f| ProjectFiles {
+                hashes: &f.file_hashes,
+                prefix: "",
+                git_changes: changes.as_ref(),
+            });
+            let plan =
+                resolve_verify_plan_with_hashes(&r, &s, &req, effective_allow_network, files)?;
+            if let (Some(Ok(paths)), Some(frozen)) = (&mut changes, &frozen) {
+                paths.retain(|p| frozen.file_hashes.contains_key(p) && mutation::is_source_file(p));
+            }
+            anyhow::Ok((frozen, _verify_permit, plan, changes))
         })
         .await
         .context("verify planner panicked")??
@@ -943,53 +952,75 @@ async fn run_verify_with_hook_inner(
         None
     };
 
-    let mutation_report = if all_passed
-        && baseline_had_commands
-        && let Some(frozen) = &frozen
-    {
-        let (toolchain, targets, subdir) = select_mutation_subplan(
-            &plan,
-            &actual_executed_targets,
-            &executed_ranges,
-            &request.changed_files,
-        );
-        let project = subdir.map_or_else(|| canon_root.clone(), |dir| canon_root.join(dir));
-        let sub = subdir.map(slash_path);
-        let changed = sub
-            .as_ref()
-            .map(|dir| subproject_files(&request.changed_files, dir));
-        let changed = changed.as_deref().unwrap_or(&request.changed_files);
-        let trigger = mutation::trigger_for_files(&project, request, changed).or_else(|| {
-            let dir = sub.as_ref()?;
-            let (reason, filters) = mutation::resolve_mutation_trigger(&canon_root, request)?;
-            Some((reason, subproject_files(&filters, dir)))
-        });
-        if let Some((reason, filters)) = trigger {
-            let snapshot = subdir.map(|dir| snap_path.join(dir));
-            Some(
-                mutation::run_mutation_testing(
-                    &project,
-                    &repo.common_dir,
-                    snapshot.as_deref().unwrap_or(&snap_path),
-                    &canon_target_dir,
-                    &frozen.cow_backend,
-                    toolchain,
-                    &targets,
-                    changed,
-                    &filters,
-                    reason,
-                    baseline_exec_ms,
-                    &sandbox_spec.client_env,
-                )
-                .await
-                .with_context(|| format!("stage=mutation snapshot={}", frozen.input_snapshot_id))?,
-            )
+    let mutation_report =
+        if all_passed
+            && baseline_had_commands
+            && request.mutate != Some(false)
+            && let Some(frozen) = &frozen
+        {
+            let (files, skip) = match &auto_changes {
+                Some(Ok(files)) => (files, None),
+                Some(Err(e)) => (
+                    &request.changed_files,
+                    Some(format!("cannot identify changed files: {e:#}")),
+                ),
+                None => (&request.changed_files, None),
+            };
+            let (toolchain, targets, subdir) =
+                select_mutation_subplan(&plan, &actual_executed_targets, &executed_ranges, files);
+            let project = subdir.map_or_else(|| canon_root.clone(), |dir| canon_root.join(dir));
+            let sub = subdir.map(slash_path);
+            let changed = sub.as_ref().map(|dir| subproject_files(files, dir));
+            let changed = changed.as_deref().unwrap_or(files);
+            let trigger = mutation::trigger_for_files(&project, request, changed).or_else(|| {
+                let dir = sub.as_ref()?;
+                let (reason, filters) = mutation::resolve_mutation_trigger(&canon_root, request)?;
+                Some((reason, subproject_files(&filters, dir)))
+            });
+            match trigger {
+                None => None,
+                Some((reason, _)) if automatic_ultra && changed.is_empty() => {
+                    Some(mutation::empty_report(
+                        reason,
+                        Some(skip.unwrap_or_else(|| {
+                            "no eligible changed source files identified".into()
+                        })),
+                    ))
+                }
+                Some((reason, filters)) => {
+                    // Bound automatic AST parsing and the Git diff command after picking
+                    // the affected project. Explicit file lists retain their full scope.
+                    let changed = if auto_changes.is_some() {
+                        &changed[..changed.len().min(mutation::MAX_SAMPLED_FILES)]
+                    } else {
+                        changed
+                    };
+                    let snapshot = subdir.map(|dir| snap_path.join(dir));
+                    Some(
+                        mutation::run_mutation_testing(
+                            &project,
+                            &repo.common_dir,
+                            snapshot.as_deref().unwrap_or(&snap_path),
+                            &canon_target_dir,
+                            &frozen.cow_backend,
+                            toolchain,
+                            &targets,
+                            changed,
+                            &filters,
+                            reason,
+                            baseline_exec_ms,
+                            &sandbox_spec.client_env,
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("stage=mutation snapshot={}", frozen.input_snapshot_id)
+                        })?,
+                    )
+                }
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     if !all_passed
         && snapshot_isolated
@@ -1507,6 +1538,7 @@ type FileHashes = BTreeMap<String, FileHash>;
 struct ProjectFiles<'a> {
     hashes: &'a FileHashes,
     prefix: &'a str,
+    git_changes: Option<&'a Result<Vec<String>>>,
 }
 
 impl<'a> ProjectFiles<'a> {
@@ -1613,7 +1645,7 @@ fn resolve_verify_plan_with_hashes(
     work_root: &Path,
     request: &VerifyRequest,
     allow_network: bool,
-    file_hashes: Option<&FileHashes>,
+    files: Option<ProjectFiles<'_>>,
 ) -> Result<Option<VerifyPlan>> {
     let mut normalized = Cow::Borrowed(request);
     for (i, path) in request.changed_files.iter().enumerate() {
@@ -1622,7 +1654,6 @@ fn resolve_verify_plan_with_hashes(
         }
     }
     let request = normalized.as_ref();
-    let files = file_hashes.map(|hashes| ProjectFiles { hashes, prefix: "" });
     if !request.commands.is_empty() || has_supported_verify_manifest(work_root) {
         return resolve_verify_plan_direct(orig_root, work_root, request, allow_network, files);
     }
@@ -4271,9 +4302,26 @@ fn plan_cargo_verify(
         );
     }
     let detected;
+    let scoped;
     let changed = if req.changed_files.is_empty() {
-        detected = match detect_git_changed_files(orig_root) {
-            Ok(files) => files,
+        let changes = match file_hashes.and_then(|f| f.git_changes) {
+            Some(changes) => changes,
+            None => {
+                detected = detect_git_changed_files(orig_root);
+                &detected
+            }
+        };
+        match changes {
+            Ok(paths) => {
+                if let Some(files) =
+                    file_hashes.filter(|f| f.git_changes.is_some() && !f.prefix.is_empty())
+                {
+                    scoped = subproject_files(paths, files.prefix);
+                    &scoped
+                } else {
+                    paths
+                }
+            }
             Err(error) => {
                 return VerifySubPlan::simple(
                     "cargo",
@@ -4281,8 +4329,7 @@ fn plan_cargo_verify(
                     format!("stage=cargo_changes {error:#}. Running the full workspace suite."),
                 );
             }
-        };
-        &detected
+        }
     } else {
         &req.changed_files
     };
@@ -10436,7 +10483,7 @@ mod tests {
         let req = VerifyRequest {
             scope: VerifyScope::Full,
             changed_files: vec!["crate-b/src/lib.rs".into()],
-            mutate: true,
+            mutate: Some(true),
             ..Default::default()
         };
 
