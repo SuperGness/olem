@@ -84,7 +84,7 @@ impl ConfiguredRule {
     }
 }
 
-/// Reads and validates the rules file exclusively from the frozen snapshot.
+/// Resolve the rules file and working directories within the selected verification root.
 pub(crate) fn load(snapshot: &Path) -> Result<Vec<ConfiguredRule>> {
     let snapshot = fs::canonicalize(snapshot)
         .with_context(|| format!("cannot resolve frozen verification snapshot {snapshot:?}"))?;

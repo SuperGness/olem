@@ -259,9 +259,9 @@ struct RuleExecutionSummary {
     first_failure_exit: Option<i32>,
 }
 
-async fn execute_configured_rules(
+async fn execute_configured_rules<'a>(
     run: &mut VerifyRun<'_>,
-    files: &FileHashes,
+    files: impl Iterator<Item = &'a str> + Clone,
     configured: &[rules::ConfiguredRule],
     request: &VerifyRequest,
     baseline_passed: bool,
@@ -279,7 +279,7 @@ async fn execute_configured_rules(
         let definition = &rule.definition;
         let path_matches = full || rule.path_matches(snapshot, &request.changed_files);
         let tests = if path_matches {
-            rule.matched_tests(snapshot, files.keys().map(String::as_str))
+            rule.matched_tests(snapshot, files.clone())
         } else {
             Vec::new()
         };
@@ -437,8 +437,18 @@ pub async fn run_verify_with_hook(
         request,
         store,
         freeze_hook,
+        false,
     ))
     .await
+}
+
+/// Explicit CLI authorization only. No wire request or project rule selects this mode.
+pub async fn run_local_verify(root: &Path, request: &VerifyRequest) -> Result<VerifyResponse> {
+    anyhow::ensure!(
+        request.expected_post_apply_hashes.is_empty() && request.op_id.is_none(),
+        "post-apply verification requires an isolated snapshot"
+    );
+    Box::pin(run_verify_with_hook_inner(root, request, None, None, true)).await
 }
 
 async fn run_verify_with_hook_inner(
@@ -446,6 +456,7 @@ async fn run_verify_with_hook_inner(
     request: &VerifyRequest,
     store: Option<&StoreHandle>,
     freeze_hook: FreezeWindowHook<'_>,
+    local: bool,
 ) -> Result<VerifyResponse> {
     let started = Instant::now();
     for (path, hash) in &request.expected_post_apply_hashes {
@@ -531,164 +542,180 @@ async fn run_verify_with_hook_inner(
         }
     }
 
-    // Only inotify drains pending events synchronously. FSEvents can still have
-    // a write in flight when the snapshot finishes, even with zero latency.
-    let use_watcher = cfg!(target_os = "linux") && freeze_hook.is_none();
-    let r = canon_root.clone();
-    let (
-        watch_seq_before,
-        pre_stamps,
-        pre_deps,
-        dependency_files,
-        expected_keys,
-        pre_scan_ms,
-        pre_dep_ms,
-    ) = olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
-        let scan_t0 = Instant::now();
-        let seq = if use_watcher {
-            olem_graph::ensure_verify_watch_seq(&r)
-        } else {
-            None
-        };
-        let stamps = seq
-            .is_none()
-            .then(|| collect_worktree_stamps(&r, &expected_keys))
-            .transpose()?;
-        let pre_scan_ms = scan_t0.elapsed().as_millis() as u64;
-        let dep_t0 = Instant::now();
-        let mut files = Vec::new();
-        let deps = inspect_node_dependencies(&r, Some(&mut files))?;
-        let pre_dep_ms = dep_t0.elapsed().as_millis() as u64;
-        Ok((
-            seq,
-            stamps,
-            deps,
-            files,
+    let (frozen, _verify_permit, pre_scan_ms, queue_wait_ms, node_roots) = if local {
+        (None, None, 0, 0, Vec::new())
+    } else {
+        // Only inotify drains pending events synchronously. FSEvents can still have
+        // a write in flight when the snapshot finishes, even with zero latency.
+        let use_watcher = cfg!(target_os = "linux") && freeze_hook.is_none();
+        let r = canon_root.clone();
+        let (
+            watch_seq_before,
+            pre_stamps,
+            pre_deps,
+            dependency_files,
             expected_keys,
             pre_scan_ms,
             pre_dep_ms,
-        ))
-    })
-    .await
-    .context("pre-freeze stamp worker panicked")??;
-    if let Some(hook) = freeze_hook {
-        hook(&canon_root);
-    }
-
-    let queue_started = Instant::now();
-    let _verify_permit = snapshot_semaphore()
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| anyhow::anyhow!("snapshot semaphore closed"))?;
-    let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
-
-    let node_roots = pre_deps.roots().to_vec();
-    let (frozen, drift, dependencies_changed, php_vendor_changed) = {
-        let (r, rp, keys) = (canon_root.clone(), repo.clone(), expected_keys.clone());
-        olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
-            let mut snap = create_frozen_snapshot_for_repo(
-                &r,
-                &rp,
-                &keys,
-                true,
-                &pre_deps,
-                &dependency_files,
-            )?;
-            let dep_start = Instant::now();
-            let dependencies_changed = !pre_deps.same_inputs(&inspect_node_dependencies(&r, None)?);
-            let php_vendor_changed =
-                php_vendor_mirror_stamps(&r, snap.file_hashes.keys().map(String::as_str), None)?
-                    != snap.php_vendor_stamps;
-            snap.timings.dep_check_ms =
-                pre_dep_ms.saturating_add(dep_start.elapsed().as_millis() as u64);
-            let post_start = Instant::now();
-            let fast_clean = !snap.has_out_of_walk_files
-                && watch_seq_before.and_then(|seq| olem_graph::verify_watch_window_clean(&r, seq))
-                    == Some(true);
-            let drift = if fast_clean {
-                VERIFY_FSWATCH_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                None
+        ) = olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
+            let scan_t0 = Instant::now();
+            let seq = if use_watcher {
+                olem_graph::ensure_verify_watch_seq(&r)
             } else {
-                let post = collect_worktree_stamps(&r, &keys)?;
-                if let Some(pre) = &pre_stamps {
-                    first_worktree_stamp_drift(pre, post)
-                } else {
-                    let frozen = snap
-                        .file_hashes
-                        .iter()
-                        .map(|(path, file)| (path, &file.identity));
-                    first_worktree_stamp_drift(frozen, post)
-                }
+                None
             };
-            snap.timings.post_scan_ms = post_start.elapsed().as_millis() as u64;
-            Ok((snap, drift, dependencies_changed, php_vendor_changed))
+            let stamps = seq
+                .is_none()
+                .then(|| collect_worktree_stamps(&r, &expected_keys))
+                .transpose()?;
+            let pre_scan_ms = scan_t0.elapsed().as_millis() as u64;
+            let dep_t0 = Instant::now();
+            let mut files = Vec::new();
+            let deps = inspect_node_dependencies(&r, Some(&mut files))?;
+            let pre_dep_ms = dep_t0.elapsed().as_millis() as u64;
+            Ok((
+                seq,
+                stamps,
+                deps,
+                files,
+                expected_keys,
+                pre_scan_ms,
+                pre_dep_ms,
+            ))
         })
         .await
-        .context("snapshot worker task panicked")??
-    };
-    let snap_path = olem_proto::normalize_canon_path(frozen.temp_dir.path());
+        .context("pre-freeze stamp worker panicked")??;
+        if let Some(hook) = freeze_hook {
+            hook(&canon_root);
+        }
 
-    let taint = |message, rationale: &str| VerifyResponse {
-        input_snapshot_id: frozen.input_snapshot_id.clone(),
-        sandbox_backend: frozen.cow_backend.clone(),
-        tainted_by_concurrent_edit: true,
-        workspace_cloned: true,
-        queue_wait_ms,
-        ..abort(
-            75,
-            "snapshot-guard",
-            rationale,
-            "entire verification skipped due to concurrent edit",
-            shell_checks.clone(),
-            message,
-        )
-    };
-    for (path, expected) in expected_keys
-        .iter()
-        .zip(request.expected_post_apply_hashes.values())
-    {
-        let actual = frozen.file_hashes.get(path).map(|file| &file.hash);
-        if !actual.is_some_and(|hash| hash.eq_ignore_ascii_case(expected)) {
+        let queue_started = Instant::now();
+        let _verify_permit = snapshot_semaphore()
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("snapshot semaphore closed"))?;
+        let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
+
+        let node_roots = pre_deps.roots().to_vec();
+        let (frozen, drift, dependencies_changed, php_vendor_changed) = {
+            let (r, rp, keys) = (canon_root.clone(), repo.clone(), expected_keys.clone());
+            olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
+                let mut snap = create_frozen_snapshot_for_repo(
+                    &r,
+                    &rp,
+                    &keys,
+                    true,
+                    &pre_deps,
+                    &dependency_files,
+                )?;
+                let dep_start = Instant::now();
+                let dependencies_changed =
+                    !pre_deps.same_inputs(&inspect_node_dependencies(&r, None)?);
+                let php_vendor_changed = php_vendor_mirror_stamps(
+                    &r,
+                    snap.file_hashes.keys().map(String::as_str),
+                    None,
+                )? != snap.php_vendor_stamps;
+                snap.timings.dep_check_ms =
+                    pre_dep_ms.saturating_add(dep_start.elapsed().as_millis() as u64);
+                let post_start = Instant::now();
+                let fast_clean = !snap.has_out_of_walk_files
+                    && watch_seq_before
+                        .and_then(|seq| olem_graph::verify_watch_window_clean(&r, seq))
+                        == Some(true);
+                let drift = if fast_clean {
+                    VERIFY_FSWATCH_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    None
+                } else {
+                    let post = collect_worktree_stamps(&r, &keys)?;
+                    if let Some(pre) = &pre_stamps {
+                        first_worktree_stamp_drift(pre, post)
+                    } else {
+                        let frozen = snap
+                            .file_hashes
+                            .iter()
+                            .map(|(path, file)| (path, &file.identity));
+                        first_worktree_stamp_drift(frozen, post)
+                    }
+                };
+                snap.timings.post_scan_ms = post_start.elapsed().as_millis() as u64;
+                Ok((snap, drift, dependencies_changed, php_vendor_changed))
+            })
+            .await
+            .context("snapshot worker task panicked")??
+        };
+        let taint = |message, rationale: &str| VerifyResponse {
+            input_snapshot_id: frozen.input_snapshot_id.clone(),
+            sandbox_backend: frozen.cow_backend.clone(),
+            tainted_by_concurrent_edit: true,
+            workspace_cloned: true,
+            queue_wait_ms,
+            ..abort(
+                75,
+                "snapshot-guard",
+                rationale,
+                "entire verification skipped due to concurrent edit",
+                shell_checks.clone(),
+                message,
+            )
+        };
+        for (path, expected) in expected_keys
+            .iter()
+            .zip(request.expected_post_apply_hashes.values())
+        {
+            let actual = frozen.file_hashes.get(path).map(|file| &file.hash);
+            if !actual.is_some_and(|hash| hash.eq_ignore_ascii_case(expected)) {
+                return Ok(taint(
+                    format!(
+                        "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified '{}' before verification snapshot '{}' froze (expected={}, actual={:?}). Committed edits remain on disk; re-run olem_verify to verify current workspace.",
+                        path,
+                        frozen.input_snapshot_id,
+                        &expected[..16],
+                        actual.map(|s| &s[..16.min(s.len())])
+                    ),
+                    "aborted because frozen snapshot diverged from expected_post_apply_hashes",
+                ));
+            }
+        }
+        let changed = if let Some(path) = drift {
+            Some((format!("'{path}'"), "worktree file"))
+        } else if dependencies_changed {
+            Some((
+                "'node_modules' dependencies".into(),
+                "node_modules dependencies",
+            ))
+        } else if php_vendor_changed {
+            Some((
+                "Composer 'vendor' dependencies".into(),
+                "Composer vendor dependencies",
+            ))
+        } else {
+            None
+        };
+        if let Some((what, reason)) = changed {
             return Ok(taint(
                 format!(
-                    "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified '{}' before verification snapshot '{}' froze (expected={}, actual={:?}). Committed edits remain on disk; re-run olem_verify to verify current workspace.",
-                    path,
-                    frozen.input_snapshot_id,
-                    &expected[..16],
-                    actual.map(|s| &s[..16.min(s.len())])
+                    "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified {what} during verification snapshot '{}' freeze window. Re-run olem_verify to verify current workspace.",
+                    frozen.input_snapshot_id
                 ),
-                "aborted because frozen snapshot diverged from expected_post_apply_hashes",
+                &format!("aborted because {reason} mutated during snapshot freeze window"),
             ));
         }
-    }
-    let changed = if let Some(path) = drift {
-        Some((format!("'{path}'"), "worktree file"))
-    } else if dependencies_changed {
-        Some((
-            "'node_modules' dependencies".into(),
-            "node_modules dependencies",
-        ))
-    } else if php_vendor_changed {
-        Some((
-            "Composer 'vendor' dependencies".into(),
-            "Composer vendor dependencies",
-        ))
-    } else {
-        None
-    };
-    if let Some((what, reason)) = changed {
-        return Ok(taint(
-            format!(
-                "[Verify Aborted: tainted_by_concurrent_edit] Concurrent external edit modified {what} during verification snapshot '{}' freeze window. Re-run olem_verify to verify current workspace.",
-                frozen.input_snapshot_id
-            ),
-            &format!("aborted because {reason} mutated during snapshot freeze window"),
-        ));
-    }
 
-    // The opt-in rules file is read only after the source tree has been frozen.
-    // This keeps its contents subject to the same snapshot boundary as commands.
+        (
+            Some(frozen),
+            Some(_verify_permit),
+            pre_scan_ms,
+            queue_wait_ms,
+            node_roots,
+        )
+    };
+    let snap_path = frozen.as_ref().map_or_else(
+        || canon_root.clone(),
+        |f| olem_proto::normalize_canon_path(f.temp_dir.path()),
+    );
+    // Resolve the plan and all rules against the same selected workspace.
     let configured_rules = if request.rules {
         Some(rules::load(&snap_path)?)
     } else {
@@ -717,7 +744,7 @@ async fn run_verify_with_hook_inner(
         &repo.common_dir,
         &snap_path,
         &canon_target_dir,
-        &frozen.cow_backend,
+        frozen.as_ref().map_or("local", |f| &f.cow_backend),
         effective_allow_network,
         request.client_env.get("HOME").map(String::as_str),
     );
@@ -731,13 +758,19 @@ async fn run_verify_with_hook_inner(
                 &s,
                 &req,
                 effective_allow_network,
-                Some(&frozen.file_hashes),
+                frozen.as_ref().map(|f| &f.file_hashes),
             );
             plan.map(|plan| (frozen, _verify_permit, plan))
         })
         .await
         .context("verify planner panicked")??
     };
+    let snapshot_isolated = frozen
+        .as_ref()
+        .is_some_and(|f| f.shared_dependencies.is_none());
+    let snapshot_id = frozen
+        .as_ref()
+        .map_or_else(String::new, |f| f.input_snapshot_id.clone());
     let plan_opt = match plan_opt {
         Some(plan) => Some(plan),
         None if request.rules => VerifyPlan::from_subplans(
@@ -752,12 +785,12 @@ async fn run_verify_with_hook_inner(
     };
     let Some(mut plan) = plan_opt else {
         return Ok(VerifyResponse {
-            input_snapshot_id: frozen.input_snapshot_id,
+            input_snapshot_id: snapshot_id,
             sandbox_backend: sandbox_spec.label,
-            workspace_cloned: true,
-            write_fenced: sandbox_spec.write_fenced,
+            workspace_cloned: !local,
+            write_fenced: !local && sandbox_spec.write_fenced,
             network_isolated: sandbox_spec.network_isolated,
-            snapshot_isolated: frozen.shared_dependencies.is_none(),
+            snapshot_isolated,
             queue_wait_ms,
             ..abort(
                 1,
@@ -775,6 +808,15 @@ async fn run_verify_with_hook_inner(
     if !explicit_cmds {
         shell_checks.extend(plan.commands().map(check_shell_syntax));
     }
+    let local_files = if local
+        && configured_rules
+            .as_ref()
+            .is_some_and(|rules| rules.iter().any(|r| r.has_test_mapping()))
+    {
+        collect_verify_rel_files(&snap_path, None)?
+    } else {
+        Vec::new()
+    };
     let mut run = VerifyRun {
         sandbox: &sandbox_spec,
         snapshot: &snap_path,
@@ -856,7 +898,10 @@ async fn run_verify_with_hook_inner(
         Some(
             execute_configured_rules(
                 &mut run,
-                &frozen.file_hashes,
+                frozen
+                    .iter()
+                    .flat_map(|f| f.file_hashes.keys().map(String::as_str))
+                    .chain(local_files.iter().map(|s| s.as_ref())),
                 configured,
                 request,
                 baseline_passed,
@@ -880,6 +925,7 @@ async fn run_verify_with_hook_inner(
     let actual_executed_targets = run.commands.clone();
     let diagnostic_snapshot = if let Some((index, exit)) = failure
         && exit != 124
+        && !local
     {
         let sub = &plan.subplans[index];
         Some(
@@ -897,7 +943,10 @@ async fn run_verify_with_hook_inner(
         None
     };
 
-    let mutation_report = if all_passed && baseline_had_commands {
+    let mutation_report = if all_passed
+        && baseline_had_commands
+        && let Some(frozen) = &frozen
+    {
         let (toolchain, targets, subdir) = select_mutation_subplan(
             &plan,
             &actual_executed_targets,
@@ -943,24 +992,25 @@ async fn run_verify_with_hook_inner(
     };
 
     if !all_passed
-        && frozen.shared_dependencies.is_none()
+        && snapshot_isolated
         && let Some(link) = missing_node_link(&canon_root, &snap_path, &node_roots, &run.output)
     {
         run.output.push_str(&format!(
             "\n[olem_verify] stage=dependency_link path={link:?} points outside the workspace and was excluded from the snapshot. Install the dependency locally or verify from a workspace containing both packages.\n"
         ));
     }
-    drop(frozen.temp_dir);
+    let shared_dependencies = frozen.as_ref().and_then(|f| f.shared_dependencies);
+    let timings = frozen.map(|f| f.timings).unwrap_or_default();
     drop(_verify_permit);
 
-    if let Some(reason) = frozen.shared_dependencies {
+    if let Some(reason) = shared_dependencies {
         let detail = format!(
             "node_modules uses live workspace dependencies ({reason}). Changes during verification can affect results."
         );
         olem_proto::log_daemon_event(
             "warn",
             "verify_shared_dependencies",
-            &format!("snapshot={} {detail}", frozen.input_snapshot_id),
+            &format!("snapshot={snapshot_id} {detail}"),
         );
         plan.extra_uncovered.push(detail);
     }
@@ -981,7 +1031,7 @@ async fn run_verify_with_hook_inner(
         log_process_ms,
         self_current_rss_bytes: olem_proto::current_live_rss_bytes(),
         peak_rss_bytes: olem_proto::current_peak_rss_bytes(),
-        ..frozen.timings
+        ..timings
     };
     let mut uncovered_scope = plan.uncovered_scope();
     let rule_results = if let Some(summary) = rule_summary {
@@ -1005,10 +1055,15 @@ async fn run_verify_with_hook_inner(
         olem_proto::VerifiedCoverage::ExplicitCommands => "explicit_commands",
         olem_proto::VerifiedCoverage::Uncovered => "uncovered",
     };
+    let input_label = if local {
+        "none (live worktree)"
+    } else {
+        snapshot_id.as_str()
+    };
     let banner = if all_passed {
         let coverage_note = if verified_scope == olem_proto::VerifiedCoverage::ExplicitCommands {
             "Only explicit command(s) executed; automatic workspace test suite was not run."
-        } else if frozen.shared_dependencies.is_some() {
+        } else if shared_dependencies.is_some() {
             "Tests used live node_modules. Dependency isolation was unavailable."
         } else if verified_scope == olem_proto::VerifiedCoverage::FullSuite {
             "Workspace changes verified; no need to re-run tests."
@@ -1022,14 +1077,14 @@ async fn run_verify_with_hook_inner(
             .unwrap_or_default();
         format!(
             "[Verified PASS | scope={:?} | verified={verified_label} | tests={} | snapshot={} | sandbox={}] {}\n{mut_line}",
-            request.scope, tests_label, frozen.input_snapshot_id, sandbox_spec.label, coverage_note
+            request.scope, tests_label, input_label, sandbox_spec.label, coverage_note
         )
     } else if zero_tests_executed {
         format!(
             "[Verified UNCOVERED | scope={:?} | verified=uncovered | tests={} | snapshot={}] At least one test target executed 0 cases. Check uncovered_scope.\n",
             request.scope,
             executed_test_count.unwrap_or(0),
-            frozen.input_snapshot_id,
+            input_label,
         )
     } else {
         let diag_line = diagnostic_snapshot
@@ -1038,7 +1093,7 @@ async fn run_verify_with_hook_inner(
             .unwrap_or_default();
         format!(
             "[Verified FAIL | scope={:?} | verified=uncovered | snapshot={} | exit={}]\n{diag_line}",
-            request.scope, frozen.input_snapshot_id, final_exit
+            request.scope, input_label, final_exit
         )
     };
 
@@ -1060,14 +1115,14 @@ async fn run_verify_with_hook_inner(
         folded_bytes: processed.folded_bytes,
         output: format!("{banner}{}", processed.text),
         spill_id: processed.spill_id,
-        input_snapshot_id: frozen.input_snapshot_id,
+        input_snapshot_id: snapshot_id,
         plan_id,
         sandbox_backend: sandbox_spec.label,
         tainted_by_concurrent_edit: false,
-        workspace_cloned: true,
-        write_fenced: sandbox_spec.write_fenced,
+        workspace_cloned: !local,
+        write_fenced: !local && sandbox_spec.write_fenced,
         network_isolated: sandbox_spec.network_isolated,
-        snapshot_isolated: frozen.shared_dependencies.is_none(),
+        snapshot_isolated,
         queue_wait_ms,
         duration_ms: started.elapsed().as_millis() as u64,
         diagnostic_snapshot,
@@ -7109,6 +7164,67 @@ fn clone_or_copy_with_meta(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn local_verification_explicitly_persists_writes_and_never_mutates_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("app")).unwrap();
+        std::fs::write(root.join("app/test.js"), "// test").unwrap();
+        std::fs::write(
+            root.join("olem.verify.json"),
+            r#"{"rules":[{
+            "name":"project","kind":"unit","paths":["app/**"],"cwd":"app","tests":["*.js"],
+            "commands":["echo {tests} > ran.txt"]
+        }]}"#,
+        )
+        .unwrap();
+        let req = VerifyRequest {
+            changed_files: vec!["app/test.js".into()],
+            commands: vec!["echo ok > base.txt".into()],
+            rules: true,
+            ..Default::default()
+        };
+        let frozen = run_verify(root, &req, None).await.unwrap();
+        assert!(
+            frozen.passed && frozen.workspace_cloned && frozen.snapshot_isolated,
+            "{:?}",
+            frozen
+        );
+        assert!(!root.join("base.txt").exists() && !root.join("app/ran.txt").exists());
+        let result = run_local_verify(root, &req).await.unwrap();
+        assert!(
+            result.passed
+                && !result.workspace_cloned
+                && !result.snapshot_isolated
+                && !result.write_fenced,
+            "{:?}",
+            result
+        );
+        assert!(result.input_snapshot_id.is_empty() && result.mutation_report.is_none());
+        assert_eq!(result.rule_results[0].tests, ["test.js"]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("app/ran.txt"))
+                .unwrap()
+                .trim(),
+            "test.js"
+        );
+        let failed = run_local_verify(
+            root,
+            &VerifyRequest {
+                commands: vec!["echo failed > base.txt".into(), "exit 7".into()],
+                ..req
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!failed.passed && failed.diagnostic_snapshot.is_none());
+        assert_eq!(
+            std::fs::read_to_string(root.join("base.txt"))
+                .unwrap()
+                .trim(),
+            "failed"
+        );
+    }
     use super::*;
     use olem_proto::file_meta::metadata_mtime_tuple;
     use tempfile::tempdir;

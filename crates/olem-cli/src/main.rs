@@ -310,9 +310,12 @@ enum Commands {
         changed: Vec<String>,
         #[arg(long)]
         cmd: Vec<String>,
-        /// Also run trusted project rules from the frozen snapshot's olem.verify.json.
+        /// Also run trusted project rules from olem.verify.json.
         #[arg(long)]
         rules: bool,
+        /// Run trusted commands in the live worktree. Writes persist, including on failure.
+        #[arg(long)]
+        local: bool,
         #[arg(long, default_value_t = false)]
         allow_network: bool,
     },
@@ -1689,6 +1692,7 @@ async fn async_main(command: Commands) -> Result<()> {
             changed,
             cmd,
             rules,
+            local,
             allow_network,
         } => {
             let repo = discover_repo(&root);
@@ -1703,9 +1707,13 @@ async fn async_main(command: Commands) -> Result<()> {
                 allow_network,
                 ..Default::default()
             };
-            let resp = match DaemonClient::run_once(repo, DaemonRequest::Verify(req)).await? {
-                DaemonResponse::Verify(response) => response,
-                other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            let resp = if local {
+                olem_verify::run_local_verify(&repo.worktree_root, &req).await?
+            } else {
+                match DaemonClient::run_once(repo, DaemonRequest::Verify(req)).await? {
+                    DaemonResponse::Verify(response) => response,
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                }
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
             if !resp.passed {
