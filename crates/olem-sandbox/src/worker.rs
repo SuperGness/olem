@@ -35,7 +35,8 @@ pub(crate) const DEFAULT_KILL_GRACE_MS: u64 = 500;
 pub const DEFAULT_KILL_TIMEOUT_MS: u64 = DEFAULT_COOP_TIMEOUT_MS + DEFAULT_KILL_GRACE_MS;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 6 * 1024;
 pub const MAX_CODE_BYTES: usize = 256 * 1024;
-pub const MAX_ENVELOPE_BYTES: usize = 6 * MAX_CODE_BYTES + 16 * 1024;
+pub const MAX_ENVELOPE_BYTES: usize =
+    6 * MAX_CODE_BYTES + 16 * 1024 + olem_proto::REVISION_FRAME_BYTES;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_ERROR_BYTES: usize = 4 * 1024;
 pub(crate) const MAX_TIMEOUT_MS: u64 = 30_000;
@@ -211,7 +212,7 @@ pub(crate) fn failure_response(
 ) -> CodeModeResponse {
     let end = message.floor_char_boundary(MAX_ERROR_BYTES);
     CodeModeResponse {
-        revision: None,
+        revisions: Vec::new(),
         status,
         output: String::new(),
         truncated: end < message.len(),
@@ -285,8 +286,10 @@ pub struct WorkerEnvelope {
 }
 
 struct SdkBridge {
-    previous_revision: Option<Box<olem_proto::ChangeSnapshot>>,
-    pending_revision: Mutex<Option<Box<olem_proto::ChangeSnapshot>>>,
+    previous_revisions: Vec<olem_proto::ChangeSnapshot>,
+    pending_revisions: Mutex<Vec<olem_proto::ChangeSnapshot>>,
+    local_index: Mutex<Option<Arc<Vec<olem_proto::SemanticIndexSnapshot>>>>,
+    local_graph: Mutex<Option<Arc<olem_proto::SegmentedSemanticGraph>>>,
     worktree_root: PathBuf,
     daemon_socket: Option<PathBuf>,
     db_path: Option<PathBuf>,
@@ -654,10 +657,8 @@ impl SdkBridge {
             }
         }
 
-        let snaps = self.local_snapshots()?;
         if let Some(query) = &req.calls {
-            let csr = olem_proto::CsrSemanticGraph::from_snapshots(&snaps);
-            let graph = Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr));
+            let graph = self.local_graph()?;
             return olem_graph::calls::query_calls(
                 &self.worktree_root,
                 vec![graph],
@@ -666,6 +667,7 @@ impl SdkBridge {
             )?
             .call_json(usize::MAX, query);
         }
+        let snaps = self.local_snapshots()?;
         let mut resp = analyze_impact(ImpactInput {
             worktree_root: &self.worktree_root,
             snapshots: &snaps,
@@ -684,7 +686,24 @@ impl SdkBridge {
         Ok(serde_json::to_string(&resp)?)
     }
 
-    fn local_snapshots(&self) -> Result<Vec<olem_proto::SemanticIndexSnapshot>> {
+    // A read-only script uses one consistent view. Nothing survives the worker.
+    fn local_graph(&self) -> Result<Arc<olem_proto::SegmentedSemanticGraph>> {
+        let mut cache = self.local_graph.lock();
+        if let Some(graph) = cache.as_ref() {
+            return Ok(graph.clone());
+        }
+        let snaps = self.local_snapshots()?;
+        let csr = olem_proto::CsrSemanticGraph::from_snapshots(snaps.as_slice());
+        let graph = Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr));
+        *cache = Some(graph.clone());
+        Ok(graph)
+    }
+
+    fn local_snapshots(&self) -> Result<Arc<Vec<olem_proto::SemanticIndexSnapshot>>> {
+        let mut cache = self.local_index.lock();
+        if let Some(snaps) = cache.as_ref() {
+            return Ok(snaps.clone());
+        }
         let wt = discover_repo(&self.worktree_root);
         let mut snaps = Vec::new();
         type WorktreeIndexer =
@@ -711,6 +730,8 @@ impl SdkBridge {
             snaps.push(scip);
         }
         self.check_deadline()?;
+        let snaps = Arc::new(snaps);
+        *cache = Some(snaps.clone());
         Ok(snaps)
     }
 
@@ -721,13 +742,24 @@ impl SdkBridge {
             .remove("since")
             .map(serde_json::from_value::<String>)
             .transpose()?;
+        let retain = options
+            .remove("retain")
+            .map(serde_json::from_value::<bool>)
+            .transpose()?
+            .unwrap_or(false);
+        let summary = options
+            .remove("summary")
+            .map(serde_json::from_value::<bool>)
+            .transpose()?
+            .unwrap_or(false);
         let mut scope: olem_proto::ChangeScope = serde_json::from_value(options.into())?;
-        let mut pending = self.pending_revision.lock();
+        let mut pending = self.pending_revisions.lock();
         let previous = if let Some(id) = since {
             let Some(view) = pending
-                .as_deref()
-                .or(self.previous_revision.as_deref())
-                .filter(|view| id == "previous_revision" || id == view.revision)
+                .iter()
+                .rev()
+                .chain(self.previous_revisions.iter().rev())
+                .find(|view| id == "previous_revision" || id == view.revision)
             else {
                 return Ok(r#"{"status":"expired"}"#.into());
             };
@@ -737,6 +769,9 @@ impl SdkBridge {
             if scope.include.is_empty() {
                 scope.include.clone_from(&view.scope.include);
             }
+            if scope.symbols.is_empty() {
+                scope.symbols.clone_from(&view.scope.symbols);
+            }
             Some(view)
         } else {
             None
@@ -745,7 +780,7 @@ impl SdkBridge {
         if previous.is_some_and(|view| view.scope != scope) {
             return Ok(r#"{"status":"scope_mismatch"}"#.into());
         }
-        let current = if self.daemon_socket.is_some() {
+        let mut current = if self.daemon_socket.is_some() {
             let request = ImpactRequest {
                 worktree_root: Some(self.worktree_root.clone()),
                 changes: Some(scope),
@@ -757,13 +792,16 @@ impl SdkBridge {
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
         } else {
-            let snaps = self.local_snapshots()?;
-            let csr = olem_proto::CsrSemanticGraph::from_snapshots(&snaps);
-            let graph = Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr));
+            let graph = self.local_graph()?;
             Box::new(olem_proto::ChangeSnapshot::collect(&[graph], scope)?)
         };
-        let output = current.report(previous)?;
-        *pending = Some(current);
+        let output = current.report(previous, summary)?;
+        current.retain = retain;
+        pending.retain(|v| v.retain);
+        if pending.len() == olem_proto::REVISION_HISTORY_LIMIT {
+            pending.remove(0);
+        }
+        pending.push(*current);
         Ok(output)
     }
 
@@ -1108,8 +1146,10 @@ fn execute_worker_envelope_at(
 
     let counters = JsQuotaCounters::new(js_quota, managed_quota);
     let bridge = Arc::new(SdkBridge {
-        previous_revision: envelope.request.previous_revision,
-        pending_revision: Mutex::default(),
+        previous_revisions: envelope.request.previous_revisions,
+        pending_revisions: Mutex::default(),
+        local_index: Mutex::default(),
+        local_graph: Mutex::default(),
         worktree_root: envelope.worktree_root,
         daemon_socket: envelope.daemon_socket,
         db_path: envelope.db_path,
@@ -1140,7 +1180,7 @@ fn execute_worker_envelope_at(
     };
     // Measure RSS before dropping the retained native allocations.
     let mut response = CodeModeResponse {
-        revision: bridge.pending_revision.lock().take(),
+        revisions: std::mem::take(&mut *bridge.pending_revisions.lock()),
         status,
         output,
         truncated,

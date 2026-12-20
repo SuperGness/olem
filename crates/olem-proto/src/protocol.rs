@@ -1560,8 +1560,8 @@ pub enum CodeModeStatus {
 #[serde(deny_unknown_fields)]
 pub struct CodeModeRequest {
     /// Supplied by the MCP session, never taken from tool arguments.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_revision: Option<Box<crate::ChangeSnapshot>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_revisions: Vec<crate::ChangeSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
     pub code: String,
@@ -1579,8 +1579,8 @@ pub struct CodeModeRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeModeResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<Box<crate::ChangeSnapshot>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<crate::ChangeSnapshot>,
     pub status: CodeModeStatus,
     pub output: String,
     #[serde(default, skip_serializing_if = "is_false")]

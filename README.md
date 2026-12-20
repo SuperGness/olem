@@ -160,7 +160,13 @@ return olem.changes({ since: "previous_revision" })
 
 也可以把 `since` 换为上次返回的版本标识。首次查询可用 `include: ["symbols", "calls", "dependencies"]` 选择索引中的定义签名、从选定文件发出的调用和其他依赖。后续省略条件会沿用上次的范围。`added`、`removed` 和 `changed` 只描述索引结构和位置的变化，不比较完整函数体。
 
-会话仅保留最近一次成功返回版本标识且未截断的结果。索引刷新不会替换它。跨工作区、会话重启或版本被替换后返回 `expired`，更改查询范围返回 `scope_mismatch`。单个版本最多包含 512 条记录和 64 KiB 数据，超限时请按文件或目录拆分查询。
+默认保留最近一次成功返回版本标识且未截断的结果。使用 `retain: true` 可以在后续查询后继续用该版本标识比较。一个 MCP 会话共保留最多 8 个版本，超出时淘汰最早的版本。索引刷新不会替换基线。跨工作区、会话重启或版本被替换后返回 `expired`，更改查询范围返回 `scope_mismatch`。
+
+单个版本最多包含 4096 条记录和 256 KiB 数据。可用 `symbols` 限定声明及调用的发起方，用 `summary: true` 只返回版本标识和计数。摘要不会减少保存的记录，之后仍可请求详细差异。
+
+```ts
+return olem.changes({ paths: ["src"], symbols: ["OrderService.create"], retain: true, summary: true })
+```
 
 ### 项目验证规则
 

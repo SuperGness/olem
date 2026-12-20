@@ -26,7 +26,8 @@ const MAX_CONCURRENT_WORKERS: usize = 4;
 static WORKER_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_WORKERS);
 const RSS_BACKSTOP_BYTES: u64 = 256 * 1024 * 1024;
 // Worst-case JSON escaping for both bounded text fields, plus fixed protocol metadata.
-const MAX_STDOUT_BYTES: usize = 6 * (MAX_OUTPUT_BYTES + MAX_ERROR_BYTES) + 2048;
+const MAX_STDOUT_BYTES: usize =
+    6 * (MAX_OUTPUT_BYTES + MAX_ERROR_BYTES) + 2048 + olem_proto::REVISION_FRAME_BYTES;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy)]

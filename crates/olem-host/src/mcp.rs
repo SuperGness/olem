@@ -3899,7 +3899,7 @@ struct CallIdentity {
 
 struct SessionRevision {
     root: PathBuf,
-    view: Box<olem_proto::ChangeSnapshot>,
+    view: olem_proto::ChangeSnapshot,
 }
 
 #[derive(Clone)]
@@ -3912,7 +3912,7 @@ pub struct OlemMcpServer {
     in_flight: Arc<AtomicUsize>,
     host_id: Option<String>,
     read_tracker: Arc<Lock<ReadTracker>>,
-    revision: Arc<Lock<Option<SessionRevision>>>,
+    revisions: Arc<Lock<Vec<SessionRevision>>>,
     started_at_secs: u64,
     l0_checked_roots: Arc<Lock<HashSet<(PathBuf, CallIdentity)>>>,
     followup_batch1_calls: Arc<AtomicU64>,
@@ -3955,7 +3955,7 @@ impl OlemMcpServer {
             in_flight,
             host_id: None,
             read_tracker: Arc::default(),
-            revision: Arc::default(),
+            revisions: Arc::default(),
             started_at_secs: now_unix_secs(),
             l0_checked_roots: Arc::default(),
             followup_batch1_calls: Arc::default(),
@@ -4507,12 +4507,13 @@ impl OlemMcpServer {
             }
             "olem_code_mode" => {
                 let mut req: CodeModeRequest = serde_json::from_value(args_val).map_err(invalid)?;
-                req.previous_revision = self
-                    .revision
+                req.previous_revisions = self
+                    .revisions
                     .lock()
-                    .as_ref()
+                    .iter()
                     .filter(|entry| entry.root == effective_root)
-                    .map(|entry| entry.view.clone());
+                    .map(|entry| entry.view.clone())
+                    .collect();
                 let user_max_bytes = req.max_output_bytes;
                 if user_max_bytes.is_none_or(|u| u <= olem_sandbox::worker::MAX_OUTPUT_BYTES) {
                     let base_gen = user_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
@@ -4530,17 +4531,26 @@ impl OlemMcpServer {
                     DaemonResponse::CodeMode { result: response } => response,
                     other => anyhow::bail!("unexpected daemon response: {other:?}"),
                 };
-                let pending = resp.revision.take();
+                let pending = std::mem::take(&mut resp.revisions);
                 let result = serialize_code_mode_bounded(resp, user_max_bytes, host_cap)?;
-                if let Some(view) = pending
-                    && !result.1
-                {
+                if !pending.is_empty() && !result.1 {
                     let sent: olem_proto::CodeModeResponse = serde_json::from_str(&result.0)?;
-                    if !sent.truncated && sent.output.contains(&view.revision) {
-                        *self.revision.lock() = Some(SessionRevision {
-                            root: effective_root.to_owned(),
-                            view,
-                        });
+                    if !sent.truncated && sent.status == olem_proto::CodeModeStatus::Ok {
+                        let mut history = self.revisions.lock();
+                        for view in pending
+                            .into_iter()
+                            .filter(|v| sent.output.contains(&v.revision))
+                        {
+                            history
+                                .retain(|entry| entry.root != effective_root || entry.view.retain);
+                            if history.len() == olem_proto::REVISION_HISTORY_LIMIT {
+                                history.remove(0);
+                            }
+                            history.push(SessionRevision {
+                                root: effective_root.to_owned(),
+                                view,
+                            });
+                        }
                     }
                 }
                 Ok(result)
@@ -5648,12 +5658,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue5_dynamic_receivers_survive_projection_and_never_prove_a_path() {
+        let dir = tempdir().unwrap();
+        write_file(
+            dir.path().join("checkout.ts"),
+            r#"export class PaymentService { pay(){} }
+export function known(p: PaymentService){p.pay();}
+export function dynamic(container:any){ const service=container.get("PaymentService"); service.pay(); }
+export function other(x:any){ x.refund(); }
+export function outer(c:any){dynamic(c);}"#,
+        );
+        for _ in 0..2 {
+            let engine = OlemEngine::open(dir.path()).unwrap();
+            let srv = OlemMcpServer::direct(engine);
+            for (name, calls) in [
+                (
+                    "PaymentService.pay",
+                    json!({"direction":"callers","depth":3}),
+                ),
+                (
+                    "dynamic",
+                    json!({"direction":"callees","includeReferences":true}),
+                ),
+                (
+                    "dynamic",
+                    json!({"direction":"callees","to":"PaymentService.pay"}),
+                ),
+            ] {
+                let output = srv
+                    .expect_ok("olem_impact", json!({"symbols":[name],"calls":calls}))
+                    .await;
+                let data: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(data["analysis"]["scan_complete"], false, "{output}");
+                assert!(
+                    data["analysis"]["unresolved_reasons"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("dynamic_dispatch")),
+                    "{output}"
+                );
+                assert!(
+                    data["candidates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e["to_symbol"] == "pay" && e["from_symbol"] == "dynamic"),
+                    "{output}"
+                );
+                assert!(data.get("path_found").is_none());
+                if name == "PaymentService.pay" {
+                    assert_eq!(data["analysis"]["unresolved_candidates"], 1);
+                    assert_eq!(data["edges"].as_array().unwrap().len(), 1);
+                    assert_eq!(data["edges"][0]["from_symbol"], "known", "{output}");
+                }
+            }
+            let output = srv
+                .expect_ok(
+                    "olem_code_mode",
+                    json!({"code":"return olem.callers('PaymentService.pay')"}),
+                )
+                .await;
+            let response: olem_proto::CodeModeResponse = serde_json::from_str(&output).unwrap();
+            let data: Value = serde_json::from_str(&response.output).unwrap();
+            assert_eq!(data["analysis"]["scan_complete"], false, "{data}");
+            assert!(
+                data["dynamic_candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["from_symbol"] == "dynamic"),
+                "{data}"
+            );
+            assert!(
+                !data["inferred_edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["from_symbol"] == "outer")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue5_retained_baselines_select_symbols_and_support_large_summaries() {
+        async fn query(srv: &OlemMcpServer, code: &str) -> Value {
+            let text = srv.expect_ok("olem_code_mode", json!({"code":code})).await;
+            let resp: olem_proto::CodeModeResponse = serde_json::from_str(&text).unwrap();
+            assert!(resp.revisions.is_empty() && !resp.truncated, "{text}");
+            serde_json::from_str(&resp.output).unwrap()
+        }
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("big.ts");
+        let text = (0..700)
+            .map(|i| format!("export function f{i}() {{}}\n"))
+            .collect::<String>();
+        write_file(file.clone(), &text);
+        let srv = OlemMcpServer::direct(OlemEngine::open(dir.path()).unwrap());
+        let keys=query(&srv,"return [olem.changes({retain:true,summary:true,include:['symbols']}),olem.changes({retain:true,symbols:['f2'],include:['symbols']})]").await;
+        assert_eq!(keys[0]["total"], 700, "{keys}");
+        assert_eq!(keys[1]["items"].as_array().unwrap().len(), 1);
+        write_file(
+            file,
+            &text
+                .replace("f2()", "f2(x:number)")
+                .replace("f3()", "f3(y:string)"),
+        );
+        for (i, count) in [(0, 2), (1, 1), (0, 2)] {
+            let id = keys[i]["revision"].as_str().unwrap();
+            let result = query(
+                &srv,
+                &format!("return olem.changes({{since:'{id}',summary:true}})"),
+            )
+            .await;
+            assert_eq!(result["changed"], count, "{result}");
+        }
+    }
+
+    #[tokio::test]
     async fn issue5_changes_tracks_only_delivered_revisions_in_the_same_session() {
         async fn query(srv: &OlemMcpServer, code: &str) -> Value {
             let outer = srv.expect_ok("olem_code_mode", json!({"code":code})).await;
             let response: olem_proto::CodeModeResponse = serde_json::from_str(&outer).unwrap();
             assert!(
-                response.revision.is_none() && !response.truncated,
+                response.revisions.is_empty() && !response.truncated,
                 "{outer}"
             );
             serde_json::from_str(&response.output).unwrap()
@@ -6432,7 +6559,7 @@ mod tests {
     #[test]
     fn code_mode_post_serialization_enforces_host_and_user_budgets_with_valid_json() {
         let mk_resp = |output: String, error: Option<String>| olem_proto::CodeModeResponse {
-            revision: None,
+            revisions: Vec::new(),
             status: if error.is_some() {
                 CodeModeStatus::RuntimeError
             } else {

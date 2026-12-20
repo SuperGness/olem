@@ -2777,7 +2777,7 @@ mod tests {
 
         let ok = DaemonResponse::CodeMode {
             result: CodeModeResponse {
-                revision: None,
+                revisions: Vec::new(),
                 status: CodeModeStatus::Ok,
                 output: "1".into(),
                 truncated: false,
@@ -2794,7 +2794,7 @@ mod tests {
         let secret = format!("ghp_{}", "A1b2C3d4E5f6".repeat(3));
         let timed_out = DaemonResponse::CodeMode {
             result: CodeModeResponse {
-                revision: None,
+                revisions: Vec::new(),
                 status: CodeModeStatus::TimedOutKilled,
                 output: String::new(),
                 truncated: false,
