@@ -10911,25 +10911,23 @@ mod tests {
     async fn configured_rules_run_for_matching_subprojects_in_the_frozen_snapshot() {
         let dir = tempdir().unwrap();
         let root = dir.path();
+        // Compare each subproject's value with its mapped fixture without relying
+        // on shell-specific line matching or a trailing newline.
         let rules = ["api", "web"].map(|app| {
-            let command = if cfg!(windows) {
-                format!(r"if exist {{tests}} (findstr /x {app} src\value.txt) else (exit /b 1)")
-            } else {
-                format!(r#"test -f {{tests}} && test "$(cat src/value.txt)" = {app}"#)
-            };
             serde_json::json!({
                 "name": format!("{app}-unit"), "kind": "unit",
                 "paths": [format!("apps/{app}/src/**")], "cwd": format!("apps/{app}"),
-                "commands": [command], "tests": [format!("tests/{app}.test")]
+                "commands": ["git diff --no-index -- src/value.txt {tests}"],
+                "tests": [format!("tests/{app}.test")]
             })
         });
         write_project_files(
             root,
             &[
                 ("apps/api/src/value.txt", "api"),
-                ("apps/api/tests/api.test", "api test fixture"),
+                ("apps/api/tests/api.test", "api"),
                 ("apps/web/src/value.txt", "web"),
-                ("apps/web/tests/web.test", "web test fixture"),
+                ("apps/web/tests/web.test", "web"),
                 (
                     "olem.verify.json",
                     &serde_json::json!({"rules": rules}).to_string(),
