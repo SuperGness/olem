@@ -870,8 +870,28 @@ pub fn spawn_detached_daemon(
     }
     #[cfg(windows)]
     {
+        use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+        // Redirecting stdio does not exclude other inheritable handles from
+        // CreateProcess. The daemon must not keep the MCP client's pipes open.
+        for handle in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            // SAFETY: the standard streams own these handles throughout spawn.
+            unsafe {
+                if GetFileType(handle) == FILE_TYPE_PIPE
+                    && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+                {
+                    return Err(std::io::Error::last_os_error())
+                        .context("failed to prevent daemon inheritance of a stdio pipe");
+                }
+            }
+        }
         // Avoid `DETACHED_PROCESS`: keeping a hidden console via `CREATE_NO_WINDOW` lets child
         // tools (`cargo`, `npm`, `pytest`) inherit it silently instead of flashing console windows.
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);

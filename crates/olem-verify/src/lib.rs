@@ -2781,7 +2781,8 @@ async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(
     max_bytes: usize,
     out: &mut Vec<u8>,
 ) -> std::io::Result<()> {
-    let (mut buf, mut omitted) = ([0u8; 8192], 0usize);
+    // Both stream readers live across awaits in the verification future.
+    let (mut buf, mut omitted) = (vec![0u8; 8192], 0usize);
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
@@ -7723,9 +7724,10 @@ mod tests {
         }
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
-        let sync_dir = tempdir().unwrap();
-        let started_flag = sync_dir.path().join("test-started.flag");
-        let proceed_flag = sync_dir.path().join("host-mutated.flag");
+        // Both sides can access the build target even when Landlock fences off /tmp.
+        let target = CacheArea::Target.entry(&discover_repo(&root));
+        let started_flag = target.join("test-started.flag");
+        let proceed_flag = target.join("host-mutated.flag");
 
         write_project_files(
             &root,
@@ -10909,6 +10911,18 @@ mod tests {
     async fn configured_rules_run_for_matching_subprojects_in_the_frozen_snapshot() {
         let dir = tempdir().unwrap();
         let root = dir.path();
+        let rules = ["api", "web"].map(|app| {
+            let command = if cfg!(windows) {
+                format!(r"if exist {{tests}} (findstr /x {app} src\value.txt) else (exit /b 1)")
+            } else {
+                format!(r#"test -f {{tests}} && test "$(cat src/value.txt)" = {app}"#)
+            };
+            serde_json::json!({
+                "name": format!("{app}-unit"), "kind": "unit",
+                "paths": [format!("apps/{app}/src/**")], "cwd": format!("apps/{app}"),
+                "commands": [command], "tests": [format!("tests/{app}.test")]
+            })
+        });
         write_project_files(
             root,
             &[
@@ -10918,10 +10932,7 @@ mod tests {
                 ("apps/web/tests/web.test", "web test fixture"),
                 (
                     "olem.verify.json",
-                    r#"{"rules":[
-                        {"name":"api-unit","kind":"unit","paths":["apps/api/src/**"],"cwd":"apps/api","commands":["test -f {tests} && test \"$(cat src/value.txt)\" = api"],"tests":["tests/api.test"]},
-                        {"name":"web-unit","kind":"unit","paths":["apps/web/src/**"],"cwd":"apps/web","commands":["test -f {tests} && test \"$(cat src/value.txt)\" = web"],"tests":["tests/web.test"]}
-                    ]}"#,
+                    &serde_json::json!({"rules": rules}).to_string(),
                 ),
             ],
         );

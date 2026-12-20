@@ -86,7 +86,7 @@ impl ConfiguredRule {
 
 /// Resolve the rules file and working directories within the selected verification root.
 pub(crate) fn load(snapshot: &Path) -> Result<Vec<ConfiguredRule>> {
-    let snapshot = fs::canonicalize(snapshot)
+    let snapshot = olem_proto::try_normalize_canon_path(snapshot)
         .with_context(|| format!("cannot resolve frozen verification snapshot {snapshot:?}"))?;
     let path = snapshot.join(RULES_FILE);
     let metadata = fs::symlink_metadata(&path).with_context(|| {
@@ -96,7 +96,7 @@ pub(crate) fn load(snapshot: &Path) -> Result<Vec<ConfiguredRule>> {
         !metadata.file_type().is_symlink(),
         "{RULES_FILE} must be a regular file inside the frozen snapshot"
     );
-    let canonical_file = fs::canonicalize(&path)
+    let canonical_file = olem_proto::try_normalize_canon_path(&path)
         .with_context(|| format!("cannot resolve verification rules file {path:?}"))?;
     ensure!(
         canonical_file.starts_with(&snapshot),
@@ -163,7 +163,7 @@ pub(crate) fn load(snapshot: &Path) -> Result<Vec<ConfiguredRule>> {
 
         let cwd_rel = safe_relative_path(&definition.cwd, &context)?;
         let cwd_path = snapshot.join(&cwd_rel);
-        let cwd = fs::canonicalize(&cwd_path).with_context(|| {
+        let cwd = olem_proto::try_normalize_canon_path(&cwd_path).with_context(|| {
             format!("{context}.cwd does not exist in the frozen snapshot: {cwd_path:?}")
         })?;
         ensure!(
@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn loads_subproject_rules_and_resolves_test_mapping() {
         let dir = tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = olem_proto::try_normalize_canon_path(dir.path()).unwrap();
         fs::create_dir_all(root.join("apps/api/src")).unwrap();
         fs::create_dir_all(root.join("apps/api/tests")).unwrap();
         fs::write(root.join("apps/api/src/lib.rs"), "pub fn api() {}").unwrap();
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn rejects_malformed_configuration_and_working_directory_escape() {
         let dir = tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = olem_proto::try_normalize_canon_path(dir.path()).unwrap();
         fs::write(root.join(RULES_FILE), "{").unwrap();
         assert!(
             load(&root)

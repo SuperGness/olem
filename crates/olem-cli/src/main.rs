@@ -2667,7 +2667,7 @@ impl Drop for PrewarmLock {
 }
 
 impl PrewarmLock {
-    fn open(path: &Path, create: bool) -> std::io::Result<Option<(Self, bool)>> {
+    fn open(path: &Path, create: bool, handoff: bool) -> std::io::Result<Option<(Self, bool)>> {
         use std::{fs::TryLockError, io::ErrorKind};
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true);
@@ -2689,6 +2689,12 @@ impl PrewarmLock {
             loop {
                 match file.try_lock() {
                     Ok(()) => break,
+                    // A concurrent hook can briefly hold the reservation while
+                    // inspecting it. Only its designated child needs to wait.
+                    Err(TryLockError::WouldBlock) if handoff => {
+                        file.lock()?;
+                        break;
+                    }
                     Err(TryLockError::WouldBlock) if retries > 0 => {
                         retries -= 1;
                         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -2713,7 +2719,8 @@ impl PrewarmLock {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let Some((mut lock, created)) = Self::open(path, true)? else {
+        let handoff = matches!(action, PrewarmAction::Run(Some(_)));
+        let Some((mut lock, created)) = Self::open(path, !handoff, handoff)? else {
             return Ok(None);
         };
         if !created {
@@ -2816,7 +2823,7 @@ fn try_reserve_prewarm_spawn(path: &Path, token: &str) -> bool {
 }
 
 fn release_spawn_reservation_if_matching(path: &Path, token: &str) -> std::io::Result<()> {
-    if let Some((mut lock, _)) = PrewarmLock::open(path, false)? {
+    if let Some((mut lock, _)) = PrewarmLock::open(path, false, false)? {
         let (raw, _) = read_locked_file_state(&mut lock.file)?;
         if matches!(parse_prewarm_lock_state(&raw),
             PrewarmLockState::Spawning { token: current, .. } if current == token)
@@ -3464,6 +3471,22 @@ mod tests {
         lock.finish_success(&legacy_lock);
         assert!(!wt_lock.exists(), "success must delete wt_lock");
         assert!(!legacy_lock.exists(), "success must delete legacy_lock");
+    }
+
+    #[test]
+    fn prewarm_child_waits_for_a_hook_inspecting_its_reservation() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("prewarm.lock");
+        assert!(try_reserve_prewarm_spawn(&path, "child"));
+        let (reader, _) = PrewarmLock::open(&path, false, false).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let child = scope.spawn(|| PrewarmLock::try_acquire_for_run(&path, Some("child")));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(reader);
+            let lock = child.join().unwrap().unwrap().expect("handoff lost");
+            lock.finish_success(&dir.path().join("legacy.lock"));
+        });
+        assert!(!path.exists());
     }
 
     #[test]

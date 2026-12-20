@@ -518,7 +518,7 @@ impl OlemEngine {
         req: ApplyRequest,
         cancel_state: Option<Arc<AtomicU8>>,
     ) -> Result<(String, ApplyResponse, BTreeMap<String, String>, bool)> {
-        self.apply_commit_only_inner(req, None, cancel_state).await
+        Box::pin(self.apply_commit_only_inner(req, None, cancel_state)).await
     }
 
     #[doc(hidden)]

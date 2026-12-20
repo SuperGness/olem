@@ -4692,10 +4692,7 @@ impl OlemMcpServer {
             Err(err) => return McpCallOutcome::ToolError(redact_secrets(&err.to_string()).0),
         };
         let identity = self.call_identity(meta.unwrap_or(&Value::Null));
-        match self
-            .dispatch_tool_text(name, &effective_root, args_val, &identity)
-            .await
-        {
+        match Box::pin(self.dispatch_tool_text(name, &effective_root, args_val, &identity)).await {
             Ok((mut text, is_err)) => {
                 let can_attach_l0 = meta.is_some() && (!is_err || name == "olem_verify");
                 let compact_l0 = name == "olem_explore"

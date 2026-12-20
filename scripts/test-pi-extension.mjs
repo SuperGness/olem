@@ -30,8 +30,19 @@ function sandbox(t) {
     const data = join(root, '.git', 'olem');
     const deadline = Date.now() + 15000;
     try {
-      while (existsSync(data) && readdirSync(data).some((file) => /^prewarm-.*\.lock$/.test(file))) {
-        assert(Date.now() < deadline, 'prewarm did not finish in ' + data);
+      while (existsSync(data)) {
+        const lock = readdirSync(data).find((file) => /^prewarm-.*\.lock$/.test(file));
+        if (!lock) break;
+        if (Date.now() >= deadline) {
+          let state;
+          try {
+            state = readFileSync(join(data, lock), 'utf8').trim();
+          } catch (error) {
+            if (error.code === 'ENOENT') continue;
+            throw error;
+          }
+          assert.fail(`prewarm did not finish in ${data}: ${state}`);
+        }
         await delay(20);
       }
     } finally {

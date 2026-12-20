@@ -424,7 +424,7 @@ impl ExploreDocuments {
         } else {
             self.root.join(path)
         };
-        let canon = fs::canonicalize(&candidate)?;
+        let canon = olem_proto::try_normalize_canon_path(&candidate)?;
         let mut cache = self.canonical_paths.lock();
         cache.insert(path.to_path_buf(), canon.clone());
         if path != canon {
@@ -820,7 +820,7 @@ fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, V
         } else {
             canon_root.join(&p)
         };
-        let Ok(dir) = fs::canonicalize(&cand).and_then(|c| {
+        let Ok(dir) = olem_proto::try_normalize_canon_path(&cand).and_then(|c| {
             if c.is_dir() && c.starts_with(canon_root) {
                 Ok(c)
             } else {
@@ -1622,7 +1622,7 @@ impl OlemEngine {
 
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let documents = Arc::new(ExploreDocuments {
-            root: fs::canonicalize(&root)?,
+            root: olem_proto::try_normalize_canon_path(&root)?,
             cancel: cancel.clone(),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now() + DEFAULT_EXPLORE_DEADLINE,
@@ -1648,7 +1648,7 @@ impl OlemEngine {
                 } else {
                     documents.root.join(&sr.path)
                 };
-                if fs::canonicalize(&cand)
+                if olem_proto::try_normalize_canon_path(&cand)
                     .ok()
                     .is_some_and(|c| c.is_dir() && c.starts_with(&documents.root))
                 {

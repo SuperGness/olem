@@ -1495,7 +1495,7 @@ impl OlemEngine {
                 self.explore_with_session(request, Some(&session_id))
                     .await?,
             ),
-            DaemonRequest::Apply(req) => DaemonResponse::Apply(self.apply(req).await?),
+            DaemonRequest::Apply(req) => DaemonResponse::Apply(Box::pin(self.apply(req)).await?),
             DaemonRequest::Verify(req) => DaemonResponse::Verify(self.verify(req).await?),
             DaemonRequest::Impact(req) => DaemonResponse::Impact(Box::new(self.impact(req).await?)),
             DaemonRequest::CodeMode(req) => DaemonResponse::CodeMode {

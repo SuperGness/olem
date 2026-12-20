@@ -1638,7 +1638,10 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
         let dir = tempdir().unwrap();
         let tool_dir = dir.path().join("bin");
         fs::create_dir_all(&tool_dir).unwrap();
-        let trace = dir.path().join("cargo_trace.txt");
+        // Keep the writable temporary directory separate from the protected worktree.
+        let trace_dir = dir.path().join("tmp");
+        fs::create_dir(&trace_dir).unwrap();
+        let trace = trace_dir.join("cargo_trace.txt");
         let wrapper = tool_dir.join("cargo");
         fs::write(
             &wrapper,
@@ -1673,6 +1676,7 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
                 .env("OLEM_E2E_CARGO_DIR", dir.path())
                 .env("PATH", format!("{}:{orig_path}", tool_dir.display()))
                 .env("OLEM_TEST_CARGO_BIN", real_cargo)
+                .env("TMPDIR", trace_dir)
                 .env("OLEM_TEST_CARGO_TRACE", trace)
                 .env("OLEM_TEST_WORKTREE", canon_root),
         )
@@ -1680,7 +1684,7 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
         return;
     };
     let root = dir.join("meta-probe-repo");
-    let trace = dir.join("cargo_trace.txt");
+    let trace = dir.join("tmp/cargo_trace.txt");
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.join("meta-probe.sock");
     let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
