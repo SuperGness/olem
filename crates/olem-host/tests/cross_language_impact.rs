@@ -69,6 +69,123 @@ async fn equal_size_projections_keep_their_own_callers_without_duplicate_store_r
 }
 
 #[tokio::test]
+async fn exact_id_keeps_same_file_scip_calls_after_reopening() {
+    use olem_graph::scip_wire::{
+        SCIP_ROLE_DEFINITION, ScipDocument, ScipIndex, ScipOccurrence, encode_scip_index,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(
+        root.join("api.py"),
+        "def api(): return 42\n\ndef client():\n    return api()\n",
+    );
+    let occurrence = |range, symbol_roles| ScipOccurrence {
+        range,
+        symbol_roles,
+        symbol: "scip-python python pkg 1 api/api().".into(),
+    };
+    let bytes = encode_scip_index(&ScipIndex {
+        documents: vec![ScipDocument {
+            relative_path: "api.py".into(),
+            language: "python".into(),
+            occurrences: vec![
+                occurrence(vec![0, 4, 7], SCIP_ROLE_DEFINITION),
+                occurrence(vec![3, 11, 14], 0),
+            ],
+            ..Default::default()
+        }],
+    });
+    fs::write(root.join("index.scip"), bytes).unwrap();
+    let engine = || OlemEngine::open_with_db(&root, root.join("impact.sqlite")).unwrap();
+    let request = |name| ImpactRequest {
+        symbols: vec![name],
+        ..Default::default()
+    };
+    let initial = engine();
+    let result = initial.impact(request("api".into())).await.unwrap();
+    let id = result.analysis.unwrap().targets[0].candidates[0].id.clone();
+    assert_eq!(result.exact_edges.len(), 1);
+    initial.shutdown().await;
+    let reopened = engine();
+    let chosen = reopened.impact(request(id)).await.unwrap();
+    assert_eq!(chosen.exact_edges, result.exact_edges);
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn exact_id_keeps_callers_whose_snapshot_does_not_own_the_definition() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(root.join("api.rs"), "pub fn api() {}\n");
+    write_file(root.join("app.ts"), "export function invoke() { api() }\n");
+    write_file(root.join("client.py"), "def client(): api()\n");
+    let engine = OlemEngine::open_with_db(&root, root.join("impact.sqlite")).unwrap();
+    let stamps = compute_all_semantic_stamps(&root);
+    let make = |lang: &str, (config_hash, tree_stamp): (String, String), exports, edges| {
+        SemanticIndexSnapshot {
+            worktree_id: engine.repo.worktree_id.clone(),
+            lang: lang.into(),
+            config_hash,
+            tree_stamp,
+            exports,
+            edges,
+        }
+    };
+    let rust = make(
+        "rust",
+        stamps.rust,
+        vec![ExportedSymbolSig {
+            file: "api.rs".into(),
+            symbol: "api".into(),
+            line: 1,
+            kind: "fn".into(),
+            signature: "pub fn api()".into(),
+            sig_hash: "v1".into(),
+        }],
+        vec![],
+    );
+    let ts = make(
+        "typescript",
+        stamps.ts,
+        vec![],
+        vec![
+            call("app.ts", "invoke", "api.rs", "api", 1),
+            call("app.ts", "different", "other.rs", "api", 2),
+            call("app.ts", "unknown", "", "api", 3),
+        ],
+    );
+    let python = make(
+        "python",
+        stamps.python,
+        vec![],
+        vec![call("client.py", "client", "", "api", 1)],
+    );
+    engine.store.save_semantic_index(rust).await.unwrap();
+    engine.store.save_semantic_index(ts).await.unwrap();
+    engine.store.save_semantic_index(python).await.unwrap();
+    for (symbol, expected) in [
+        ("api.rs#api@1:v1", vec!["invoke", "unknown", "client"]),
+        ("api.rs#api", vec!["invoke", "unknown", "client"]),
+        ("api.rs#api@1:old", vec![]),
+    ] {
+        let response = engine
+            .impact(ImpactRequest {
+                symbols: vec![symbol.into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let callers: Vec<_> = response
+            .inferred_edges
+            .iter()
+            .map(|e| e.from_symbol.as_str())
+            .collect();
+        assert_eq!(callers, expected, "{symbol}");
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn cross_language_second_hops_survive_store_projection_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

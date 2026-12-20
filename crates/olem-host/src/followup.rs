@@ -190,7 +190,22 @@ pub(crate) fn impact_followup_slice_requests(
     let mut modules = LineSites::default();
     let edges = || resp.exact_edges.iter().chain(&resp.inferred_edges);
     let links = || edges().filter(|e| e.source != olem_proto::EdgeSource::GitCoChange);
-    let target = if req.paths.is_empty() {
+    let definition = resp
+        .analysis
+        .as_ref()
+        .and_then(|a| {
+            a.targets
+                .iter()
+                .find(|t| {
+                    t.status == olem_proto::SymbolStatus::Found
+                        && olem_proto::impact_query::ScopedSymbol::parse(&t.query).is_some()
+                })
+                .and_then(|t| t.candidates.first())
+        })
+        .filter(|c| is_safe_rel_workspace_file(root, &c.file));
+    let target = if let Some(c) = definition {
+        Some(&c.file)
+    } else if req.paths.is_empty() {
         links()
             .find(|e| !is_hop2_detail(&e.detail) && is_safe_rel_workspace_file(root, &e.to_file))
             .map(|e| &e.to_file)
@@ -216,6 +231,7 @@ pub(crate) fn impact_followup_slice_requests(
     let selected_target = target.and_then(|target| {
         let mut lines = internal.lines.remove(target.as_str()).unwrap_or_default();
         lines.extend(req.line);
+        lines.extend(definition.map(|c| c.line));
         if let Some(slice) = &resp.slice
             && &slice.path == target
         {
@@ -228,7 +244,9 @@ pub(crate) fn impact_followup_slice_requests(
             target,
             IMPACT_LIMIT,
             merge_line_windows(&lines, 12, 22, 12, 90, 2),
-            req.symbols.first().map(String::as_str),
+            definition
+                .map(|c| c.symbol.as_str())
+                .or_else(|| req.symbols.first().map(String::as_str)),
             false,
         )
         .then_some(target.as_str())
@@ -317,10 +335,11 @@ pub(crate) fn impact_followup_slice_requests(
     }
 
     let attach_cochanges = req.symbols.is_empty()
-        || req
-            .symbols
-            .iter()
-            .any(|s| olem_proto::symbol_tail_name(s).starts_with(char::is_uppercase))
+        || req.symbols.iter().any(|s| {
+            let name =
+                olem_proto::impact_query::ScopedSymbol::parse(s).map_or(s.as_str(), |q| q.name);
+            olem_proto::symbol_tail_name(name).starts_with(char::is_uppercase)
+        })
         || edges().any(|e| {
             matches!(
                 e.kind,

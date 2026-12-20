@@ -902,8 +902,20 @@ impl OlemEngine {
             );
         }
 
-        let mut query_syms: BTreeSet<String> = req.symbols.iter().cloned().collect();
+        let mut query_syms = BTreeSet::new();
         let mut query_files: BTreeSet<String> = req.paths.iter().cloned().collect();
+        let mut scoped_files = BTreeSet::new();
+        for target in &resp.analysis.as_ref().unwrap().targets {
+            if olem_proto::impact_query::ScopedSymbol::parse(&target.query).is_some() {
+                for candidate in &target.candidates {
+                    query_syms.insert(candidate.symbol.clone());
+                    scoped_files.insert(candidate.file.as_str());
+                }
+            } else {
+                query_syms.insert(target.query.clone());
+            }
+        }
+        query_files.extend(scoped_files.iter().copied().map(str::to_owned));
         if let Some(ref sl) = resp.slice {
             if let Some(ref sym) = sl.enclosing_symbol {
                 query_syms.insert(sym.clone());
@@ -948,6 +960,7 @@ impl OlemEngine {
 
         if req.run_checks {
             let mut changed: BTreeSet<String> = req.paths.iter().cloned().collect();
+            changed.extend(scoped_files.into_iter().map(str::to_owned));
             for e in resp.exact_edges.iter().chain(resp.inferred_edges.iter()) {
                 if !e.from_file.is_empty() && !e.from_file.ends_with(".sql") {
                     changed.insert(e.from_file.clone());

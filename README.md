@@ -129,7 +129,8 @@ MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出�
 
 - `file` 或 `paths` 限定起点定义，`toFile` 限定终点。用 `scope: ["src", "lib"]` 限制整条链的范围。可将 `includeTests`、`includeGenerated`、`includeDependencies` 设为 `false`，按路径排除测试、生成代码或依赖目录。
 - `callers` 和 `callees` 分别向上、向下查询。`both` 从同一起点分别向两个方向查找。深度范围为 1 到 16，单向查询默认 1 层，`callChain` 默认 3 层，`callPath` 默认 8 层。`limit` 限制返回数量，默认 64，最大 512。
-- `analysis.targets` 记录符号定位状态。出现 `ambiguous` 时，查看候选的文件、行号和签名，用 `olem.callees({ symbolId: id })` 或 `signature` 精确选择本次索引中的定义。路径查询也可用 `fromId` 和 `toId`。
+- `analysis.targets` 记录符号定位状态。出现 `ambiguous` 时，可将候选项中 `id=` 后的完整值直接传回 `olem_impact` 的 `symbols`，也可用 `symbols: ["src/payments.ts#PaymentService.pay"]` 限定文件。完整 ID 还会核对定义行号和签名，定义移动或签名改变后需要重新查询。
+- 在 Code Mode 中可用 `olem.callees({ symbolId: id })` 或 `signature` 选择定义。路径查询也可用 `fromId` 和 `toId`。
 - `edges` 按层级或路径顺序返回调用位置和来源。导入、普通引用和历史共变不会形成调用路径。动态候选单独列在 `candidates` 中。路径查询返回 `path_found`，若搜索受限且未找到路径，则不提供否定结论。
 - `analysis.scan_complete` 只说明指定范围内的静态索引查询是否完成。请同时查看 `scope_limited`、`truncated` 和 `unresolved_reasons`。即使没有返回调用，运行时注入、反射或动态下标仍可能引用目标。删除符号前应核对这些用法。
 

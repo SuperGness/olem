@@ -276,15 +276,6 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     let canon_root =
         fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
     let target_paths = normalized_targets(paths);
-    let target_symbols: BTreeSet<_> = symbols
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut target_symbol_queries = SymbolQueries::default();
-    for symbol in &target_symbols {
-        target_symbol_queries.insert(symbol);
-    }
 
     let owned_csr;
     let csr = if let Some(csr) = cached_csr {
@@ -341,7 +332,8 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         out.dynamic_candidates.push(edge);
     };
 
-    let first = first_hop(csr, &target_paths, &target_symbol_queries);
+    let first = first_hop(csr, &target_paths, symbols);
+    let target_symbols = &first.queries.names;
     let slice_path = target_paths
         .first()
         .map(String::as_str)
@@ -413,8 +405,10 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             .collect();
         response.signature_changes =
             diff_exported_signatures_matching(prev_exports, &exports, |file, symbol| {
-                in_scope(&norm_rel_path_cow(file))
-                    && (target_symbols.is_empty() || target_symbol_queries.matches(symbol))
+                let file = norm_rel_path_cow(file);
+                in_scope(&file)
+                    && (!first.queries.has_symbols()
+                        || first.queries.matches_signature(&csr.arena, &file, symbol))
             });
     }
     if let Some(line) = line {
@@ -441,7 +435,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         &canon_root,
         &touched,
         &symbols,
-        target_symbols.is_empty(),
+        !first.queries.has_symbols(),
         &mut response.test_imports,
         &mut response.warnings,
     );
@@ -454,7 +448,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     );
     if let Err(err) = audit_unresolved_lexical_callsites(
         &canon_root,
-        &target_symbols,
+        target_symbols,
         &touched,
         csr,
         &mut response,
@@ -675,7 +669,7 @@ fn code_references(
 
 fn audit_unresolved_lexical_callsites(
     root: &Path,
-    targets: &BTreeSet<&str>,
+    targets: &[&str],
     files: &BTreeSet<String>,
     csr: &CsrSemanticGraph,
     response: &mut ImpactResponse,

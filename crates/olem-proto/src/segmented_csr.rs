@@ -3,7 +3,7 @@ use crate::arena_csr::{
     decode_csr_parts_into, encode_csr_parts, norm_rel_path, norm_rel_path_cow,
 };
 use crate::impact_query::{
-    SymbolQueries, normalized_targets, second_hop_keys, sorted_keys, trait_keys,
+    ImpactQueries, SymbolQueries, normalized_targets, second_hop_keys, sorted_keys, trait_keys,
 };
 use crate::{
     EdgeKind, ExportedSymbolSig, SemanticDeltaUpdate, SemanticEdge, SemanticIndexSnapshot,
@@ -217,6 +217,7 @@ pub struct SegmentedSemanticGraph {
     file_to_seq: ChunkedVec<Option<u32>>,
     rev_tail: ReversePostingMap,
     rev_file: ReversePostingMap,
+    implementation_count: usize,
     live_segments: usize,
     total_edges: usize,
     total_exports: usize,
@@ -408,15 +409,18 @@ impl InternMapScratch {
     }
 }
 // A removed segment marks an affected list with no additions. A replacement
-// also contributes new edge keys in insertion order.
+// also contributes new edge keys in insertion order. Count trait edges in
+// the same pass so queries can skip a reverse lookup on graphs without any.
 fn mark_postings(
     arena: &StringArena,
     segment: &LoadedSegment,
     new_seq: Option<u32>,
     tails: &mut HashMap<u32, Vec<SegEdgeKey>>,
     files: &mut HashMap<u32, Vec<SegEdgeKey>>,
-) {
+) -> usize {
+    let mut implementations = 0;
     for (i, edge) in segment.edges.iter().enumerate() {
+        implementations += usize::from(edge.kind() == EdgeKind::ImplementsTrait);
         let added = new_seq.map(|seq| pack_edge_key(seq, i));
         if !arena.sym_str(edge.to_sym).trim().is_empty() {
             tails
@@ -426,6 +430,7 @@ fn mark_postings(
         }
         files.entry(edge.to_file).or_default().extend(added);
     }
+    implementations
 }
 
 fn update_postings(
@@ -450,7 +455,8 @@ fn update_postings(
 fn build_reverse_indices(
     arena: &StringArena,
     seg_by_seq: &ChunkedVec<Option<Arc<LoadedSegment>>>,
-) -> (ReversePostingMap, ReversePostingMap) {
+) -> (ReversePostingMap, ReversePostingMap, usize) {
+    let mut implementations = 0;
     let num_tails = arena.tails.len();
     let num_files = arena.files.len();
     let mut tail_counts = vec![0usize; num_tails];
@@ -458,6 +464,7 @@ fn build_reverse_indices(
 
     for seg in seg_by_seq.iter().flatten() {
         for e in seg.edges.iter() {
+            implementations += usize::from(e.kind() == EdgeKind::ImplementsTrait);
             let tid = arena.sym_tail_id(e.to_sym) as usize;
             if tid < num_tails && !arena.sym_str(e.to_sym).trim().is_empty() {
                 tail_counts[tid] += 1;
@@ -494,7 +501,7 @@ fn build_reverse_indices(
 
     let rev_tail = ChunkedVec::from_vec(tail_vecs.into_iter().map(Arc::from).collect());
     let rev_file = ChunkedVec::from_vec(file_vecs.into_iter().map(Arc::from).collect());
-    (rev_tail, rev_file)
+    (rev_tail, rev_file, implementations)
 }
 
 /// Streaming zero-copy builder for loading persisted `semantic_csr_segments` rows directly
@@ -613,13 +620,15 @@ impl SegmentedGraphBuilder {
             .resize(self.interner.arena.files.len(), None);
         let live_segments = self.segs.len();
         let seg_by_seq = ChunkedVec::from_vec(self.segs);
-        let (rev_tail, rev_file) = build_reverse_indices(&self.interner.arena, &seg_by_seq);
+        let (rev_tail, rev_file, implementation_count) =
+            build_reverse_indices(&self.interner.arena, &seg_by_seq);
         SegmentedSemanticGraph {
             interner: Arc::new(RwLock::new(self.interner)),
             seg_by_seq,
             file_to_seq: ChunkedVec::from_vec(self.file_to_seq_vec),
             rev_tail,
             rev_file,
+            implementation_count,
             live_segments,
             total_edges: self.total_edges,
             total_exports: self.total_exports,
@@ -855,7 +864,8 @@ impl SegmentedSemanticGraph {
                     next_graph.live_segments -= 1;
                     next_graph.total_edges -= segment.edges.len();
                     next_graph.total_exports -= segment.exports.len();
-                    mark_postings(&arena.arena, segment, None, &mut tails, &mut files);
+                    next_graph.implementation_count -=
+                        mark_postings(&arena.arena, segment, None, &mut tails, &mut files);
                     if replacement.is_none() {
                         deletes.push(path.into_owned());
                         continue;
@@ -873,7 +883,8 @@ impl SegmentedSemanticGraph {
                     db_seq,
                     &local.encoded.segment_hash,
                 );
-                mark_postings(&arena.arena, &segment, Some(seq), &mut tails, &mut files);
+                next_graph.implementation_count +=
+                    mark_postings(&arena.arena, &segment, Some(seq), &mut tails, &mut files);
                 next_graph.live_segments += 1;
                 next_graph.total_edges += segment.edges.len();
                 next_graph.total_exports += segment.exports.len();
@@ -957,7 +968,8 @@ impl SegmentedSemanticGraph {
         }
         self.seg_by_seq = ChunkedVec::from_vec(live);
         self.file_to_seq = ChunkedVec::from_vec(files);
-        (self.rev_tail, self.rev_file) = build_reverse_indices(&arena.arena, &self.seg_by_seq);
+        (self.rev_tail, self.rev_file, self.implementation_count) =
+            build_reverse_indices(&arena.arena, &self.seg_by_seq);
     }
 
     fn compact_with_fresh_interner(&mut self) {
@@ -1051,96 +1063,117 @@ impl SegmentedSemanticGraph {
             .iter()
             .filter_map(|p| arena.lookup_file_id(p))
             .collect();
-        let mut seeds = SymbolQueries::default();
-        let mut traits = SymbolQueries::default();
-        for symbol in symbols.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            seeds.insert(symbol);
-            traits.insert_trait_target(symbol);
-        }
+        let mut path_exports = SymbolQueries::default();
+        let mut traits = (self.implementation_count != 0).then(SymbolQueries::default);
         let extra: HashSet<u32> = extra_export_files
             .iter()
             .filter_map(|f| arena.lookup_file_id(&norm_rel_path(f)))
             .collect();
 
         let has_paths = !normalized.is_empty();
-        let has_symbols = !seeds.is_empty();
         let in_file_scope = |file_id: u32| !has_paths || target_ids.contains(&file_id);
-        let tails: HashSet<u32> = seeds
-            .tails()
-            .filter_map(|t| arena.lookup_tail_id(t))
-            .collect();
+        let mut queries = ImpactQueries::new(arena, symbols, &scope, |file| {
+            // An external SCIP index can have a source segment for this file
+            // but provide only edges. Its definitions live in the language index.
+            file.and_then(|id| self.file_segment(id))
+                .is_none_or(|segment| segment.exports.is_empty())
+        });
+        let has_symbols = queries.has_symbols();
+        let tails = queries.global().tail_ids(arena);
 
+        let single = queries
+            .single_file()
+            .or_else(|| (target_ids.len() == 1).then(|| *target_ids.iter().next().unwrap()));
         let mut exports = Vec::new();
-        for seg in self.seg_by_seq.iter().flatten() {
+        self.visit_segments(single.filter(|_| extra.is_empty()), |seg| {
             if seg.exports.is_empty() {
-                continue;
+                return;
             }
+            let scoped = queries.has_file(seg.file_id);
             let seg_may_match = if has_symbols {
-                in_file_scope(seg.file_id)
+                scoped || (!tails.is_empty() && in_file_scope(seg.file_id))
             } else {
                 has_paths && target_ids.contains(&seg.file_id)
             };
             let seg_in_extra = extra.contains(&seg.file_id);
             if !seg_may_match && !seg_in_extra {
-                continue;
+                return;
             }
             for ex in seg.exports.iter() {
                 let matches_target = if has_symbols {
                     seg_may_match
-                        && tails.contains(&arena.sym_tail_id(ex.sym))
-                        && seeds.matches(arena.sym_str(ex.sym))
+                        && (scoped || tails.contains(&arena.sym_tail_id(ex.sym)))
+                        && queries.matches_export(arena, ex)
                 } else {
                     seg_may_match
                 };
                 if matches_target {
                     let symbol = arena.sym_str(ex.sym);
                     if !has_symbols {
-                        seeds.insert(symbol);
+                        path_exports.insert(symbol);
                     }
-                    traits.insert_trait_target(symbol);
+                    if let Some(traits) = &mut traits {
+                        traits.insert_trait_target(symbol);
+                    }
                 } else if !seg_in_extra {
                     continue;
                 }
                 exports.push(arena.materialize_export(ex));
             }
-        }
+        });
 
+        let active = queries.lookup_names();
+        let seeds = if has_symbols { &*active } else { &path_exports };
         let mut edge_keys = Vec::new();
         if !has_symbols {
             for &file in &target_ids {
                 edge_keys.extend_from_slice(self.rev_file_edges(file));
             }
         }
-        for tail in seeds.tails() {
-            for &key in self.rev_tail_edges(arena, tail) {
+        seeds.visit_incoming(
+            arena,
+            single,
+            |id| self.rev_file_edges(id),
+            |tail| self.rev_tail_edges(arena, tail),
+            |key| {
                 let edge = self.edge_at(key);
-                let to_file = arena.file_str(edge.to_file);
-                if (to_file.is_empty() || (has_symbols && in_file_scope(edge.to_file)))
-                    && (seeds.matches(arena.sym_str(edge.to_sym)) || edge.unresolved_call(arena))
-                {
+                let name = arena.sym_str(edge.to_sym);
+                let matches = if arena.file_str(edge.to_file).is_empty() {
+                    seeds.matches_unknown(name, edge.unresolved_call(arena))
+                } else {
+                    has_symbols && in_file_scope(edge.to_file) && queries.matches_edge(edge, name)
+                };
+                if matches {
                     edge_keys.push(key);
                 }
-            }
-        }
+            },
+        );
         let callers = edge_keys
             .iter()
             .filter(|&&key| !self.edge_at(key).unresolved_call(arena))
             .map(|&key| {
                 let edge = self.edge_at(key);
-                let target = arena.sym_str(edge.to_sym);
-                if seeds.matches(target) || edge.kind() == EdgeKind::ImplementsTrait {
-                    traits.insert_trait_target(target);
+                if let Some(traits) = &mut traits {
+                    let target = arena.sym_str(edge.to_sym);
+                    if seeds.matches(target) || edge.kind() == EdgeKind::ImplementsTrait {
+                        traits.insert_trait_target(target);
+                    }
                 }
                 (arena.file_str(edge.from_file), arena.sym_str(edge.from_sym))
             });
         let second = self.second_hop_edge_keys(arena, callers);
         edge_keys.extend(second);
-        edge_keys.extend(trait_keys(
-            arena,
-            &traits,
-            |tail| self.rev_tail_edges(arena, tail),
-            |key| self.edge_at(key),
-        ));
+        if let Some(mut traits) = traits {
+            for &name in &queries.names {
+                traits.insert_trait_target(name);
+            }
+            edge_keys.extend(trait_keys(
+                arena,
+                &traits,
+                |tail| self.rev_tail_edges(arena, tail),
+                |key| self.edge_at(key),
+            ));
+        }
         let edge_keys = sorted_keys(edge_keys);
 
         SemanticIndexSnapshot {
@@ -1197,12 +1230,24 @@ impl SegmentedSemanticGraph {
         mut visit: impl FnMut(&StringArena, &[CompactExport], &[CompactEdge]),
     ) {
         let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
-        let mut read = |seg: &LoadedSegment| visit(&g.arena, &seg.exports, &seg.edges);
-        if let Some(path) = file {
-            if let Some(id) = g.arena.lookup_file_id(path)
-                && let Some(Some(seq)) = self.file_to_seq.get(id as usize)
-                && let Some(Some(seg)) = self.seg_by_seq.get(*seq as usize)
-            {
+        let id = match file {
+            Some(path) => match g.arena.lookup_file_id(path) {
+                Some(id) => Some(id),
+                None => return,
+            },
+            None => None,
+        };
+        self.visit_segments(id, |seg| visit(&g.arena, &seg.exports, &seg.edges));
+    }
+
+    fn file_segment(&self, id: u32) -> Option<&LoadedSegment> {
+        let seq = self.file_to_seq.get(id as usize).copied().flatten()?;
+        self.seg_by_seq.get(seq as usize)?.as_deref()
+    }
+
+    fn visit_segments(&self, file: Option<u32>, mut read: impl FnMut(&LoadedSegment)) {
+        if let Some(id) = file {
+            if let Some(seg) = self.file_segment(id) {
                 read(seg);
             }
         } else {
@@ -1399,6 +1444,35 @@ mod tests {
             exports,
             ..test_semantic::rust_snapshot("t")
         }
+    }
+
+    #[test]
+    fn trait_lookups_follow_additions_and_removals_in_the_same_graph() {
+        let initial = SegmentedSemanticGraph::empty();
+        let edge = mk_edge(
+            ("impl.rs", "Impl", 2),
+            ("trait.rs", "Api", 1),
+            EdgeKind::ImplementsTrait,
+        );
+        let add = SemanticDeltaUpdate {
+            dirty_files: vec!["impl.rs".into()],
+            edges: vec![edge.clone()],
+            ..test_semantic::rust_delta("t0", "t1")
+        };
+        let (_, added, _) = initial.apply_delta(&add, false);
+        let remove = SemanticDeltaUpdate {
+            removed_files: vec!["impl.rs".into()],
+            ..test_semantic::rust_delta("t1", "t2")
+        };
+        let (_, removed, _) = added.apply_delta(&remove, false);
+        let lookup = |g: &SegmentedSemanticGraph| {
+            g.query_impact_subgraph("wt", "rust", "cfg", "t", &["Api::run".into()], &[], &[])
+                .edges
+        };
+        assert_eq!(removed.implementation_count, 0);
+        assert!(lookup(&removed).is_empty());
+        assert_eq!(lookup(&added), [edge]);
+        assert!(lookup(&initial).is_empty());
     }
 
     #[test]

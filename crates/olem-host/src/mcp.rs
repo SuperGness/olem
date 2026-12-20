@@ -6847,6 +6847,71 @@ export function outer(c:any){dynamic(c);}"#,
     }
 
     #[tokio::test]
+    async fn impact_accepts_its_own_python_candidate_ids_and_file_selectors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project");
+        write_file(root.join("tgdl/__init__.py"), "");
+        write_file(
+            root.join("tgdl/auto_throttle.py"),
+            "class MonitorAutoThrottle:\n    def enabled(self): return True\n    def monitor(self): return self.enabled()\n",
+        );
+        write_file(
+            root.join("tgdl/preview_policy.py"),
+            "class PreviewFiltered: pass\n\ndef enabled(): return False\n\ndef preview(): return enabled()\n",
+        );
+        let db = dir.path().join("index.sqlite");
+        let server = || OlemMcpServer::direct(OlemEngine::open_with_db(&root, &db).unwrap());
+        let first = server();
+        let choices = first
+            .expect_ok(
+                "olem_impact",
+                json!({"symbols":["PreviewFiltered", "enabled"]}),
+            )
+            .await;
+        assert!(choices.contains("enabled: ambiguous"), "{choices}");
+        let id = choices
+            .lines()
+            .filter_map(|line| line.split_once(" id=").map(|(_, id)| id))
+            .find(|id| id.starts_with("tgdl/preview_policy.py#enabled@3:"))
+            .unwrap_or_else(|| panic!("{choices}"));
+        drop(first);
+        // Reopening forces the query through the stored graph projection.
+        let srv = server();
+        let chosen = srv.expect_ok("olem_impact", json!({"symbols":[id]})).await;
+        assert!(
+            chosen.contains(&format!("{id}: found"))
+                && chosen.contains("(preview) -> L3 (enabled)"),
+            "{chosen}"
+        );
+        assert!(!chosen.contains("MonitorAutoThrottle::monitor"), "{chosen}");
+        let scoped = srv
+            .expect_ok(
+                "olem_impact",
+                json!({"symbols":["tgdl/preview_policy.py#PreviewFiltered"]}),
+            )
+            .await;
+        assert!(scoped.contains("#PreviewFiltered: found"), "{scoped}");
+        for selector in [id, "tgdl/preview_policy.py#enabled"] {
+            let calls = srv
+                .expect_ok(
+                    "olem_impact",
+                    json!({"symbols":[selector],"calls":{"direction":"callers"}}),
+                )
+                .await;
+            let result: Value = serde_json::from_str(&calls).unwrap();
+            assert_eq!(result["analysis"]["targets"][0]["candidates"][0]["id"], id);
+            assert_eq!(result["edges"][0]["from_symbol"], "preview");
+        }
+        let stale = srv
+            .expect_ok("olem_impact", json!({"symbols":[format!("{id}0")]}))
+            .await;
+        assert!(
+            stale.contains("definition not found") && !stale.contains("Inferred Edges"),
+            "{stale}"
+        );
+    }
+
+    #[tokio::test]
     async fn impact_reports_static_coverage_and_calls_returns_only_graph_json() {
         let dir = tempdir().unwrap();
         let root = dir.path();

@@ -8,7 +8,7 @@ use olem_proto::{
     CallAnalysis, CallDirection, CallQuery, CallStep, CallTraversal, CompactEdge, CompactExport,
     EdgeKind, EdgeSource, ImpactRequest, ImpactResponse, SegmentedSemanticGraph, SemanticEdge,
     StringArena, SymbolCandidate, SymbolResolution, SymbolStatus,
-    impact_query::{normalized_targets, path_in_scope},
+    impact_query::{ScopedSymbol, normalized_targets, path_in_scope},
     norm_rel_path,
 };
 
@@ -151,21 +151,40 @@ pub(crate) fn impact_analysis(
         ..Default::default()
     };
     let mut queries = HashMap::with_capacity(symbols.len());
+    let mut by_file = HashMap::<_, HashMap<_, usize>>::new();
+    let mut exact = HashMap::new();
     let unsupported_scope = unsupported(paths);
     let mut slots = Vec::with_capacity(symbols.len());
     result.targets.reserve(symbols.len());
     for sym in symbols.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        queries.entry(canonical(sym)).or_insert_with(|| {
+        let next = slots.len();
+        let index = match ScopedSymbol::parse(sym) {
+            Some(selector) if selector.revision.is_some() => exact.entry(selector).or_insert(next),
+            Some(selector) => by_file
+                .entry(selector.file)
+                .or_default()
+                .entry(canonical(selector.name))
+                .or_insert(next),
+            None => queries.entry(canonical(sym)).or_insert(next),
+        };
+        if *index == next {
             slots.push((sym, Vec::new(), false));
-            slots.len() - 1
-        });
+        }
     }
     if !slots.is_empty() {
-        let matched = |name: &str, visit: &mut dyn FnMut(usize)| {
+        result.scope_limited |= !by_file.is_empty() || !exact.is_empty();
+        let matched = |file: &str, name: &str, visit: &mut dyn FnMut(usize)| {
+            let local = by_file.get(file);
+            if queries.is_empty() && local.is_none() {
+                return;
+            }
             let full = canonical(name);
             let mut s = full.as_ref();
             loop {
                 if let Some(&i) = queries.get(s) {
+                    visit(i);
+                }
+                if let Some(&i) = local.and_then(|m| m.get(s)) {
                     visit(i);
                 }
                 let Some((_, tail)) = s.split_once('.') else {
@@ -175,7 +194,18 @@ pub(crate) fn impact_analysis(
             }
         };
         for &ex in definitions {
-            matched(arena.sym_str(ex.sym), &mut |i| {
+            let file = arena.file_str(ex.file);
+            let name = arena.sym_str(ex.sym);
+            if !exact.is_empty()
+                && let Some(&i) = exact.get(&ScopedSymbol {
+                    file: file.into(),
+                    name,
+                    revision: Some((ex.line, arena.slice(ex.hash_off, ex.hash_len))),
+                })
+            {
+                slots[i].1.push(candidate(arena, ex));
+            }
+            matched(file, name, &mut |i| {
                 let defs = &mut slots[i].1;
                 if defs.len() <= MAX_CANDIDATES {
                     defs.push(candidate(arena, ex));
@@ -191,7 +221,7 @@ pub(crate) fn impact_analysis(
                 .chain(&response.dynamic_candidates)
             {
                 if edge.source != EdgeSource::GitCoChange {
-                    matched(&edge.to_symbol, &mut |i| slots[i].2 = true);
+                    matched(&edge.to_file, &edge.to_symbol, &mut |i| slots[i].2 = true);
                 }
             }
         }
@@ -239,17 +269,32 @@ fn select(
     analysis: &mut CallAnalysis,
 ) -> SymbolResolution {
     let scope: HashSet<_> = paths.iter().map(|s| s.trim_end_matches('/')).collect();
-    let requested = canonical(query.trim());
+    let selector = ScopedSymbol::parse(query.trim());
+    let file_filter = selector.as_ref().map(|s| s.file.as_ref());
+    let revision = selector.as_ref().and_then(|s| s.revision);
+    // A private endpoint has no exported signature. Reuse the same exact
+    // lookup as calls.symbolId when its candidate ID is passed in symbols or to.
+    let (raw_name, id) = match selector
+        .as_ref()
+        .and_then(|s| s.name.strip_suffix("@endpoint"))
+    {
+        Some(name) if id.is_none() => (name, Some(query.trim())),
+        _ => (selector.as_ref().map_or(query.trim(), |s| s.name), id),
+    };
+    let requested = canonical(raw_name);
+    analysis.scope_limited |= file_filter.is_some();
     let mut defs = Vec::new();
     let mut endpoints = BTreeMap::new();
-    let in_scope = |file: &str| scope.is_empty() || path_in_scope(&scope, file);
+    let in_scope = |file: &str| {
+        file_filter.is_none_or(|f| f == file) && (scope.is_empty() || path_in_scope(&scope, file))
+    };
     let tail = olem_proto::symbol_tail_name(&requested);
     let matches = |name: &str| {
         requested.is_empty()
             || (olem_proto::symbol_tail_name(name) == tail && qualified_match(name, &requested))
     };
     for graph in graphs {
-        graph.visit_sources(None, |arena, exports, _| {
+        graph.visit_sources(file_filter, |arena, exports, _| {
             if defs.len() > MAX_CANDIDATES {
                 return;
             }
@@ -263,7 +308,12 @@ fn select(
                 {
                     continue;
                 }
-                if signature.is_some_and(|s| s != arena.slice(ex.sig_off, ex.sig_len)) {
+                if revision.is_some_and(|(line, hash)| {
+                    ex.line != line
+                        || arena.sym_str(ex.sym) != raw_name
+                        || arena.slice(ex.hash_off, ex.hash_len) != hash
+                }) || signature.is_some_and(|s| s != arena.slice(ex.sig_off, ex.sig_len))
+                {
                     continue;
                 }
                 let c = candidate(arena, ex);
@@ -278,7 +328,11 @@ fn select(
     }
     // Private functions and compiler-only definitions can be present as
     // endpoints even when the language does not publish an export row.
-    if defs.is_empty() && signature.is_none() && id.is_none_or(|key| key.ends_with("@endpoint")) {
+    if defs.is_empty()
+        && revision.is_none()
+        && signature.is_none()
+        && id.is_none_or(|key| key.ends_with("@endpoint"))
+    {
         for graph in graphs {
             graph.visit_sources(None, |arena, _, edges| {
                 for &e in edges {

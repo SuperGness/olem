@@ -39,6 +39,201 @@ fn lines(r: ImpactResponse) -> Vec<usize> {
 }
 
 #[test]
+fn impact_selectors_keep_file_and_overload_identity_in_full_and_projected_graphs() {
+    use olem_proto::{
+        CsrSemanticGraph, SegmentedSemanticGraph, SymbolStatus, impact_query::first_hop_callers,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut snap = snapshot();
+    let data = Arc::make_mut(&mut snap);
+    data.exports.clear();
+    data.edges.clear();
+    for (i, (file, symbol, line)) in [
+        ("pkg/a.py", "enabled", 22),
+        ("pkg/b.py", "Monitor::enabled", 142),
+        ("pkg/a.py", "Monitor::enabled", 32),
+        ("pkg/a.py", "enabled", 55),
+        ("pkg/b.py", "other", 60),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        data.exports.push(ExportedSymbolSig {
+            file: file.into(),
+            symbol: symbol.into(),
+            line,
+            kind: "fn".into(),
+            signature: format!("def {symbol}():"),
+            sig_hash: format!("sig{i}"),
+        });
+        data.edges.push(SemanticEdge::new(
+            ("client.py", format!("caller{i}"), i + 1),
+            (file, symbol, line),
+            EdgeKind::Calls,
+            EdgeSource::SyntaxInferred,
+            "",
+        ));
+    }
+    let analyze = |snap, symbols: &[String], paths: &[String]| {
+        analyze_impact_shared(dir.path(), &[snap], &[], symbols, paths, None, None).unwrap()
+    };
+    let result = analyze(snap.clone(), &["enabled".into()], &[]);
+    let entry = &result.analysis.as_ref().unwrap().targets[0];
+    assert_eq!(entry.status, SymbolStatus::Ambiguous);
+    let id = &entry.candidates.iter().find(|c| c.line == 22).unwrap().id;
+    let graph = CsrSemanticGraph::from_snapshots([snap.as_ref()]);
+    let (segmented, _) = SegmentedSemanticGraph::build_and_encode_snapshot(&snap);
+    for (symbols, paths, expected, statuses) in [
+        (vec![id.clone()], vec![], vec![1], vec![SymbolStatus::Found]),
+        (
+            vec![".\\pkg\\b.py#Monitor.enabled".into()],
+            vec![],
+            vec![2],
+            vec![SymbolStatus::Found],
+        ),
+        (
+            vec!["pkg/a.py#enabled".into()],
+            vec![],
+            vec![1, 3, 4],
+            vec![SymbolStatus::Ambiguous],
+        ),
+        (
+            vec![
+                id.clone(),
+                "pkg/b.py#Monitor::enabled".into(),
+                "other".into(),
+            ],
+            vec![],
+            vec![1, 2, 5],
+            vec![SymbolStatus::Found; 3],
+        ),
+        (
+            vec![format!("{id}stale")],
+            vec![],
+            vec![],
+            vec![SymbolStatus::NotFound],
+        ),
+        (
+            vec![id.clone()],
+            vec!["pkg/b.py".into()],
+            vec![],
+            vec![SymbolStatus::NotFound],
+        ),
+        (
+            vec!["missing.py#enabled".into()],
+            vec![],
+            vec![],
+            vec![SymbolStatus::NotFound],
+        ),
+    ] {
+        let subset = segmented.query_impact_subgraph("wt", "python", "", "", &symbols, &paths, &[]);
+        assert_eq!(
+            subset.edges.iter().map(|e| e.from_line).collect::<Vec<_>>(),
+            expected,
+            "{symbols:?}"
+        );
+        assert_eq!(
+            first_hop_callers(&graph, &symbols, &paths).len(),
+            expected.len()
+        );
+        for source in [snap.clone(), Arc::new(subset)] {
+            let response = analyze(source, &symbols, &paths);
+            let targets = &response.analysis.as_ref().unwrap().targets;
+            assert_eq!(
+                targets.iter().map(|s| s.status).collect::<Vec<_>>(),
+                statuses,
+                "{symbols:?}"
+            );
+            assert_eq!(
+                targets.iter().map(|s| &s.query).collect::<Vec<_>>(),
+                symbols.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(lines(response), expected, "{symbols:?}");
+        }
+    }
+}
+
+#[test]
+fn exact_method_id_keeps_scip_callers_with_different_separators() {
+    use olem_proto::SegmentedSemanticGraph;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("service.ts"),
+        "export class Service { pay() {} }\n",
+    )
+    .unwrap();
+    let mut snap = olem_graph::index_typescript_worktree(dir.path(), "wt").unwrap();
+    for (name, line) in [("Service::pay", 1), ("Service::pay", 2), ("Other::pay", 1)] {
+        snap.edges.push(SemanticEdge::new(
+            ("client.ts", "invoke", 3),
+            ("service.ts", name, line),
+            EdgeKind::Calls,
+            EdgeSource::Scip,
+            "",
+        ));
+    }
+    let analyze = |source, symbols: &[String]| {
+        analyze_impact_shared(dir.path(), &[source], &[], symbols, &[], None, None).unwrap()
+    };
+    let snap = Arc::new(snap);
+    let result = analyze(snap.clone(), &["Service.pay".into()]);
+    let symbols = [result.analysis.unwrap().targets[0].candidates[0].id.clone()];
+    let (graph, _) = SegmentedSemanticGraph::build_and_encode_snapshot(&snap);
+    let subset = graph.query_impact_subgraph("wt", "typescript", "", "", &symbols, &[], &[]);
+    let mut expected = snap.edges[0].clone();
+    expected.detail = "hop1".into();
+    for source in [snap, Arc::new(subset)] {
+        assert_eq!(
+            analyze(source, &symbols).exact_edges,
+            std::slice::from_ref(&expected)
+        );
+    }
+}
+
+#[test]
+fn single_file_lookup_keeps_only_relevant_unresolved_calls() {
+    use olem_proto::SegmentedSemanticGraph;
+    let mut snap = snapshot();
+    let data = Arc::make_mut(&mut snap);
+    // Many unrelated implementations of run make the file index cheaper.
+    for i in 0..64 {
+        data.edges.push(SemanticEdge::new(
+            ("other.rs", "run_all", i + 10),
+            ("other.rs", "A::run", 1),
+            EdgeKind::Calls,
+            EdgeSource::SyntaxInferred,
+            "",
+        ));
+    }
+    for (name, line) in [("run", 80), ("stop", 81)] {
+        data.edges.push(SemanticEdge::new(
+            ("unknown.rs", "dispatch", line),
+            ("", name, 0),
+            EdgeKind::References,
+            EdgeSource::SyntaxInferred,
+            "unresolved:unknown_receiver_type",
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (segmented, _) = SegmentedSemanticGraph::build_and_encode_snapshot(&snap);
+    let symbols = ["src/a.rs#A::run".into()];
+    let subset = segmented.query_impact_subgraph("wt", "rust", "", "", &symbols, &[], &[]);
+    assert_eq!(
+        subset.edges.iter().map(|e| e.from_line).collect::<Vec<_>>(),
+        [1, 4, 80]
+    );
+    for source in [snap, Arc::new(subset)] {
+        let response =
+            analyze_impact_shared(dir.path(), &[source], &[], &symbols, &[], None, None).unwrap();
+        assert_eq!(response.dynamic_candidates.len(), 1);
+        assert_eq!(response.dynamic_candidates[0].from_line, 80);
+        assert_eq!(lines(response), [1, 4]);
+    }
+}
+
+#[test]
 fn short_alias_cannot_expand_a_qualified_query_into_another_namespace() {
     use olem_proto::{CsrSemanticGraph, SegmentedSemanticGraph, impact_query::first_hop_callers};
 

@@ -1,5 +1,9 @@
 //! Shared matching rules for full graphs and persisted impact candidates.
-use crate::{CompactEdge, CsrSemanticGraph, EdgeKind, StringArena, norm_rel_path};
+use crate::{
+    CompactEdge, CompactExport, CsrSemanticGraph, EdgeKind, StringArena, norm_rel_path,
+    norm_rel_path_cow,
+};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[inline]
@@ -30,7 +34,7 @@ fn reversed_parts(symbol: &str) -> impl Iterator<Item = &str> {
 
 /// A reverse trie borrows the query names. Looking up a method visits only its
 /// own qualifiers, even if thousands of unrelated types implement that method.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SymbolQueries<'a> {
     by_tail: HashMap<&'a str, usize>,
     qualifiers: HashMap<(usize, &'a str), usize>,
@@ -74,6 +78,51 @@ impl<'a> SymbolQueries<'a> {
     pub fn tails(&self) -> impl Iterator<Item = &str> {
         let extra = (!self.by_tail.is_empty() && !self.by_tail.contains_key("")).then_some("");
         self.by_tail.keys().copied().chain(extra)
+    }
+
+    pub(crate) fn tail_ids(&self, arena: &StringArena) -> HashSet<u32> {
+        self.tails()
+            .filter_map(|name| arena.lookup_tail_id(name))
+            .collect()
+    }
+
+    /// A common method name can have thousands of callers in other files.
+    /// Use the smaller reverse lookup, retaining unresolved destinations.
+    pub(crate) fn visit_incoming<'g, K: Copy + 'g>(
+        &self,
+        arena: &StringArena,
+        file: Option<u32>,
+        by_file: impl Fn(u32) -> &'g [K],
+        by_tail: impl Fn(&str) -> &'g [K],
+        mut visit: impl FnMut(K),
+    ) {
+        if let Some(file) = file {
+            let known = by_file(file);
+            let unknown = arena.lookup_file_id("").map_or(&[][..], &by_file);
+            let mut count = 0;
+            if self.tails().any(|tail| {
+                count += by_tail(tail).len();
+                count > known.len() + unknown.len()
+            }) {
+                for &key in known.iter().chain(unknown) {
+                    visit(key);
+                }
+                return;
+            }
+        }
+        for tail in self.tails() {
+            for &key in by_tail(tail) {
+                visit(key);
+            }
+        }
+    }
+
+    pub(crate) fn matches_unknown(&self, name: &str, unresolved: bool) -> bool {
+        if unresolved {
+            self.by_tail.contains_key(crate::symbol_tail_name(name))
+        } else {
+            self.matches(name)
+        }
     }
 
     pub fn matches(&self, symbol: &str) -> bool {
@@ -135,7 +184,216 @@ pub(crate) fn trait_keys<'g, K: Copy + 'g>(
     keys
 }
 
+/// An impact candidate ID adds an exact definition location and signature
+/// to the same file#symbol syntax accepted by source lookups.
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub struct ScopedSymbol<'a> {
+    pub file: Cow<'a, str>,
+    pub name: &'a str,
+    pub revision: Option<(u32, &'a str)>,
+}
+
+impl<'a> ScopedSymbol<'a> {
+    #[inline]
+    pub fn parse(query: &'a str) -> Option<Self> {
+        let (file, fragment) = query.split_once('#')?;
+        let (file, fragment) = if fragment.contains('#') {
+            // Names can contain a raw identifier or private member, and a
+            // path can itself contain '#'. Prefer the source file boundary.
+            query
+                .match_indices('#')
+                .rev()
+                .find_map(|(i, _)| {
+                    let base = &query[..i];
+                    (crate::GrammarId::from_path(std::path::Path::new(base))
+                        != crate::GrammarId::PlainText)
+                        .then_some((base, &query[i + 1..]))
+                })
+                .unwrap_or((file, fragment))
+        } else {
+            (file, fragment)
+        };
+        if file.is_empty() || file.ends_with('.') || fragment.is_empty() {
+            return None;
+        }
+        let revision = fragment.rsplit_once('@').and_then(|(name, suffix)| {
+            let (line, hash) = suffix.split_once(':')?;
+            Some((name, line.parse().ok()?, hash))
+        });
+        // Preserve unqualified raw identifiers such as Rust's r#type.
+        if revision.is_none() && !file.contains(['.', '/', '\\']) {
+            return None;
+        }
+        Some(Self {
+            file: norm_rel_path_cow(file),
+            name: revision.map_or(fragment, |(name, _, _)| name),
+            revision: revision.map(|(_, line, hash)| (line, hash)),
+        })
+    }
+}
+
+#[derive(Default)]
+struct FileQueries<'a> {
+    names: SymbolQueries<'a>,
+    ids: HashSet<(&'a str, u32, &'a str)>,
+    resolved: HashMap<Cow<'a, str>, HashSet<u32>>,
+}
+
+// SCIP uses Service::pay where the TypeScript export uses Service.pay.
+// Normalize only after validating the exact ID against the export.
+fn resolved_name(name: &str) -> Cow<'_, str> {
+    if name.contains("::") {
+        name.replace("::", ".").into()
+    } else {
+        name.into()
+    }
+}
+
+/// Bind selectors once per graph. Resolve exact IDs while visiting exports,
+/// before looking up any incoming edges, so stale IDs cannot match by name.
+#[derive(Default)]
+pub struct ImpactQueries<'a> {
+    global: SymbolQueries<'a>,
+    scoped: HashMap<u32, FileQueries<'a>>,
+    pub names: Vec<&'a str>,
+    has_scoped: bool,
+}
+
+impl<'a> ImpactQueries<'a> {
+    pub(crate) fn new(
+        arena: &StringArena,
+        symbols: &'a [String],
+        scope: &HashSet<&str>,
+        external: impl Fn(Option<u32>) -> bool,
+    ) -> Self {
+        let mut queries = Self {
+            names: Vec::with_capacity(symbols.len()),
+            ..Self::default()
+        };
+        for raw in symbols.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(selector) = ScopedSymbol::parse(raw) {
+                queries.has_scoped = true;
+                if !scope.is_empty() && !path_in_scope(scope, &selector.file) {
+                    continue;
+                }
+                let file = arena.lookup_file_id(&selector.file);
+                // A language projection can contain calls into another index.
+                // Keep those candidates until the merged graph checks the hash.
+                let Some(id) = file else {
+                    if external(file) {
+                        queries.names.push(selector.name);
+                    }
+                    continue;
+                };
+                let local = queries.scoped.entry(id).or_default();
+                if let Some((line, hash)) = selector.revision {
+                    if external(file) {
+                        local
+                            .resolved
+                            .entry(resolved_name(selector.name))
+                            .or_default()
+                            .insert(line);
+                        queries.names.push(selector.name);
+                    } else {
+                        local.ids.insert((selector.name, line, hash));
+                    }
+                } else {
+                    local.names.insert(selector.name);
+                    queries.names.push(selector.name);
+                }
+            } else {
+                queries.names.push(raw);
+                queries.global.insert(raw);
+            }
+        }
+        queries
+    }
+
+    pub fn has_symbols(&self) -> bool {
+        self.has_scoped || !self.global.is_empty()
+    }
+
+    pub(crate) fn single_file(&self) -> Option<u32> {
+        (self.global.is_empty() && self.scoped.len() == 1)
+            .then(|| *self.scoped.keys().next().unwrap())
+    }
+
+    pub(crate) fn has_file(&self, id: u32) -> bool {
+        self.scoped.contains_key(&id)
+    }
+
+    pub(crate) fn global(&self) -> &SymbolQueries<'a> {
+        &self.global
+    }
+
+    pub(crate) fn matches_export(&mut self, arena: &'a StringArena, ex: &CompactExport) -> bool {
+        let name = arena.sym_str(ex.sym);
+        if !self.has_scoped {
+            return self.global.matches(name);
+        }
+        if let Some(local) = self.scoped.get_mut(&ex.file) {
+            if !local.ids.is_empty()
+                && local
+                    .ids
+                    .contains(&(name, ex.line, arena.slice(ex.hash_off, ex.hash_len)))
+            {
+                local
+                    .resolved
+                    .entry(resolved_name(name))
+                    .or_default()
+                    .insert(ex.line);
+                self.names.push(name);
+                return true;
+            }
+            if local.names.matches(name) {
+                return true;
+            }
+        }
+        !self.global.is_empty() && self.global.matches(name)
+    }
+
+    // Borrow the existing trie for ordinary name-only queries. A mixed batch
+    // needs a union of active tails only for reverse lookups and unknown files.
+    pub(crate) fn lookup_names(&self) -> Cow<'_, SymbolQueries<'a>> {
+        if !self.has_scoped {
+            return Cow::Borrowed(&self.global);
+        }
+        let mut all = SymbolQueries::default();
+        for &name in &self.names {
+            all.insert(name);
+        }
+        Cow::Owned(all)
+    }
+
+    pub(crate) fn matches_edge(&self, edge: CompactEdge, name: &str) -> bool {
+        if !self.has_scoped {
+            return self.global.matches(name);
+        }
+        (!self.global.is_empty() && self.global.matches(name))
+            || self.scoped.get(&edge.to_file).is_some_and(|local| {
+                local.names.matches(name)
+                    || (!local.resolved.is_empty()
+                        && local
+                            .resolved
+                            .get(resolved_name(name).as_ref())
+                            .is_some_and(|lines| lines.contains(&edge.to_line)))
+            })
+    }
+
+    pub fn matches_signature(&self, arena: &StringArena, file: &str, name: &str) -> bool {
+        self.global.matches(name)
+            || arena
+                .lookup_file_id(file)
+                .and_then(|id| self.scoped.get(&id))
+                .is_some_and(|local| {
+                    local.names.matches(name)
+                        || local.resolved.contains_key(resolved_name(name).as_ref())
+                })
+    }
+}
+
 pub struct FirstHop<'a> {
+    pub queries: ImpactQueries<'a>,
     pub files: BTreeSet<&'a str>,
     pub symbols: BTreeSet<&'a str>,
     pub definitions: Vec<&'a crate::CompactExport>,
@@ -148,20 +406,36 @@ pub struct FirstHop<'a> {
 pub fn first_hop<'a>(
     csr: &'a CsrSemanticGraph,
     paths: &'a [String],
-    queries: &SymbolQueries<'_>,
+    requested: &'a [String],
 ) -> FirstHop<'a> {
     let scope: HashSet<_> = paths.iter().map(|p| p.trim_end_matches('/')).collect();
     let in_scope = |file: &str| paths.is_empty() || path_in_scope(&scope, file);
+    let mut queries = ImpactQueries::new(&csr.arena, requested, &scope, |_| false);
+    let single = queries.single_file().or_else(|| match paths {
+        [path] => csr.arena.lookup_file_id(path),
+        _ => None,
+    });
     let mut files: BTreeSet<_> = paths.iter().map(String::as_str).collect();
     let mut symbols = BTreeSet::new();
     let mut edges = Vec::new();
-    let paths_only = queries.is_empty() && !paths.is_empty();
+    let paths_only = !queries.has_symbols() && !paths.is_empty();
     let mut exports = SymbolQueries::default();
     let mut definitions = Vec::new();
+    // Reject unrelated declarations using their interned tail IDs before
+    // looking up paths or walking the qualifiers of every exported name.
+    let tails = (!paths_only && single.is_none() && !csr.exports.is_empty())
+        .then(|| queries.global().tail_ids(&csr.arena));
     for exp in &csr.exports {
+        if single.is_some_and(|id| id != exp.file)
+            || tails.as_ref().is_some_and(|ids| {
+                !ids.contains(&csr.arena.sym_tail_id(exp.sym)) && !queries.has_file(exp.file)
+            })
+        {
+            continue;
+        }
         let file = csr.arena.file_str(exp.file);
         let symbol = csr.arena.sym_str(exp.sym);
-        if in_scope(file) && (paths_only || queries.matches(symbol)) {
+        if in_scope(file) && (paths_only || queries.matches_export(&csr.arena, exp)) {
             files.insert(file);
             symbols.insert(symbol);
             if paths_only {
@@ -183,33 +457,40 @@ pub fn first_hop<'a>(
             edges.extend_from_slice(csr.rev_file_edges_by_name(file));
         }
     }
-    let by_name = if paths_only { &exports } else { queries };
+    let active = queries.lookup_names();
+    let by_name = if paths_only { &exports } else { &active };
     let start = edges.len();
-    for tail in by_name.tails() {
-        for &id in csr.rev_tail_edges_by_name(tail) {
+    by_name.visit_incoming(
+        &csr.arena,
+        single,
+        |id| csr.rev_file_edges(id),
+        |tail| csr.rev_tail_edges_by_name(tail),
+        |id| {
             let edge = csr.edges[id as usize];
             let file = csr.arena.file_str(edge.to_file);
             let symbol = csr.arena.sym_str(edge.to_sym);
-            // File lookups already covered resolved edges in a path-only query.
-            if !file.is_empty() && (paths_only || !in_scope(file)) {
-                continue;
-            }
-            if file.is_empty() && edge.unresolved_call(&csr.arena) {
-                edges.push(id);
-            } else if by_name.matches(symbol) {
-                edges.push(id);
-                if !file.is_empty() {
-                    files.insert(file);
+            if file.is_empty() {
+                let unresolved = edge.unresolved_call(&csr.arena);
+                if !by_name.matches_unknown(symbol, unresolved) {
+                    return;
                 }
-                // Resolved files passed the scope check above.
-                if !file.is_empty() || in_scope(file) {
+                if !unresolved && in_scope(file) {
                     symbols.insert(symbol);
                 }
+            } else {
+                // The path-only lookup already covered resolved edges.
+                if paths_only || !in_scope(file) || !queries.matches_edge(edge, symbol) {
+                    return;
+                }
+                files.insert(file);
+                symbols.insert(symbol);
             }
-        }
-    }
+            edges.push(id);
+        },
+    );
     edges[start..].sort_unstable();
     FirstHop {
+        queries,
         files,
         symbols,
         definitions,
@@ -222,12 +503,8 @@ pub fn first_hop_callers(
     symbols: &[String],
     paths: &[String],
 ) -> Vec<(String, String)> {
-    let mut queries = SymbolQueries::default();
-    for symbol in symbols.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        queries.insert(symbol);
-    }
     let mut callers = BTreeSet::new();
-    for id in first_hop(csr, &normalized_targets(paths), &queries).edges {
+    for id in first_hop(csr, &normalized_targets(paths), symbols).edges {
         let edge = csr.edges[id as usize];
         if edge.unresolved_call(&csr.arena) {
             continue;

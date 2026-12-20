@@ -48,6 +48,59 @@ fn run(graph: &Arc<SegmentedSemanticGraph>, name: &str, q: CallQuery) -> ImpactR
 }
 
 #[test]
+fn private_method_accepts_plain_scoped_and_exact_names() {
+    let g = graph(
+        vec![edge("start", 3, "Service.#pay")],
+        vec![def("Service.#pay", 1, "sig")],
+    );
+    for query in [
+        "Service.#pay",
+        "flow.ts#Service.#pay",
+        "flow.ts#Service.#pay@1:sig",
+    ] {
+        let result = run(&g, query, CallQuery::default());
+        assert_eq!(
+            result.analysis.unwrap().targets[0].status,
+            SymbolStatus::Found,
+            "{query}"
+        );
+        assert_eq!(result.traversal.unwrap().edges.len(), 1, "{query}");
+    }
+}
+
+#[test]
+fn call_path_accepts_returned_definition_and_endpoint_ids_as_names() {
+    let g = graph(
+        vec![edge("start", 3, "private")],
+        vec![def("start", 1, "start()")],
+    );
+    let id = |symbol| {
+        run(&g, symbol, CallQuery::default())
+            .analysis
+            .unwrap()
+            .targets[0]
+            .candidates[0]
+            .id
+            .clone()
+    };
+    let start = id("start");
+    let private = id("private");
+    assert_eq!(private, "flow.ts#private@endpoint");
+    let selected = run(&g, &private, CallQuery::default());
+    assert_eq!(selected.traversal.unwrap().edges.len(), 1);
+    let path = run(
+        &g,
+        &start,
+        CallQuery {
+            direction: CallDirection::Callees,
+            to: Some(private),
+            ..Default::default()
+        },
+    );
+    assert_eq!(path.traversal.unwrap().path_found, Some(true));
+}
+
+#[test]
 fn direct_and_dynamic_calls_on_one_line_preserve_both_kinds_of_evidence() {
     let direct = edge("A", 2, "B");
     let mut candidate = direct.clone();
