@@ -2980,6 +2980,8 @@ async fn execute_process_without_queue(
     let mut child = build_sandboxed_command(spec, label, canon_target_dir)?
         .current_dir(snap_path)
         .env("CARGO_TARGET_DIR", canon_target_dir)
+        // Cargo can configure intermediate artifacts separately via build.build-dir.
+        .env("CARGO_BUILD_BUILD_DIR", canon_target_dir)
         .env("CARGO_TERM_COLOR", "never")
         .env("NO_COLOR", "1")
         .env("CI", "true")
@@ -4880,7 +4882,8 @@ pub fn compute_input_snapshot_id(
     Ok(index.id(&dependencies, &php_stamps))
 }
 
-const SNAPSHOT_MANIFEST_VERSION: u32 = 4;
+// Older snapshots can reuse node_modules with absolute pnpm paths into the live workspace.
+const SNAPSHOT_MANIFEST_VERSION: u32 = 5;
 const DEP_BASELINE_VERSION: u32 = 3;
 const RACY_IDENTITY_NANOS_MARGIN: i64 = 20_000_000; // 20ms (> coarse kernel FS timer ticks)
 const RACY_IDENTITY_SECS_MARGIN: i64 = 2;
@@ -6062,6 +6065,72 @@ fn update_dependency_baseline(
     Ok(Some(reused))
 }
 
+// pnpm compares these absolute paths before running scripts. Only rewrite the
+// private copy, so the baseline can still seed snapshots at different paths.
+fn rebase_pnpm_state(workspace: &Path, snapshot: &Path, modules: &Path) -> Result<()> {
+    let path = modules.join(".pnpm-workspace-state-v1.json");
+    if !metadata_if_present(&path)?.is_some_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    let mut state: Value = match serde_json::from_slice(&fs::read(&path)?) {
+        Ok(state) => state,
+        Err(err) => {
+            // pnpm treats an invalid cache as absent. Preserve the bytes so the
+            // package manager decides how to handle it, even in a mixed project.
+            olem_proto::log_daemon_event(
+                "warn",
+                "verify_pnpm_state_invalid",
+                &format!("path={path:?} error={err}"),
+            );
+            return Ok(());
+        }
+    };
+    let snapshot = olem_proto::try_normalize_canon_path(snapshot)?;
+    let mut changed = false;
+    let mut rebase = |value: &mut String| {
+        let source = lexical_normalize_path(Path::new(value));
+        if let Some(rel) = olem_proto::strip_prefix_platform(&source, workspace) {
+            let dest = if rel.as_os_str().is_empty() {
+                snapshot.clone()
+            } else {
+                snapshot.join(rel)
+            };
+            *value = dest.to_string_lossy().into_owned();
+            changed = true;
+        }
+    };
+    if let Some(projects) = state.get_mut("projects").and_then(Value::as_object_mut) {
+        for (mut dir, project) in std::mem::take(projects) {
+            rebase(&mut dir);
+            anyhow::ensure!(
+                projects.insert(dir, project).is_none(),
+                "duplicate project after rebasing pnpm workspace state at {path:?}"
+            );
+        }
+    }
+    if let Some(patches) = state
+        .pointer_mut("/settings/patchedDependencies")
+        .and_then(Value::as_object_mut)
+    {
+        for patch in patches.values_mut() {
+            if let Value::String(file) = patch {
+                rebase(file);
+            }
+        }
+    }
+    if let Some(hooks) = state.get_mut("pnpmfiles").and_then(Value::as_array_mut) {
+        for hook in hooks {
+            if let Value::String(file) = hook {
+                rebase(file);
+            }
+        }
+    }
+    if changed {
+        write_json_atomic(&path, &state)?;
+    }
+    Ok(())
+}
+
 fn sync_node_dependencies_isolated(
     workspace: &Path,
     repo: &olem_proto::RepoIdentity,
@@ -6152,6 +6221,8 @@ fn sync_node_dependencies_isolated(
         {
             return share("copy timeout", file_count);
         }
+        rebase_pnpm_state(workspace, snapshot, &dst)
+            .with_context(|| format!("stage=pnpm_workspace_state path={dst:?}"))?;
         if slot_meta_dir.is_some()
             && let Some((stamp, wait_ns)) = capture_snap_dep_root_manifest(
                 snapshot,
@@ -9081,6 +9152,78 @@ mod tests {
     }
 
     #[test]
+    fn invalid_pnpm_cache_does_not_block_unrelated_snapshot_commands() {
+        let ws = tempdir().unwrap();
+        let root = olem_proto::normalize_canon_path(ws.path());
+        let path = "node_modules/.pnpm-workspace-state-v1.json";
+        let partial = r#"{"projects": {"#;
+        write_project_files(&root, &[(path, partial)]);
+        let mut files = Vec::new();
+        let scanned = inspect_node_dependencies(&root, Some(&mut files)).unwrap();
+        let copy = create_frozen_snapshot_for_repo(
+            &root,
+            &discover_repo(&root),
+            &[],
+            false,
+            &scanned,
+            &files,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(copy.temp_dir.path().join(path)).unwrap(),
+            partial
+        );
+    }
+
+    #[test]
+    fn pnpm_state_tracks_each_snapshot_without_changing_shared_inputs() {
+        let ws = tempdir().unwrap();
+        let root = olem_proto::normalize_canon_path(ws.path());
+        let repo = discover_repo(&root);
+        let main = "node_modules/.pnpm-workspace-state-v1.json";
+        let root_state = |path: &Path| serde_json::json!({"projects": {(path.to_str().unwrap()): {"name": "main"}}});
+        write_project_files(&root, &[(main, &root_state(&root).to_string())]);
+        let state = Path::new("web/node_modules/.pnpm-workspace-state-v1.json");
+        let outside = root.with_extension("sibling").join("shared.patch");
+        let expected = |base: &Path| {
+            serde_json::json!({
+                "projects": {
+                    (base.join("web").to_str().unwrap()): {"name": "root"},
+                    (base.join("web/packages/a").to_str().unwrap()): {"name": "a"},
+                },
+                "settings": {"patchedDependencies": {
+                    "a": base.join("web/patches/a.patch"),
+                    "b": "patches/relative.patch",
+                    "c": outside,
+                }},
+                "pnpmfiles": [base.join("web/.pnpmfile.cjs")],
+                "lastValidatedTimestamp": 123,
+                "other": root,
+            })
+        };
+        let bytes = serde_json::to_vec_pretty(&expected(&root)).unwrap();
+        fs::create_dir_all(root.join(state.parent().unwrap())).unwrap();
+        fs::write(root.join(state), &bytes).unwrap();
+        let mut files = Vec::new();
+        let scanned = inspect_node_dependencies(&root, Some(&mut files)).unwrap();
+        for persistent in [true, true, false] {
+            let copy =
+                create_frozen_snapshot_for_repo(&root, &repo, &[], persistent, &scanned, &files)
+                    .unwrap();
+            let snap = olem_proto::normalize_canon_path(copy.temp_dir.path());
+            let actual: Value =
+                serde_json::from_slice(&fs::read(snap.join(state)).unwrap()).unwrap();
+            assert_eq!(actual, expected(&snap));
+            let main_state: Value =
+                serde_json::from_slice(&fs::read(snap.join(main)).unwrap()).unwrap();
+            assert_eq!(main_state, root_state(&snap));
+            assert_eq!(fs::read(root.join(state)).unwrap(), bytes);
+        }
+        let baseline = CacheArea::NodeDeps.acquire(&repo).unwrap().unwrap();
+        assert_eq!(fs::read(baseline.work_dir.join(state)).unwrap(), bytes);
+    }
+
+    #[test]
     fn concurrent_dependency_sync_uses_an_isolated_copy_while_the_baseline_is_busy() {
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
@@ -9467,6 +9610,39 @@ mod tests {
             r_multi.verified_scope,
             olem_proto::VerifiedCoverage::ExplicitCommands
         );
+    }
+
+    #[tokio::test]
+    async fn cargo_redirects_custom_build_dir_into_the_verification_target() {
+        let ws = tempdir().unwrap();
+        let external = tempdir().unwrap();
+        let config = format!("[build]\nbuild-dir = '{}'\n", external.path().display());
+        write_project_files(
+            ws.path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='build_dir_probe'\nversion='0.1.0'\nedition='2024'\n",
+                ),
+                (".cargo/config.toml", &config),
+                ("build.rs", "fn main() {}\n"),
+                (
+                    "src/lib.rs",
+                    r#"
+                    #[test]
+                    fn intermediate_artifacts_are_isolated() {
+                        assert!(std::path::Path::new(env!("OUT_DIR")).starts_with(env!("CARGO_TARGET_DIR")));
+                    }
+                "#,
+                ),
+            ],
+        );
+        let run = run_full(ws.path(), vec!["cargo test --offline --lib".into()])
+            .await
+            .unwrap();
+        assert!(run.passed, "{}", run.output);
+        assert_eq!(run.executed_test_count, Some(1));
+        assert!(fs::read_dir(external.path()).unwrap().next().is_none());
     }
 
     #[tokio::test]
