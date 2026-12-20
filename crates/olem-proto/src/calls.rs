@@ -284,6 +284,18 @@ impl ImpactResponse {
 #[cfg(test)]
 #[test]
 fn token_budget_checks_dense_json_even_when_the_byte_limit_fits() {
+    // Windows workers have a 1 MiB main stack. With release LTO a token
+    // cache built on the stack can overflow even the unbudgeted call.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(check_call_json_budgets)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(test)]
+fn check_call_json_budgets() {
     let mut response = ImpactResponse {
         analysis: Some(CallAnalysis {
             scan_complete: true,

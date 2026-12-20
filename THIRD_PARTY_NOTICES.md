@@ -52,7 +52,6 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | `MIT` |
 | `arrayvec` | `0.7.9` | `MIT OR Apache-2.0` | `MIT` |
 | `ast-grep-core` | `0.51.3` | `MIT` | `MIT` |
-| `base64` | `0.23.1` | `MIT OR Apache-2.0` | `MIT` |
 | `bit-set` | `0.11.1` | `Apache-2.0 OR MIT` | `MIT` |
 | `bit-vec` | `0.10.2` | `Apache-2.0 OR MIT` | `MIT` |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | `MIT` |
@@ -134,7 +133,8 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` | `MIT` |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | `MIT` |
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | `MIT` |
-| `tiktoken` | `3.8.3` | `MIT OR Apache-2.0` | `MIT` |
+| `tiktoken` | `5.1.1` | `MIT OR Apache-2.0` | `MIT` |
+| `tiktoken-vocab-openai` | `1.0.0` | `MIT` | `MIT` |
 | `tokio` | `1.54.1` | `MIT` | `MIT` |
 | `tokio-macros` | `2.7.2` | `MIT` | `MIT` |
 | `toml_datetime` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` | `MIT` |

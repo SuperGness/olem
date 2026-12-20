@@ -92,12 +92,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base64"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1030,15 +1024,21 @@ dependencies = [
 
 [[package]]
 name = "tiktoken"
-version = "3.8.3"
+version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b20344e365844e1423f0a87e8a66d9f0de6c394ba47a55745029a83f2e5ebd65"
+checksum = "35246b0490624a815ff67bac1407cbcde90838a2312d94565ab15fa883e57158"
 dependencies = [
- "base64",
  "regex",
  "rustc-hash",
  "ruzstd",
+ "tiktoken-vocab-openai",
 ]
+
+[[package]]
+name = "tiktoken-vocab-openai"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85976400a4532e23985f1107744c683cd02352bbb1e99d95eabef86706800953"
 
 [[package]]
 name = "tokio"
