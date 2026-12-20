@@ -120,6 +120,57 @@ fn installer_transaction_global_dsh_preserves_earlier_profile_on_late_read_error
 }
 
 #[test]
+fn antigravity_rules_match_installed_tools_and_leave_hooks_alone() {
+    let dir = tempdir().unwrap();
+    let plugin = dir.path().join(".agents/plugins/olem");
+    let rules = plugin.join("rules/AGENTS.md");
+    let mut opts = options(dir.path());
+    for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+        opts.mode = mode;
+        for policy in [RulePolicy::Prefer, RulePolicy::Strict, RulePolicy::Off] {
+            opts.policy.rules = policy;
+            install_agy(&opts).unwrap();
+            let hooks = fs::read_to_string(plugin.join("hooks.json")).unwrap();
+            assert!(!hooks.contains("PreToolUse"));
+            if policy == RulePolicy::Off {
+                assert!(!rules.exists());
+                continue;
+            }
+            let md = fs::read_to_string(&rules).unwrap();
+            let config: Value =
+                serde_json::from_slice(&fs::read(plugin.join("mcp_config.json")).unwrap()).unwrap();
+            let tools = config["mcpServers"]["olem"]["tools"].as_object().unwrap();
+            for (name, spec) in tools {
+                let direct = format!("mcp_olem_olem_{name}");
+                assert_eq!(md.contains(&direct), spec["eager"] == true, "{md}");
+            }
+            for (native, tool, arg) in [
+                ("read_file", "olem_explore", "read_files"),
+                ("write_file", "olem_apply", "{path,create}"),
+                ("edit_file", "olem_apply", "replacement"),
+                ("run_command", "olem_verify", "commands"),
+            ] {
+                assert!(
+                    md.lines().any(|line| {
+                        line.contains(native) && line.contains(tool) && line.contains(arg)
+                    }),
+                    "{md}"
+                );
+            }
+            assert_eq!(md.contains("olem_impact"), mode != OlemMode::Lite);
+            assert_eq!(md.contains("olem_code_mode"), mode != OlemMode::Lite);
+            assert_eq!(md.contains("Prefer Olem"), policy == RulePolicy::Prefer);
+            if policy == RulePolicy::Strict {
+                assert!(md.contains("{path,start_line,end_line,rev,replacement}"));
+                assert!(md.contains(r#"verify:"affected""#));
+            }
+            assert!(!md.contains("`cwd`"));
+            assert!(workflow("agy", mode, policy, true).contains("`cwd`"));
+        }
+    }
+}
+
+#[test]
 fn installer_transaction_antigravity_validates_rules_before_plugin_writes() {
     let dir = tempdir().unwrap();
     let root = dir.path();

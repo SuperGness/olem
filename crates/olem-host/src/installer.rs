@@ -266,6 +266,51 @@ fn agy_plugin_manifest_json() -> Result<String> {
 
 const SHORT_EDIT_HINT: &str = "1-3L: single `{path,target,replacement}` OR multiple `{path,blocks:[{target,replacement},...]}` (optional `rev`)";
 
+fn agy_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
+    let mode_name = mode.as_str();
+    let version = env!("CARGO_PKG_VERSION");
+    let cwd = if global {
+        " Set `cwd` to the absolute workspace root on every call."
+    } else {
+        ""
+    };
+    let (intro, edits, checks, notes) = if rules == RulePolicy::Strict {
+        (
+            "Use Olem for all supported repo work. Check this list again before editing or testing.",
+            format!(
+                r#"{SHORT_EDIT_HINT}. For long edits or repeated text use `{{path,start_line,end_line,rev,replacement}}` from the latest slice. Add top-level `verify:"affected"` for related tests or `verify:"full"` for the whole suite. Reserve `best_effort:true` for independent edits."#
+            ),
+            r#"Start here for unknown failures. Pass specific scripts in `commands`, e.g. `commands:["npm run lint"]` if defined. After `verify PASSED`, run only outstanding checks."#,
+            "For `.env` use only safe keys and Git status from `[olem L0 map]` or exploration. Respect denials without retrying or bypassing them. If MCP is unavailable, use the Olem CLI. Use native tools for unsupported work such as installing dependencies and briefly explain any fallback.",
+        )
+    } else {
+        (
+            "Prefer Olem at each step, including edits and checks.",
+            "Use a unique `{path,target,replacement}` or line ranges with `rev`.".to_owned(),
+            "Pass specific scripts in `commands`.",
+            "Follow project instructions. Use native tools, inspect the diff and run independent checks when needed.",
+        )
+    };
+    let (impact, batch) = if mode == OlemMode::Lite {
+        ("", "")
+    } else {
+        (
+            "\n- Before changing a shared signature, export or schema, call `mcp_olem_olem_olem_impact` (`symbols`, `paths`). Skip this step for body-only fixes. Check dynamic uses before removal and review `Git Co-Changes` for schema changes.",
+            "\n- Optional scripted queries use `olem_code_mode` via `call_mcp_tool` (sync TypeScript).",
+        )
+    };
+    format!(
+        r#"## Olem Workflow (Antigravity, mode={mode_name}, v{version})
+
+{intro} Pass `toolSummary` and repo-relative paths.{cwd}
+- `read_file` / `grep` → `mcp_olem_olem_olem_explore`. Batch `queries` and missing `read_files` ranges (e.g. `a.ts:1-80`), even for long files.{impact}
+- `write_file` / `edit_file` → `mcp_olem_olem_olem_apply`. Batch related code, config and test changes in `edits`. New files use `{{path,create}}`. {edits}
+- `run_command` for tests, lint or project checks → `mcp_olem_olem_olem_verify`. {checks}{batch}
+
+{notes}"#
+    )
+}
+
 fn strict_workflow(host: &str, mode: OlemMode, global: bool) -> String {
     let lite = mode == OlemMode::Lite;
     let mode_name = mode.as_str();
@@ -307,30 +352,6 @@ fn strict_workflow(host: &str, mode: OlemMode, global: bool) -> String {
 - **Bugfix/tests**: `{prefix}olem_verify` first (auto-detects tests + `rev` suspect slices); never run test suites via `{shell}`.
 - **Locate/trace**: `{prefix}olem_explore` (`kind:"files"`|`"git"`; known symbol -> `queries` only; batch slices; cite `Ldef`).{extra}
 - **Edit**: `{prefix}olem_apply` (`>=4`L / whole-fn -> `{{path,start_line,end_line,rev,replacement}}` to avoid echoing long `target`; {SHORT_EDIT_HINT}; `verify:"affected"`, or `"full"` for whole suite). Receipt already lists updated symbol `(Lstart-Lend)` spans — reply immediately on `verify PASSED` (no post-apply `outline_paths`/`git diff`); fix only `failed_files` on `partially_committed`."#
-            )
-        }
-        "agy" => {
-            let tool_list = active_tool_names(mode)
-                .iter()
-                .copied()
-                .filter(|t| *t != "olem_code_mode")
-                .map(|t| format!("mcp_olem_olem_{t}"))
-                .collect::<Vec<_>>()
-                .join("`, `");
-
-            let extra = if lite {
-                ""
-            } else {
-                r#"
-- **Signature/schema change**: `mcp_olem_olem_olem_impact` first (attaches 1-hop & 2-hop callers + `rev` slices -> edit full slices (`1-N/N`) directly via `mcp_olem_olem_olem_apply` without re-reading; check dynamic or unresolved uses via `olem_explore` before removing a symbol; co-edit `Git Co-Changes` if fields/schema changed). Lazy `olem_code_mode` via `call_mcp_tool`."#
-            };
-            format!(
-                r#"## Olem Workflow (Antigravity, mode={mode_name}, v{version})
-
-Eager: `{tool_list}` (pass `toolSummary`; pair or skip `update_steps` — never solo turns; skip `mcp/olem/*.json`; repo-relative paths; NEVER fall back to native `read_file`/`grep` for exploration — batch all slices in `mcp_olem_olem_olem_explore` `read_files`). Trust `[olem L0 map]` (`.env` audits -> `mcp_olem_olem_olem_explore` safe keys + git status):{global_cwd_hint}
-- **Bugfix/tests**: Unknown failures -> `mcp_olem_olem_olem_verify` (attaches suspect `rev` slices). Respect MCP denials without retrying (use native absolute paths only after denial).
-- **Locate/trace**: `mcp_olem_olem_olem_explore` (`<=9.5` KB; `kind:"files"`|`"git"`; known symbol -> `queries` 1st, then batch `read_files:["a.rs:1-80","b.rs:10-60"]` — skip attached ranges & native `read_file`; cite `Ldef`).{extra}
-- **Edit**: atomic `mcp_olem_olem_olem_apply` (`>=4`L -> `start_line`/`end_line`/`rev`; {SHORT_EDIT_HINT}; `verify:"affected"`, or `"full"` for whole suite; `best_effort:true` only for independent edits). Stop on `verify PASSED`; `/compact` resets dedup. Swarm without MCP: `olem` CLI."#
             )
         }
         "dsh" => {
@@ -806,14 +827,7 @@ fn plan_agy_rules(
     if managed {
         current.before = strip_invalid_frontmatter(current.before);
     }
-    let mut body = workflow("agy", mode, rules, global);
-    if rules == RulePolicy::Prefer {
-        body = format!(
-            "## Olem Workflow (Antigravity, mode={}, v{})\n\n{body}",
-            mode.as_str(),
-            env!("CARGO_PKG_VERSION")
-        );
-    }
+    let body = workflow("agy", mode, rules, global);
     let block = format!("{CLAUDE_BLOCK_START}\n{body}\n{CLAUDE_BLOCK_END}");
     let updated = current.upsert(&block);
     plan.write(file, updated, "upsert Antigravity rules/AGENTS.md")

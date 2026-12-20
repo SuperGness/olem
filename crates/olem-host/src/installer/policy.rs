@@ -51,6 +51,7 @@ pub fn effective_installation(root: &Path, host: &str) -> Result<Option<(Install
 pub fn workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bool) -> String {
     match rules {
         RulePolicy::Off => String::new(),
+        _ if host == "agy" => agy_workflow(mode, rules, global),
         RulePolicy::Prefer => {
             let cwd = if global {
                 " Pass cwd for the current workspace."
