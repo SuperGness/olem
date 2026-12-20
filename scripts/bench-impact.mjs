@@ -1,4 +1,4 @@
-// Compare complete impact responses for eight disjoint sets of generated Rust services.
+// Compare complete responses for eight disjoint sets of Rust or TypeScript services.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -10,11 +10,15 @@ import { parseArgs } from 'node:util';
 
 const { positionals: binaries, values } = parseArgs({
   allowPositionals: true,
-  options: { pairs: { type: 'string', default: '1' }, history: { type: 'boolean' } },
+  options: {
+    pairs: { type: 'string', default: '1' },
+    history: { type: 'boolean' },
+    typescript: { type: 'boolean' },
+  },
 });
 const pairs = Number(values.pairs);
 if (binaries.length !== 2 || !Number.isSafeInteger(pairs) || pairs < 1) {
-  throw new Error('Usage: node scripts/bench-impact.mjs <old-olem> <new-olem> [--pairs N] [--history]');
+  throw new Error('Usage: node scripts/bench-impact.mjs <old-olem> <new-olem> [--pairs N] [--history] [--typescript]');
 }
 for (const binary of binaries) accessSync(binary, constants.X_OK);
 const part = i => String(i - (i % 256)).padStart(4, '0');
@@ -27,6 +31,15 @@ function fixture(dir, env) {
   let modules = '';
   for (let first = 0; first < 4096; first += 256) {
     const suffix = part(first);
+    if (values.typescript) {
+      let source = '';
+      for (let i = first; i < first + 256; i++) {
+        source += `export class Service${i} { run(){return ${i};} }\n`;
+        source += `export function caller${i}(service:Service${i}){return service.run();}\n`;
+      }
+      writeFileSync(join(src, `service${suffix}.ts`), source);
+      continue;
+    }
     modules += `pub mod service${suffix};\npub mod calls${suffix};\n`;
     let services = '', calls = '';
     for (let i = first; i < first + 256; i++) {
@@ -36,7 +49,7 @@ function fixture(dir, env) {
     writeFileSync(join(src, `service${suffix}.rs`), services);
     writeFileSync(join(src, `calls${suffix}.rs`), calls);
   }
-  writeFileSync(join(src, 'lib.rs'), modules);
+  if (!values.typescript) writeFileSync(join(src, 'lib.rs'), modules);
   execFileSync('git', ['-C', dir, 'add', 'src'], { env });
   if (values.history) {
     execFileSync('git', ['-C', dir, '-c', 'user.name=benchmark', '-c', 'user.email=bench@example.invalid',
@@ -83,14 +96,18 @@ async function measure(binary, home) {
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     for (let round = 0; round < 16; round++) {
       const ids = batch(round);
-      const symbols = ids.map(i => `Service${i}::run`);
+      const symbols = ids.map(i => values.typescript ? `Service${i}.run` : `Service${i}::run`);
       const [result, ms] = await request('tools/call', { name: 'olem_impact', arguments: { symbols } });
       const callers = result.content[0].text.split('\n').filter(line => line.includes('(caller'));
       assert.equal(callers.length, ids.length, `round ${round} missing or extra callers`);
       for (const [index, i] of ids.entries()) {
         const line = i % 256 + 1;
-        const from = `src/calls${part(i)}.rs:${line} (caller${i} [0 indexed callers])`;
-        const to = `src/service${part(i)}.rs:${2 * line} (Service${i}::run)`;
+        const from = values.typescript
+          ? `src/service${part(i)}.ts:${2 * line} (caller${i})`
+          : `src/calls${part(i)}.rs:${line} (caller${i} [0 indexed callers])`;
+        const to = values.typescript
+          ? `L${2 * line - 1} (Service${i}.run)`
+          : `src/service${part(i)}.rs:${2 * line} (Service${i}::run)`;
         assert.equal(callers[index].trim(), `${from} -> ${to}`);
       }
       times.push(ms);
