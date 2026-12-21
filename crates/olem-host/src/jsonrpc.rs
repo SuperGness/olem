@@ -785,11 +785,10 @@ mod tests {
         assert_eq!(init_resp["result"]["capabilities"], json!({ "tools": {} }));
         let instructions = init_resp["result"]["instructions"].as_str().unwrap();
         assert_eq!(
-            instructions
-                .matches(crate::mcp::EXPLORE_QUERY_GUIDE)
-                .count(),
+            instructions.matches(crate::mcp::EXPLORE_QUERY_HINT).count(),
             1
         );
+        assert!(!instructions.contains("lexical|regex pattern"));
 
         // 2. notifications/initialized must produce no response
         send(
@@ -807,7 +806,15 @@ mod tests {
         let list_resp = receive(&mut reader).await;
         assert_eq!(list_resp["id"], 2);
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|t| t["name"] == "olem_explore"));
+        let tool = tools.iter().find(|t| t["name"] == "olem_explore").unwrap();
+        let description = tool["description"].as_str().unwrap();
+        let fields = &tool["inputSchema"]["properties"]["queries"]["items"]["properties"];
+        for kind in fields["kind"]["enum"].as_array().unwrap() {
+            assert!(
+                description.contains(kind.as_str().unwrap()),
+                "{description}"
+            );
+        }
 
         // 4. tools/call (olem_explore)
         send(

@@ -952,13 +952,17 @@ fn next_mcp_session_id() -> String {
     )
 }
 
-/// Shared by MCP initialization and hosts that deliver tool guidance via SessionStart.
-pub const EXPLORE_QUERY_GUIDE: &str = "\
-olem_explore queries[] by kind (? optional, one path per search)
-lexical|regex pattern path? glob? case_sensitive? word? output_mode? max_results?
-ast pattern lang? path? glob? max_results?
-files pattern? path? glob? max_results?
-git args (e.g. 'diff -- src')
+/// Startup messages share the short hint. Only tools/list carries the full table.
+pub const EXPLORE_QUERY_HINT: &str =
+    "olem_explore (? optional). One path per search, paths[] for outline, args for git.";
+
+const EXPLORE_DESCRIPTION: &str = "\
+Read f[:1-9|#Sym][?fresh|full]
+lexical|regex pattern case_sensitive? word? output_mode?
+ast pattern lang?
+files pattern?
+All 4 use path? glob? max_results?
+git args (log -- f)
 outline paths[]
 spill spill_id query? offset? limit?";
 
@@ -1015,15 +1019,28 @@ pub fn tool_definitions_with_options(
         "create": string,
         "overwrite": boolean
     });
-    let mut block = JsonObject::new();
-    for field in ["target", "replacement", "start_line", "end_line"] {
-        block.insert(field.into(), edit[field].clone());
-    }
-    block.insert("replace_all".into(), boolean.clone());
-    edit["blocks"] = json!({
-        "type": "array",
-        "items": { "type": "object", "required": ["target", "replacement"], "properties": block }
-    });
+    // Spend the remaining space on block types before repeating fields from the
+    // enclosing edit. A revision and line bounds can take the place of target.
+    let five_tools = mode != OlemMode::Lite;
+    let mut block = json!({ "type": "object" });
+    let apply_description = if five_tools && dynamic_root && sidecar_active {
+        "blocks[{replacement, target (+replace_all?) or start_line+end_line+rev}]"
+    } else {
+        let mut fields = json!({ "target": string, "replacement": string, "replace_all": boolean });
+        let hint = if five_tools && dynamic_root {
+            "blocks start_line,end_line+rev"
+        } else {
+            fields["start_line"] = integer.clone();
+            fields["end_line"] = integer.clone();
+            if !five_tools || !sidecar_active {
+                block["required"] = json!(["replacement"]);
+            }
+            "blocks use target or lines+rev"
+        };
+        block["properties"] = fields;
+        hint
+    };
+    edit["blocks"] = json!({ "type": "array", "items": block });
     if sidecar_active {
         explore["warp_grep"] = boolean.clone();
         edit["draft"] = string.clone();
@@ -1032,13 +1049,13 @@ pub fn tool_definitions_with_options(
     let mut tools = vec![
         McpToolDef::new(
             "olem_explore",
-            "Read f[:1-9|#Sym][?fresh|full]. search:path outline:paths git path in args",
+            EXPLORE_DESCRIPTION,
             json!({ "type": "object", "properties": explore }),
         )
         .read_only(),
         McpToolDef::new(
             "olem_apply",
-            "Line edits need rev",
+            apply_description,
             json!({
                 "type": "object",
                 "required": ["edits"],
@@ -1055,7 +1072,7 @@ pub fn tool_definitions_with_options(
         ),
         McpToolDef::new(
             "olem_verify",
-            "Snapshot. mutate=mutation tests",
+            "mutate=mutation tests",
             json!({
                 "type": "object",
                 "properties": {
@@ -1068,10 +1085,10 @@ pub fn tool_definitions_with_options(
             }),
         ),
     ];
-    if mode != OlemMode::Lite {
+    if five_tools {
         tools.push(McpToolDef::new(
             "olem_impact",
-            "Calls/impact",
+            "Calls",
             json!({
                 "type": "object",
                 "properties": {
@@ -4812,7 +4829,7 @@ impl OlemMcpServer {
     }
 
     pub fn build_instructions(&self) -> String {
-        let mut instructions = format!("{}\n{EXPLORE_QUERY_GUIDE}", self.base_instructions());
+        let mut instructions = format!("{}\n{EXPLORE_QUERY_HINT}", self.base_instructions());
         if self.host == HostKind::Dsh {
             match crate::installer::effective_installation(self.bound_root(), "dsh") {
                 Ok(Some((state, global))) if state.policy.rules != crate::RulePolicy::Off => {
@@ -5207,8 +5224,13 @@ mod tests {
             );
             assert!(!serialized.contains("read_slices"));
             let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
-            assert!(explore.description.contains("git path in args"));
-            assert!(explore.description.contains("search:path outline:paths"));
+            assert!(explore.description.contains("\ngit args (log -- f)\n"));
+            assert!(explore.description.contains("\noutline paths[]\n"));
+            assert!(
+                explore
+                    .description
+                    .contains("\nAll 4 use path? glob? max_results?\n")
+            );
             assert!(explore.description.contains("[:1-9|#Sym][?fresh|full]"));
             let props = &explore.input_schema["properties"];
             assert_eq!(props["git_ref"]["type"], "string");
@@ -5249,6 +5271,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tools_list_keeps_query_signatures_and_only_compacts_blocks_when_needed() {
+        let regular = tool_definitions_for_mode(OlemMode::Lite);
+        let block_path = "/properties/edits/items/properties/blocks/items";
+        let regular_apply = regular.iter().find(|t| t.name == "olem_apply").unwrap();
+        let block = regular_apply.input_schema.pointer(block_path).unwrap();
+        assert_eq!(block["required"], json!(["replacement"]));
+        let fields = block["properties"].as_object().unwrap();
+        for (key, ty) in [
+            ("target", "string"),
+            ("replacement", "string"),
+            ("start_line", "integer"),
+            ("end_line", "integer"),
+            ("replace_all", "boolean"),
+        ] {
+            assert_eq!(fields[key]["type"], ty);
+        }
+        for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+            for (sidecar, global) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut tools = tool_definitions_with_options(mode, sidecar, global);
+                assert!(serde_json::to_vec(&tools).unwrap().len() <= 2700);
+                let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
+                assert_eq!(explore.description, EXPLORE_DESCRIPTION);
+                let apply = tools.iter_mut().find(|t| t.name == "olem_apply").unwrap();
+                let item = apply.input_schema.pointer_mut(block_path).unwrap();
+                assert_eq!(item["type"], "object");
+                let typed = match (mode, global, sidecar) {
+                    (OlemMode::Lite, _, _) | (_, false, _) => 5,
+                    (_, true, false) => 3,
+                    (_, true, true) => 0,
+                };
+                assert_eq!(
+                    item["properties"].as_object().map_or(0, JsonObject::len),
+                    typed
+                );
+                for (key, ty) in fields {
+                    if let Some(declared) = item["properties"].get(key) {
+                        assert_eq!(declared, ty, "{key}");
+                    } else {
+                        assert!(apply.description.contains(key), "missing {key}");
+                    }
+                }
+                assert!(apply.description.contains("rev"));
+                if item != block {
+                    *item = block.clone();
+                    apply.description.clone_from(&regular_apply.description);
+                    assert!(serde_json::to_vec(&tools).unwrap().len() > 2700);
+                }
+            }
+        }
+    }
+
     fn prep_explore(v: Value) -> Result<olem_proto::ExploreRequest> {
         let mut args = call_args(json!({ "queries": [v] }));
         validate_and_prepare_mcp_args("olem_explore", &mut args)?;
@@ -5257,20 +5331,29 @@ mod tests {
 
     #[test]
     fn explore_guide_matches_query_kinds_and_validation() {
-        let encoded = serde_json::to_string(EXPLORE_QUERY_GUIDE).unwrap();
-        assert!(encoded.len() <= 320, "guide uses {} bytes", encoded.len());
+        let hint_bytes = serde_json::to_vec(EXPLORE_QUERY_HINT).unwrap().len();
+        assert!(hint_bytes <= 90, "startup hint uses {hint_bytes} bytes");
+        let tools = tool_definitions_for_mode(OlemMode::Lite);
+        let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
+        let (_, guide) = explore.description.split_once('\n').unwrap();
+        assert!(!EXPLORE_QUERY_HINT.contains(guide));
+        let (searches, rest) = guide.split_once("\nAll 4 use ").unwrap();
+        let (shared, others) = rest.split_once('\n').unwrap();
         let mut kinds = Vec::new();
-        for row in EXPLORE_QUERY_GUIDE.lines().skip(1) {
+        let searches = searches.lines().map(|row| (row, shared));
+        let others = others.lines().map(|row| (row, ""));
+        for (row, extra) in searches.chain(others) {
             let (group, fields) = row.split_once(' ').unwrap();
             let mut required = json!({});
             let mut allowed = vec!["kind"];
-            for field in fields.split(" (").next().unwrap().split_whitespace() {
+            let fields = fields.split(" (").next().unwrap().split_whitespace();
+            for field in fields.chain(extra.split_whitespace()) {
                 let name = field.trim_end_matches('?').trim_end_matches("[]");
                 allowed.push(name);
                 if !field.ends_with('?') {
                     required[name] = match field {
                         "paths[]" => json!(["src/lib.rs"]),
-                        "args" => json!("diff -- src"),
+                        "args" => json!("log -- f"),
                         _ => json!("example"),
                     };
                 }
@@ -5288,14 +5371,23 @@ mod tests {
                 let err = prep_explore(json!({"kind":kind,"unknown":true}))
                     .unwrap_err()
                     .to_string();
-                assert!(
-                    err.contains(&format!("(allowed: {})", allowed.join(", "))),
-                    "{row}: {err}"
+                let (problem, reported) = err
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_once(" (allowed: ")
+                    .unwrap();
+                assert_eq!(
+                    problem,
+                    format!("[E_UNKNOWN_FIELD] unknown field 'unknown' in queries[0] ({kind})")
                 );
+                let mut reported: Vec<_> =
+                    reported.strip_suffix(')').unwrap().split(", ").collect();
+                reported.sort_unstable();
+                allowed.sort_unstable();
+                assert_eq!(reported, allowed, "{row}: {err}");
             }
         }
-        let tools = tool_definitions_for_mode(OlemMode::Lite);
-        let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
         let fields = &explore.input_schema["properties"]["queries"]["items"]["properties"];
         assert_eq!(json!(kinds), fields["kind"]["enum"]);
     }
@@ -5776,7 +5868,7 @@ mod tests {
         );
         assert_eq!(
             srv.build_instructions(),
-            format!("{}\n{EXPLORE_QUERY_GUIDE}", srv.base_instructions())
+            format!("{}\n{EXPLORE_QUERY_HINT}", srv.base_instructions())
         );
         assert!(first_explore_text(&srv).await.contains("[olem L0 map]"));
         assert!(!first_explore_text(&srv).await.contains("[olem L0 map]"));

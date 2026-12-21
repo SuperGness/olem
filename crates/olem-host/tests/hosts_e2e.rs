@@ -219,7 +219,7 @@ fn sample_repo(root: &Path) {
 }
 
 #[test]
-fn session_start_includes_query_fields_before_the_first_tool_call() {
+fn session_start_includes_only_the_short_query_hint() {
     let dir = tempdir().unwrap();
     sample_repo(dir.path());
     for host in ["codex", "claude", "agy", "pi"] {
@@ -230,8 +230,9 @@ fn session_start_includes_query_fields_before_the_first_tool_call() {
             &response["hookSpecificOutput"]["additionalContext"]
         };
         let text = context.as_str().unwrap();
+        assert!(!text.contains("lexical|regex pattern"), "{host}: {text}");
         assert_eq!(
-            text.matches(olem_host::mcp::EXPLORE_QUERY_GUIDE).count(),
+            text.matches(olem_host::mcp::EXPLORE_QUERY_HINT).count(),
             1,
             "{host}: {text}"
         );
@@ -865,7 +866,7 @@ async fn verify_host_mcp_five_tools(
 
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(
-        instructions.contains(olem_host::mcp::EXPLORE_QUERY_GUIDE),
+        instructions.contains(olem_host::mcp::EXPLORE_QUERY_HINT),
         "{host_label}"
     );
 
@@ -887,6 +888,10 @@ async fn verify_host_mcp_five_tools(
     let tools = listed["result"]["tools"].as_array().unwrap();
     let bytes = serde_json::to_vec(tools).unwrap().len();
     assert!(bytes <= 2700, "{host_label} returned {bytes} bytes");
+    let description = tools[0]["description"].as_str().unwrap();
+    let (_, signatures) = description.split_once('\n').unwrap();
+    assert!(signatures.contains("lexical|regex pattern"));
+    assert!(!instructions.contains(signatures), "{host_label}");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
