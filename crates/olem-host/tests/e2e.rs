@@ -1773,14 +1773,21 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
         rust_value_project(&root, "reverify_status_demo");
         write_file(
             root.join("tests/slow_recheck.rs"),
-            concat!(
-                "#[test]\n",
-                "fn check_profile() {\n",
-                "    if !cfg!(debug_assertions) {\n",
-                "        std::thread::sleep(std::time::Duration::from_secs(3));\n",
-                "        panic!(\"debug assertions disabled\");\n",
-                "    }\n",
-                "}\n",
+            &format!(
+                r#"#[test]
+fn check_profile() {{
+    if !cfg!(debug_assertions) {{
+        let release = std::path::Path::new({:?});
+        let start = std::time::Instant::now();
+        while !release.try_exists().unwrap() {{
+            assert!(start.elapsed().as_secs() < 30, "recheck was never released");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }}
+        panic!("debug assertions disabled");
+    }}
+}}
+"#,
+                dir.path().join("release-recheck")
             ),
         );
         run_profiles(
@@ -1816,8 +1823,9 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
     assert_eq!(retry.edit_status, EditStatus::Committed);
     assert_eq!(retry.verify_status, VerifyStatus::InfraError);
 
-    // Immediately after client timeout while the 3s test is still running, status MUST show
-    // `in_progress = true` and MUST NOT leak the stale `Passed` report!
+    // Hold the recheck until the client has observed the pending operation.
+    let release = dir.join("release-recheck");
+    let _release_guard = TouchOnDrop(release.clone());
     let (mid_prog, mid_resp) = query_op(&sock_b, &op_id).await;
     assert!(
         mid_prog,
@@ -1833,30 +1841,21 @@ async fn re_verify_timeout_marks_operation_in_progress_and_invalidates_stale_pas
         "stale verify_report must be cleared during active re-verify"
     );
 
-    // Wait for detached background verification to settle to Failed
-    let mut final_status = None;
-    for _ in 0..80 {
-        if let Ok(DaemonResponse::Operation {
-            found: true,
-            in_progress: false,
-            response: Some(resp),
-            ..
-        }) = DaemonClient::send(
-            &sock_b,
-            &DaemonRequest::GetOperation {
-                op_id: op_id.clone(),
-            },
-        )
-        .await
-        {
-            final_status = Some(resp.verify_status);
-            break;
+    fs::write(release, b"").unwrap();
+    let final_status = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (pending, resp) = query_op(&sock_b, &op_id).await;
+            if !pending {
+                break resp.verify_status;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    }
+    })
+    .await
+    .expect("background re-verify still pending 30s after release");
     assert_eq!(
         final_status,
-        Some(VerifyStatus::Failed),
+        VerifyStatus::Failed,
         "background re-verify should settle to Failed"
     );
 
