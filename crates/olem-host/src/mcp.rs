@@ -2092,23 +2092,69 @@ pub fn render_explore_mcp_text(resp: &ExploreResponse) -> String {
     render_explore_mcp_text_for_root(resp, None)
 }
 
-/// Three bounded queries, independent of the number of files. A cached diff
-/// works before the first commit too, when there is no HEAD tree to list.
-fn batch_git_dotenv_statuses<'a>(
-    root: &Path,
-    rels: &[&'a str],
-) -> Result<HashMap<&'a str, String>> {
-    if rels.is_empty() || !olem_proto::discover_repo_fast(root).is_git_repo {
-        return Ok(HashMap::new());
+// Each worktree runs three Git commands. Share four slots across requests and
+// keep these blocking waits off the Rayon pool used for search and indexing.
+const MAX_DOTENV_WORKTREES: usize = 4;
+static DOTENV_GIT_POOL: std::sync::LazyLock<Result<rayon::ThreadPool>> =
+    std::sync::LazyLock::new(|| {
+        Ok(rayon::ThreadPoolBuilder::new()
+            .num_threads(MAX_DOTENV_WORKTREES)
+            .thread_name(|i| format!("olem-dotenv-{i}"))
+            .build()?)
+    });
+
+fn batch_git_dotenv_statuses<'a>(root: &Path, rels: &[&'a str]) -> HashMap<&'a str, String> {
+    use rayon::prelude::*;
+
+    let mut groups: HashMap<PathBuf, Vec<(&str, String)>> = HashMap::new();
+    for &original in rels {
+        // A superproject tracks the gitlink, while the submodule owns its files.
+        let file = root.join(original);
+        let parent = olem_proto::normalize_canon_path(file.parent().unwrap());
+        let repo = olem_proto::discover_repo_fast(&parent);
+        if repo.is_git_repo {
+            let rel_dir = parent.strip_prefix(&repo.worktree_root).unwrap();
+            let path = olem_proto::git::slash_path(&rel_dir.join(file.file_name().unwrap()));
+            groups
+                .entry(repo.worktree_root)
+                .or_default()
+                .push((original, path));
+        }
     }
-    let paths: Vec<_> = rels
-        .iter()
-        .map(|p| {
-            olem_proto::git::slash_path(Path::new(p))
-                .trim_start_matches("./")
-                .to_owned()
-        })
-        .collect();
+    if groups.is_empty() {
+        return HashMap::new();
+    }
+    let unavailable = |(path, _)| (path, "Git status unavailable".to_owned());
+    let pool = match &*DOTENV_GIT_POOL {
+        Ok(pool) => pool,
+        Err(error) => {
+            olem_proto::log_daemon_event("warn", "dotenv_git_pool_failed", &format!("{error:#}"));
+            return groups.into_values().flatten().map(unavailable).collect();
+        }
+    };
+    pool.install(|| {
+        groups
+            .into_par_iter()
+            .flat_map_iter(|(worktree, entries)| {
+                git_dotenv_statuses_in_worktree(&worktree, &entries).unwrap_or_else(|error| {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "dotenv_git_status_failed",
+                        &format!("root={} {error:#}", worktree.display()),
+                    );
+                    entries.into_iter().map(unavailable).collect()
+                })
+            })
+            .collect()
+    })
+}
+
+/// Three bounded queries per worktree. A cached diff works before the first commit too.
+fn git_dotenv_statuses_in_worktree<'a>(
+    root: &Path,
+    entries: &[(&'a str, String)],
+) -> Result<HashMap<&'a str, String>> {
+    let paths: Vec<_> = entries.iter().map(|(_, path)| path.as_str()).collect();
     let run = |command: &str, flags: &[&str]| -> Result<String> {
         let ignore = command == "check-ignore";
         let mut cmd = olem_proto::git::git_command(root);
@@ -2171,7 +2217,7 @@ fn batch_git_dotenv_statuses<'a>(
     }
 
     let mut out = HashMap::new();
-    for (&original, path) in rels.iter().zip(&paths) {
+    for (original, path) in entries {
         let disk = if root.join(path).is_file() {
             "present on disk"
         } else {
@@ -2193,7 +2239,7 @@ fn batch_git_dotenv_statuses<'a>(
         } else {
             "not in .gitignore"
         };
-        out.insert(original, format!("{disk}; {tracked}, {ignore}"));
+        out.insert(*original, format!("{disk}; {tracked}, {ignore}"));
     }
     Ok(out)
 }
@@ -2278,17 +2324,7 @@ pub(crate) fn format_redacted_paths_section(
         .take(16)
         .collect();
     let statuses = if let Some(root) = root {
-        batch_git_dotenv_statuses(root, &targets).unwrap_or_else(|error| {
-            olem_proto::log_daemon_event(
-                "warn",
-                "dotenv_git_status_failed",
-                &format!("root={} {error:#}", root.display()),
-            );
-            targets
-                .into_iter()
-                .map(|path| (path, "Git status unavailable".to_string()))
-                .collect()
-        })
+        batch_git_dotenv_statuses(root, &targets)
     } else {
         HashMap::new()
     };
@@ -5738,6 +5774,86 @@ mod tests {
         assert!(text.contains("Git status unavailable"), "{text}");
         assert!(!text.contains("untracked") && !text.contains("removed from index"));
         assert!(text.contains("TENANT_KEY") && !text.contains("hidden_value"));
+    }
+
+    #[test]
+    fn parallel_dotenv_statuses_keep_path_order_and_isolate_index_errors() {
+        let dir = tempdir().unwrap();
+        let mut paths = Vec::new();
+        let mut expected = Vec::new();
+        for i in (0..MAX_DOTENV_WORKTREES + 2).rev() {
+            let path = format!("repo-{i}/.env");
+            let repo = dir.path().join(format!("repo-{i}"));
+            std::fs::create_dir(&repo).unwrap();
+            git_ok(&repo, &["init", "-q"]);
+            std::fs::write(repo.join(".env"), "APP_PORT=8765\n").unwrap();
+            let status = if i == 1 {
+                std::fs::write(repo.join(".git/index"), b"broken index").unwrap();
+                "Git status unavailable"
+            } else if i % 2 == 0 {
+                git_ok(&repo, &["add", "-f", ".env"]);
+                "present on disk; git-tracked in index, not in .gitignore"
+            } else {
+                std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+                "present on disk; untracked, git-ignored"
+            };
+            expected.push(format!("{path} ({status};"));
+            paths.push(path);
+        }
+        let text = format_redacted_paths_section(&paths, Some(dir.path())).unwrap();
+        assert_eq!(text.matches("keys: APP_PORT").count(), paths.len());
+        assert!(!text.contains("8765"));
+        let mut rest = text.as_str();
+        for entry in expected {
+            rest = rest
+                .split_once(&entry)
+                .unwrap_or_else(|| panic!("missing or out of order: {entry} in {text}"))
+                .1;
+        }
+    }
+
+    #[test]
+    fn dotenv_status_uses_the_owning_worktree_for_each_path() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        git_ok(root, &["init", "-q"]);
+        let child = root.join("modules/web");
+        std::fs::create_dir_all(&child).unwrap();
+        git_ok(&child, &["init", "-q", "--separate-git-dir=../../.git/web"]);
+        std::fs::write(root.join(".env"), "PARENT_PORT=1234\n").unwrap();
+        std::fs::write(child.join(".env"), "APP_PORT=5678\n").unwrap();
+        git_ok(&child, &["add", ".env"]);
+        git_ok(
+            &child,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-qm",
+                "config",
+            ],
+        );
+        std::fs::write(child.join(".gitignore"), ".env\n.env.local\n").unwrap();
+        std::fs::write(child.join(".env.local"), "LOCAL_PORT=9012\n").unwrap();
+        let paths = [".env", "modules/web/.env", "modules/web/.env.local"].map(String::from);
+        let text = format_redacted_paths_section(&paths, Some(root)).unwrap();
+        assert!(
+            text.contains(".env (present on disk; untracked, not in .gitignore"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "modules/web/.env (present on disk; git-tracked in index & HEAD, git-ignored"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("modules/web/.env.local (present on disk; untracked, git-ignored"),
+            "{text}"
+        );
+        assert!(!text.contains("5678") && !text.contains("9012"));
     }
 
     #[test]
