@@ -228,6 +228,22 @@ impl DecodedFile {
         }
     }
 
+    /// Same read-only decoding as `decode_text`, reusing the blob allocation for UTF-8.
+    pub fn decode_text_owned(bytes: Vec<u8>) -> String {
+        let mut text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => return Self::decode_text(err.as_bytes()),
+        };
+        if text.starts_with('\u{feff}') {
+            text.drain(..'\u{feff}'.len_utf8());
+        }
+        if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text
+        }
+    }
+
     /// Re-encodes updated LF-normalized text back into the original encoding, BOM, and line endings,
     /// returning `Err` if the target encoding cannot represent all characters losslessly.
     pub fn try_encode_text(&self, lf_text: &str) -> Result<Vec<u8>, String> {
@@ -400,6 +416,29 @@ mod tests {
         }
         let source = DecodedFile::from_bytes(b"a\r\nb\nc");
         assert_eq!(source.try_encode_text("a\nb\nc\n").unwrap(), b"a\r\nb\nc\n");
+    }
+
+    #[test]
+    fn owned_read_only_decoding_matches_borrowed_and_reuses_utf8_storage() {
+        for bytes in [
+            b"".as_slice(),
+            b"\xef\xbb\xbfhello\r\nworld\r",
+            b"a\rb\n\0",
+            b"\xff\xfeh\0i\0",
+            b"\xfe\xff\0h\0i",
+            b"\xff\xfeh",
+            b"\x80\xff\xfe",
+            "\u{feff}\u{feff}文字\r\n".as_bytes(),
+        ] {
+            assert_eq!(
+                DecodedFile::decode_text_owned(bytes.to_vec()),
+                DecodedFile::decode_text(bytes)
+            );
+        }
+        let bytes = "中文\nabc\n".repeat(200).into_bytes();
+        let ptr = bytes.as_ptr();
+        let decoded = DecodedFile::decode_text_owned(bytes);
+        assert_eq!(decoded.as_ptr(), ptr);
     }
 
     #[test]

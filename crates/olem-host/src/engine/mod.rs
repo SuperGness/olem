@@ -544,7 +544,12 @@ struct ReadSpanRecord {
     rendered_size: Option<RenderedSize>,
 }
 
-type ReadKey = (PathBuf, String);
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ReadKey {
+    path: PathBuf,
+    hash: String,
+    git_commit: Option<String>,
+}
 type ReadRanges = HashMap<ReadKey, Vec<(usize, usize)>>;
 type ReadHistory = HashMap<ReadKey, Vec<ReadSpanRecord>>;
 
@@ -569,9 +574,8 @@ impl SessionReadState {
     fn clear_reads(&mut self, root: Option<&Path>) {
         self.clear_epoch = self.clear_epoch.wrapping_add(1);
         if let Some(root) = root {
-            self.entries.retain(|(path, _), _| !path.starts_with(root));
-            self.last_hits
-                .retain(|(path, _), _| !path.starts_with(root));
+            self.entries.retain(|key, _| !key.path.starts_with(root));
+            self.last_hits.retain(|key, _| !key.path.starts_with(root));
         } else {
             self.entries.clear();
             self.last_hits.clear();
@@ -589,7 +593,7 @@ impl SessionReadState {
 type SessionShard = Arc<Mutex<SessionReadState>>;
 type SessionReadRegistry = VecDeque<(String, SessionShard)>;
 
-struct WholeFileShortcut {
+struct DeferredSource {
     document: Arc<explore::ExploreDocument>,
     estimated_content_bytes: usize,
 }
@@ -598,7 +602,7 @@ struct SessionReadPlan {
     shard: SessionShard,
     observed_clear_epoch: u64,
     single_request: Option<(usize, usize, bool)>,
-    whole_file_shortcuts: HashMap<usize, WholeFileShortcut>,
+    deferred_sources: HashMap<usize, DeferredSource>,
     unranged_whole_file_indices: HashSet<usize>,
 }
 
@@ -645,12 +649,36 @@ const MAX_SPAN_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DOC_CACHE_ENTRIES: usize = 128;
 const MAX_DOC_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) struct CachedDocCore {
+// Git sources have no path or language. Keep outlines outside the blob cache
+// so two files with identical bytes can have different grammars.
+const MAX_GIT_SOURCE_BYTES: usize = 48 * 1024 * 1024;
+
+pub(super) struct DecodedSource {
     pub text: String,
     pub hash: String,
     pub line_offsets: Vec<usize>,
     pub cr_count: usize,
+}
+
+pub(super) struct CachedDocCore {
+    source: Arc<DecodedSource>,
     pub outline: OnceLock<FileOutline>,
+}
+
+impl CachedDocCore {
+    fn new(source: Arc<DecodedSource>) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            outline: OnceLock::new(),
+        })
+    }
+}
+
+impl std::ops::Deref for CachedDocCore {
+    type Target = DecodedSource;
+    fn deref(&self) -> &Self::Target {
+        &self.source
+    }
 }
 
 struct CacheEntry<V> {
@@ -764,6 +792,8 @@ pub struct ExploreIoParseStats {
     pub doc_cache_bytes: usize,
     pub stamp_cache_entries: usize,
     pub stamp_cache_bytes: usize,
+    pub git_source_entries: usize,
+    pub git_source_bytes: usize,
 }
 
 type SpanParseCache = ByteLru<(String, GrammarId), Vec<olem_graph::outline::SymbolSpan>>;
@@ -804,6 +834,7 @@ pub(super) struct ExploreRuntimeMetrics {
     span_cache: Mutex<SpanParseCache>,
     doc_cache: Mutex<DocDecodeCache<[u8; 32]>>,
     stamp_cache: Mutex<DocDecodeCache<olem_proto::file_meta::FileMetaIdentity>>,
+    git_sources: Mutex<ByteLru<String, DecodedSource>>,
 }
 
 fn explore_compute_concurrency() -> usize {
@@ -1034,6 +1065,7 @@ impl OlemEngine {
         let (span_cache_entries, span_cache_bytes) = usage(&self.explore_metrics.span_cache);
         let (doc_cache_entries, doc_cache_bytes) = usage(&self.explore_metrics.doc_cache);
         let (stamp_cache_entries, stamp_cache_bytes) = usage(&self.explore_metrics.stamp_cache);
+        let (git_source_entries, git_source_bytes) = usage(&self.explore_metrics.git_sources);
         ExploreIoParseStats {
             files_read: self.explore_metrics.files_read.load(Ordering::Relaxed),
             bytes_read: self.explore_metrics.bytes_read.load(Ordering::Relaxed),
@@ -1046,6 +1078,8 @@ impl OlemEngine {
             doc_cache_bytes,
             stamp_cache_entries,
             stamp_cache_bytes,
+            git_source_entries,
+            git_source_bytes,
         }
     }
 

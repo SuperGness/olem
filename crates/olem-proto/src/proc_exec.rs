@@ -609,7 +609,7 @@ pub struct BoundedOutput {
     pub truncated_bytes: usize,
 }
 
-fn capture_pipe(
+pub(crate) fn capture_pipe(
     mut reader: impl Read + Send + 'static,
     stream: &'static str,
     limit: usize,

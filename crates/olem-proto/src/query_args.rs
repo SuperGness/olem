@@ -610,6 +610,19 @@ fn strip_read_file_query_flags(spec: &str) -> (&str, bool, bool) {
     (base, fresh, full)
 }
 
+/// A name may contain a literal '#'. The parser uses the last '#' for a range or symbol.
+pub fn read_range(path: &str, start: usize, end: usize) -> String {
+    let separator = if path.contains('#') { '#' } else { ':' };
+    format!("{path}{separator}{start}-{end}")
+}
+
+pub fn read_request(commit: Option<&str>, ranges: &[String]) -> String {
+    match commit {
+        Some(id) => json!({"git_ref":id, "read_files":ranges}).to_string(),
+        None => format!("read_files={}", serde_json::to_string(ranges).unwrap()),
+    }
+}
+
 pub fn parse_read_file_spec(spec: &str) -> SliceRequest {
     let (spec, fresh, full) = strip_read_file_query_flags(spec);
     let mut slice = SliceRequest {
@@ -685,6 +698,15 @@ impl ExploreRequest {
             "too many queries ({}): max supported per request is {MAX_EXPLORE_QUERIES}",
             self.queries.len()
         );
+        if self.git_ref.is_some() {
+            anyhow::ensure!(
+                !self
+                    .queries
+                    .iter()
+                    .any(|q| matches!(q, ExploreQuery::Git { .. } | ExploreQuery::Spill { .. })),
+                "git_ref selects source files only. Run git or spill queries in a separate request without git_ref"
+            );
+        }
         let nested = self.queries.iter().filter_map(|q| match q {
             ExploreQuery::Outline { paths } => Some(paths),
             _ => None,

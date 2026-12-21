@@ -596,6 +596,9 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
         }
     };
     let example = match kind {
+        _ if obj.contains_key("git_ref") => {
+            r#"Set git_ref once at the top level: {"git_ref":"origin/main","queries":[{"kind":"lexical","pattern":"foo"}]}"#
+        }
         "lexical" | "regex" if obj.contains_key("start_line") || obj.contains_key("end_line") => {
             r#"Use read_files for line ranges: {"queries":[{"kind":"regex","pattern":"foo","path":"src"}],"read_files":["src/lib.rs:1-40"]}"#
         }
@@ -667,6 +670,7 @@ fn prepare_explore(args: &mut JsonObject) -> Result<()> {
         args,
         &[
             "queries",
+            "git_ref",
             "outline_paths",
             "read_slices",
             "read_files",
@@ -956,6 +960,7 @@ pub fn tool_definitions_with_options(
     let integer = json!({ "type": "integer" });
     let scope = json!({ "type": "string", "enum": ["affected", "full"] });
     let mut explore = json!({
+        "git_ref": string,
         "queries": {
             "type": "array",
             "items": {
@@ -1010,7 +1015,7 @@ pub fn tool_definitions_with_options(
     let mut tools = vec![
         McpToolDef::new(
             "olem_explore",
-            "Search/read. git args, outline paths",
+            "Search/read. git args",
             json!({ "type": "object", "properties": explore }),
         )
         .read_only(),
@@ -1065,7 +1070,7 @@ pub fn tool_definitions_with_options(
         ));
         tools.push(McpToolDef::new(
             "olem_code_mode",
-            "TS olem.explore/search,olem.outline,callers/callees/callChain/callPath,tests/changes",
+            "TS olem.explore/search,olem.outline",
             json!({
                 "type": "object",
                 "required": ["code"],
@@ -1806,7 +1811,29 @@ fn write_explore_item_text<W: fmt::Write + ?Sized>(
             query_index,
             args,
             output,
-        } => write!(out, "=== Git [q#{query_index} git {args}] ===\n{output}")?,
+            file,
+        } => {
+            writeln!(out, "=== Git [q#{query_index} git {args}] ===")?;
+            if let Some(file) = file {
+                writeln!(
+                    out,
+                    "[git_ref={}, {}/{} lines]",
+                    file.git_commit, file.end_line, file.total_lines
+                )?;
+            }
+            out.write_str(output)?;
+            if let Some(file) = file
+                && file.end_line < file.total_lines
+            {
+                let range = olem_proto::query_args::read_range(
+                    &file.path,
+                    file.end_line + 1,
+                    file.total_lines,
+                );
+                let next = olem_proto::query_args::read_request(Some(&file.git_commit), &[range]);
+                write!(out, "\n[deferred (budget): continue with {next}]")?;
+            }
+        }
         ExploreResultItem::Outlines { outlines } => {
             let mut tip_emitted = false;
             for (i, o) in outlines.iter().enumerate() {
@@ -2360,7 +2387,14 @@ pub(crate) fn redacted_section<'a>(
     resp.redacted_section
         .as_deref()
         .map(Cow::Borrowed)
-        .or_else(|| format_redacted_paths_section(&resp.redacted_paths, root).map(Cow::Owned))
+        .or_else(|| {
+            let root = root.filter(|_| resp.git_commit.is_none());
+            format_redacted_paths_section(&resp.redacted_paths, root).map(Cow::Owned)
+        })
+}
+
+pub(crate) fn snapshot_header(commit: &str) -> String {
+    format!("[Git snapshot, read-only, git_ref={commit}]\n\n")
 }
 
 fn write_explore_response(
@@ -2368,6 +2402,9 @@ fn write_explore_response(
     resp: &ExploreResponse,
     root: Option<&Path>,
 ) -> fmt::Result {
+    if let Some(commit) = &resp.git_commit {
+        out.write_str(&snapshot_header(commit))?;
+    }
     let mut shown = resp.summary.is_some() || resp.spill_id.is_some();
     if let Some(sid) = &resp.spill_id {
         writeln!(out, "[Spill spill_id={sid}]")?;
@@ -4807,9 +4844,22 @@ impl OlemMcpServer {
             Err(err) => return McpCallOutcome::ToolError(redact_secrets(&err.to_string()).0),
         };
         let identity = self.call_identity(meta.unwrap_or(&Value::Null));
+        let reads_snapshot = args_val.get("git_ref").is_some_and(Value::is_string)
+            || args_val
+                .get("queries")
+                .and_then(Value::as_array)
+                .is_some_and(|queries| {
+                    queries.iter().any(|q| {
+                        q.get("args")
+                            .and_then(Value::as_str)
+                            .and_then(olem_graph::search::git_show_file)
+                            .is_some()
+                    })
+                });
         match Box::pin(self.dispatch_tool_text(name, &effective_root, args_val, &identity)).await {
             Ok((mut text, is_err)) => {
-                let can_attach_l0 = meta.is_some() && (!is_err || name == "olem_verify");
+                let can_attach_l0 =
+                    !reads_snapshot && meta.is_some() && (!is_err || name == "olem_verify");
                 let compact_l0 = name == "olem_explore"
                     && !is_err
                     && !text.contains("total=0]")
@@ -5070,6 +5120,7 @@ mod tests {
             assert!(!serialized.contains("read_slices"));
             let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
             let props = &explore.input_schema["properties"];
+            assert_eq!(props["git_ref"]["type"], "string");
             let fields = &props["queries"]["items"]["properties"];
             for (name, ty) in [
                 ("spill_id", "string"),

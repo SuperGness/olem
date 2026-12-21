@@ -8,6 +8,7 @@ pub mod encoding;
 pub mod file_meta;
 pub mod flight_log;
 pub mod git;
+pub mod git_snapshot;
 pub mod grammar;
 pub mod impact_query;
 pub mod ipc;

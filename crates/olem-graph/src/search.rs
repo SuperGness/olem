@@ -1,3 +1,6 @@
+mod snapshot;
+pub use snapshot::{execute_explore_snapshot_indexed, execute_explore_with_snapshot};
+
 use anyhow::{Context, Result};
 use ast_grep_core::Pattern;
 use grep_matcher::Matcher;
@@ -5,6 +8,7 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use ignore::overrides::OverrideBuilder;
 use olem_proto::binary::ByteReader;
 use olem_proto::encoding::{open_regular_file, strip_ansi_sequences};
+use olem_proto::git_snapshot::GitSnapshot;
 use olem_proto::{
     DecodedFile, ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem, FileOutline,
     GrammarId, SearchMatch, SearchOutputMode,
@@ -626,9 +630,17 @@ pub fn execute_explore_cancellable(
     cancel: Option<&AtomicBool>,
     deadline: Option<std::time::Instant>,
 ) -> Result<ExploreResponse> {
+    if let Some(reference) = request.git_ref.as_deref() {
+        check_scan(cancel)?;
+        let paths = olem_proto::git_snapshot::request_paths(
+            &request.queries,
+            request.checked_outline_paths()?.map(String::as_str),
+        );
+        let snapshot = GitSnapshot::open_paths(root, reference, &paths)?;
+        return execute_explore_with_snapshot(root, request, &snapshot, cancel, deadline);
+    }
     let all_outline_paths: Vec<_> = request.checked_outline_paths()?.collect();
-
-    let mut resp = run_queries(root, request.queries.iter().enumerate(), cancel)?;
+    let mut resp = run_queries(root, request.queries.iter().enumerate(), cancel, None)?;
 
     if !all_outline_paths.is_empty() {
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -756,7 +768,12 @@ pub fn execute_explore_indexed_cancellable(
     indexed_queries: &[(usize, ExploreQuery)],
     cancel: Option<&AtomicBool>,
 ) -> Result<ExploreResponse> {
-    run_queries(root, indexed_queries.iter().map(|(i, q)| (*i, q)), cancel)
+    run_queries(
+        root,
+        indexed_queries.iter().map(|(i, q)| (*i, q)),
+        cancel,
+        None,
+    )
 }
 
 #[derive(Default)]
@@ -769,6 +786,7 @@ fn run_queries<'q>(
     root: &Path,
     queries: impl ExactSizeIterator<Item = (usize, &'q ExploreQuery)>,
     cancel: Option<&AtomicBool>,
+    snapshot: Option<&GitSnapshot>,
 ) -> Result<ExploreResponse> {
     check_scan(cancel)?;
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -776,7 +794,6 @@ fn run_queries<'q>(
     let mut results = Vec::with_capacity(queries.len());
     let mut groups = BTreeMap::<_, QueryGroup>::new();
     let mut git_queries = Vec::new();
-
     for (idx, query) in queries {
         let (pattern, path, glob, cap, output_mode, matcher) = match query {
             ExploreQuery::Lexical {
@@ -882,7 +899,14 @@ fn run_queries<'q>(
             }),
         }
     }
+    anyhow::ensure!(
+        snapshot.is_none() || git_queries.is_empty(),
+        "run Git commands separately from git_ref searches"
+    );
 
+    if !git_queries.is_empty() && olem_proto::discover_repo_fast(&canon_root).is_git_repo {
+        snapshot::show_files(&canon_root, &mut git_queries, &mut results, cancel)?;
+    }
     let run_git = |(query_index, args): (usize, &str)| match execute_readonly_git(
         &canon_root,
         args,
@@ -892,6 +916,7 @@ fn run_queries<'q>(
             query_index,
             args: args.to_owned(),
             output,
+            file: None,
         },
         Err(message) => ExploreResultItem::Error {
             query_index,
@@ -912,34 +937,34 @@ fn run_queries<'q>(
                     query_index: index,
                     message,
                 };
-                let matches =
-                    match collect_walk_files(&canon_root, path, glob, &redacted_paths, cancel) {
-                        Ok(scope) => {
-                            match_filenames(
-                                &canon_root,
-                                &scope,
-                                group.names,
-                                &mut results,
-                                cancel,
-                            )?;
-                            if group.text.is_empty() {
-                                continue;
-                            }
-                            execute_query_group_single_pass(
-                                &canon_root,
-                                &scope,
-                                path.is_none(),
-                                &group.text,
-                                cancel,
-                            )
+                let selection = match snapshot {
+                    Some(tree) => {
+                        snapshot::scope(&canon_root, tree, path, glob, &redacted_paths, cancel)
+                    }
+                    None => collect_walk_files(&canon_root, path, glob, &redacted_paths, cancel),
+                };
+                let matches = match selection {
+                    Ok(scope) => {
+                        match_filenames(&canon_root, &scope, group.names, &mut results, cancel)?;
+                        if group.text.is_empty() {
+                            continue;
                         }
-                        Err(err) => {
-                            for query in group.names {
-                                results.push(error(query.index, err.to_string()));
-                            }
-                            Err(err)
+                        execute_query_group_single_pass(
+                            &canon_root,
+                            &scope,
+                            path.is_none(),
+                            &group.text,
+                            cancel,
+                            snapshot,
+                        )
+                    }
+                    Err(err) => {
+                        for query in group.names {
+                            results.push(error(query.index, err.to_string()));
                         }
-                    };
+                        Err(err)
+                    }
+                };
                 match matches {
                     Ok(items) => results.extend(items),
                     Err(err) => {
@@ -967,6 +992,7 @@ fn run_queries<'q>(
     redacted.dedup();
 
     Ok(ExploreResponse {
+        git_commit: snapshot.map(|tree| tree.commit().to_owned()),
         results,
         redacted_paths: redacted,
         ..Default::default()
@@ -1115,6 +1141,21 @@ fn text_hits(query: &CompiledQuery, text: &str, ends: &[u32]) -> PerQueryFileHit
     hits
 }
 
+/// Extracts a plain `git show <revision>:<path>` source-file request for snapshot routing.
+/// Flags, index stages, pathspec magic, and empty paths are deliberately excluded.
+pub fn git_show_file(raw_args: &str) -> Option<(String, String)> {
+    let parsed = split_git_args(raw_args).ok()?;
+    let [cmd, operand] = parsed.as_slice() else {
+        return None;
+    };
+    if cmd != "show" || operand.starts_with(['-', ':']) {
+        return None;
+    }
+    let (reference, path) = operand.split_once(':')?;
+    let path = olem_proto::git_snapshot::normalize_path(path).ok()?;
+    (!path.is_empty()).then(|| (reference.to_owned(), path))
+}
+
 fn split_git_args(raw: &str) -> std::result::Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut cur = String::new();
@@ -1168,30 +1209,7 @@ fn is_sensitive_git_rel_path(raw: &str) -> bool {
         .trim_start_matches("./")
         .trim_start_matches("a/")
         .trim_start_matches("b/");
-    if trimmed.is_empty() {
-        return false;
-    }
-    let p = Path::new(trimmed);
-    if is_sensitive_path(p) {
-        return true;
-    }
-    let mut accum = PathBuf::new();
-    for comp in p.components() {
-        if let std::path::Component::Normal(seg) = comp {
-            let s = seg.to_string_lossy().to_ascii_lowercase();
-            if matches!(
-                s.as_str(),
-                ".ssh" | ".aws" | ".gnupg" | ".kube" | ".vault-token" | ".git-credentials"
-            ) {
-                return true;
-            }
-            accum.push(seg);
-            if is_sensitive_path(&accum) {
-                return true;
-            }
-        }
-    }
-    false
+    olem_proto::git_snapshot::is_sensitive_git_path(trimmed)
 }
 
 fn has_unsafe_git_path_escape(raw: &str, strict_pathspec: bool) -> bool {
@@ -1918,13 +1936,28 @@ fn validate_readonly_git_options(
     {
         return Ok(Vec::new());
     }
+    if sub == "worktree" {
+        return if parsed == ["worktree", "list"] || parsed == ["worktree", "list", "--porcelain"] {
+            Ok(Vec::new())
+        } else {
+            Err("only 'git worktree list' and 'git worktree list --porcelain' are permitted".into())
+        };
+    }
     let Some(spec) = git_opt_spec(sub) else {
+        if sub == "grep" {
+            return Err(r#"disallowed git subcommand 'grep'. Use olem_explore with {"git_ref":"HEAD","queries":[{"kind":"lexical","pattern":"text"}]} or kind 'regex'"#.into());
+        }
         return Err(format!(
-            "disallowed git subcommand '{sub}'; only read-only status/diff/log/show/blame/rev-parse/ls-files/ls-tree/check-ignore/branch --show-current are permitted"
+            "disallowed git subcommand '{sub}'; only read-only status/diff/log/show/blame/rev-parse/ls-files/ls-tree/check-ignore/branch --show-current/worktree list are permitted"
         ));
     };
     let mut operands = Vec::new();
     let reject = |tok: &str| -> String {
+        if sub == "show" && tok.starts_with("-L") {
+            return format!(
+                r#"disallowed git option '{tok}' for 'git show'. Read a range with {{"git_ref":"HEAD","read_files":["src/lib.rs:10-40"]}}"#
+            );
+        }
         let value_hint = if tok.starts_with("--")
             && !tok.contains('=')
             && spec.eq.iter().any(|t| {
@@ -2716,6 +2749,7 @@ fn scan_file<'a>(
     mask: u64,
     queries: &[CompiledQuery],
     results: &[QueryResults],
+    load: impl FnOnce() -> Result<Option<SearchEntryTriple>>,
 ) -> Result<Option<ScannedFile<'a>>> {
     let slot = builtin_slot(file.grammar);
     let mut applicable = queries
@@ -2737,9 +2771,7 @@ fn scan_file<'a>(
     if applicable.peek().is_none() {
         return Ok(None);
     }
-    let Some((text, ends, stamp)) = load_cached_search_entry_with_stamp(&file.abs_path)
-        .with_context(|| format!("stage=search_read path={}", file.rel_path))?
-    else {
+    let Some((text, ends, stamp)) = load()? else {
         return Ok(None);
     };
     let ast = std::cell::OnceCell::new();
@@ -2808,20 +2840,82 @@ fn scan_file<'a>(
     }))
 }
 
+fn accumulate_scanned_files(
+    scanned: Vec<Option<ScannedFile<'_>>>,
+    queries: &[CompiledQuery],
+    results: &mut [QueryResults],
+) {
+    for ScannedFile {
+        path,
+        text,
+        test_ranges,
+        found,
+    } in scanned.into_iter().flatten()
+    {
+        for (query_index, hits) in found {
+            let query = &queries[query_index];
+            let result = &mut results[query_index];
+            result.total += hits.count;
+            match query.output_mode {
+                SearchOutputMode::Content => {
+                    let remaining = query.max_results.saturating_sub(result.matches.len());
+                    for span in hits.spans.into_iter().take(remaining) {
+                        let raw = &text.as_ref().unwrap()[span.start as usize..span.end as usize];
+                        let line = span.line as usize;
+                        let column = span.col as usize;
+                        let snippet = if matches!(query.matcher, CompiledMatcher::Ast(_)) {
+                            raw.lines().next().unwrap_or("").trim().to_owned()
+                        } else {
+                            clip_match_line(raw, column)
+                        };
+                        result.inline_tests.push(line_in_ranges(line, &test_ranges));
+                        result.matches.push(SearchMatch {
+                            path: path.to_owned(),
+                            line,
+                            column,
+                            text: snippet,
+                            scope: None,
+                        });
+                    }
+                }
+                SearchOutputMode::FilesWithMatches if result.files.len() < query.max_results => {
+                    result.files.push(path.to_owned())
+                }
+                SearchOutputMode::FilesWithMatches | SearchOutputMode::Count => {}
+            }
+        }
+    }
+}
+
 fn execute_query_group_single_pass(
     canon_root: &Path,
     scope: &FileSelection,
     is_root_walk: bool,
     queries: &[CompiledQuery],
     cancel: Option<&AtomicBool>,
+    snapshot: Option<&GitSnapshot>,
 ) -> Result<Vec<ExploreResultItem>> {
     let files = &scope.files;
+    let mut git_trigrams = Vec::new();
     let indexed = if scope.indices().len() >= crate::trigram::TRIGRAM_MIN_FILES {
         let trigrams: Vec<_> = queries
             .iter()
             .map(extract_compiled_query_trigrams)
             .collect();
-        crate::trigram::query_candidate_files(canon_root, files, is_root_walk, &trigrams, cancel)
+        if snapshot.is_some() {
+            if trigrams.iter().all(|tris| !tris.is_empty()) {
+                git_trigrams = trigrams;
+            }
+            None
+        } else {
+            crate::trigram::query_candidate_files(
+                canon_root,
+                files,
+                is_root_walk,
+                &trigrams,
+                cancel,
+            )
+        }
     } else {
         None
     };
@@ -2858,58 +2952,33 @@ fn execute_query_group_single_pass(
         if active == 0 && !high_active {
             break;
         }
-        let scanned = chunk
-            .par_iter()
-            .filter(|&&(_, mask)| {
-                (mask & active != 0 || high_active)
-                    && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-            })
-            .map(|&(fi, mask)| {
-                let _guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
-                scan_file(&files[fi], mask, queries, &results)
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        for ScannedFile {
-            path,
-            text,
-            test_ranges,
-            found,
-        } in scanned.into_iter().flatten()
-        {
-            for (qi, hits) in found {
-                let q = &queries[qi];
-                let out = &mut results[qi];
-                out.total += hits.count;
-                match q.output_mode {
-                    SearchOutputMode::Content => {
-                        let remaining = q.max_results - out.matches.len();
-                        for span in hits.spans.into_iter().take(remaining) {
-                            let raw =
-                                &text.as_ref().unwrap()[span.start as usize..span.end as usize];
-                            let line = span.line as usize;
-                            let column = span.col as usize;
-                            let snippet = if matches!(q.matcher, CompiledMatcher::Ast(_)) {
-                                raw.lines().next().unwrap_or("").trim().to_owned()
-                            } else {
-                                clip_match_line(raw, column)
-                            };
-                            out.inline_tests.push(line_in_ranges(line, &test_ranges));
-                            out.matches.push(SearchMatch {
-                                path: path.to_owned(),
-                                line,
-                                column,
-                                text: snippet,
-                                scope: None,
-                            });
-                        }
-                    }
-                    SearchOutputMode::FilesWithMatches if out.files.len() < q.max_results => {
-                        out.files.push(path.to_owned());
-                    }
-                    _ => {}
-                }
-            }
+        if let Some(tree) = snapshot {
+            snapshot::scan_chunk(
+                tree,
+                files,
+                chunk,
+                queries,
+                &git_trigrams,
+                &mut results,
+                cancel,
+            )?;
+        } else {
+            let scanned = chunk
+                .par_iter()
+                .filter(|&&(_, mask)| {
+                    (mask & active != 0 || high_active)
+                        && !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                })
+                .map(|&(fi, mask)| {
+                    let _guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+                    let file = &files[fi];
+                    scan_file(file, mask, queries, &results, || {
+                        load_cached_search_entry_with_stamp(&file.abs_path)
+                            .with_context(|| format!("stage=search_read path={}", file.rel_path))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            accumulate_scanned_files(scanned, queries, &mut results);
         }
         if candidates.len() > 512 && (chunk_index + 1) * CHUNK < candidates.len() {
             for (q, r) in queries.iter().zip(&mut results) {

@@ -124,6 +124,15 @@ impl ContextRedactor {
                     }
                 }
             }
+            ExploreResultItem::Git {
+                output: text,
+                file: Some(_),
+                ..
+            } => {
+                if let std::borrow::Cow::Owned(safe) = redact_secrets_keep_lines_cow(text).0 {
+                    *text = safe;
+                }
+            }
             ExploreResultItem::Git { output: text, .. }
             | ExploreResultItem::Error { message: text, .. }
             | ExploreResultItem::Spilled { summary: text, .. }

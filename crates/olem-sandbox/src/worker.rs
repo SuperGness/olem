@@ -5,6 +5,7 @@ use olem_graph::{
     index_php_worktree, index_python_worktree, index_rust_worktree, index_typescript_worktree,
     is_sensitive_path, search::execute_explore_cancellable,
 };
+use olem_proto::git_snapshot::{GitSnapshot, normalize_path};
 use olem_proto::query_args::{
     QuerySource, ROOT_ALIASES, append_git_args, apply_outer_path, normalize_impact_args,
     normalize_query, normalize_slice_aliases, prepare_queries, take_alias,
@@ -99,7 +100,7 @@ fn normalize_sandbox_slice_obj(obj: &mut serde_json::Map<String, serde_json::Val
     normalize_slice_aliases(obj);
 }
 
-const EXPLORE_USAGE_HINT: &str = "Usage: olem.explore(\"pat\" | {pattern, path?, kind?} | {queries?, read_files?, outline_paths?}); SDK: search, explore, read, outline, slice, astSearch, callers, cochange, querySpill";
+const EXPLORE_USAGE_HINT: &str = "Usage: olem.explore(\"pat\" | {pattern, path?, kind?} | {git_ref?, queries?, read_files?, outline_paths?}); SDK: search, explore, read, outline, slice, astSearch, callers, cochange, querySpill";
 
 fn normalize_sandbox_explore_value(val: &mut serde_json::Value) -> Result<()> {
     use serde_json::{Value, json};
@@ -149,7 +150,10 @@ fn normalize_sandbox_explore_value(val: &mut serde_json::Value) -> Result<()> {
     .iter()
     .any(|k| args.contains_key(*k));
     if !has_request_envelope_key && has_single_query_key {
-        let single = std::mem::take(args);
+        let mut single = std::mem::take(args);
+        if let Some(reference) = single.remove("git_ref") {
+            args.insert("git_ref".into(), reference);
+        }
         args.insert("queries".into(), Value::Array(vec![Value::Object(single)]));
     }
 
@@ -305,22 +309,33 @@ struct SdkBridge {
 fn read_local_slice(
     root: &std::path::Path,
     req: &olem_proto::SliceRequest,
+    snapshot: Option<&GitSnapshot>,
 ) -> Result<Option<olem_proto::FileSliceResult>> {
     let rel = &req.path;
-    anyhow::ensure!(
-        !olem_proto::is_drive_relative_path(rel),
-        "drive-relative path"
-    );
-    let path = olem_proto::try_normalize_canon_path(&root.join(rel))?;
-    anyhow::ensure!(
-        olem_proto::strip_prefix_platform(&path, root).is_some(),
-        "path escapes worktree root"
-    );
-    if is_sensitive_path(&path) {
-        return Ok(None);
-    }
-    let bytes = olem_proto::read_regular_file(&path)?;
-    let text = DecodedFile::decode_text(&bytes);
+    let (path, bytes) = if let Some(tree) = snapshot {
+        let path = normalize_path(rel)?;
+        if tree.file(&path).is_some_and(|entry| entry.sensitive) {
+            return Ok(None);
+        }
+        let bytes = tree.read(&path, olem_proto::MAX_EXPLORE_FILE_BYTES)?;
+        (PathBuf::from(path), bytes)
+    } else {
+        anyhow::ensure!(
+            !olem_proto::is_drive_relative_path(rel),
+            "drive-relative path"
+        );
+        let path = olem_proto::try_normalize_canon_path(&root.join(rel))?;
+        anyhow::ensure!(
+            olem_proto::strip_prefix_platform(&path, root).is_some(),
+            "path escapes worktree root"
+        );
+        if is_sensitive_path(&path) {
+            return Ok(None);
+        }
+        let bytes = olem_proto::read_regular_file(&path)?;
+        (path, bytes)
+    };
+    let text = DecodedFile::decode_text_owned(bytes);
     let offsets = olem_graph::outline::build_bounded_line_offsets(&text, usize::MAX)?;
     let total_lines = offsets.len();
     let (start_line, end_line) = if let Some(symbol) = req.symbol.as_deref() {
@@ -443,21 +458,58 @@ impl SdkBridge {
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
         }
-        let mut resp = execute_explore_cancellable(
-            &self.worktree_root,
-            &req,
-            Some(&self.cancel_flag),
-            Some(self.deadline),
-        )?;
+        let snapshot = req
+            .git_ref
+            .as_deref()
+            .map(|reference| {
+                let paths = olem_proto::git_snapshot::request_paths(
+                    &req.queries,
+                    slices
+                        .iter()
+                        .map(|s| s.path.as_str())
+                        .chain(req.checked_outline_paths()?.map(String::as_str)),
+                );
+                GitSnapshot::open_paths(&self.worktree_root, reference, &paths)
+            })
+            .transpose()?;
+        let mut resp = match &snapshot {
+            Some(tree) => olem_graph::search::execute_explore_with_snapshot(
+                &self.worktree_root,
+                &req,
+                tree,
+                Some(&self.cancel_flag),
+                Some(self.deadline),
+            )?,
+            None => execute_explore_cancellable(
+                &self.worktree_root,
+                &req,
+                Some(&self.cancel_flag),
+                Some(self.deadline),
+            )?,
+        };
         if !slices.is_empty() {
             // Standalone calls have always returned read_files before read_slices.
             slices.rotate_right(req.read_files.len());
             let root = olem_proto::normalize_canon_path(&self.worktree_root);
             let mut results = Vec::with_capacity(slices.len());
+            let mut remaining = Vec::new();
             for slice in slices {
                 self.check_deadline()?;
-                match read_local_slice(&root, &slice) {
-                    Ok(Some(result)) => results.push(result),
+                match read_local_slice(&root, &slice, snapshot.as_ref()) {
+                    Ok(Some(result)) => {
+                        if snapshot.is_some()
+                            && slice.symbol.is_none()
+                            && slice.end_line.is_none()
+                            && result.end_line < result.total_lines
+                        {
+                            remaining.push(olem_proto::query_args::read_range(
+                                &slice.path,
+                                result.end_line + 1,
+                                result.total_lines,
+                            ));
+                        }
+                        results.push(result);
+                    }
                     Ok(None) => {
                         if !resp.redacted_paths.contains(&slice.path) {
                             resp.redacted_paths.push(slice.path);
@@ -474,12 +526,28 @@ impl SdkBridge {
                 resp.results
                     .push(olem_proto::ExploreResultItem::Slices { slices: results });
             }
+            if !remaining.is_empty() {
+                let request =
+                    olem_proto::query_args::read_request(resp.git_commit.as_deref(), &remaining);
+                resp.results.push(olem_proto::ExploreResultItem::Note {
+                    text: format!("[continue with {request}]"),
+                });
+            }
         }
         let mut context_redactor = olem_firewall::ContextRedactor::new();
+        let mut seeded = std::collections::HashSet::new();
         for item in &mut resp.results {
             self.check_deadline()?;
-            context_redactor
-                .redact_search_item(&self.worktree_root, item, |_, _| self.check_deadline())?;
+            context_redactor.redact_search_item(&self.worktree_root, item, |redactor, path| {
+                self.check_deadline()?;
+                if let Some(tree) = &snapshot
+                    && seeded.insert(path.to_owned())
+                {
+                    let bytes = tree.read(path, olem_proto::MAX_EXPLORE_FILE_BYTES)?;
+                    redactor.seed_in_memory(path, &DecodedFile::decode_text_owned(bytes));
+                }
+                Ok(())
+            })?;
         }
         Ok(serde_json::to_string(&resp)?)
     }
@@ -1611,6 +1679,10 @@ fn write_worker_response(resp: &CodeModeResponse) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../test-support/git.rs"]
+mod test_git;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use olem_proto::{MAX_EXPLORE_OUTLINES, TempDirGuard};
@@ -1895,6 +1967,55 @@ mod tests {
                 .error
                 .unwrap()
                 .contains("queries[0] file at index 1")
+        );
+    }
+
+    #[test]
+    fn standalone_git_ref_uses_committed_files_for_search_outlines_slices_and_redaction() {
+        let dir = TempDirGuard::new("olem-sdk-git-ref").unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| assert!(test_git::run(root, args).success());
+        git(&["init", "-q"]);
+        fs::write(root.join("old.rs"), "pub fn old_value() {}\n").unwrap();
+        fs::write(
+            root.join("notes.txt"),
+            "Bearer\nexampleValue1234567890\nafter\n",
+        )
+        .unwrap();
+        fs::write(root.join(".env"), "EXAMPLE_KEY=unavailable_value\n").unwrap();
+        git(&["add", "-f", "."]);
+        git(&[
+            "-c",
+            "user.name=Olem",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ]);
+        fs::remove_file(root.join("old.rs")).unwrap();
+        fs::write(root.join("notes.txt"), "current only\n").unwrap();
+        let mut job = envelope(
+            r#"
+            const hits = olem.search({git_ref:'HEAD', pattern:'old_value'});
+            const batch = olem.explore({git_ref:'HEAD', queries:[{kind:'lexical',pattern:'exampleValue'}],
+                outline_paths:['old.rs'], read_files:['old.rs#old_value','notes.txt:2-3','.env']});
+            return [hits, batch];"#,
+        );
+        job.worktree_root = root.to_path_buf();
+        let result = execute_worker_envelope(job, false, None);
+        assert_eq!(result.status, CodeModeStatus::Ok, "{result:?}");
+        let data: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert!(data[0]["git_commit"].is_string());
+        assert_eq!(data[0]["git_commit"], data[1]["git_commit"]);
+        assert_eq!(data[0]["results"][0]["total_matches"], 1);
+        assert!(
+            result.output.contains("1|pub fn old_value()") && result.output.contains("3|after")
+        );
+        assert!(result.output.contains(olem_firewall::REDACTED_MARKER));
+        assert!(
+            !result.output.contains("exampleValue123")
+                && !result.output.contains("unavailable_value")
         );
     }
 

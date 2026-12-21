@@ -2940,6 +2940,7 @@ mod tests {
                 query_index: 0,
                 args: "status".into(),
                 output: "clean".into(),
+                file: None,
             });
         }
     }

@@ -7,6 +7,7 @@ use crate::{CallAnalysis, CallQuery, CallTraversal, GrammarId};
 pub const MAX_EXPLORE_QUERIES: usize = 20;
 pub const MAX_EXPLORE_OUTLINES: usize = 40;
 pub const MAX_EXPLORE_SLICES: usize = 30;
+pub const MAX_EXPLORE_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const FIREWALL_SPILL_THRESHOLD_BYTES: usize = 8 * 1024;
 pub const FIREWALL_SUMMARY_TARGET_BYTES: usize = 4 * 1024;
 /// Devin Desktop hard-truncates every tool result at 8,192 bytes.
@@ -233,6 +234,9 @@ pub enum ReadContext {
 #[serde(default, deny_unknown_fields)]
 pub struct ExploreRequest {
     pub read_context: ReadContext,
+    /// Resolve once for all source queries, outlines and slices in this request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -314,6 +318,15 @@ pub struct SpillChunkView {
     pub content: String,
 }
 
+/// Source coordinates for a plain `git show <ref>:<path>` in a mixed query batch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitFileView {
+    pub git_commit: String,
+    pub path: String,
+    pub total_lines: usize,
+    pub end_line: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExploreResultItem {
@@ -333,6 +346,8 @@ pub enum ExploreResultItem {
         query_index: usize,
         args: String,
         output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<GitFileView>,
     },
     Outlines {
         outlines: Vec<FileOutline>,
@@ -373,6 +388,9 @@ impl ExploreResultItem {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExploreResponse {
+    /// Full commit ID for a read-only Git snapshot. Omitted for working tree requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_commit: Option<String>,
     pub results: Vec<ExploreResultItem>,
     /// Explicit outline requests that could not be read, excluding redacted files.
     #[serde(default, skip_serializing_if = "is_zero")]

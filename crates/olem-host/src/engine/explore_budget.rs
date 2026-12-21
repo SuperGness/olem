@@ -1,6 +1,4 @@
-use super::explore::{
-    ExploreDocuments, format_and_redact_head_prefix, format_and_redact_slice_lines,
-};
+use super::explore::{ExploreDocuments, format_and_redact_prefix, format_and_redact_slice_lines};
 use super::*;
 use crate::followup::is_real_slice;
 use crate::mcp::{
@@ -9,6 +7,7 @@ use crate::mcp::{
 };
 use olem_graph::rank::ranked_match_indices;
 use olem_proto::SymbolEntry;
+use olem_proto::query_args::{read_range, read_request};
 
 const JOIN_BYTES: usize = 2;
 pub(super) const MIN_TOTAL_BUDGET_BYTES: usize = 2048;
@@ -64,7 +63,7 @@ fn outline_prefix_mask_text_len(o: &FileOutline, keep_prefix: usize, pinned: &[b
     text_len(|out| write_outline_section(out, o, symbols, &mut false))
 }
 
-fn effective_slice_section_len(s: &FileSliceResult, shortcut: Option<&WholeFileShortcut>) -> usize {
+fn effective_slice_section_len(s: &FileSliceResult, shortcut: Option<&DeferredSource>) -> usize {
     match shortcut {
         Some(sc) => slice_section_len(s) + 1 + sc.estimated_content_bytes,
         None => slice_section_len(s),
@@ -113,8 +112,12 @@ fn has_queries_or_outlines(items: &[ExploreResultItem]) -> bool {
     })
 }
 
-fn redacted_overhead(resp: &ExploreResponse, root: Option<&Path>) -> usize {
-    crate::mcp::redacted_section(resp, root).map_or(0, |text| text.len() + JOIN_BYTES)
+fn response_overhead(resp: &ExploreResponse, root: Option<&Path>) -> usize {
+    let header = resp
+        .git_commit
+        .as_deref()
+        .map_or(0, |id| crate::mcp::snapshot_header(id).len());
+    header + crate::mcp::redacted_section(resp, root).map_or(0, |text| text.len() + JOIN_BYTES)
 }
 
 // Every discovery result normally retains at least one match or heading. A large
@@ -323,15 +326,37 @@ fn degrade_git(item: &ExploreResultItem, target: usize) -> ExploreResultItem {
         query_index,
         args,
         output,
+        file,
     } = item
     else {
         return item.clone();
     };
     let lines: Vec<&str> = output.lines().collect();
+    if let Some(file) = file {
+        let mut view = file.clone();
+        view.end_line = 0;
+        let header = explore_item_text_len(&ExploreResultItem::Git {
+            query_index: *query_index,
+            args: args.clone(),
+            output: String::new(),
+            file: Some(view.clone()),
+        });
+        // Both the end line and the continuation start may gain digits.
+        let reserve = file.total_lines.to_string().len() * 2;
+        let kept = fitting_lines(&lines, target.saturating_sub(header + reserve));
+        view.end_line = kept;
+        return ExploreResultItem::Git {
+            query_index: *query_index,
+            args: args.clone(),
+            output: lines[..kept].join("\n"),
+            file: Some(view),
+        };
+    }
     let header = explore_item_text_len(&ExploreResultItem::Git {
         query_index: *query_index,
         args: args.clone(),
         output: String::new(),
+        file: None,
     });
     let trailer = |hidden: usize| {
         format!("… [git output truncated: +{hidden} lines; narrow with -n/--stat/pathspec]")
@@ -350,6 +375,7 @@ fn degrade_git(item: &ExploreResultItem, target: usize) -> ExploreResultItem {
         query_index: *query_index,
         args: args.clone(),
         output: out,
+        file: None,
     }
 }
 
@@ -658,7 +684,7 @@ enum Fate {
 
 struct SliceState {
     slice: FileSliceResult,
-    shortcut: Option<WholeFileShortcut>,
+    shortcut: Option<DeferredSource>,
     orig_end: usize,
     real: bool,
     unranged_whole_file: bool,
@@ -685,11 +711,18 @@ impl SliceState {
         min_lines: usize,
     ) -> Result<bool> {
         if let Some(sc) = self.shortcut.take() {
+            let (start, end) = (self.slice.start_line, self.orig_end);
             self.slice.content = documents
-                .run(move |_| Ok(format_and_redact_head_prefix(&sc.document, available)))
+                .run(move |_| {
+                    Ok(format_and_redact_prefix(
+                        &sc.document,
+                        start,
+                        end,
+                        available,
+                    ))
+                })
                 .await?;
-            if self.effective_len() <= available
-                && self.slice.content.lines().count() >= self.orig_end
+            if self.effective_len() <= available && self.slice.content.lines().count() > end - start
             {
                 return Ok(true);
             }
@@ -709,18 +742,16 @@ impl SliceState {
         self.shortcut = None;
     }
 
-    fn report_blocked_line(&mut self) {
+    fn report_blocked_line(&mut self, commit: Option<&str>) {
         let s = &mut self.slice;
         let start = s.start_line;
         let mut message = format!(
             "[Error] L{start} cannot fit in this response. Increase max_inline_bytes if supported or use a text search."
         );
         if start < self.orig_end {
-            let tail = format!("{}:{}-{}", s.path, start + 1, self.orig_end);
-            let files = serde_json::to_string(&[tail]).unwrap();
-            message.push_str(&format!(
-                " Read the remaining lines with read_files={files}"
-            ));
+            let tail = read_range(&s.path, start + 1, self.orig_end);
+            let request = read_request(commit, &[tail]);
+            message.push_str(&format!(" Read the remaining lines with {request}"));
         }
         *s = super::explore::immediate_slice(std::mem::take(&mut s.path), s.total_lines, message);
         self.real = false;
@@ -833,10 +864,10 @@ fn deferred_note(plan: &SlicePlan, available: usize) -> Option<ExploreResultItem
             |start, end| {
                 if seen.insert((path, start, end)) {
                     if one_line && entries.is_empty() && start < end {
-                        entries.push(format!("{path}:{start}-{start}"));
-                        entries.push(format!("{path}:{}-{end}", start + 1));
+                        entries.push(read_range(path, start, start));
+                        entries.push(read_range(path, start + 1, end));
                     } else {
-                        entries.push(format!("{path}:{start}-{end}"));
+                        entries.push(read_range(path, start, end));
                     }
                 }
             },
@@ -852,11 +883,11 @@ fn deferred_note(plan: &SlicePlan, available: usize) -> Option<ExploreResultItem
             format!(" ({} more ranges omitted)", entries.len() - count)
         };
         let (next, rest) = entries[..count].split_at(if one_line { 1 } else { count });
-        let files = serde_json::to_string(next).unwrap();
-        let mut text = format!("[deferred (budget){skipped}: continue with read_files={files}]");
+        let request = read_request(plan.git_commit.as_deref(), next);
+        let mut text = format!("[deferred (budget){skipped}: continue with {request}]");
         if !rest.is_empty() {
-            let files = serde_json::to_string(rest).unwrap();
-            text.push_str(&format!("\n[after that, use read_files={files}]"));
+            let request = read_request(plan.git_commit.as_deref(), rest);
+            text.push_str(&format!("\n[after that, use {request}]"));
         }
         text
     };
@@ -877,13 +908,14 @@ fn deferred_note(plan: &SlicePlan, available: usize) -> Option<ExploreResultItem
     Some(ExploreResultItem::Note { text })
 }
 
-fn estimate_deferred_reserve(states: &[SliceState], slice_budget: usize) -> usize {
-    let specs: Vec<_> = states
+fn estimate_deferred_reserve(plan: &SlicePlan, slice_budget: usize) -> usize {
+    let specs: Vec<_> = plan
+        .states
         .iter()
         .filter(|s| s.keep_source() || intra_batch_hit(&s.slice))
         .map(|s| format!("{}:{}-{}", s.slice.path, s.orig_end, s.orig_end))
         .collect();
-    (92 + JOIN_BYTES + serde_json::to_string(&specs).unwrap().len()).min(slice_budget / 3)
+    (81 + JOIN_BYTES + read_request(plan.git_commit.as_deref(), &specs).len()).min(slice_budget / 3)
 }
 
 fn prune_redundant_whole_file_outlines(results: &mut Vec<ExploreResultItem>) {
@@ -934,6 +966,7 @@ struct ConvertedOutline {
 }
 
 struct SlicePlan {
+    git_commit: Option<String>,
     base: Vec<ExploreResultItem>,
     base_bytes: usize,
     slices_pos: usize,
@@ -1098,7 +1131,7 @@ impl OlemEngine {
         // Shortcuts have a rendered header but defer the newline and full body.
         let deferred_bytes: usize = pending
             .iter()
-            .flat_map(|plan| plan.whole_file_shortcuts.values())
+            .flat_map(|plan| plan.deferred_sources.values())
             .map(|sc| sc.estimated_content_bytes + 1)
             .sum();
         let raw_bytes = explore_response_text_len(resp, root) + deferred_bytes;
@@ -1113,7 +1146,7 @@ impl OlemEngine {
             section.truncate(section.floor_char_boundary((t / 2).saturating_sub(suffix.len())));
             section.push_str(&suffix);
         }
-        let t_eff = t.saturating_sub(redacted_overhead(resp, root));
+        let t_eff = t.saturating_sub(response_overhead(resp, root));
         let budget = t_eff.saturating_add(JOIN_BYTES);
         let pin_hints = OutlinePinHints::from_results(&resp.results);
 
@@ -1148,7 +1181,7 @@ impl OlemEngine {
                 ExploreResultItem::Slices { slices } => {
                     let plan = pending.as_mut().expect("slices have a pending read plan");
                     for (idx, slice) in slices.drain(..).enumerate() {
-                        let shortcut = plan.whole_file_shortcuts.remove(&idx);
+                        let shortcut = plan.deferred_sources.remove(&idx);
                         let state = SliceState {
                             orig_end: slice.end_line,
                             real: shortcut.is_some() || is_real_slice(&slice),
@@ -1291,6 +1324,7 @@ impl OlemEngine {
             .min(DEFAULT_SLICE_INLINE_CAP_BYTES);
 
         let mut plan = SlicePlan {
+            git_commit: resp.git_commit.clone(),
             base_bytes: results_total(&base),
             base,
             slices_pos,
@@ -1304,8 +1338,7 @@ impl OlemEngine {
             let count = plan.states.iter().filter(|s| s.real).count();
             let discovery = has_queries_or_outlines(&plan.base);
             let per_file = (count > 1 && discovery).then(|| {
-                slice_budget.saturating_sub(estimate_deferred_reserve(&plan.states, slice_budget))
-                    / count
+                slice_budget.saturating_sub(estimate_deferred_reserve(&plan, slice_budget)) / count
             });
             let per_outline = per_file.map(|n| (n / 2).min(SOFT_CONVERTED_OUTLINE_BUDGET_BYTES));
             for i in oversized_files(&plan.states, discovery, slice_budget) {
@@ -1426,8 +1459,7 @@ impl OlemEngine {
         documents: &Arc<ExploreDocuments>,
         pin_hints: &OutlinePinHints,
     ) -> Result<()> {
-        let remaining =
-            slice_budget.saturating_sub(estimate_deferred_reserve(&plan.states, slice_budget));
+        let remaining = slice_budget.saturating_sub(estimate_deferred_reserve(plan, slice_budget));
         let pending: Vec<_> = plan
             .states
             .iter()
@@ -1489,7 +1521,7 @@ impl OlemEngine {
                     .next()
                     .is_some_and(|line| header + line.len() > plan.batch_budget)
                 {
-                    state.report_blocked_line();
+                    state.report_blocked_line(plan.git_commit.as_deref());
                     unused = share.saturating_sub(state.effective_len());
                 } else {
                     state.defer();

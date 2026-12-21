@@ -1,3 +1,5 @@
+mod snapshot;
+
 use super::explore_hints::{widen_note, widen_query};
 use super::*;
 use olem_graph::outline::{
@@ -6,9 +8,10 @@ use olem_graph::outline::{
     leading_attributed_start_byte_with_offsets,
 };
 use olem_graph::parse_tree;
+use olem_proto::MAX_EXPLORE_FILE_BYTES;
+use olem_proto::git_snapshot::{GitSnapshot, normalize_path};
 use std::io::Read;
 
-const MAX_EXPLORE_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXPLORE_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_EXPLORE_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_EXPLORE_FALLBACK_BUDGET: Duration = Duration::from_secs(4);
@@ -83,21 +86,19 @@ impl ExploreDocument {
         }
     }
 
-    fn decode_core(
-        bytes: &[u8],
+    fn index_source(
+        text: String,
         raw_hash: blake3::Hash,
         metrics: &ExploreRuntimeMetrics,
-    ) -> Result<Arc<CachedDocCore>> {
-        let text = DecodedFile::decode_text(bytes);
+    ) -> Result<Arc<DecodedSource>> {
         let line_offsets = build_bounded_line_offsets(&text, MAX_EXPLORE_DOCUMENT_BYTES)?;
         let cr_count = text.as_bytes().iter().filter(|&&b| b == b'\r').count();
         metrics.files_decoded.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(CachedDocCore {
+        Ok(Arc::new(DecodedSource {
             text,
             hash: raw_hash.to_hex().to_string(),
             line_offsets,
             cr_count,
-            outline: OnceLock::new(),
         }))
     }
 
@@ -259,6 +260,7 @@ impl Drop for ActiveScan<'_> {
 
 pub(super) struct ExploreDocuments {
     pub(super) root: PathBuf,
+    snapshot: Option<GitSnapshot>,
     cancel: Option<Arc<AtomicBool>>,
     scan_cancel: Arc<AtomicBool>,
     deadline: Instant,
@@ -295,8 +297,15 @@ impl ExploreDocuments {
 
     fn scan(&self, batch: &[(usize, ExploreQuery)]) -> Result<ExploreResponse> {
         self.check_cancelled()?;
-        let result =
-            execute_explore_indexed_cancellable(&self.root, batch, Some(&self.scan_cancel));
+        let result = match &self.snapshot {
+            Some(tree) => olem_graph::search::execute_explore_snapshot_indexed(
+                &self.root,
+                tree,
+                batch,
+                Some(&self.scan_cancel),
+            ),
+            None => execute_explore_indexed_cancellable(&self.root, batch, Some(&self.scan_cancel)),
+        };
         if result.is_err() && self.scan_cancel.load(Ordering::Relaxed) {
             self.metrics.cancelled_scans.fetch_add(1, Ordering::Relaxed);
         }
@@ -335,7 +344,9 @@ impl ExploreDocuments {
             self.check_cancelled()?;
             context.redact_search_item(&self.root, item, |redactor, path| {
                 self.check_cancelled()?;
-                if let Some(doc) = self.get_cached(Path::new(path)) {
+                if self.snapshot.is_some() {
+                    redactor.seed_in_memory(path, &self.get(Path::new(path))?.text);
+                } else if let Some(doc) = self.get_cached(Path::new(path)) {
                     redactor.seed_in_memory(path, &doc.text);
                 }
                 Ok(())
@@ -370,6 +381,7 @@ impl ExploreDocuments {
             max_results,
             ..
         } = &query
+            && self.snapshot.is_none()
             && pattern
                 .chars()
                 .any(|c| c.is_whitespace() || c == '_' || c == '-')
@@ -419,12 +431,13 @@ impl ExploreDocuments {
         if let Some(cached) = self.canonical_paths.lock().get(path).cloned() {
             return Ok(cached);
         }
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
+        let canon = if self.snapshot.is_some() {
+            // A historical name may be missing, a directory or a symlink on disk today.
+            let rel = normalize_path(&path.to_string_lossy()).map_err(std::io::Error::other)?;
+            self.root.join(rel)
         } else {
-            self.root.join(path)
+            olem_proto::try_normalize_canon_path(&self.root.join(path))?
         };
-        let canon = olem_proto::try_normalize_canon_path(&candidate)?;
         let mut cache = self.canonical_paths.lock();
         cache.insert(path.to_path_buf(), canon.clone());
         if path != canon {
@@ -440,7 +453,19 @@ impl ExploreDocuments {
         if let Some(doc) = self.files.lock().by_path.get(canon).cloned() {
             return Ok(doc);
         }
-        let core = self.read_core(canon)?;
+        let core = if let Some(tree) = &self.snapshot {
+            self.read_git_core(tree, canon)?
+        } else {
+            self.read_core(canon)?
+        };
+        self.retain_document(canon, core)
+    }
+
+    fn retain_document(
+        &self,
+        canon: &Path,
+        core: Arc<CachedDocCore>,
+    ) -> Result<Arc<ExploreDocument>> {
         let mut files = self.files.lock();
         if let Some(existing) = files.by_path.get(canon) {
             return Ok(Arc::clone(existing));
@@ -477,24 +502,39 @@ impl ExploreDocuments {
             "file exceeds explore execution byte limit"
         );
         olem_proto::record_disk_read(bytes.len() as u64);
+        let core = self.decode(canon, &bytes)?;
+        if let Some(stamp) = stamp {
+            metrics.stamp_cache.lock().insert_doc(canon, stamp, &core);
+        }
+        Ok(core)
+    }
+
+    fn record_source_read(&self, bytes: &[u8]) -> Result<blake3::Hash> {
+        let metrics = &self.metrics;
         metrics.files_read.fetch_add(1, Ordering::Relaxed);
         metrics
             .bytes_read
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         self.check_cancelled()?;
-        let raw_hash = blake3::hash(&bytes);
+        Ok(blake3::hash(bytes))
+    }
+
+    fn decode(&self, canon: &Path, bytes: &[u8]) -> Result<Arc<CachedDocCore>> {
+        let metrics = &self.metrics;
+        let raw_hash = self.record_source_read(bytes)?;
         let digest = *raw_hash.as_bytes();
         let cached = metrics.doc_cache.lock().get_doc(canon, digest);
         let core = if let Some(core) = cached {
             core
         } else {
-            let core = ExploreDocument::decode_core(&bytes, raw_hash, metrics)?;
+            let core = CachedDocCore::new(ExploreDocument::index_source(
+                DecodedFile::decode_text(bytes),
+                raw_hash,
+                metrics,
+            )?);
             metrics.doc_cache.lock().insert_doc(canon, digest, &core);
             core
         };
-        if let Some(stamp) = stamp {
-            metrics.stamp_cache.lock().insert_doc(canon, stamp, &core);
-        }
         Ok(core)
     }
 
@@ -523,16 +563,14 @@ fn sum_decimal_digits_1_to(n: usize) -> usize {
     total
 }
 
-fn estimate_whole_file_formatted_bytes(doc: &ExploreDocument) -> usize {
-    let total_lines = doc.line_count();
-    if total_lines == 0 {
-        return 0;
-    }
-    doc.raw_bytes(1, total_lines)
-        .saturating_sub(doc.cr_count)
-        .saturating_add(sum_decimal_digits_1_to(total_lines))
-        .saturating_add(total_lines)
-        .saturating_sub(1)
+fn estimate_formatted_bytes(doc: &ExploreDocument, start: usize, end: usize) -> usize {
+    let cr_count = if start == 1 && end == doc.line_count() {
+        doc.cr_count
+    } else {
+        0
+    };
+    let digits = sum_decimal_digits_1_to(end) - sum_decimal_digits_1_to(start - 1);
+    doc.raw_bytes(start, end).saturating_sub(cr_count) + digits + (end - start)
 }
 
 pub(super) fn format_and_redact_slice_lines(
@@ -549,15 +587,16 @@ pub(super) fn format_and_redact_slice_lines(
     )
 }
 
-pub(super) fn format_and_redact_head_prefix(doc: &ExploreDocument, max_bytes: usize) -> String {
-    let total = doc.line_count();
-    if total == 0 {
-        return String::new();
-    }
+pub(super) fn format_and_redact_prefix(
+    doc: &ExploreDocument,
+    start: usize,
+    end: usize,
+    max_bytes: usize,
+) -> String {
     let mut target = max_bytes.saturating_add(2048);
     loop {
-        let (mut approx, mut end_l) = (0usize, 0usize);
-        for lineno in 1..=total {
+        let (mut approx, mut end_l) = (0usize, start);
+        for lineno in start..=end {
             let Some(line) = doc.line(lineno - 1) else {
                 break;
             };
@@ -567,8 +606,8 @@ pub(super) fn format_and_redact_head_prefix(doc: &ExploreDocument, max_bytes: us
                 break;
             }
         }
-        let formatted = format_and_redact_slice_lines(doc, 1, end_l);
-        if formatted.len() > max_bytes || end_l >= total {
+        let formatted = format_and_redact_slice_lines(doc, start, end_l);
+        if formatted.len() > max_bytes || end_l >= end {
             return formatted;
         }
         target = target.saturating_mul(2);
@@ -732,20 +771,20 @@ impl<'a> PreviousRevision<'a> {
     /// Compare at most one cached revision per file and request. The prefix
     /// and suffix must not overlap, even when the file contains repeated lines.
     fn find(doc: &ExploreDocument, key: &ReadKey, history: &'a ReadHistory) -> Option<Self> {
-        let ((path, hash), spans) = history
+        let (previous, spans) = history
             .iter()
-            .filter(|((path, hash), _)| path == &key.0 && hash != &key.1)
+            .filter(|(candidate, _)| candidate.path == key.path && candidate.hash != key.hash)
             .max_by_key(|(_, spans)| spans.iter().map(|s| s.loaded_at_call).max())?;
         if !spans.iter().any(|s| s.verbatim) {
             return None;
         }
-        let digest =
-            blake3::Hash::from_hex(hash).expect("read history contains full BLAKE3 hashes");
+        let digest = blake3::Hash::from_hex(&previous.hash)
+            .expect("read history contains full BLAKE3 hashes");
         let old = doc
             .metrics
             .doc_cache
             .lock()
-            .get_doc(path, *digest.as_bytes())?;
+            .get_doc(&previous.path, *digest.as_bytes())?;
         let (old_len, new_len) = (old.line_offsets.len(), doc.line_count());
         let prefix = old
             .text
@@ -762,7 +801,7 @@ impl<'a> PreviousRevision<'a> {
             .take_while(|(a, b)| a == b)
             .count();
         Some(Self {
-            rev: &hash[..6],
+            rev: &previous.hash[..6],
             spans,
             runs: [
                 UnchangedRun {
@@ -811,34 +850,40 @@ impl<'a> PreviousRevision<'a> {
     }
 }
 
-fn expand_outline_dirs(canon_root: &Path, paths: Vec<String>) -> (Vec<String>, Vec<String>) {
+fn expand_outline_dirs(docs: &ExploreDocuments, paths: Vec<String>) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::with_capacity(paths.len());
     let mut notes = Vec::new();
     for p in paths {
-        let cand = if Path::new(&p).is_absolute() {
-            PathBuf::from(&p)
-        } else {
-            canon_root.join(&p)
-        };
-        let Ok(dir) = olem_proto::try_normalize_canon_path(&cand).and_then(|c| {
-            if c.is_dir() && c.starts_with(canon_root) {
-                Ok(c)
-            } else {
-                Err(std::io::Error::other("not dir"))
-            }
-        }) else {
+        let Some(dir) = docs.directory(&p) else {
             out.push(p);
             continue;
         };
         let mut found: Vec<(usize, String)> = Vec::new();
-        for (depth, path) in
-            olem_graph::walk_repo_files(canon_root, &dir, Some(OUTLINE_DIR_MAX_DEPTH), true)
-        {
-            if !GrammarId::from_path(&path).is_primary_code() || is_sensitive_path(&path) {
-                continue;
+        if let Some(tree) = &docs.snapshot {
+            let base = dir.strip_prefix(&docs.root).unwrap();
+            for entry in tree.under(&olem_proto::git::slash_path(base)) {
+                let path = Path::new(&entry.path);
+                let Ok(rel) = path.strip_prefix(base) else {
+                    continue;
+                };
+                let depth = rel.components().count();
+                if depth <= OUTLINE_DIR_MAX_DEPTH
+                    && !entry.sensitive
+                    && GrammarId::from_path(path).is_primary_code()
+                {
+                    found.push((depth, entry.path.clone()));
+                }
             }
-            if let Ok(rel) = path.strip_prefix(canon_root) {
-                found.push((depth, olem_proto::git::slash_path(rel)));
+        } else {
+            for (depth, path) in
+                olem_graph::walk_repo_files(&docs.root, &dir, Some(OUTLINE_DIR_MAX_DEPTH), true)
+            {
+                if !GrammarId::from_path(&path).is_primary_code() || is_sensitive_path(&path) {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(&docs.root) {
+                    found.push((depth, olem_proto::git::slash_path(rel)));
+                }
             }
         }
         found.sort();
@@ -1025,7 +1070,7 @@ fn stage_slices<'a>(
             staged.push(error(0, format!("Path '{path}' escapes workspace root")));
             continue;
         }
-        if is_sensitive_path(&canon) {
+        if docs.sensitive(&canon) {
             staged.push(Redacted(path));
             continue;
         }
@@ -1188,7 +1233,7 @@ impl SessionReadPlan {
                 let path = Path::new(&slice.path);
                 let canon = documents.canonical_paths.lock()[path].clone();
                 let doc = Arc::clone(&documents.files.lock().by_path[&canon]);
-                let key = (canon, doc.hash.clone());
+                let key = documents.read_key(canon, &doc);
                 let (start_line, end_line) = (slice.start_line, slice.end_line);
                 if slice.cache_hit {
                     pending
@@ -1227,14 +1272,14 @@ impl SessionReadPlan {
 
 fn source_slice(
     path: &str,
-    rev: &str,
+    rev: Option<&str>,
     total_lines: usize,
     start: usize,
     end: usize,
 ) -> FileSliceResult {
     FileSliceResult {
         path: path.to_owned(),
-        rev: Some(rev.to_owned()),
+        rev: rev.map(str::to_owned),
         start_line: start,
         end_line: end,
         total_lines,
@@ -1287,7 +1332,7 @@ impl PreparedSlices {
         results: &[ExploreResultItem],
     ) -> (Vec<FileSliceResult>, Vec<String>, SessionReadPlan) {
         let mut out: Vec<FileSliceResult> = Vec::with_capacity(self.slices.len());
-        let mut shortcuts = std::mem::take(&mut self.plan.whole_file_shortcuts);
+        let mut shortcuts = std::mem::take(&mut self.plan.deferred_sources);
         let whole = std::mem::take(&mut self.plan.unranged_whole_file_indices);
         let is_full_raw = |s: &FileSliceResult| {
             !s.cache_hit
@@ -1298,7 +1343,9 @@ impl PreparedSlices {
         };
         let mut full_raw_counts: HashMap<String, usize> = HashMap::new();
         for (i, s) in self.slices.iter().enumerate() {
-            if shortcuts.contains_key(&i) || is_full_raw(s) {
+            if (shortcuts.contains_key(&i) && s.start_line == 1 && s.end_line == s.total_lines)
+                || is_full_raw(s)
+            {
                 *full_raw_counts.entry(s.path.clone()).or_default() += 1;
             }
         }
@@ -1308,7 +1355,7 @@ impl PreparedSlices {
         for (idx, source) in self.slices.into_iter().enumerate() {
             let pos = out.len();
             if let Some(shortcut) = shortcuts.remove(&idx) {
-                self.plan.whole_file_shortcuts.insert(pos, shortcut);
+                self.plan.deferred_sources.insert(pos, shortcut);
                 out.push(source);
             } else if let Some(mut candidates) = self.candidates.remove(&idx) {
                 if out.iter().any(|s| {
@@ -1392,7 +1439,7 @@ fn compact_slices(
     for (start, end, notice) in candidates {
         let mut hit = source_slice(
             &tail.path,
-            tail.rev.as_deref().unwrap(),
+            tail.rev.as_deref(),
             tail.total_lines,
             start,
             end,
@@ -1516,7 +1563,10 @@ impl OlemEngine {
             (resp.redacted_section, resp.redacted_paths) = docs
                 .run(move |docs| {
                     Ok((
-                        crate::mcp::format_redacted_paths_section(&paths, Some(&docs.root)),
+                        crate::mcp::format_redacted_paths_section(
+                            &paths,
+                            docs.snapshot.is_none().then_some(&docs.root),
+                        ),
                         paths,
                     ))
                 })
@@ -1607,6 +1657,7 @@ impl OlemEngine {
             ordered.sort_by_key(|(index, _)| *index);
         }
         documents.check_cancelled()?;
+        response.git_commit = documents.commit().map(str::to_owned);
         response.results = ordered.into_iter().map(|(_, item)| item).collect();
         Ok(response)
     }
@@ -1618,11 +1669,13 @@ impl OlemEngine {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(ExploreResponse, Option<PendingSliceCommit>)> {
         let mut all_outline_paths: Vec<_> = req.checked_outline_paths()?.cloned().collect();
-        let all_slices = req.checked_slices()?;
+        let mut all_slices = req.checked_slices()?;
 
         let root = self.resolve_root(req.worktree_root.as_ref())?;
+        let snapshot = snapshot::open(&root, &mut req, &mut all_slices, &all_outline_paths).await?;
         let documents = Arc::new(ExploreDocuments {
             root: olem_proto::try_normalize_canon_path(&root)?,
+            snapshot,
             cancel: cancel.clone(),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now() + DEFAULT_EXPLORE_DEADLINE,
@@ -1642,24 +1695,18 @@ impl OlemEngine {
         let mut dir_redirect_notes = Vec::new();
         let mut filtered_slices = Vec::with_capacity(all_slices.len());
         for sr in all_slices {
-            if sr.start_line.is_none() && sr.end_line.is_none() && sr.symbol.is_none() {
-                let cand = if Path::new(&sr.path).is_absolute() {
-                    PathBuf::from(&sr.path)
-                } else {
-                    documents.root.join(&sr.path)
-                };
-                if olem_proto::try_normalize_canon_path(&cand)
-                    .ok()
-                    .is_some_and(|c| c.is_dir() && c.starts_with(&documents.root))
+            if sr.start_line.is_none()
+                && sr.end_line.is_none()
+                && sr.symbol.is_none()
+                && documents.directory(&sr.path).is_some()
+            {
+                if !all_outline_paths.contains(&sr.path)
+                    && all_outline_paths.len() < MAX_EXPLORE_OUTLINES
                 {
-                    if !all_outline_paths.contains(&sr.path)
-                        && all_outline_paths.len() < MAX_EXPLORE_OUTLINES
-                    {
-                        all_outline_paths.push(sr.path.clone());
-                    }
-                    dir_redirect_notes.push(format!("[{}: directory — outlines shown]", sr.path));
-                    continue;
+                    all_outline_paths.push(sr.path.clone());
                 }
+                dir_redirect_notes.push(format!("[{}: directory — outlines shown]", sr.path));
+                continue;
             }
             filtered_slices.push(sr);
         }
@@ -1687,7 +1734,7 @@ impl OlemEngine {
 
         if !all_outline_paths.is_empty() {
             let (mut expanded, dir_notes) = documents
-                .run(move |docs| Ok(expand_outline_dirs(&docs.root, all_outline_paths)))
+                .run(move |docs| Ok(expand_outline_dirs(docs, all_outline_paths)))
                 .await?;
             documents.check_cancelled()?;
             expanded.truncate(MAX_EXPLORE_OUTLINES);
@@ -1978,7 +2025,7 @@ impl OlemEngine {
                         }
                         Err(e) => return Ok(Input::Unavailable(format!("{rel} ({e})"))),
                     };
-                    if is_sensitive_path(&canon) {
+                    if docs.sensitive(&canon) {
                         return Ok(Input::Redacted(rel));
                     }
                     let doc = match docs.get_canonical(&canon) {
@@ -1993,6 +2040,7 @@ impl OlemEngine {
                     }
                     Ok(Input::File(rel, doc, GrammarId::from_path(&canon)))
                 };
+                docs.prefetch(paths.iter().map(String::as_str))?;
                 let items: Vec<_> = if paths.len() >= 3 {
                     paths.into_par_iter().map(&stage).collect()
                 } else {
@@ -2075,6 +2123,7 @@ impl OlemEngine {
         options: SliceOptions,
         documents: &ExploreDocuments,
     ) -> Result<PreparedSlices> {
+        documents.prefetch(requests.iter().map(|req| req.path.as_str()))?;
         let staged = stage_slices(requests, documents)?;
         let mut seen = HashSet::new();
         let missing: Vec<_> = staged
@@ -2124,7 +2173,8 @@ impl OlemEngine {
             let min_valid_call = (sess.call_seq + 1).saturating_sub(DEDUP_SLIDING_WINDOW_CALLS);
             let mut entries = HashMap::new();
             for (key, spans) in &sess.entries {
-                if requested.contains(&key.0) {
+                if key.git_commit.as_deref() == documents.commit() && requested.contains(&key.path)
+                {
                     let active: Vec<_> = spans
                         .iter()
                         .filter(|s| s.loaded_at_call >= min_valid_call)
@@ -2152,7 +2202,7 @@ impl OlemEngine {
                 }
                 _ => None,
             },
-            whole_file_shortcuts: HashMap::new(),
+            deferred_sources: HashMap::new(),
             unranged_whole_file_indices: HashSet::new(),
         };
         let mut redacted_paths = Vec::new();
@@ -2199,10 +2249,11 @@ impl OlemEngine {
                     )
                 }
             };
-            let key = (canon_file, document.hash.clone());
+            let key = documents.read_key(canon_file, &document);
             let total_lines = document.line_count();
             let (start_l, end_l) = range.unwrap_or((1, total_lines));
-            let mut source = source_slice(req_path, &key.1[..6], total_lines, start_l, end_l);
+            let rev = key.git_commit.is_none().then_some(&key.hash[..6]);
+            let mut source = source_slice(req_path, rev, total_lines, start_l, end_l);
             let mut cross_revision = false;
             if !req.fresh {
                 let spans = working_entries.get(&key).map_or(&[][..], Vec::as_slice);
@@ -2246,7 +2297,8 @@ impl OlemEngine {
                     .collect();
                 if ranges.is_empty()
                     && !denied.iter().any(|&(s, e)| s <= start_l && e >= end_l)
-                    && let Some(revision) = previous.entry(key.0.clone()).or_insert_with(|| {
+                    && key.git_commit.is_none()
+                    && let Some(revision) = previous.entry(key.path.clone()).or_insert_with(|| {
                         PreviousRevision::find(&document, &key, &working_entries)
                     })
                 {
@@ -2255,18 +2307,20 @@ impl OlemEngine {
                 }
                 candidates.insert(out.len(), ranges);
             }
-            if range.is_none() {
-                if !req.full {
-                    plan.unranged_whole_file_indices.insert(out.len());
-                }
-                let estimated_content_bytes = estimate_whole_file_formatted_bytes(&document);
+            if range.is_none() && !req.full && documents.snapshot.is_none() {
+                plan.unranged_whole_file_indices.insert(out.len());
+            }
+            // Continuations can cover the entire rest of a large file. Format only the
+            // page being delivered instead of redacting that tail again on each read.
+            if range.is_none() || documents.snapshot.is_some() {
+                let estimated_content_bytes = estimate_formatted_bytes(&document, start_l, end_l);
                 if candidates.get(&out.len()).is_none_or(Vec::is_empty)
                     && crate::mcp::slice_section_len(&source) + 1 + estimated_content_bytes
                         > effective_cap
                 {
-                    plan.whole_file_shortcuts.insert(
+                    plan.deferred_sources.insert(
                         out.len(),
-                        WholeFileShortcut {
+                        DeferredSource {
                             document,
                             estimated_content_bytes,
                         },
@@ -2419,7 +2473,11 @@ impl OlemEngine {
         for ranges in dropped.values_mut() {
             merge_ranges(ranges, 1, usize::MAX);
         }
-        shard.lock().entries.retain(|(file, _), spans| {
+        shard.lock().entries.retain(|key, spans| {
+            if key.git_commit.is_some() {
+                return true;
+            }
+            let file = &key.path;
             #[cfg(windows)]
             let file = &olem_proto::strip_windows_verbatim_prefix(file.clone());
             if let Some(excluded) = dropped.get(file) {

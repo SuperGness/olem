@@ -110,6 +110,30 @@
 | `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式默认对有改动的源文件做变异测试 |
 | `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
 
+### 跨分支搜索和读取文件
+
+在 `olem_explore` 顶层传入 `git_ref`，整次请求都读取同一个提交。可以传本地分支、远程跟踪分支、标签、提交 ID 或 `HEAD~1`。Olem 只读取本地已有的 Git 对象，不会切换分支、创建工作树或执行 `fetch`。省略 `git_ref` 时，查询仍会看到当前工作树的未提交修改。
+
+```json
+{
+  "git_ref": "origin/main",
+  "queries": [
+    {"kind": "lexical", "pattern": "ExploreRequest", "path": "crates/olem-proto"},
+    {"kind": "files", "pattern": "**/protocol.rs"}
+  ],
+  "outline_paths": ["crates/olem-graph/src/lib.rs"],
+  "read_files": ["crates/olem-proto/src/protocol.rs#ExploreRequest", "crates/olem-host/src/lib.rs:1-20"]
+}
+```
+
+需要实现 `git grep` 的跨分支搜索时，可在 `git_ref` 下使用 `lexical` 或 `regex`。`git_ref` 也支持 `ast` 和 Code Mode 的 `olem.explore` 与 `olem.search`。路径以仓库根目录为准。查询只读取提交中的普通文件，跳过符号链接和子模块。敏感文件仍受保护。历史切片不提供编辑用的 `rev`。需要修改代码时，先读取目标工作树中的文件。
+
+长文件按完整行分页。把 `continue with` 后的 JSON 直接传给下一次 `olem_explore`，其中的 `git_ref` 已固定为完整提交 ID。即使分支随后更新，续读仍会使用原文件。单独调用 `{"queries":[{"kind":"git","args":"show HEAD:crates/olem-graph/src/lib.rs"}]}` 也会按行读取文件。查看提交差异仍可使用 `show HEAD`。
+
+查询大仓库时，尽量用 `path` 指定文件或目录。同一提交、同一范围的多个关键词可放进一次 `queries`，多个文件可合并到 `read_files`。Olem 会在内存中复用文件清单、搜索索引和已读取的文件内容。每次请求都会重新解析分支名，后续请求能看到分支的新提交。
+
+要查看另一个工作树的未提交修改，先调用 `{"queries":[{"kind":"git","args":"worktree list --porcelain"}]}`，再在全局模式下把目标路径传给 `cwd`。也支持 `worktree list`。`git` 和 `spill` 查询需与 `git_ref` 分开调用。
+
 ### 查询调用关系
 
 `olem.callers("PaymentService.pay")` 和 `olem_impact` 默认仍返回两层影响分析，包括引用、关联测试和历史共变。只查调用关系时，可以在 Code Mode 中使用以下写法。每行都是一条独立查询，执行时用 `return` 返回所需结果。
@@ -374,6 +398,10 @@ olem update                                   # 校验 SHA-256 自升级二进�
 ```bash
 # 并发执行词法检索与文件符号大纲提取
 olem explore --root . --lexical "VerifyScope" --outline crates/olem-host/src/mcp.rs
+
+# 在同一提交中搜索文件名，并按符号或行号读取源码
+olem explore --root . --git-ref HEAD --files '**/protocol.rs' \
+  --read 'crates/olem-proto/src/protocol.rs#ExploreRequest' --read 'crates/olem-host/src/lib.rs:1-20'
 
 # 经防火墙包装运行全量测试（折叠构建噪音并自动脱敏失败日志）
 olem exec --root . -- cargo test --workspace

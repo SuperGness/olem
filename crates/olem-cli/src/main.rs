@@ -268,16 +268,25 @@ enum Commands {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
-    /// Run batched lexical/regex/AST exploration or file outlines from CLI.
+    /// Search source files and read ranges, symbols or outlines from a worktree or Git commit.
     #[command(group(
         ArgGroup::new("source")
-            .args(["lexical", "regex", "ast", "outline", "spill_id"])
+            .args(["lexical", "regex", "ast", "files", "outline", "read", "spill_id"])
             .multiple(true)
             .required(true)
     ))]
     Explore {
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Read one local branch, remote-tracking ref, tag or commit without checking it out.
+        #[arg(long, conflicts_with = "spill_id", value_parser = NonEmptyStringValueParser::new())]
+        git_ref: Option<String>,
+        /// Read path, path:start-end or path#Symbol. Repeat for multiple slices.
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+        read: Vec<String>,
+        /// Search file names by glob or fuzzy name.
+        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+        files: Vec<String>,
         #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         lexical: Vec<String>,
         #[arg(long, value_parser = NonEmptyStringValueParser::new())]
@@ -1595,6 +1604,9 @@ async fn async_main(command: Commands) -> Result<()> {
         }
         Commands::Explore {
             root,
+            git_ref,
+            read,
+            files,
             lexical,
             regex,
             ast,
@@ -1635,6 +1647,14 @@ async fn async_main(command: Commands) -> Result<()> {
                     max_results: None,
                 });
             }
+            for pattern in files {
+                queries.push(ExploreQuery::Files {
+                    pattern,
+                    path: None,
+                    glob: None,
+                    max_results: None,
+                });
+            }
             if let Some(id) = spill_id {
                 queries.push(ExploreQuery::Spill {
                     spill_id: id,
@@ -1647,11 +1667,10 @@ async fn async_main(command: Commands) -> Result<()> {
             let repo = discover_repo(&root);
             let req = ExploreRequest {
                 worktree_root: Some(repo.worktree_root.clone()),
+                git_ref,
                 queries,
                 outline_paths: outline,
-                read_slices: vec![],
-                read_files: vec![],
-                max_inline_bytes: None,
+                read_files: read,
                 ..Default::default()
             };
             let resp = match DaemonClient::run_once(repo, DaemonRequest::Explore(req)).await? {
@@ -1660,10 +1679,13 @@ async fn async_main(command: Commands) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&resp)?);
             if resp.unavailable_outlines > 0
-                || resp
-                    .results
-                    .iter()
-                    .any(|r| matches!(r, olem_proto::ExploreResultItem::Error { .. }))
+                || resp.results.iter().any(|r| match r {
+                    olem_proto::ExploreResultItem::Error { .. } => true,
+                    olem_proto::ExploreResultItem::Slices { slices } => {
+                        slices.iter().any(|s| s.content.starts_with("[Error]"))
+                    }
+                    _ => false,
+                })
             {
                 std::process::exit(1);
             }

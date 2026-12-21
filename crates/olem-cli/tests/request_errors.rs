@@ -32,6 +32,53 @@ async fn disconnected_response_pipe_does_not_wait_for_an_open_request_pipe() {
     assert!(error.contains("stage=stdio_write"), "{error}");
 }
 
+#[path = "../../test-support/git.rs"]
+mod test_git;
+
+#[test]
+fn explore_reads_a_git_ref_and_signals_missing_slices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| assert!(test_git::run(root, args).success());
+    git(&["init", "-q"]);
+    fs::write(root.join("lib.rs"), "pub fn old_name() {}\n").unwrap();
+    git(&["add", "lib.rs"]);
+    git(&[
+        "-c",
+        "user.name=Olem",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "original",
+    ]);
+    fs::write(root.join("lib.rs"), "pub fn dirty_name() {}\n").unwrap();
+    let run = |read: &str| {
+        Command::new(env!("CARGO_BIN_EXE_olem"))
+            .args(["explore", "--root"])
+            .arg(root)
+            .args(["--git-ref", "HEAD", "--files", "*.rs", "--read", read])
+            .output()
+            .unwrap()
+    };
+    let ok = run("lib.rs#old_name");
+    assert!(ok.status.success(), "{ok:?}");
+    let reply: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert!(reply["git_commit"].is_string());
+    assert_eq!(reply["results"][0]["files"], json!(["lib.rs"]));
+    assert_eq!(
+        reply["results"][1]["slices"][0]["content"],
+        "1|pub fn old_name() {}"
+    );
+    let missing = run("missing.rs");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8(missing.stdout)
+            .unwrap()
+            .contains("[Error]")
+    );
+}
+
 #[test]
 fn incomplete_outlines_keep_valid_results_and_signal_failure() {
     let root = tempfile::tempdir().unwrap();
