@@ -2416,6 +2416,9 @@ fn run_sync_hook(event: HookEvent, mut host: HostKind, explicit_root: Option<&Pa
     // Otherwise run < 6 ms fast scan, flush JSON to stdout, and spawn detached `olem prewarm`.
     let (mut rendered, repo_fast, pending_prewarm) =
         read_or_build_l0_with_deferred_prewarm(&target_root);
+    // Some hosts expose the tool schema but omit MCP initialize.instructions.
+    rendered.push('\n');
+    rendered.push_str(olem_host::mcp::EXPLORE_QUERY_GUIDE);
     if matches!(host, HostKind::Codex | HostKind::Claude) {
         match installer::effective_installation(&repo_fast.worktree_root, host.as_str()) {
             Ok(Some((settings, global))) => {

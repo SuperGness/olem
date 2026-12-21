@@ -218,6 +218,26 @@ fn sample_repo(root: &Path) {
     fs::write(root.join("sample.rs"), source).unwrap();
 }
 
+#[test]
+fn session_start_includes_query_fields_before_the_first_tool_call() {
+    let dir = tempdir().unwrap();
+    sample_repo(dir.path());
+    for host in ["codex", "claude", "agy", "pi"] {
+        let (response, _) = hook(dir.path(), host, "session-start", json!({}));
+        let context = if host == "agy" {
+            &response["injectSteps"][0]["systemMessage"]["systemMessage"]
+        } else {
+            &response["hookSpecificOutput"]["additionalContext"]
+        };
+        let text = context.as_str().unwrap();
+        assert_eq!(
+            text.matches(olem_host::mcp::EXPLORE_QUERY_GUIDE).count(),
+            1,
+            "{host}: {text}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn pi_reads_follow_only_the_bound_session_in_direct_and_global_modes() {
     let dir = tempdir().unwrap();
@@ -843,6 +863,12 @@ async fn verify_host_mcp_five_tools(
         "{host_label} init failed: {init}"
     );
 
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains(olem_host::mcp::EXPLORE_QUERY_GUIDE),
+        "{host_label}"
+    );
+
     // Notification: initialized
     let notif = format!(
         "{}\n",
@@ -851,7 +877,7 @@ async fn verify_host_mcp_five_tools(
     stdin.write_all(notif.as_bytes()).await.unwrap();
     stdin.flush().await.unwrap();
 
-    // 2. tools/list -> must list exact 5 tools <= 1,843 bytes!
+    // 2. Check the actual tool definitions returned before the first call.
     let listed = send_rpc(
         &mut stdin,
         &mut reader,
@@ -859,6 +885,8 @@ async fn verify_host_mcp_five_tools(
     )
     .await;
     let tools = listed["result"]["tools"].as_array().unwrap();
+    let bytes = serde_json::to_vec(tools).unwrap().len();
+    assert!(bytes <= 2700, "{host_label} returned {bytes} bytes");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,

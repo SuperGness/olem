@@ -595,6 +595,17 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
             ));
         }
     };
+    if kind == "git"
+        && let Some(field) = ["path", "paths"].into_iter().find(|k| obj.contains_key(*k))
+    {
+        anyhow::bail!(
+            "[E_UNKNOWN_FIELD] unknown field '{field}' in queries[{i}] (git) (allowed: {})\n\
+             Fix: Remove '{field}' and put relative paths in 'args' after '--'.\n\
+             Example: {}",
+            allowed.join(", "),
+            r#"{"kind":"git","args":"diff -- src/lib.rs"}"#
+        );
+    }
     let example = match kind {
         _ if obj.contains_key("git_ref") => {
             r#"Set git_ref once at the top level: {"git_ref":"origin/main","queries":[{"kind":"lexical","pattern":"foo"}]}"#
@@ -941,6 +952,16 @@ fn next_mcp_session_id() -> String {
     )
 }
 
+/// Shared by MCP initialization and hosts that deliver tool guidance via SessionStart.
+pub const EXPLORE_QUERY_GUIDE: &str = "\
+olem_explore queries[] by kind (? optional, one path per search)
+lexical|regex pattern path? glob? case_sensitive? word? output_mode? max_results?
+ast pattern lang? path? glob? max_results?
+files pattern? path? glob? max_results?
+git args (e.g. 'diff -- src')
+outline paths[]
+spill spill_id query? offset? limit?";
+
 pub fn tool_definitions_for_mode(mode: OlemMode) -> Vec<McpToolDef> {
     tool_definitions_with_sidecar(mode, false)
 }
@@ -981,11 +1002,7 @@ pub fn tool_definitions_with_options(
             }
         },
         "outline_paths": strings,
-        "read_files": {
-            "type": "array",
-            "description": "path[:s-e|#Sym][?fresh|full]",
-            "items": string
-        }
+        "read_files": strings
     });
     let mut edit = json!({
         "path": string,
@@ -1015,13 +1032,13 @@ pub fn tool_definitions_with_options(
     let mut tools = vec![
         McpToolDef::new(
             "olem_explore",
-            "Search/read. git args",
+            "Read f[:1-9|#Sym][?fresh|full]. search:path outline:paths git path in args",
             json!({ "type": "object", "properties": explore }),
         )
         .read_only(),
         McpToolDef::new(
             "olem_apply",
-            "Each line edit needs rev",
+            "Line edits need rev",
             json!({
                 "type": "object",
                 "required": ["edits"],
@@ -4723,7 +4740,7 @@ impl OlemMcpServer {
     }
 
     pub fn build_instructions(&self) -> String {
-        let mut instructions = self.base_instructions().to_owned();
+        let mut instructions = format!("{}\n{EXPLORE_QUERY_GUIDE}", self.base_instructions());
         if self.host == HostKind::Dsh {
             match crate::installer::effective_installation(self.bound_root(), "dsh") {
                 Ok(Some((state, global))) if state.policy.rules != crate::RulePolicy::Off => {
@@ -4738,11 +4755,6 @@ impl OlemMcpServer {
                 Err(e) => eprintln!("[olem] cannot read DSH policy: {e:#}"),
                 _ => {}
             }
-        }
-        let base = instructions.as_str();
-        let l0_cap =
-            matches!(self.host, HostKind::Dsh).then_some(olem_graph::map::DEFAULT_L0_MAX_BYTES);
-        if let Some(max_bytes) = l0_cap {
             let repo = olem_proto::discover_repo_fast(self.bound_root());
             let allow_l0 = !self.is_dynamic()
                 || repo.is_git_repo
@@ -4751,20 +4763,24 @@ impl OlemMcpServer {
                     .subrepos
                     .is_empty();
             if allow_l0 {
-                let l0 = olem_graph::build_l0_map_fast(&repo.worktree_root, max_bytes, 6);
+                let l0 = olem_graph::build_l0_map_fast(
+                    &repo.worktree_root,
+                    olem_graph::map::DEFAULT_L0_MAX_BYTES,
+                    6,
+                );
                 if l0.total_files > 0 && !l0.rendered.trim().is_empty() {
-                    let mut out = format!("{base}\n\n{}", l0.rendered);
+                    instructions.push_str("\n\n");
+                    instructions.push_str(&l0.rendered);
                     if let Some(red) =
                         format_redacted_paths_section(&l0.redacted_paths, Some(&repo.worktree_root))
                     {
-                        out.push('\n');
-                        out.push_str(&red);
+                        instructions.push('\n');
+                        instructions.push_str(&red);
                     }
-                    return out;
                 }
             }
         }
-        base.to_string()
+        instructions
     }
 
     async fn pending_l0(
@@ -5119,9 +5135,17 @@ mod tests {
             );
             assert!(!serialized.contains("read_slices"));
             let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
+            assert!(explore.description.contains("git path in args"));
+            assert!(explore.description.contains("search:path outline:paths"));
+            assert!(explore.description.contains("[:1-9|#Sym][?fresh|full]"));
             let props = &explore.input_schema["properties"];
             assert_eq!(props["git_ref"]["type"], "string");
             let fields = &props["queries"]["items"]["properties"];
+            assert_eq!(fields["path"]["type"], "string");
+            assert_eq!(
+                fields["paths"],
+                json!({"type":"array","items":{"type":"string"}})
+            );
             for (name, ty) in [
                 ("spill_id", "string"),
                 ("query", "string"),
@@ -5157,6 +5181,51 @@ mod tests {
         let mut args = call_args(json!({ "queries": [v] }));
         validate_and_prepare_mcp_args("olem_explore", &mut args)?;
         Ok(serde_json::from_value(Value::Object(args))?)
+    }
+
+    #[test]
+    fn explore_guide_matches_query_kinds_and_validation() {
+        let encoded = serde_json::to_string(EXPLORE_QUERY_GUIDE).unwrap();
+        assert!(encoded.len() <= 320, "guide uses {} bytes", encoded.len());
+        let mut kinds = Vec::new();
+        for row in EXPLORE_QUERY_GUIDE.lines().skip(1) {
+            let (group, fields) = row.split_once(' ').unwrap();
+            let mut required = json!({});
+            let mut allowed = vec!["kind"];
+            for field in fields.split(" (").next().unwrap().split_whitespace() {
+                let name = field.trim_end_matches('?').trim_end_matches("[]");
+                allowed.push(name);
+                if !field.ends_with('?') {
+                    required[name] = match field {
+                        "paths[]" => json!(["src/lib.rs"]),
+                        "args" => json!("diff -- src"),
+                        _ => json!("example"),
+                    };
+                }
+            }
+            for kind in group.split('|') {
+                kinds.push(kind);
+                let mut minimal = required.clone();
+                minimal["kind"] = json!(kind);
+                prep_explore(minimal.clone()).unwrap();
+                for name in required.as_object().unwrap().keys() {
+                    let mut missing = minimal.clone();
+                    missing.as_object_mut().unwrap().remove(name);
+                    assert!(prep_explore(missing).is_err(), "{kind}.{name} is optional");
+                }
+                let err = prep_explore(json!({"kind":kind,"unknown":true}))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains(&format!("(allowed: {})", allowed.join(", "))),
+                    "{row}: {err}"
+                );
+            }
+        }
+        let tools = tool_definitions_for_mode(OlemMode::Lite);
+        let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
+        let fields = &explore.input_schema["properties"]["queries"]["items"]["properties"];
+        assert_eq!(json!(kinds), fields["kind"]["enum"]);
     }
 
     #[test]
@@ -5196,6 +5265,33 @@ mod tests {
                 err.contains("E_UNKNOWN_FIELD") && err.contains(expected),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn git_path_errors_show_a_valid_scoped_query() {
+        for (field, value) in [
+            ("path", json!("src/lib.rs")),
+            ("paths", json!(["src/lib.rs"])),
+        ] {
+            let mut args = call_args(json!({
+                "read_files": ["README.md"],
+                "queries": [{"kind":"git", "args":"diff", (field):value}]
+            }));
+            let err = validate_and_prepare_mcp_args("olem_explore", &mut args)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!(
+                    "[E_UNKNOWN_FIELD] unknown field '{field}' in queries[0] (git)"
+                )) && err.contains("in 'args' after '--'"),
+                "{err}"
+            );
+            let (_, example) = err.split_once("\nExample: ").unwrap();
+            args.get_mut("queries").unwrap()[0] = serde_json::from_str(example).unwrap();
+            validate_and_prepare_mcp_args("olem_explore", &mut args).unwrap();
+            assert_eq!(args["queries"][0]["args"], "diff -- src/lib.rs");
+            assert_eq!(args["read_files"], json!(["README.md"]));
         }
     }
 
@@ -5606,7 +5702,10 @@ mod tests {
             OlemMode::Full,
             HostKind::Codex,
         );
-        assert_eq!(srv.build_instructions(), srv.base_instructions());
+        assert_eq!(
+            srv.build_instructions(),
+            format!("{}\n{EXPLORE_QUERY_GUIDE}", srv.base_instructions())
+        );
         assert!(first_explore_text(&srv).await.contains("[olem L0 map]"));
         assert!(!first_explore_text(&srv).await.contains("[olem L0 map]"));
 

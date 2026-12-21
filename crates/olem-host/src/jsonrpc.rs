@@ -783,6 +783,13 @@ mod tests {
         assert_eq!(init_resp["id"], 1);
         assert_eq!(init_resp["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(init_resp["result"]["capabilities"], json!({ "tools": {} }));
+        let instructions = init_resp["result"]["instructions"].as_str().unwrap();
+        assert_eq!(
+            instructions
+                .matches(crate::mcp::EXPLORE_QUERY_GUIDE)
+                .count(),
+            1
+        );
 
         // 2. notifications/initialized must produce no response
         send(
