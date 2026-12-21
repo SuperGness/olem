@@ -14,17 +14,40 @@
 [![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-64748B)](LICENSE)
 
-[官网与交互式实测面板](https://olemer.com) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [测试方案](docs/benchmark.md)
+[官网与交互式实测面板](https://olemer.com) · [第一次使用](#第一次使用) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [测试方案](docs/benchmark.md)
 
 </div>
 
 ---
 
+## 第一次使用
+
+Olem 帮助编程助手在本地查找调用方、修改代码并运行相关测试。测试失败时，助手能一起看到出错位置、断言和相关源码。需要更多日志时，可以按关键词取回已脱敏的内容，无需重新跑一遍测试。
+
+在项目目录运行以下命令，选择要接入的宿主，完成后重启宿主。其他安装方式见[快速开始](#快速开始)。
+
+```bash
+npx -y @olemer/cli setup
+npx -y @olemer/cli doctor
+```
+
+可以先让助手做一次小修改。例如，购物车的 `total(100, 20)` 应返回 `80`，测试却得到了 `120`。让助手找出原因、检查调用方、修复后运行相关测试。下面是本地 Rust 示例中 MCP 返回的关键几行。
+
+```text
+verify FAILED: `cargo test --lib` exit=101 (0.5s)
+  left: 120
+ right: 80
+2|    price + discount
+7|    assert_eq!(total(100, 20), 80);
+```
+
+`olem_impact` 找到了第 7 行的调用。把第 2 行改成 `price - discount`，在同一次 `olem_apply` 请求里指定 `verify: "affected"`。Olem 在隔离副本中执行了 `cart` 的测试和文档测试，结果为 `verify PASSED`，通过 1 项测试。
+
+用 `olem gain` 查看本地节省量、补读量和宿主报告的 Token 用量。当前源码还支持 [`olem gain --discover`](#查看节省量与使用情况)，可以按宿主查看近期哪些操作适合改用 Olem。
+
 ## 设计定位
 
-在原生 AI 编程工作流中，智能体通常依赖碎片化的命令行搜索、逐文件重复读取、无语法保护的文本块替换，以及直接在源码目录裸调 Shell 执行测试。这种交互模式不仅使上下文窗口被重复代码与构建日志迅速耗尽，还容易因遗漏跨文件隐式耦合、写入语法损坏的补丁或污染本地工作树而引发多轮返工。
-
-**Olem** 基于 Rust 2024 构建，编译为**单个零运行时依赖的原生可执行文件**（约 `21.5 MB`）。它通过极简的 stdio MCP 协议（全量 5 工具 Schema 仅 `2,482 B`）、宿主生命周期 Hook 与仓库级 SQLite WAL 守护进程，无缝接入 **Claude Code**、**Codex CLI**、**Google Antigravity**、**DeepSeek Harness (`dsh`)** 与 **Pi Coding Agent**，在本地完成「检索 → 析因 → 编辑 → 验证」的确定性工程闭环。
+Olem 使用 Rust 2024 开发，通过一个原生可执行文件为 Claude Code、Codex CLI、Google Antigravity、DeepSeek Harness (`dsh`) 和 Pi Coding Agent 提供 5 个 MCP 工具。各个宿主共用本地索引，项目代码和验证日志都在本机处理。
 
 | 核心环节 | 工程机制 | 确定性收益 |
 | :--- | :--- | :--- |
@@ -50,7 +73,7 @@
 
 1. **会话引导与共享索引就绪**：会话启动时通过 Hook 或 MCP `initialize` 注入 `1~2 KB` 的 `L0` 项目拓扑地图（核心目录与入口符号），免除模型盲目枚举目录；进程按 Git `common-dir` 文件锁选主连接守护进程，同一仓库的多个 Git 工作树共享单份 SQLite WAL 索引与 AST 缓存。
 2. 使用 `olem_explore` 和 `olem_impact` **检索代码并分析影响范围**，可以在一次请求中查询多处代码、符号和调用关系。客户端确认收到代码后，重复读取未变更的行可能返回 `[Cache Hit]`。在 `olem_code_mode` 的只读 QuickJS 沙箱中，`olem.read` 和 `olem.explore` 返回源码供脚本处理，重复读取也能拿到正文。
-3. **上下文防火墙净化与预算自适应**：所有响应在返回宿主前统一经过 `olem-firewall`——阻断敏感路径、脱敏凭据文本、按宿主接收上限裁剪并生成可复用的续读请求，超过 `8 KB` 的长输出自动转存本地 FTS5 并返回摘要句柄。
+3. **控制输出长度并保护敏感信息**。`olem-firewall` 在日志写入检索库之前完成脱敏。长日志先返回摘要，失败详情被裁剪时会附上 `spill_id`。代码切片过长时会给出下一次读取所需的请求。
 4. `olem_apply` 会在写入前**检查版本和语法**。按行号替换代码时，每一项都要带上读取时返回的 `rev`。同一批次修改同一个文件的多处代码时，每项使用相同的原始 `rev`。Olem 在内存中合并修改，再用 Tree-sitter 检查语法。默认情况下，版本冲突或新增语法错误会中止整批修改。
 5. **可恢复事务日志与原子替换**：门禁通过后按 `prepare → fsync → check → rename` 四步提交落盘，无损保留原有字符编码、换行符与可执行权限位；即使中途断电或进程异常终止，重启后亦仅按内容哈希回滚未完成事务，绝不覆盖用户的并发修改。
 6. **写时复制快照与写围栏验证**：`olem_verify`（或 `olem_apply` 内联的 `verify` 阶段）基于文件系统写时复制原语构建隔离快照，在系统级写围栏与默认禁网约束下运行受影响测试，将冗长日志蒸馏为失败断言、栈帧快照与关联代码切片回传模型，直至验证通过。
@@ -109,6 +132,19 @@
 | `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
 | `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式默认对有改动的源文件做变异测试 |
 | `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
+
+### 按查询类型传参
+
+Olem 在 MCP 初始化和会话启动时提供 `olem_explore` 的参数表。每行开头是 `kind` 的取值，`?` 表示可选字段，`[]` 表示数组。
+
+`lexical`、`regex`、`ast` 和 `files` 每条查询最多指定一个 `path`。搜索多个目录时，在同一次请求里写多条查询。`outline` 用 `paths` 数组，Git 路径写进 `args`。
+
+```json
+{"queries":[
+  {"kind":"lexical","pattern":"ExploreQuery","path":"crates/olem-host"},
+  {"kind":"lexical","pattern":"ExploreQuery","path":"crates/olem-proto"}
+]}
+```
 
 ### 跨分支搜索和读取文件
 
@@ -201,6 +237,8 @@ return olem.changes({ paths: ["src"], symbols: ["OrderService.create"], retain: 
 
 ### 检查 Git 差异
 
+`olem_explore` 的 Git 查询只传 `kind` 和 `args`。用 `status`、`diff` 或 `log` 查看指定文件或目录时，把相对路径写在 `args` 里的 `--` 后面。单独传 `path` 或 `paths` 会导致整批请求被拒绝。
+
 在 `olem_explore` 中传入 `{"queries":[{"kind":"git","args":"diff --check -- src"}]}`，检查工作区相对暂存区新增的空白错误和冲突标记。检查已暂存的改动可用 `diff --cached --check`。发现问题时，结果列出文件、行号和原因，省略源码行。查询失败会单独报错。
 
 ### 隔离验证中的构建目录和依赖
@@ -265,16 +303,44 @@ return olem.callPath({from: "checkout", to: "load_order", includeContracts: true
 
 ### 上下文防火墙 (`olem-firewall`)
 
-- **敏感资产阻断与全链路脱敏**：默认阻断 `.env*`、SSH/TLS 私钥等高危文件进入上下文；实时识别并掩码响应文本及 `olem exec` 本地失败日志中的 API Key、Bearer Token 与各类密钥。
-- **宿主预算自适应收敛**：按宿主最佳接收窗口动态分配内联配额（DSH `7.7 KB`、Antigravity `9.5 KB`、Codex CLI `30 KB`、Claude Code `46 KB`）。超出预算的代码切片不会发生静默截断，而是自动转化为结构化的 `read_files` 续读指令。
-- **构建噪音蒸馏与 FTS5 溢出存储**：自动折叠编译进度、已通过测试用例及近似重复日志，仅围绕 `panic`、断言失败与编译错误保留上下文窗口；超过 `8 KB` 的大输出转存本地 SQLite FTS5，仅向模型返回精简摘要与检索句柄 `spill_id`。
-- **U 型注意力重排**：依据长上下文首尾注意力分布特征，将高置信度匹配与关键故障诊断重排至响应首尾区域。
+- 默认阻止敏感文件进入代码上下文。日志先清理终端控制字符并脱敏，再生成预览。存入 SQLite 的是裁剪前的脱敏内容。验证报告中的命令、语法检查结果和项目规则执行记录也会脱敏。
+- 重复行、编译进度和通过用例只有在折叠后更短时才会合并。长日志会识别 TypeScript 错误码、ESLint 的 stylish 格式、pytest 的失败用例和 Clippy 规则，并优先展示有代表性的报错、位置和上下文。验证结果仍由命令退出状态和测试执行情况决定。
+- 折叠后仍超过 `8 KiB` 的日志会转存。即使日志较短，验证失败时因长行、重复内容或 MCP 预览限制而省略的详情也可通过 `spill_id` 找回。非交互式 `olem exec` 同样支持补读，包括成功命令输出的长 JSON。直接展示脱敏内容更短且能放下时，Olem 会直接显示。
+- 补读范围限于已采集的日志。`olem verify` 对每条命令的标准输出和标准错误各采集最多 `2 MiB`。`olem exec` 每个输出流保留开头 `128 KiB` 和末尾 `896 KiB`，失败时另存最多 `16 MiB` 的脱敏日志。实时终端输出直接转发，不计入折叠节省。
+- 转存失败时，Olem 会报告原因，保留命令执行结果，不会返回无效的 `spill_id`。非交互式 `olem exec` 会直接输出采集到的脱敏内容。
 
-拿到 `spill_id` 后，可用 `olem_explore` 分页读取日志。将示例中的 ID 替换为本次返回的值。`query` 可省略，`offset` 从 0 开始，`limit` 指定每页的分块数，默认 5，最多 50。下面的请求读取第二个包含 `error` 的分块。
+拿到 `spill_id` 后，可用 `olem_explore` 分页读取日志。将示例中的 ID 替换为本次返回的值。`query` 可省略，`offset` 从 0 开始，`limit` 指定每页最多返回多少个分块，默认 5，上限 50。下面的请求读取第二个包含 `error` 的分块。
 
 ```json
 {"queries":[{"kind":"spill","spill_id":"spill-example","query":"error","offset":1,"limit":1}]}
 ```
+
+宿主有输出长度限制时，单页可能少于 `limit` 个分块。继续读取时保留同一个 `spill_id` 和查询条件，把返回的 `next_offset` 用作下一次的 `offset`。若页面未提供 `next_offset`，说明已读完匹配结果。`total_chunks` 表示整份日志的分块总数。
+
+批量查询中，放不下完整分块的请求会收到 `Retry` 提示。保留原查询条件，按提示中的 `spill_id` 和 `offset` 单独重试。如果一个分块就超过了输出上限，提示还会给出所需的 `max_inline_bytes`。
+
+命令行也可以按匹配结果翻页。省略 `--spill-query` 时按原始分块顺序读取。
+
+```bash
+olem explore --spill-id spill-example --spill-query error --spill-offset 1 --spill-limit 1
+```
+
+### 查看节省量与使用情况
+
+```bash
+olem gain
+olem gain --discover --json
+```
+
+`local_olem` 汇总当前工作树最近最多 50,000 条本地事件，涵盖独立验证、`apply` 后的自动验证和 `verify --local`。`total_saved_bytes` 保留原有的正向节省量，包含重复读取和日志折叠。`expanded_log_bytes` 记录变长的字节数，`spill_read_bytes` 统计通过 `olem explore` 或 `olem_explore` 补读的分块正文。重复读取会重复计数，空结果计一次、零字节。Code Mode 仅在脚本内部读取的分块不计入这项统计。
+
+`net_saved_bytes = total_saved_bytes - expanded_log_bytes - spill_read_bytes`，结果可以为负。`estimated.net_saved_tokens` 按每 4 字节约 1 个 Token 估算，金额也属于估算。宿主报告的 Token 用量单独列在 `measured`，范围是所扫描的宿主日志。
+
+`--discover` 筛选最近 7 天内属于当前工作树的 Claude Code、Codex CLI 和 Pi 工具请求。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
+
+`direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。无法判断是否由 Hook 自动改写的测试命令列入 `possible_hook_rewrites`，不参与比例计算。没有可计算的样本时返回 `null`。
+
+`session_files` 只统计包含以上请求的会话文件，`cached_session_files` 是其中复用了统计结果的文件数。已有本地数据库时，Olem 会缓存各类别的计数，不保存工具参数或调用 ID。文件变化、统计时间范围内的请求发生变化或切换工作树后，会重新计算。此命令不会修改宿主配置。
 
 ---
 
@@ -373,11 +439,13 @@ olem update                                   # 校验 SHA-256 自升级二进�
 
 ### 3. 运行模式选择
 
-| 运行模式 | 暴露工具集 | Schema 大小 | 适用场景 |
+| 运行模式 | 可用工具 | 工具定义大小 | 适用场景 |
 | :--- | :--- | :---: | :--- |
-| `lite` | `explore` · `apply` · `verify` | `1,905 B` | 追求极致上下文裕度或轻量单点修改 |
-| `full`（默认） | 全部 5 个 MCP 工具 | `2,482 B` | 日常功能研发、跨文件重构与缺陷定位 |
-| `ultra` | 全部 5 个工具 + 对改动源文件的变异测试 | `2,482 B` | 核心模块高可靠变更（验证测试断言有效性） |
+| `lite` | `explore` · `apply` · `verify` | `1,973 B` | 上下文有限或只需修改少量代码 |
+| `full`（默认） | 全部 5 个 MCP 工具 | `2,523 B` | 日常功能研发、跨文件重构与缺陷定位 |
+| `ultra` | 全部 5 个工具 + 对改动源文件的变异测试 | `2,523 B` | 验证核心模块的测试断言是否有效 |
+
+表中统计项目模式下未启用侧车时，`tools/list` 返回的工具数组按紧凑 JSON 编码后的大小。全局模式同时启用侧车时，5 个工具共 `2,700 B`。查询参数表通过初始化信息和会话启动钩子单独传递，每处增加 `320 B`，包含换行的 JSON 转义。
 
 ### 4. 命令行参考
 
@@ -390,7 +458,7 @@ olem update                                   # 校验 SHA-256 自升级二进�
 | `olem daemon` / `status` / `stop` | 启动、查看或优雅停止仓库级共享守护进程 |
 | `olem explore` / `apply` / `verify` | 在终端或自动化脚本中直接调用批量检索、原子事务编辑与快照隔离验证 |
 | `olem exec` / `exec-slice` | 经上下文防火墙包装执行任意构建/测试命令；基于报错位置计算函数内逆向切片 |
-| `olem gain` | 解析本机宿主会话日志，汇总 Token 消耗、缓存命中与成本节省（严格区分 `measured` / `estimated` / `missing`） |
+| `olem gain` | 汇总日志折叠、输出增长、补读量和净节省。使用 `--discover` 查看近期使用情况，`--json` 导出报告 |
 | `olem gc` / `audit-licenses` | 回收过期验证快照并压缩 SQLite WAL 数据库；执行工作区依赖许可证合规审计 |
 
 命令行直调示例：
