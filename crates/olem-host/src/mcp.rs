@@ -2004,8 +2004,8 @@ pub(crate) fn serialize_code_mode_bounded(
         resp.error = Some(redact_secrets(&err).0);
     }
 
-    let mut content = user_output_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
-    resp.truncated |= olem_proto::json_frame::trim_string(&mut resp.output, &mut content);
+    let content = user_output_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
+    resp.truncated |= olem_proto::json_frame::trim_code_output(&mut resp.output, content);
     let Some(limit) = host_envelope_cap else {
         return Ok((serde_json::to_string(&resp)?, is_err));
     };
@@ -2021,7 +2021,7 @@ pub(crate) fn serialize_code_mode_bounded(
         if let Some(message) = &mut error {
             olem_proto::json_frame::trim_string(message, &mut remaining);
         }
-        olem_proto::json_frame::trim_string(&mut output, &mut remaining);
+        olem_proto::json_frame::trim_code_output(&mut output, remaining);
         resp.error = error;
         resp.output = output;
         serialized = serde_json::to_string(&resp)?;
@@ -6816,6 +6816,25 @@ export function outer(c:any){dynamic(c);}"#,
             sdk_calls: 2,
             error,
         };
+
+        // Both escaping and the outer packet can shrink a complete worker result.
+        for (requested, host) in [(96, 7_700), (7_700, 300)] {
+            let content = json!({"count": 1, "rows": ["ready", "\"中\n".repeat(500)]});
+            let (wire, failed) = serialize_code_mode_bounded(
+                mk_resp(content.to_string(), None),
+                Some(requested),
+                Some(host),
+            )
+            .unwrap();
+            assert!(!failed && wire.len() <= host);
+            let result: olem_proto::CodeModeResponse = serde_json::from_str(&wire).unwrap();
+            assert!(result.truncated);
+            assert!(olem_proto::json_frame::encoded_len(&result.output).unwrap() - 2 <= requested);
+            assert_eq!(
+                serde_json::from_str::<Value>(&result.output).unwrap(),
+                json!({"count":1,"rows":["ready"]})
+            );
+        }
 
         // 1. DSH (7,700 B): user requests 20,000 B with 12,000 'x' -> final JSON <= 7,700 B
         let (s1, err1) = serialize_code_mode_bounded(

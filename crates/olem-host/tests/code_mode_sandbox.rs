@@ -59,6 +59,53 @@ async fn search(socket: &Path, root: &Path, pattern: &str) -> DaemonResponse {
 }
 
 #[tokio::test]
+async fn code_mode_reads_always_return_source_after_truncation() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(root.join("first.txt"), &"first ".repeat(100));
+    let expected = "second line of source.".repeat(12);
+    write_file(root.join("second.txt"), &expected);
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let socket = root.join("reads.sock");
+    let task = start_daemon(engine.clone(), &socket, 30).await;
+    let first = engine
+        .code_mode(
+            CodeModeRequest {
+                code: "return ['first.txt','second.txt'].map(f => olem.read(f+'?full').results[0].slices[0].content).join('');".into(),
+                max_output_bytes: Some(64),
+                ..Default::default()
+            },
+            Some(&socket),
+        )
+        .await
+        .unwrap();
+    let second = engine
+        .code_mode(
+            CodeModeRequest {
+                code: r#"
+                    const one = olem.read('second.txt?full').results[0].slices[0];
+                    const batch = olem.explore({read_files:['second.txt','second.txt:1-1']});
+                    return [one, ...batch.results[0].slices].map(s => s.content);
+                "#
+                .into(),
+                ..Default::default()
+            },
+            Some(&socket),
+        )
+        .await
+        .unwrap();
+    stop_daemon(&socket, task).await;
+    assert_eq!(first.status, CodeModeStatus::Ok, "{first:?}");
+    assert!(
+        first.truncated && !first.output.contains("second"),
+        "{first:?}"
+    );
+    assert_eq!(second.status, CodeModeStatus::Ok, "{second:?}");
+    let contents: Vec<String> = serde_json::from_str(&second.output).unwrap();
+    assert_eq!(contents, vec![format!("1|{expected}"); 3]);
+}
+
+#[tokio::test]
 async fn issue5_thinkphp_app_propagates_class_tokens_to_all_four_direct_calls() {
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

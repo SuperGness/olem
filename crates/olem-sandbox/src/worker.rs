@@ -429,6 +429,14 @@ impl SdkBridge {
         );
         let mut slices = req.checked_slices()?;
         if self.daemon_socket.is_some() {
+            // Scripts consume each slice independently. Only the script's return value
+            // reaches the caller, so SDK reads must not share the display cache.
+            req.read_context = olem_proto::ReadContext::Unbound;
+            for slice in &mut slices {
+                slice.fresh = true;
+            }
+            req.read_files.clear();
+            req.read_slices = slices;
             match self.send_daemon(&DaemonRequest::Explore(req))? {
                 DaemonResponse::Explore(resp) => return Ok(serde_json::to_string(&resp)?),
                 DaemonResponse::Error { message } => anyhow::bail!("{message}"),
@@ -1069,8 +1077,13 @@ fn serialize_bounded<'js>(
             Ok(!truncated)
         },
     )?;
+    let structured = !error_mode && !value.is_string() && !value.is_undefined();
     serializer.call::<_, ()>((value, emit, error_mode))?;
     let mut output = output.borrow_mut();
+    if structured && output.1 {
+        let spare = limit - output.0.len();
+        olem_proto::json_frame::close_json_prefix(&mut output.0, spare);
+    }
     Ok((std::mem::take(&mut output.0), output.1))
 }
 
@@ -1741,6 +1754,33 @@ mod tests {
         request.request.max_output_bytes = Some(0);
         let response = execute_worker_envelope(request, false, None);
         assert!(response.output.is_empty() && response.truncated);
+    }
+
+    #[test]
+    fn truncated_containers_keep_complete_json_values() {
+        use serde_json::json;
+
+        for (code, expected) in [
+            (r#"[1, 'a,]}', '中'.repeat(1000)]"#, json!([1, "a,]}"])),
+            (
+                r#"({ok: true, rows: [1, 2, 'x'.repeat(1000)]})"#,
+                json!({"ok": true, "rows": [1, 2]}),
+            ),
+        ] {
+            let mut request = envelope(code);
+            request.request.max_output_bytes = Some(63);
+            let response = execute_worker_envelope(request, false, None);
+            assert_eq!(response.status, CodeModeStatus::Ok, "{response:?}");
+            assert!(response.truncated && response.output.len() <= 63);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&response.output).unwrap(),
+                expected
+            );
+        }
+        let mut request = envelope("'[plain text]'.repeat(20)");
+        request.request.max_output_bytes = Some(6);
+        let response = execute_worker_envelope(request, false, None);
+        assert_eq!(response.output, "[plain");
     }
 
     #[test]
