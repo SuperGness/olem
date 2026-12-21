@@ -1822,7 +1822,7 @@ const GIT_CHECK_IGNORE_FLAGS: &[&str] = &[
 fn git_opt_spec(sub: &str) -> Option<GitOptSpec> {
     match sub {
         "diff" => Some(GitOptSpec {
-            flags: &[GIT_DIFF_FLAGS],
+            flags: &[GIT_DIFF_FLAGS, &["--check"]],
             eq: &[GIT_DIFF_EQ],
             attached: &[GIT_DIFF_ATTACHED],
             ..Default::default()
@@ -2231,6 +2231,27 @@ fn execute_readonly_git(
     Ok(bounded_git_output(sections.join("\n\n")))
 }
 
+// Git prints a diagnostic followed by the offending source line prefixed with '+'.
+// Keep locations and messages only, including when a sensitive file is the only finding.
+fn diff_check_findings(stdout: &str, redacted_paths: &Mutex<Vec<String>>) -> String {
+    let mut report = String::from("git diff --check: issues found\n");
+    for line in strip_ansi_sequences(stdout).lines() {
+        if line.starts_with('+') {
+            continue;
+        }
+        if let Some((location, _)) = line.rsplit_once(": ")
+            && let Some((path, _)) = location.rsplit_once(':')
+            && is_sensitive_git_rel_path(path)
+        {
+            record_redacted_git_path(redacted_paths, path);
+            continue;
+        }
+        report.push_str(line);
+        report.push('\n');
+    }
+    report
+}
+
 fn execute_readonly_git_on_repo(
     canon_root: &Path,
     raw_args: &str,
@@ -2239,6 +2260,17 @@ fn execute_readonly_git_on_repo(
     redacted_paths: &Mutex<Vec<String>>,
 ) -> Result<String, String> {
     let sub = parsed[0].as_str();
+    let mut options = parsed[1..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|s| *s != "--");
+    let check = sub == "diff" && options.clone().any(|s| s == "--check");
+    if check
+        && let Some(flag) =
+            options.find(|s| matches!(*s, "--quiet" | "-s" | "--no-patch" | "--exit-code"))
+    {
+        return Err(format!("git diff --check is incompatible with {flag}"));
+    }
     let mut specs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for &operand in operands {
@@ -2311,7 +2343,14 @@ fn execute_readonly_git_on_repo(
         ));
     }
 
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Exit 2 reports whitespace errors or conflict markers. Other failures stay errors.
+    let findings = check && out.exit_code == 2;
+    let mut combined = if findings {
+        diff_check_findings(&stdout, redacted_paths)
+    } else {
+        stdout.into_owned()
+    };
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !stderr.trim().is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
@@ -2319,8 +2358,9 @@ fn execute_readonly_git_on_repo(
         }
         combined.push_str(&stderr);
     }
-    let ok_status =
-        out.success || (sub == "check-ignore" && out.exit_code == 1 && stderr.trim().is_empty());
+    let ok_status = out.success
+        || findings
+        || (sub == "check-ignore" && out.exit_code == 1 && stderr.trim().is_empty());
     if !ok_status {
         return Err(sanitize_git_error_text(
             &format!(
@@ -5039,6 +5079,37 @@ pub fn after_tests_dedup() {}
                 ExploreResultItem::Matches { query_index, total_matches: 1, .. } if *query_index == expected_qi
             ));
         }
+    }
+
+    #[test]
+    fn readonly_git_diff_check_reports_findings_without_echoing_file_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(crate::test_git::run(root, &["init", "-q"]).success());
+        for path in ["file with spaces.txt", "clean.txt", ".env"] {
+            std::fs::write(root.join(path), "base\n").unwrap();
+        }
+        assert!(crate::test_git::run(root, &["add", "-f", "."]).success());
+        let redacted = Mutex::new(Vec::new());
+        let canon_root = olem_proto::normalize_canon_path(root);
+        let query = |args| execute_readonly_git(&canon_root, args, &redacted);
+        assert!(query("diff --check").unwrap().is_empty());
+        std::fs::write(root.join("file with spaces.txt"), "base\nchanged  \n").unwrap();
+        std::fs::write(root.join(".env"), "private_value  \n").unwrap();
+        let findings = query("diff --check").unwrap();
+        assert!(findings.contains("file with spaces.txt:2:"), "{findings}");
+        assert!(!findings.contains("private_value") && !findings.contains(".env:"));
+        assert!(redacted.lock().unwrap().iter().any(|p| p == ".env"));
+        assert!(query("diff --check -- clean.txt").unwrap().is_empty());
+        assert!(query("diff --check -- .env").is_err());
+        assert!(query("diff --check invalid-revision --").is_err());
+        assert!(query("diff --check --no-patch").is_err());
+        assert!(query("diff --check -- --quiet").unwrap().is_empty());
+        assert!(query("log --check").is_err());
+        assert!(crate::test_git::run(root, &["add", "file with spaces.txt"]).success());
+        let staged = query("diff --cached --check -- 'file with spaces.txt'").unwrap();
+        assert!(staged.contains("file with spaces.txt:2:"), "{staged}");
+        assert!(query("diff --check").unwrap().contains("issues found"));
     }
 
     #[test]

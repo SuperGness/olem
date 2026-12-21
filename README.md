@@ -175,6 +175,10 @@ return olem.changes({ since: "previous_revision" })
 return olem.changes({ paths: ["src"], symbols: ["OrderService.create"], retain: true, summary: true })
 ```
 
+### 检查 Git 差异
+
+在 `olem_explore` 中传入 `{"queries":[{"kind":"git","args":"diff --check -- src"}]}`，检查工作区相对暂存区新增的空白错误和冲突标记。检查已暂存的改动可用 `diff --cached --check`。发现问题时，结果列出文件、行号和原因，省略源码行。查询失败会单独报错。
+
 ### 隔离验证中的构建目录和依赖
 
 `olem_verify` 将 Cargo 的最终产物和中间文件都写入验证专用目录，即使项目单独设置了 `build.build-dir`。复制 pnpm 依赖时，Olem 会在快照副本中调整项目、依赖补丁和钩子文件的工作区绝对路径。原项目的状态文件保持不变，pnpm 仍会检查依赖是否需要更新。
