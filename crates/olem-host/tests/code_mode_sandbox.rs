@@ -670,6 +670,64 @@ async fn multistep_ts_sdk_and_output_budget() {
     );
     assert_eq!(parsed["spillHit"], true);
 
+    // Both SDK entry points can read the same page. Only the script's summary
+    // is displayed, so none of these internal reads are billable spill pages.
+    let inspect = format!(
+        r#"
+        const page = olem.querySpill("{0}", "needle_token_777", 0, 1);
+        const items = olem.explore({{queries: [
+            {{kind: "lexical", pattern: "price"}},
+            {{kind: "outline", paths: ["src/dto.rs"]}},
+            {{kind: "spill", spill_id: "{0}", query: "needle_token_777", limit: 1}},
+            {{kind: "spill", spill_id: "missing"}},
+            {{kind: "spill", spill_id: "{0}", offset: 1, limit: 1}}
+        ]}}).results;
+        return [JSON.stringify(page).includes("needle_token_777"), items[0].query_index,
+                items[1].chunks[0].content.includes("needle_token_777"), items[2].query_index,
+                items[3].chunks.length, items[4].outlines[0].path];
+        "#,
+        spill.spill_id
+    );
+    for socket in [None, Some(sock.as_path())] {
+        let response = olem_sandbox::run_code_mode(
+            &root,
+            socket,
+            Some(engine.store.db_path()),
+            CodeModeRequest {
+                worktree_root: Some(root.clone()),
+                code: inspect.clone(),
+                ..deadlines(4000, 4500)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status,
+            CodeModeStatus::Ok,
+            "{socket:?}: {response:?}"
+        );
+        assert_eq!(response.sdk_calls, 2);
+        let summary: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        assert_eq!(
+            summary,
+            serde_json::json!([true, 0, true, 3, 0, "src/dto.rs"])
+        );
+    }
+    engine
+        .store
+        .kv_put("telemetry_barrier", "done")
+        .await
+        .unwrap();
+    let totals = engine
+        .store
+        .load_telemetry_totals(Some(olem_proto::discover_repo(&root).worktree_id), 100)
+        .await
+        .unwrap();
+    assert!(
+        !totals.contains_key(olem_store::SPILL_READ_TOOL),
+        "{totals:?}"
+    );
+
     // Output budget cap enforcement
     let capped = olem_sandbox::run_code_mode(
         &root,

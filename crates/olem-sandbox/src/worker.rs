@@ -12,8 +12,8 @@ use olem_proto::query_args::{
 };
 use olem_proto::{
     CodeModeRequest, CodeModeResponse, CodeModeStatus, DaemonRequest, DaemonResponse, DecodedFile,
-    ExploreQuery, ExploreRequest, GrammarId, ImpactRequest, Lock as Mutex, discover_repo,
-    now_epoch_ms, send_daemon_sync_cancellable,
+    ExploreQuery, ExploreRequest, ExploreResultItem, GrammarId, ImpactRequest, Lock as Mutex,
+    discover_repo, now_epoch_ms, send_daemon_sync_cancellable,
 };
 use rquickjs::function::{Func, Opt};
 use rquickjs::{Context as JsContext, Ctx, Error as JsError, Function, Object, Runtime, Value};
@@ -447,6 +447,7 @@ impl SdkBridge {
             // Scripts consume each slice independently. Only the script's return value
             // reaches the caller, so SDK reads must not share the display cache.
             req.read_context = olem_proto::ReadContext::Unbound;
+            req.internal_peek = true;
             for slice in &mut slices {
                 slice.fresh = true;
             }
@@ -487,6 +488,33 @@ impl SdkBridge {
                 Some(self.deadline),
             )?,
         };
+        // The graph skips spill queries and appends grouped outlines after all
+        // indexed results. Restore each page at its position among those results.
+        for (position, (index, query)) in req
+            .queries
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| !matches!(q, ExploreQuery::Outline { .. }))
+            .enumerate()
+        {
+            if let ExploreQuery::Spill {
+                spill_id,
+                query,
+                offset,
+                limit,
+            } = query
+            {
+                self.check_deadline()?;
+                let item = match self.read_spill(spill_id, query.as_deref(), *offset, *limit) {
+                    Ok(page) => ExploreResultItem::Spill(page),
+                    Err(err) => ExploreResultItem::Error {
+                        query_index: index,
+                        message: format!("{err:#}"),
+                    },
+                };
+                resp.results.insert(position, item);
+            }
+        }
         if !slices.is_empty() {
             // Standalone calls have always returned read_files before read_slices.
             slices.rotate_right(req.read_files.len());
@@ -921,36 +949,40 @@ impl SdkBridge {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<String> {
-        self.bump_call()?;
         if self.daemon_socket.is_some() {
-            let req = ExploreRequest {
-                worktree_root: Some(self.worktree_root.clone()),
+            return self.explore_req(ExploreRequest {
                 queries: vec![ExploreQuery::Spill {
-                    spill_id: spill_id.to_string(),
+                    spill_id: spill_id.to_owned(),
                     query,
                     offset,
                     limit,
                 }],
                 ..Default::default()
-            };
-            match self.send_daemon(&DaemonRequest::Explore(req))? {
-                DaemonResponse::Explore(resp) => return Ok(serde_json::to_string(&resp)?),
-                DaemonResponse::Error { message } => anyhow::bail!("{message}"),
-                other => anyhow::bail!("unexpected daemon response: {other:?}"),
-            }
+            });
         }
+        self.bump_call()?;
+        let page = self.read_spill(spill_id, query.as_deref(), offset, limit)?;
+        Ok(serde_json::to_string(&page)?)
+    }
+
+    fn read_spill(
+        &self,
+        spill_id: &str,
+        query: Option<&str>,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<olem_proto::SpillPage> {
         let db = self
             .db_path
             .clone()
             .unwrap_or_else(|| discover_repo(&self.worktree_root).db_path());
-        let page = olem_store::query_spill_readonly(
+        olem_store::query_spill_readonly(
             &db,
             spill_id,
-            query.as_deref(),
+            query,
             offset.unwrap_or(0),
             limit.unwrap_or(5),
-        )?;
-        Ok(serde_json::to_string(&page)?)
+        )
     }
 
     /// Parses `source` natively (Tree-sitter + retained Rust heap payload) and holds the resulting

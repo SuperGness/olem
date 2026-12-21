@@ -1,4 +1,3 @@
-use anyhow::Result;
 use olem_proto::{FIREWALL_SPILL_THRESHOLD_BYTES, FIREWALL_SUMMARY_TARGET_BYTES};
 use olem_store::StoreHandle;
 use regex::Regex;
@@ -7,6 +6,7 @@ use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
 mod context;
+mod diagnostics;
 mod redact;
 pub use context::ContextRedactor;
 pub use redact::{
@@ -70,7 +70,10 @@ fn clip_long_lines_cow(input: &str, max_chars: usize) -> Cow<'_, str> {
 }
 
 #[derive(Debug, Clone)]
-pub struct FoldedLog {
+pub struct FoldedLog<'a> {
+    original: Cow<'a, str>,
+    omitted: bool,
+    clipped: bool,
     pub text: String,
     pub raw_bytes: usize,
     pub folded_bytes: usize,
@@ -86,7 +89,7 @@ pub struct ProcessedOutput {
     pub folded_bytes: usize,
     pub redaction_count: usize,
     pub spill_id: Option<String>,
-    pub total_chunks: Option<usize>,
+    pub spill_warning: Option<String>,
 }
 
 pub use olem_proto::is_sensitive_path;
@@ -121,69 +124,81 @@ pub fn normalize_ansi_and_cr(raw_input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Strips ANSI control sequences and collapses `\r` progress-bar overwrites BEFORE secret
-/// redaction (preventing escape/CR sequences from splitting credentials), then folds repetitive
-/// build/passing-test chatter while recording raw vs folded byte counts.
-pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog {
-    let raw_bytes = raw_input.len();
-    let precleaned = normalize_ansi_and_cr(raw_input);
-    let (cleaned, redaction_count) = redact_secrets_cow(&precleaned);
-
-    let mut out_lines = LogLines::default();
-    let mut folded_noise_lines = 0usize;
-    let mut folded_pass_lines = 0usize;
-    let mut last_line = None;
-    let mut duplicate_count = 0;
-    let mut lines = cleaned
+/// Normalize terminal output and redact once, before either previewing or storing it.
+pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog<'_> {
+    let normalized = normalize_ansi_and_cr(raw_input);
+    let (cleaned, redaction_count) = redact_secrets_cow(&normalized);
+    let original = match cleaned {
+        Cow::Borrowed(_) => normalized,
+        Cow::Owned(text) => Cow::Owned(text),
+    };
+    let mut out = LogLines::default();
+    let mut omitted = false;
+    let mut clipped = false;
+    let mut folded_noise_lines = 0;
+    let mut folded_pass_lines = 0;
+    let mut lines = original
         .lines()
-        .map(|line| {
-            let line = line.trim_end();
-            (line, fold_kind(line.trim_start()))
-        })
+        .map(|line| (line, fold_kind(line.trim())))
         .peekable();
-
     while let Some((line, kind)) = lines.next() {
         if let Some(kind) = kind {
+            let rest = lines.clone();
             let mut count = 1;
-            while lines.next_if(|(_, next)| *next == Some(kind)).is_some() {
+            let mut bytes = line.len();
+            while let Some((next, _)) = lines.next_if(|(_, k)| *k == Some(kind)) {
                 count += 1;
+                bytes += 1 + next.len();
             }
-            match kind {
-                FoldKind::Build if count < 3 => {}
-                FoldKind::Build => {
-                    out_lines.push(format!("[folded {count} build/progress lines]"));
-                    folded_noise_lines += count;
+            // A long build must not subsidize a larger marker for a single short test.
+            if count > 1 {
+                let (label, total) = match kind {
+                    FoldKind::Build => ("build/progress", &mut folded_noise_lines),
+                    FoldKind::Pass => ("passing test", &mut folded_pass_lines),
+                };
+                let notice = format!("[folded {count} {label} lines]");
+                if notice.len() < bytes {
+                    out.push(notice);
+                    *total += count;
+                    omitted = true;
+                    continue;
                 }
-                FoldKind::Pass => {
-                    out_lines.push(format!("[folded {count} passing test lines]"));
-                    folded_pass_lines += count;
-                }
+            }
+            clipped |= out.push_clipped(line);
+            for (next, _) in rest.take(count - 1) {
+                clipped |= out.push_clipped(next);
             }
             continue;
         }
-        let clipped = clip_line(line, MAX_SINGLE_LINE_CHARS);
-        if !line.is_empty() && last_line.as_ref() == Some(&clipped) {
-            duplicate_count += 1;
+        clipped |= out.push_clipped(line);
+        // Compare whole lines. Different values can have the same clipped preview.
+        if line.is_empty()
+            || lines.peek().is_none_or(|(next, _)| *next != line)
+            || is_error_marker_line(line)
+        {
             continue;
         }
-        if duplicate_count > 0 {
-            out_lines.push(format!("  [repeated {duplicate_count} more times]"));
-            duplicate_count = 0;
+        let mut repeats = 0;
+        while lines.next_if(|(next, _)| *next == line).is_some() {
+            repeats += 1;
         }
-        out_lines.push(&clipped);
-        last_line = Some(clipped);
+        let notice = format!("  [repeated {repeats} more times]");
+        if notice.len() + 1 < repeats * (line.len() + 1) {
+            out.push(notice);
+            omitted = true;
+        } else {
+            for _ in 0..repeats {
+                out.push(line);
+            }
+        }
     }
-    if duplicate_count > 0 {
-        out_lines.push(format!("  [repeated {duplicate_count} more times]"));
-    }
-
-    let text = out_lines.text;
-    let folded_bytes = text.len();
-
     FoldedLog {
-        text,
-        raw_bytes,
-        folded_bytes,
+        original,
+        omitted,
+        clipped,
+        raw_bytes: raw_input.len(),
+        folded_bytes: out.text.len(),
+        text: out.text,
         folded_noise_lines,
         folded_pass_lines,
         redaction_count,
@@ -197,6 +212,12 @@ struct LogLines {
 }
 
 impl LogLines {
+    fn push_clipped(&mut self, line: &str) -> bool {
+        let preview = clip_line(line, MAX_SINGLE_LINE_CHARS);
+        self.push(&preview);
+        matches!(preview, Cow::Owned(_))
+    }
+
     fn push(&mut self, line: impl AsRef<str>) {
         if self.started {
             self.text.push('\n');
@@ -273,6 +294,10 @@ fn fold_kind(trimmed: &str) -> Option<FoldKind> {
 }
 
 fn is_error_marker_line(line: &str) -> bool {
+    diagnostics::protected(line) || generic_error_marker(line)
+}
+
+fn generic_error_marker(line: &str) -> bool {
     line.contains("error[")
         || starts_with_ascii_ignore_case(line, b"error:")
         || line.contains(" ... FAILED")
@@ -284,53 +309,78 @@ fn is_error_marker_line(line: &str) -> bool {
         || contains_ascii_ignore_case(line, b"traceback (most recent call last)")
 }
 
-/// Full firewall pipeline:
-/// 1. Redact secrets first (guaranteeing neither return payload nor spill DB contains plaintext credentials).
-/// 2. Apply RTK semantic folding and measure raw vs folded bytes.
-/// 3. If folded output exceeds 8 KB, store in SQLite FTS5 (`olem-store`) and return a ~4 KB
-///    RRF summary + `spill_id` that always preserves the first error location.
+/// Failure logs may be shortened again when rendered as an MCP response.
+pub const VERIFY_FAILURE_PREVIEW_BYTES: usize = 3_000;
+
+#[derive(Clone, Copy)]
+pub enum LogSource {
+    Exec,
+    Verify { passed: bool, zero_tests: bool },
+}
+
+/// Only successful verification may discard passing-test chatter. A generic
+/// command can return useful data even on success, such as a single JSON line.
 pub async fn process_output(
     store: Option<&StoreHandle>,
-    source: &str,
+    source: LogSource,
     raw_output: &str,
-    query_hint: Option<&str>,
-) -> Result<ProcessedOutput> {
-    let folded = redact_and_fold_log(raw_output);
-    let mut output = ProcessedOutput {
-        text: folded.text,
-        raw_bytes: folded.raw_bytes,
-        folded_bytes: folded.folded_bytes,
-        redaction_count: folded.redaction_count,
-        spill_id: None,
-        total_chunks: None,
+) -> ProcessedOutput {
+    let (name, limit, keep_folds) = match source {
+        LogSource::Exec => ("olem_exec", FIREWALL_SPILL_THRESHOLD_BYTES, true),
+        LogSource::Verify {
+            zero_tests: true, ..
+        } => ("olem_verify", 0, true),
+        LogSource::Verify { passed: false, .. } => {
+            ("olem_verify", VERIFY_FAILURE_PREVIEW_BYTES, true)
+        }
+        LogSource::Verify { passed: true, .. } => {
+            ("olem_verify", FIREWALL_SPILL_THRESHOLD_BYTES, false)
+        }
     };
-    if output.folded_bytes <= FIREWALL_SPILL_THRESHOLD_BYTES {
-        return Ok(output);
-    }
-    let (compact, _) = fold_similar_runs(&output.text);
-    let fits = compact.len() <= FIREWALL_SPILL_THRESHOLD_BYTES;
+    let folded = redact_and_fold_log(raw_output);
+    let oversized = folded.folded_bytes > FIREWALL_SPILL_THRESHOLD_BYTES;
+    let mut text = if oversized {
+        fold_similar_runs(&folded.text).0
+    } else {
+        folded.text
+    };
+    let mut spill = None;
+    let mut spill_warning = None;
     let mut excerpts = Vec::new();
-    if let Some(store) = store {
-        // Always persist the complete redacted log, even if its preview fits.
-        let chunks: Arc<[String]> = olem_store::chunk_spill_text(&output.text).into();
-        let meta = store
+    let original = folded
+        .original
+        .strip_suffix('\n')
+        .unwrap_or(&folded.original);
+    let needs_recovery =
+        oversized || text.len() > limit || folded.clipped || (keep_folds && folded.omitted);
+    // Include the line terminator and next_unique_id("spill") in the comparison.
+    const HINT_BYTES: usize = "\nspill_id=spill-".len() + 16;
+    let prefer_original = original.len() <= limit && text.len() + HINT_BYTES >= original.len();
+    if needs_recovery
+        && !prefer_original
+        && let Some(store) = store
+    {
+        // Archive the normalized, redacted log before shortening any lines.
+        let safe = &folded.original;
+        let chunks: Arc<[String]> = olem_store::chunk_spill_text(safe).into();
+        match store
             .spill_put_prechunked(
-                source,
-                olem_store::blake3_hex(output.text.as_bytes()),
-                output.text.len(),
+                name,
+                olem_store::blake3_hex(safe.as_bytes()),
+                safe.len(),
                 Arc::clone(&chunks),
             )
-            .await?;
-        output.spill_id = Some(meta.spill_id);
-        output.total_chunks = Some(meta.total_chunks);
-        if !fits {
-            let query = query_hint
-                .filter(|q| !q.trim().is_empty())
-                .unwrap_or("error FAILED panicked assertion");
+            .await
+        {
+            Ok(metadata) => spill = Some(metadata),
+            Err(error) => spill_warning = Some(format!("stage=log_spill source={name}: {error:#}")),
+        }
+        if spill.is_some() && text.len() > FIREWALL_SPILL_THRESHOLD_BYTES {
             let refs: Vec<_> = chunks.iter().map(String::as_str).collect();
-            for (idx, score) in olem_store::score_spill_chunks(&refs, query)
-                .into_iter()
-                .take(2)
+            for (idx, score) in
+                olem_store::score_spill_chunks(&refs, "error FAILED panicked assertion timeout")
+                    .into_iter()
+                    .take(2)
             {
                 excerpts.push(olem_proto::SpillChunkView {
                     chunk_index: idx,
@@ -340,16 +390,31 @@ pub async fn process_output(
             }
         }
     }
-    if fits || store.is_none() {
-        output.folded_bytes = compact.len().min(output.folded_bytes);
+    if needs_recovery
+        && spill.is_none()
+        && (original.len() <= limit || matches!(source, LogSource::Exec))
+    {
+        // Keep the command's actual outcome even if the recovery store is unavailable.
+        text = original.to_owned();
+    } else if text.len() > FIREWALL_SPILL_THRESHOLD_BYTES {
+        let meta = spill
+            .as_ref()
+            .map(|m| (m.spill_id.as_str(), m.total_chunks));
+        let summary = build_bounded_summary(&text, meta, &excerpts);
+        text = if summary.len() < text.len() {
+            summary
+        } else {
+            focus_failure_windows(&text, FIREWALL_SUMMARY_TARGET_BYTES)
+        };
     }
-    output.text = if fits {
-        compact
-    } else {
-        let spill = output.spill_id.as_deref().zip(output.total_chunks);
-        build_bounded_summary(&compact, spill, &excerpts)
-    };
-    Ok(output)
+    ProcessedOutput {
+        raw_bytes: folded.raw_bytes,
+        folded_bytes: text.len(),
+        text,
+        redaction_count: folded.redaction_count,
+        spill_id: spill.map(|m| m.spill_id),
+        spill_warning,
+    }
 }
 
 const MIN_SIMILAR_RUN_LINES: usize = 5;
@@ -446,15 +511,25 @@ fn failure_anchor_priority(line: &str) -> Option<u8> {
     {
         return Some(2);
     }
-    is_error_marker_line(line).then_some(3)
+    generic_error_marker(line).then_some(3)
 }
 
-/// Show the head, tail and up to three failures, prioritizing the first
-/// compiler error or panic when the surrounding lines exceed the byte limit.
+/// Show representative tool diagnostics or up to three failure windows, prioritizing
+/// the first compiler error or panic when the surrounding lines exceed the byte limit.
 pub fn focus_failure_windows(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
+    let with_tail = |mut preview: String| {
+        if let Some(last) = text.lines().next_back()
+            && preview.len() + last.len() < max_bytes
+            && !preview.contains(last.trim())
+        {
+            preview.push('\n');
+            preview.push_str(last);
+        }
+        preview
+    };
     let lines: Vec<_> = text.lines().collect();
     let n = lines.len();
     let mut by_priority = [Vec::new(), Vec::new(), Vec::new()];
@@ -465,6 +540,11 @@ pub fn focus_failure_windows(text: &str, max_bytes: usize) -> String {
     }
     let mut candidates = by_priority.into_iter().flatten().peekable();
     let primary = candidates.peek().copied();
+    if diagnostics::may_contain_diagnostics(text)
+        && let Some(summary) = diagnostics::summary(&lines, primary, max_bytes)
+    {
+        return with_tail(summary);
+    }
     let mut windows: Vec<std::ops::Range<usize>> = Vec::new();
     for i in candidates {
         if windows.iter().any(|range| range.contains(&i)) {
@@ -602,13 +682,32 @@ fn build_bounded_summary(
 
     if let Some((spill_id, total_chunks)) = spill_meta {
         top_sections.push(format!(
-            r#"[Spill Summary] Stored {} bytes in {total_chunks} chunks. Use olem_explore with {{"queries":[{{"kind":"spill","spill_id":"{spill_id}"}}]}}. Add query=..., offset=..., limit=... to the spill item to filter and page by chunk (offset starts at 0)."#,
-            folded_text.len()
+            r#"[Spill Summary] Stored {total_chunks} redacted chunks. Use olem_explore with {{"queries":[{{"kind":"spill","spill_id":"{spill_id}"}}]}}. Add query=..., offset=..., limit=... to the spill item to filter and page by chunk (offset starts at 0)."#
         ));
     }
 
-    // Lossless top file skeleton: NEVER drop matched/changed file paths!
-    let file_groups = extract_file_groups(folded_text);
+    let first_error = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| failure_anchor_priority(l).map(|p| (p, i)))
+        .min()
+        .map(|(_, i)| i);
+    // File-list previews have their own lossless path contract. Diagnostic logs
+    // already include locations, so avoid listing every affected file again.
+    let preview_budget = FIREWALL_SUMMARY_TARGET_BYTES * 3 / 5;
+    let diagnostics = if !diagnostics::may_contain_diagnostics(folded_text)
+        || folded_text.contains("=== Slice ")
+        || folded_text.contains("=== Outline ")
+    {
+        None
+    } else {
+        diagnostics::summary(&lines, first_error, preview_budget)
+    };
+    let file_groups = if diagnostics.is_some() {
+        Vec::new()
+    } else {
+        extract_file_groups(folded_text)
+    };
     if !file_groups.is_empty() {
         let mut skel = format!(
             "--- File Skeleton ({} files, lossless) ---",
@@ -621,13 +720,10 @@ fn build_bounded_summary(
     }
 
     // U-shaped TOP priority: First error window (guaranteed locatable)
-    let first_error = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| failure_anchor_priority(l).map(|p| (p, i)))
-        .min()
-        .map(|(_, i)| i);
-    if let Some(err_idx) = first_error {
+    let has_diagnostics = diagnostics.is_some();
+    if let Some(summary) = diagnostics {
+        top_sections.push(summary);
+    } else if let Some(err_idx) = first_error {
         let start = err_idx.saturating_sub(2);
         let end = (err_idx + 18).min(lines.len());
         let mut snippet = String::from("--- First Error Context ---\n");
@@ -639,7 +735,11 @@ fn build_bounded_summary(
                 clip_line(l, MAX_SINGLE_LINE_CHARS)
             );
         }
-        top_sections.push(snippet.trim_end().to_string());
+        if file_groups.is_empty() && snippet.len() > preview_budget {
+            top_sections.push(focus_failure_windows(folded_text, preview_budget));
+        } else {
+            top_sections.push(snippet.trim_end().to_string());
+        }
     } else if !file_groups.is_empty() {
         // Fair per-file preview budget so file #1 never starves subsequent files!
         let top_bytes: usize = top_sections.iter().map(|s| s.len() + 2).sum();
@@ -667,6 +767,7 @@ fn build_bounded_summary(
         }
     } else {
         let head = clip_rows(&lines[..lines.len().min(20)]);
+        let head = &head[..head.floor_char_boundary(preview_budget)];
         top_sections.push(format!("--- Head ---\n{head}"));
     }
 
@@ -714,12 +815,26 @@ fn build_bounded_summary(
         None
     };
 
-    // Paths and the final test result take priority over previews.
+    // Fit grouped diagnostics in one MCP preview so the renderer never counts
+    // examples and search excerpts a second time. File lists retain all paths.
+    let budget = if has_diagnostics {
+        VERIFY_FAILURE_PREVIEW_BYTES
+    } else {
+        FIREWALL_SUMMARY_TARGET_BYTES
+    };
     let top_bytes =
         top_sections.iter().map(String::len).sum::<usize>() + top_sections.len().saturating_sub(1);
+    let bottom = bottom.map(|mut text| {
+        if file_groups.is_empty() {
+            let available = budget.saturating_sub(top_bytes + 2);
+            let start = text.ceil_char_boundary(text.len().saturating_sub(available));
+            text.drain(..start);
+        }
+        text
+    });
     let frame_bytes = top_bytes + bottom.as_ref().map_or(0, |b| b.len() + 2);
     let mut middle = middle_sections.join("\n");
-    let available = FIREWALL_SUMMARY_TARGET_BYTES.saturating_sub(frame_bytes + 2);
+    let available = budget.saturating_sub(frame_bytes + 2);
     if middle.len() > available {
         let end = if available < 64 {
             0
@@ -750,6 +865,35 @@ pub fn order_u_shaped(top: Vec<String>, middle: Vec<String>, bottom: Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_groups_keep_their_content_when_a_notice_would_be_longer() {
+        for input in [
+            "PASS a",
+            "ok\nok",
+            "✓ a\n✓ b",
+            "Compiling a",
+            "Checking a\nChecking b",
+        ] {
+            let log = redact_and_fold_log(input);
+            assert_eq!(log.text, input);
+            assert_eq!(log.folded_bytes, input.len());
+            assert_eq!((log.folded_noise_lines, log.folded_pass_lines), (0, 0));
+        }
+        let input = format!(
+            "{}PASS a\nerror: oops\nx\nx",
+            "Compiling item v1.2.3\n".repeat(30)
+        );
+        let log = redact_and_fold_log(&input);
+        assert_eq!(log.folded_noise_lines, 30);
+        assert!(
+            log.text.ends_with("PASS a\nerror: oops\nx\nx"),
+            "{}",
+            log.text
+        );
+        assert_eq!(log.folded_bytes, log.text.len());
+        assert!(log.folded_bytes < input.len());
+    }
 
     #[test]
     fn redacts_secrets_and_folds_verbose_build_noise() {
@@ -815,6 +959,34 @@ mod tests {
                 "{summary}"
             );
         }
+    }
+
+    #[test]
+    fn log_headings_do_not_hide_later_failures() {
+        let log = format!(
+            "$ check\n--- Diagnostics ---\n\n{}error: critical failure\n{}",
+            "initializing\n".repeat(80),
+            "cleanup\n".repeat(80)
+        );
+        assert!(focus_failure_windows(&log, 300).contains("error: critical failure"));
+    }
+
+    #[test]
+    fn summary_keeps_multibyte_failure_logs_within_budget() {
+        let long = (0..30)
+            .map(|i| format!("{} {i}\n", "明".repeat(350)))
+            .collect::<String>();
+        let log =
+            format!("{long}error[E0308]: mismatched types\n{long}test result: FAILED. 1 failed\n");
+        let summary = build_bounded_summary(&log, Some(("sp-1", 30)), &[]);
+        assert!(
+            summary.len() <= FIREWALL_SUMMARY_TARGET_BYTES,
+            "{} bytes",
+            summary.len()
+        );
+        assert!(summary.contains("sp-1"));
+        assert!(summary.contains("error[E0308]: mismatched types"));
+        assert!(summary.ends_with("test result: FAILED. 1 failed"));
     }
 
     #[test]
@@ -892,6 +1064,7 @@ mod tests {
             spill_id: "sp-1".into(),
             total_chunks: 4,
             offset: 0,
+            next_offset: Some(2),
             chunks: vec![
                 olem_proto::SpillChunkView {
                     chunk_index: 0,

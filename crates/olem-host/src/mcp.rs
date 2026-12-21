@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::daemon::{DaemonClient, DaemonSessionClient, PendingExploreAck};
-use crate::engine::{KeyedAsyncLocks, OlemEngine, PendingSliceCommit, weak_async_lock};
+use crate::engine::{KeyedAsyncLocks, OlemEngine, PendingExploreCommit, weak_async_lock};
 use crate::followup::{
     AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES, apply_failure_slice_requests, attachable_slices,
     edit_locations, impact_followup_slice_requests, is_hop2_detail, verify_failure_slice_requests,
@@ -1119,11 +1119,11 @@ fn format_cmds_backticked(targets: &[String]) -> String {
     if targets.is_empty() {
         "`<none>`".to_string()
     } else {
-        targets
-            .iter()
-            .map(|c| format!("`{c}`"))
-            .collect::<Vec<_>>()
-            .join(" && ")
+        let joined = targets.join("` && `");
+        format!(
+            "`{}`",
+            olem_firewall::clip_long_line(&joined, olem_firewall::MAX_SINGLE_LINE_CHARS)
+        )
     }
 }
 
@@ -1139,7 +1139,10 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         let uncov = if v.uncovered_scope.is_empty() {
             "none listed".into()
         } else {
-            v.uncovered_scope.join(", ")
+            olem_firewall::clip_long_line(
+                &v.uncovered_scope.join(", "),
+                olem_firewall::MAX_SINGLE_LINE_CHARS,
+            )
         };
         let total = v.executed_test_count.unwrap_or(0);
         lines.push(format!(
@@ -1165,7 +1168,13 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         let uncov_str = if v.uncovered_scope.is_empty() {
             "uncovered=none".to_string()
         } else {
-            format!("uncovered=[{}]", v.uncovered_scope.join(", "))
+            format!(
+                "uncovered=[{}]",
+                olem_firewall::clip_long_line(
+                    &v.uncovered_scope.join(", "),
+                    olem_firewall::MAX_SINGLE_LINE_CHARS
+                )
+            )
         };
         let flags: Vec<&str> = [
             v.snapshot_isolated.then_some("isolated snapshot"),
@@ -1210,7 +1219,10 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         ));
         let cleaned = strip_zero_test_cargo_blocks(strip_verify_internal_banners(&v.output));
         let focused = if !cleaned.trim().is_empty() {
-            let f = olem_firewall::focus_failure_windows(cleaned.trim(), 3_000);
+            let f = olem_firewall::focus_failure_windows(
+                cleaned.trim(),
+                olem_firewall::VERIFY_FAILURE_PREVIEW_BYTES,
+            );
             lines.push(f.clone());
             f
         } else {
@@ -1282,9 +1294,11 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
                 }
             }
         }
-        if let Some(ref sid) = v.spill_id {
-            lines.push(format!("spill_id={sid}"));
-        }
+    }
+    if let Some(ref sid) = v.spill_id
+        && !lines.iter().any(|line| line.contains(sid))
+    {
+        lines.push(format!("spill_id={sid}"));
     }
 
     if (!v.passed || v.duration_ms >= 5_000)
@@ -1313,7 +1327,9 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
     }
     for sc in v.shell_checks.iter().filter(|sc| !sc.valid) {
         let err = sc.error.as_deref().unwrap_or("invalid shell syntax");
-        lines.push(format!("shell_check invalid `{}`: {err}", sc.command));
+        let command =
+            olem_firewall::clip_long_line(&sc.command, olem_firewall::MAX_SINGLE_LINE_CHARS);
+        lines.push(format!("shell_check invalid `{command}`: {err}"));
     }
     if let Some(ref mr) = v.mutation_report {
         lines.push(
@@ -1326,6 +1342,39 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         lines.push(format!("warning: {warn}"));
     }
     lines.join("\n")
+}
+
+/// Preserve recovery information even when optional diagnostics and rule lists overflow.
+fn fit_verify_text(text: &mut String, report: Option<&VerifyResponse>, cap: usize) {
+    if text.len() <= cap {
+        return;
+    }
+    const NOTICE: &str = "\n… [verify log truncated to fit budget]";
+    let id = report.and_then(|v| v.spill_id.as_deref());
+    let warning = report
+        .and_then(|v| v.persistence_warning.as_deref())
+        .map(|w| {
+            let safe = redact_secrets_keep_lines(w).0;
+            olem_firewall::clip_long_line(&safe, 120)
+        });
+    let reserve = NOTICE.len()
+        + id.map_or(0, |s| s.len() + "\nspill_id=".len())
+        + warning
+            .as_ref()
+            .map_or(0, |w| w.len() + "\nwarning: ".len());
+    text.truncate(text.floor_char_boundary(cap.saturating_sub(reserve)));
+    if let Some(id) = id
+        && !text.contains(id)
+    {
+        text.push_str(&format!("\nspill_id={id}"));
+    }
+    if let Some(warning) = warning
+        && !text.contains(&warning)
+    {
+        text.push_str(&format!("\nwarning: {warning}"));
+    }
+    text.push_str(NOTICE);
+    text.truncate(text.floor_char_boundary(cap));
 }
 
 pub fn render_apply_mcp_text(resp: &ApplyResponse) -> String {
@@ -1433,18 +1482,11 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         let base_so_far: usize = lines.iter().map(|l| l.len() + 1).sum();
         let details_reserve = details_line.as_ref().map_or(0, |d| d.len() + 1) + 256;
         let max_verify_bytes = cap.saturating_sub(base_so_far + details_reserve).max(320);
-        if verify_line.len() > max_verify_bytes {
-            let cut = truncate_utf8_bytes_clean(&verify_line, max_verify_bytes.saturating_sub(48));
-            verify_line = format!("{cut}\n… [verify log truncated to fit budget]");
-            if let Some(sid) = resp
-                .verify_report
-                .as_ref()
-                .and_then(|v| v.spill_id.as_deref())
-                && !verify_line.contains(sid)
-            {
-                verify_line.push_str(&format!("\nspill_id={sid}"));
-            }
-        }
+        fit_verify_text(
+            &mut verify_line,
+            resp.verify_report.as_ref(),
+            max_verify_bytes,
+        );
     }
     lines.push(verify_line);
     if let Some(det) = details_line {
@@ -1782,6 +1824,35 @@ pub(crate) fn write_matches<'a, W: fmt::Write + ?Sized>(
     Ok(())
 }
 
+pub(crate) fn write_spill_page<W: fmt::Write + ?Sized>(
+    out: &mut W,
+    page: &olem_proto::SpillPage,
+    count: usize,
+) -> fmt::Result {
+    write!(
+        out,
+        "=== SpillPage [spill_id={} offset={}/{}",
+        page.spill_id, page.offset, page.total_chunks
+    )?;
+    let next = if count < page.chunks.len() {
+        Some(page.offset + count)
+    } else {
+        page.next_offset
+    };
+    if let Some(offset) = next {
+        write!(out, " next_offset={offset}")?;
+    }
+    out.write_str("] ===")?;
+    for ch in &page.chunks[..count] {
+        write!(
+            out,
+            "\n--- chunk #{} (score={:.2}) ---\n{}",
+            ch.chunk_index, ch.score, ch.content
+        )?;
+    }
+    Ok(())
+}
+
 fn write_explore_item_text<W: fmt::Write + ?Sized>(
     out: &mut W,
     item: &ExploreResultItem,
@@ -1868,20 +1939,7 @@ fn write_explore_item_text<W: fmt::Write + ?Sized>(
                 write_slice_section(out, s)?;
             }
         }
-        ExploreResultItem::Spill(page) => {
-            write!(
-                out,
-                "=== SpillPage [spill_id={} offset={}/{}] ===",
-                page.spill_id, page.offset, page.total_chunks
-            )?;
-            for ch in &page.chunks {
-                write!(
-                    out,
-                    "\n--- chunk #{} (score={:.2}) ---\n{}",
-                    ch.chunk_index, ch.score, ch.content
-                )?;
-            }
-        }
+        ExploreResultItem::Spill(page) => write_spill_page(out, page, page.chunks.len())?,
         ExploreResultItem::Spilled {
             label,
             spill_id,
@@ -3176,7 +3234,19 @@ fn render_impact_u_shaped_capped_with_delivered(
         },
     );
     if let Some(ref vr) = resp.verify_report {
-        out.push(render_verify_mcp_text(vr), None);
+        // Fit the graph and its delivered source spans around the verification result.
+        let mut verify = render_verify_mcp_text(vr);
+        if out.sections.is_empty() && resp.warnings.is_empty() && resp.analysis.is_none() {
+            fit_verify_text(&mut verify, Some(vr), cap);
+            return (verify, Vec::new());
+        }
+        fit_verify_text(&mut verify, Some(vr), cap - cap / 3);
+        let (mut text, delivered) = out.finish(resp, cap.saturating_sub(verify.len() + 2));
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&verify);
+        return (text, delivered);
     }
     out.finish(resp, cap)
 }
@@ -4024,7 +4094,7 @@ impl ExecutionBackend {
 }
 
 enum PendingAttachment {
-    Direct(Arc<OlemEngine>, PendingSliceCommit),
+    Direct(Arc<OlemEngine>, PendingExploreCommit),
     Daemon(PendingExploreAck),
 }
 
@@ -4604,9 +4674,10 @@ impl OlemMcpServer {
                 {
                     eprintln!("[olem] verification completed but progress not saved: {e:#}");
                 }
+                let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
                 let mut text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
+                fit_verify_text(&mut text, Some(&resp), cap);
                 if !resp.passed {
-                    let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
                     let rem = cap.saturating_sub(text.len() + 4);
                     let slices = self
                         .read_followup_slice_requests(
@@ -4625,6 +4696,7 @@ impl OlemMcpServer {
                     if covered && let Some(d) = resp.diagnostic_snapshot.as_mut() {
                         d.source_slice.clear();
                         text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
+                        fit_verify_text(&mut text, Some(&resp), cap);
                     }
                     let delivered = append_slices_within_cap(&mut text, &slices.slices, cap);
                     slices.confirm(&delivered).await;
@@ -8547,6 +8619,52 @@ export function outer(c:any){dynamic(c);}"#,
         assert_eq!(out_mixed.slices.len(), 3);
         assert_eq!(srv.session_followup_batch_calls(), (2, 1));
         engine.shutdown().await;
+    }
+
+    #[test]
+    fn verify_and_impact_keep_failure_status_and_recovery_under_the_host_cap() {
+        let cap = olem_proto::DSH_TOTAL_INLINE_CAP_BYTES;
+        let v: VerifyResponse = serde_json::from_value(json!({
+            "passed":false, "exit_code":9, "scope":"affected", "toolchain":"custom-shell",
+            "executed_targets":[format!("python3 -c '{}'", "长".repeat(4000))],
+            "selection_rationale":"explicit", "raw_bytes":12000, "folded_bytes":400,
+            "output":"error: payment mismatch", "snapshot_isolated":true, "duration_ms":100,
+            "spill_id":"spill-test-continue", "persistence_warning":"receipt write failed"
+        }))
+        .unwrap();
+        let check = |text: String| {
+            assert!(text.len() <= cap, "{} > {cap}", text.len());
+            for token in [
+                "verify FAILED",
+                "exit=9",
+                "error: payment mismatch",
+                "spill-test-continue",
+                "receipt write failed",
+            ] {
+                assert!(text.contains(token), "missing {token} in {text}");
+            }
+        };
+        check(render_verify_mcp_text(&v));
+        let mut v = v;
+        v.rule_results.push(olem_proto::VerifyRuleResult {
+            name: "integration".into(),
+            kind: "checks".into(),
+            status: olem_proto::VerifyRuleStatus::Skipped,
+            reason: Some("长说明".repeat(1500)),
+            executed_commands: vec![],
+            tests: vec![],
+            exit_code: None,
+        });
+        let mut text = render_verify_mcp_text(&v);
+        assert!(text.len() > cap);
+        fit_verify_text(&mut text, Some(&v), cap);
+        check(text);
+        let impact = ImpactResponse {
+            warnings: vec!["long dependency warning ".repeat(500)],
+            verify_report: Some(v),
+            ..Default::default()
+        };
+        check(render_impact_u_shaped_capped(&impact, cap));
     }
 
     #[test]

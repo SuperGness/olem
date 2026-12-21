@@ -25,6 +25,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 pub const CURRENT_SCHEMA_VERSION: i32 = 6;
 
 const SPILL_CHUNK_TARGET_BYTES: usize = 1200;
+/// One returned spill page. Both byte columns hold its unchanged payload length.
+pub const SPILL_READ_TOOL: &str = "olem_spill_read";
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 const WRITER_STEP_BUSY_TIMEOUT_MS: u64 = 15;
 const WRITER_RETRY_BACKOFF_MS: u64 = 20;
@@ -349,6 +351,8 @@ pub struct ToolTelemetryTotals {
     pub raw_bytes: u64,
     pub folded_bytes: u64,
     pub saved_log_bytes: u64,
+    pub expanded_log_bytes: u64,
+    pub expanded_log_events: usize,
     pub redaction_count: u64,
 }
 
@@ -367,6 +371,11 @@ impl ToolTelemetryTotals {
             raw_bytes: sum(self.raw_bytes, other.raw_bytes)?,
             folded_bytes: sum(self.folded_bytes, other.folded_bytes)?,
             saved_log_bytes: sum(self.saved_log_bytes, other.saved_log_bytes)?,
+            expanded_log_bytes: sum(self.expanded_log_bytes, other.expanded_log_bytes)?,
+            expanded_log_events: self
+                .expanded_log_events
+                .checked_add(other.expanded_log_events)
+                .context("telemetry_events count overflow")?,
             redaction_count: sum(self.redaction_count, other.redaction_count)?,
         };
         Ok(())
@@ -1631,6 +1640,8 @@ impl StoreHandle {
                         raw_bytes: event.raw_bytes,
                         folded_bytes: event.folded_bytes,
                         saved_log_bytes: event.raw_bytes.saturating_sub(event.folded_bytes),
+                        expanded_log_bytes: event.folded_bytes.saturating_sub(event.raw_bytes),
+                        expanded_log_events: usize::from(event.folded_bytes > event.raw_bytes),
                         redaction_count: event.redaction_count,
                     })
             })?;
@@ -2564,12 +2575,14 @@ fn db_spill_query(
         };
     let limit = limit.clamp(1, 50);
     let query = query.unwrap_or_default().trim();
-    let chunks = if offset >= total_chunks {
+    // A filtered page can end well before the last physical chunk.
+    let fetch = limit + 1;
+    let mut chunks = if offset >= total_chunks {
         Vec::new()
     } else if query.is_empty() {
         read(
             "SELECT chunk_index, 1.0, content FROM spill_chunks WHERE spill_id = ?1 ORDER BY chunk_index LIMIT ?2 OFFSET ?3",
-            params![spill_id, limit, offset],
+            params![spill_id, fetch, offset],
         )?
     } else if let Some(terms) = build_trigram_fts_query(query) {
         let (lo, hi): (i64, i64) = conn
@@ -2580,20 +2593,23 @@ fn db_spill_query(
              FROM spill_fts_trigram JOIN spill_chunks sc ON sc.rowid = spill_fts_trigram.rowid
              WHERE sc.spill_id = ?1 AND spill_fts_trigram MATCH ?2 AND spill_fts_trigram.rowid BETWEEN ?3 AND ?4
              ORDER BY bm25(spill_fts_trigram), sc.chunk_index LIMIT ?5 OFFSET ?6",
-            params![spill_id, terms, lo, hi, limit, offset],
+            params![spill_id, terms, lo, hi, fetch, offset],
         ).with_context(|| format!("stage=spill_fts spill_id={spill_id}"))?
     } else {
         read(
             "SELECT chunk_index, 1.0 / (61.0 + chunk_index), content FROM spill_chunks
              WHERE spill_id = ?1 AND INSTR(LOWER(content), ?2) > 0 ORDER BY chunk_index LIMIT ?3 OFFSET ?4",
-            params![spill_id, query.to_ascii_lowercase(), limit, offset],
+            params![spill_id, query.to_ascii_lowercase(), fetch, offset],
         )?
     };
     snapshot.commit()?;
+    let next_offset = (chunks.len() > limit).then(|| offset + limit);
+    chunks.truncate(limit);
     Ok(SpillPage {
         spill_id: spill_id.into(),
         total_chunks,
         offset,
+        next_offset,
         chunks,
     })
 }
@@ -3377,6 +3393,32 @@ mod tests {
             store.spill_query(&id, None, 0, 1).await.unwrap().chunks[0].content,
             "marker"
         );
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn spill_next_offset_tracks_matches_instead_of_physical_chunks() {
+        let store = StoreHandle::open(":memory:").unwrap();
+        let body = ["skip", "needle", "skip", "needle", "skip"]
+            .into_iter()
+            .map(|s| format!("{s} {}\n", "x".repeat(800)))
+            .collect::<String>();
+        let id = store.spill_put("verify", body).await.unwrap().spill_id;
+        for query in ["needle", "ne"] {
+            let first = store
+                .spill_query(&id, Some(query.into()), 0, 1)
+                .await
+                .unwrap();
+            assert_eq!(first.chunks.len(), 1);
+            assert_eq!(first.next_offset, Some(1));
+            let last = store
+                .spill_query(&id, Some(query.into()), 1, 1)
+                .await
+                .unwrap();
+            assert_ne!(first.chunks[0].chunk_index, last.chunks[0].chunk_index);
+            assert_eq!(last.next_offset, None);
+            assert_eq!(last.total_chunks, 5);
+        }
         store.shutdown().await;
     }
 

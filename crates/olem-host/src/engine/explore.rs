@@ -1216,7 +1216,6 @@ impl SessionReadPlan {
             hits: ReadRanges::new(),
             peek,
             saved_bytes: 0,
-            telemetry: None,
         };
         for item in &resp.results {
             let ExploreResultItem::Slices { slices } = item else {
@@ -1667,7 +1666,7 @@ impl OlemEngine {
         mut req: ExploreRequest,
         session_id: Option<&str>,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<(ExploreResponse, Option<PendingSliceCommit>)> {
+    ) -> Result<(ExploreResponse, Option<PendingExploreCommit>)> {
         let mut all_outline_paths: Vec<_> = req.checked_outline_paths()?.cloned().collect();
         let mut all_slices = req.checked_slices()?;
 
@@ -1900,46 +1899,78 @@ impl OlemEngine {
 
         self.prepare_redacted_section(&mut resp, &documents).await?;
 
-        let budget_report = if is_pure_spill {
-            None
-        } else {
-            self.apply_explore_budget(
-                &root,
-                &mut resp,
-                &mut pending_dedup,
-                total_cap,
-                req.economic_budget,
-                &documents,
-            )
-            .await?
-        };
+        // CLI/library calls without an output cap retain the requested page size.
+        let budget_report =
+            if is_pure_spill && req.max_inline_bytes.is_none() && !req.economic_budget {
+                None
+            } else {
+                self.apply_explore_budget(
+                    &root,
+                    &mut resp,
+                    &mut pending_dedup,
+                    total_cap,
+                    req.economic_budget,
+                    &documents,
+                )
+                .await?
+            };
 
         documents.check_cancelled()?;
-        let mut commit =
-            pending_dedup.map(|plan| plan.delivered(&resp, &documents, req.internal_peek));
-        let saved_bytes = commit.as_ref().map_or(0, |p| p.saved_bytes);
-        if saved_bytes > 0 || budget_report.is_some() || !resp.redacted_paths.is_empty() {
-            let telemetry = ExploreTelemetry {
-                worktree_id: discover_repo(&root).worktree_id,
-                budget: budget_report,
-                redacted_paths: resp.redacted_paths.len(),
-            };
-            if let Some(pending) = commit.as_mut() {
-                pending.telemetry = Some(telemetry);
-            } else {
-                self.record_explore_telemetry(telemetry, 0);
-            }
+        // Code Mode callbacks feed the script, not the display. Session-bound
+        // follow-up attachments still need an acknowledgement for visible lines.
+        if req.internal_peek && session_id.is_none() {
+            return Ok((resp, None));
         }
-        if !req.defer_session_commit
-            && let Some(pending) = commit.take()
-        {
-            self.commit_slice_dedup(pending);
-        }
+        let slices = pending_dedup.map(|plan| plan.delivered(&resp, &documents, req.internal_peek));
+        let saved_bytes = slices.as_ref().map_or(0, |p| p.saved_bytes);
+        // Only pages surviving the response budget count. A spill-only acknowledgement
+        // must never advance the session's source-read window.
+        let spill_reads: Vec<u64> = resp
+            .results
+            .iter()
+            .filter_map(|item| match item {
+                ExploreResultItem::Spill(page) => {
+                    Some(page.chunks.iter().map(|ch| ch.content.len() as u64).sum())
+                }
+                _ => None,
+            })
+            .collect();
+        let needs_ack = slices.is_some() || !spill_reads.is_empty();
+        let telemetry = (saved_bytes > 0
+            || budget_report.is_some()
+            || !resp.redacted_paths.is_empty()
+            || !spill_reads.is_empty())
+        .then(|| ExploreTelemetry {
+            worktree_id: discover_repo(&root).worktree_id,
+            budget: budget_report,
+            redacted_paths: resp.redacted_paths.len(),
+            spill_reads,
+        });
+        let commit = if req.defer_session_commit && needs_ack {
+            Some(PendingExploreCommit { slices, telemetry })
+        } else {
+            self.commit_explore(PendingExploreCommit { slices, telemetry });
+            None
+        };
         drop(session_slice_guard);
         Ok((resp, commit))
     }
 
     fn record_explore_telemetry(&self, telemetry: ExploreTelemetry, saved_bytes: usize) {
+        for bytes in telemetry.spill_reads {
+            self.store.record_telemetry_nowait(
+                &telemetry.worktree_id,
+                olem_store::SPILL_READ_TOOL,
+                0,
+                bytes,
+                bytes,
+                0,
+                "",
+            );
+        }
+        if saved_bytes == 0 && telemetry.budget.is_none() && telemetry.redacted_paths == 0 {
+            return;
+        }
         let (raw, folded) = telemetry
             .budget
             .as_ref()
@@ -2347,11 +2378,14 @@ impl OlemEngine {
     /// confirm subsets of this exact response, never new paths or ranges.
     pub(crate) fn commit_attached_slices(
         &self,
-        mut pending: PendingSliceCommit,
+        mut commit: PendingExploreCommit,
         delivered: &[(String, usize, usize)],
     ) {
+        let Some(pending) = &mut commit.slices else {
+            return;
+        };
         let mut selected = Vec::new();
-        for (path, key, span) in pending.loaded {
+        for (path, key, span) in std::mem::take(&mut pending.loaded) {
             let visible = delivered
                 .iter()
                 .filter(|(p, _, _)| *p == path)
@@ -2378,14 +2412,17 @@ impl OlemEngine {
         pending.peek = true;
         pending.hits.clear();
         pending.saved_bytes = 0;
-        self.commit_slice_dedup(pending);
+        if let Some(telemetry) = &mut commit.telemetry {
+            telemetry.spill_reads.clear();
+        }
+        self.commit_explore(commit);
     }
 
-    pub(crate) fn commit_slice_dedup(&self, pending: PendingSliceCommit) {
-        let now = now_secs();
-        let shard = pending.shard;
-        {
-            let mut sess = shard.lock();
+    pub(crate) fn commit_explore(&self, commit: PendingExploreCommit) {
+        let mut saved_bytes = 0;
+        if let Some(pending) = commit.slices {
+            let now = now_secs();
+            let mut sess = pending.shard.lock();
             if sess.clear_epoch == pending.observed_clear_epoch {
                 sess.last_active_secs = now;
                 sess.call_seq += 1;
@@ -2406,11 +2443,12 @@ impl OlemEngine {
                     spans.push(range);
                 }
             }
+            saved_bytes = pending.saved_bytes;
+            self.total_dedup_saved_bytes
+                .fetch_add(saved_bytes, Ordering::Relaxed);
         }
-        self.total_dedup_saved_bytes
-            .fetch_add(pending.saved_bytes, Ordering::Relaxed);
-        if let Some(telemetry) = pending.telemetry {
-            self.record_explore_telemetry(telemetry, pending.saved_bytes);
+        if let Some(telemetry) = commit.telemetry {
+            self.record_explore_telemetry(telemetry, saved_bytes);
         }
     }
 

@@ -41,6 +41,18 @@ impl JavaRunner {
     }
 }
 
+/// Return the status a shell would report, including Unix signal termination.
+pub fn shell_exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
 /// Quote one argument for the shell that will execute a verification command.
 pub fn quote_shell_arg(arg: &str) -> String {
     quote_shell_arg_for_platform(arg, cfg!(windows))

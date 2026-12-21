@@ -19,8 +19,8 @@ use tokio::io::{
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 use crate::engine::{
-    DEFAULT_SESSION_ID, OlemEngine, PendingSliceCommit, VerifyStartOutcome, merge_optional_errors,
-    verification_after_commit,
+    DEFAULT_SESSION_ID, OlemEngine, PendingExploreCommit, VerifyStartOutcome,
+    merge_optional_errors, verification_after_commit,
 };
 
 const DEFAULT_DAEMON_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -728,7 +728,7 @@ async fn verify_committed_operation(
             worker.verify(request).await
         } else {
             worker
-                .verify_with_telemetry(&request)
+                .verify_before_fix_clues(&request)
                 .await
                 .map(|(_, report)| report)
         };
@@ -741,7 +741,8 @@ async fn verify_committed_operation(
             .await;
         match result {
             Ok(mut report) => {
-                report.persistence_warning = warning;
+                report.persistence_warning =
+                    merge_optional_errors(report.persistence_warning, warning);
                 DaemonResponse::Verify(report)
             }
             Err(err) => DaemonResponse::Error {
@@ -815,7 +816,7 @@ struct Connection<'a> {
     reader: BufReader<tokio::io::ReadHalf<IpcStream>>,
     session_id: Option<String>,
     // Only the very next frame on this stream can confirm a response.
-    pending: Option<(String, u64, PendingSliceCommit)>,
+    pending: Option<(String, u64, PendingExploreCommit)>,
 }
 
 impl Connection<'_> {
@@ -1008,7 +1009,7 @@ impl Connection<'_> {
                 if let Some(spans) = delivered {
                     engine.commit_attached_slices(pending, &spans);
                 } else {
-                    engine.commit_slice_dedup(pending);
+                    engine.commit_explore(pending);
                 }
                 DaemonResponse::SessionAck {
                     active_sessions: sessions.lock().len(),

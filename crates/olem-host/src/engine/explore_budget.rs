@@ -87,6 +87,81 @@ fn section_total(item: &ExploreResultItem) -> usize {
     }
 }
 
+fn spill_bytes(results: &[ExploreResultItem]) -> usize {
+    results
+        .iter()
+        .filter(|item| matches!(item, ExploreResultItem::Spill(_)))
+        .map(section_total)
+        .sum()
+}
+
+/// Reserve empty answers and retry offsets first. Otherwise a full batch can
+/// lose its last pages and count the dropped retry instructions as savings.
+fn fit_spill_pages(results: &mut [ExploreResultItem], capacity: usize, other: usize) -> Result<()> {
+    let single = results.len() == 1;
+    let mut remaining = capacity;
+    let mut reserved = 0;
+    let mut pages = Vec::new();
+    for item in results {
+        let ExploreResultItem::Spill(page) = item else {
+            continue;
+        };
+        if page.chunks.is_empty() {
+            remaining = remaining.saturating_sub(section_total(item));
+            continue;
+        }
+        let first = text_len(|out| crate::mcp::write_spill_page(out, page, 1)) + JOIN_BYTES;
+        let retry = if first > capacity {
+            let needed = first - JOIN_BYTES;
+            anyhow::ensure!(
+                !single,
+                "stage=explore_budget: one spill chunk requires max_inline_bytes >= {needed}"
+            );
+            format!(
+                "[Retry {} offset={} with max_inline_bytes >= {needed}]",
+                page.spill_id, page.offset
+            )
+        } else {
+            format!("[Retry {} offset={}]", page.spill_id, page.offset)
+        };
+        reserved += retry.len() + JOIN_BYTES;
+        pages.push((item, retry, first));
+    }
+    // Leave up to half for co-requested source before dividing the rest in query order.
+    remaining -= other
+        .min(capacity / 2)
+        .min(remaining.saturating_sub(reserved));
+    let count = pages.len();
+    for (index, (item, retry, first)) in pages.into_iter().enumerate() {
+        let ExploreResultItem::Spill(page) = item else {
+            unreachable!()
+        };
+        let share = remaining / (count - index);
+        reserved -= retry.len() + JOIN_BYTES;
+        let available = remaining.saturating_sub(reserved);
+        let size =
+            |count| text_len(|out| crate::mcp::write_spill_page(out, page, count)) + JOIN_BYTES;
+        let full = page.chunks.len();
+        let used = size(full);
+        if used <= share.min(available) {
+            remaining -= used;
+            continue;
+        }
+        let allot = share.max(first).min(available);
+        if let Some(count) = largest_fitting(1, full, |n| size(n) <= allot) {
+            remaining -= size(count);
+            if count < full {
+                page.chunks.truncate(count);
+                page.next_offset = Some(page.offset + count);
+            }
+        } else {
+            remaining = remaining.saturating_sub(retry.len() + JOIN_BYTES);
+            *item = ExploreResultItem::Note { text: retry };
+        }
+    }
+    Ok(())
+}
+
 fn results_total(results: &[ExploreResultItem]) -> usize {
     results.iter().map(section_total).sum()
 }
@@ -1134,7 +1209,18 @@ impl OlemEngine {
             .flat_map(|plan| plan.deferred_sources.values())
             .map(|sc| sc.estimated_content_bytes + 1)
             .sum();
-        let raw_bytes = explore_response_text_len(resp, root) + deferred_bytes;
+        let mut raw_bytes = explore_response_text_len(resp, root) + deferred_bytes;
+        if raw_bytes > t
+            && resp
+                .results
+                .iter()
+                .any(|item| matches!(item, ExploreResultItem::Spill(_)))
+        {
+            let other = (raw_bytes + JOIN_BYTES).saturating_sub(spill_bytes(&resp.results));
+            fit_spill_pages(&mut resp.results, t + JOIN_BYTES, other)?;
+            // Pagination is not compression. The delivered payload is charged separately.
+            raw_bytes = explore_response_text_len(resp, root) + deferred_bytes;
+        }
         if raw_bytes > t
             && let Some(section) = &mut resp.redacted_section
             && section.len() > t / 2
@@ -1265,7 +1351,9 @@ impl OlemEngine {
         }
         let mut folded = explore_response_text_len(resp, root);
         if folded > t {
+            let page_bytes = spill_bytes(&resp.results);
             fit_remaining_sections(resp, budget)?;
+            raw_bytes -= page_bytes - spill_bytes(&resp.results);
             folded = explore_response_text_len(resp, root);
         }
         Ok(Some(BudgetReport {

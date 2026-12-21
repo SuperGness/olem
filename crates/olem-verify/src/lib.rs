@@ -78,10 +78,15 @@ pub fn check_shell_syntax(cmd: &str) -> ShellCheckResult {
     check_shell_syntax_for_platform(cmd, cfg!(windows))
 }
 
+/// Display text only. The runner, debugger and mutation checks use the original arguments.
+fn command_for_report(cmd: &str) -> String {
+    olem_firewall::redact_secrets_keep_lines(&olem_firewall::normalize_ansi_and_cr(cmd)).0
+}
+
 fn check_shell_syntax_for_platform(cmd: &str, windows: bool) -> ShellCheckResult {
     let error = shell_syntax_error(cmd, windows);
     ShellCheckResult {
-        command: cmd.into(),
+        command: command_for_report(cmd),
         valid: error.is_none(),
         error,
     }
@@ -384,7 +389,10 @@ async fn execute_configured_rules<'a>(
         );
         any_executed = true;
         let outcome = run.execute(&mut sub, None).await?;
-        let executed_commands = run.commands[first..].to_vec();
+        let executed_commands = run.commands[first..]
+            .iter()
+            .map(|cmd| command_for_report(cmd))
+            .collect();
         let status = if outcome.exit == 0 && !outcome.empty {
             VerifyRuleStatus::Passed
         } else {
@@ -498,6 +506,17 @@ async fn run_verify_with_hook_inner(
                  shell_checks,
                  output: String| {
         let raw_bytes = output.len();
+        if let Some(store) = store {
+            store.record_telemetry_nowait(
+                &repo.worktree_id,
+                "olem_verify",
+                0,
+                raw_bytes as u64,
+                raw_bytes as u64,
+                0,
+                toolchain,
+            );
+        }
         VerifyResponse {
             scope: request.scope,
             exit_code,
@@ -938,7 +957,7 @@ async fn run_verify_with_hook_inner(
             final_exit = summary.first_failure_exit.unwrap_or(68);
         }
     }
-    let actual_executed_targets = run.commands.clone();
+    let actual_executed_targets = run.commands;
     let diagnostic_snapshot = if let Some((index, exit, output)) = failure
         && exit != 124
         && !local
@@ -1053,15 +1072,59 @@ async fn run_verify_with_hook_inner(
         plan.extra_uncovered.push(detail);
     }
     let proc_t0 = Instant::now();
+    let mut open_warning = None;
+    let local_store = if local {
+        match StoreHandle::open(repo.db_path()) {
+            Ok(store) => Some(store),
+            Err(err) => {
+                open_warning = Some(format!("stage=verify_store_open: {err:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let store = store.or(local_store.as_ref());
     let processed = process_output(
         store,
-        "olem_verify",
+        olem_firewall::LogSource::Verify {
+            passed: all_passed,
+            zero_tests: zero_tests_executed,
+        },
         &run.output,
-        Some("error FAILED panicked assertion timeout"),
     )
-    .await?;
+    .await;
     let log_clean_ms = run.clean_ns / 1_000_000;
     let log_process_ms = log_clean_ms.saturating_add(proc_t0.elapsed().as_millis() as u64);
+    // Account once at the log boundary, including inline apply and local verification.
+    if let Some(store) = store {
+        let hint_bytes = processed
+            .spill_id
+            .as_ref()
+            .filter(|id| !processed.text.contains(id.as_str()))
+            .map_or(0, |id| "\nspill_id=".len() + id.len());
+        if let Err(err) = store
+            .record_telemetry(
+                &repo.worktree_id,
+                "olem_verify",
+                0,
+                processed.raw_bytes as u64,
+                (processed.folded_bytes + hint_bytes) as u64,
+                processed.redaction_count as u64,
+                &plan.toolchain,
+            )
+            .await
+        {
+            olem_proto::log_daemon_event(
+                "warn",
+                "verify_telemetry_failed",
+                &format!("worktree={} error={err:#}", repo.worktree_id),
+            );
+        }
+    }
+    if let Some(store) = local_store {
+        store.shutdown().await;
+    }
     let phase_timings = VerifyPhaseTimings {
         queue_wait_ms,
         pre_scan_ms,
@@ -1143,7 +1206,10 @@ async fn run_verify_with_hook_inner(
         verified_scope,
         selection_rationale: plan.selection_rationale(),
         toolchain: plan.toolchain,
-        executed_targets: actual_executed_targets,
+        executed_targets: actual_executed_targets
+            .iter()
+            .map(|cmd| command_for_report(cmd))
+            .collect(),
         executed_test_count,
         zero_tests_executed,
         uncovered_scope,
@@ -1165,7 +1231,7 @@ async fn run_verify_with_hook_inner(
         duration_ms: started.elapsed().as_millis() as u64,
         diagnostic_snapshot,
         mutation_report,
-        persistence_warning: None,
+        persistence_warning: processed.spill_warning.or(open_warning),
         phase_timings: Some(phase_timings),
     })
 }
@@ -3027,7 +3093,12 @@ async fn execute_process_without_queue(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to spawn verification command: {label}"))?;
+        .with_context(|| {
+            format!(
+                "failed to spawn verification command: {}",
+                command_for_report(label)
+            )
+        })?;
     let mut tree_guard = VerifyProcessGuard::new(
         &child,
         olem_proto::JobQuotaLimits {
@@ -3052,14 +3123,28 @@ async fn execute_process_without_queue(
     .await;
     match result {
         Ok((wait_res, stdout_res, stderr_res)) => {
-            let status = wait_res
-                .with_context(|| format!("failed waiting on verification command: {label}"))?;
+            let status = wait_res.with_context(|| {
+                format!(
+                    "failed waiting on verification command: {}",
+                    command_for_report(label)
+                )
+            })?;
             tree_guard.disarm();
-            stdout_res.with_context(|| format!("reading verification stdout failed: {label}"))?;
-            stderr_res.with_context(|| format!("reading verification stderr failed: {label}"))?;
+            stdout_res.with_context(|| {
+                format!(
+                    "reading verification stdout failed: {}",
+                    command_for_report(label)
+                )
+            })?;
+            stderr_res.with_context(|| {
+                format!(
+                    "reading verification stderr failed: {}",
+                    command_for_report(label)
+                )
+            })?;
             Ok(CommandRunResult {
                 passed: status.success(),
-                exit_code: status.code().unwrap_or(-1),
+                exit_code: olem_proto::proc_exec::shell_exit_code(status),
                 stdout,
                 stderr,
                 timed_out: false,
@@ -7314,6 +7399,75 @@ fn clone_or_copy_with_meta(
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn verification_keeps_credentials_out_of_command_metadata_without_changing_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        let first = "sample_value_for_explicit_check";
+        let second = "sample_value_for_rule_check";
+        let rules = serde_json::json!({"rules":[{"name":"check","kind":"unit",
+            "commands":[format!("echo password={second} > rule.txt")]
+        }]});
+        fs::write(root.join("olem.verify.json"), rules.to_string()).unwrap();
+        let request = VerifyRequest {
+            commands: vec![format!("echo password={first} > explicit.txt")],
+            rules: true,
+            ..Default::default()
+        };
+        let result = run_local_verify(root, &request).await.unwrap();
+        assert!(result.passed);
+        assert!(
+            fs::read_to_string(root.join("explicit.txt"))
+                .unwrap()
+                .contains(first)
+        );
+        assert!(
+            fs::read_to_string(root.join("rule.txt"))
+                .unwrap()
+                .contains(second)
+        );
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert!(!encoded.contains(first) && !encoded.contains(second));
+        assert!(
+            result
+                .executed_targets
+                .iter()
+                .all(|cmd| cmd.contains(olem_firewall::REDACTED_MARKER))
+        );
+        assert!(
+            result.rule_results[0].executed_commands[0].contains(olem_firewall::REDACTED_MARKER)
+        );
+        let invalid = run_local_verify(
+            root,
+            &VerifyRequest {
+                commands: vec![format!("echo password={first} \0")],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(invalid.exit_code, 2);
+        assert!(!serde_json::to_string(&invalid).unwrap().contains(first));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verify_preserves_the_shell_status_for_signalled_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let response = run_local_verify(
+            dir.path(),
+            &VerifyRequest {
+                commands: vec!["kill -TERM $$".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.exit_code, 128 + libc::SIGTERM);
+        assert!(!response.passed && !response.commands_succeeded);
+    }
+
+    #[tokio::test]
     async fn local_verification_explicitly_persists_writes_and_never_mutates_on_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -7367,6 +7521,19 @@ mod tests {
         .await
         .unwrap();
         assert!(!failed.passed && failed.diagnostic_snapshot.is_none());
+        let repo = discover_repo(root);
+        let store = StoreHandle::open(repo.db_path()).unwrap();
+        let events = store
+            .load_telemetry_events(Some(repo.worktree_id), 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|e| e.tool == "olem_verify"));
+        assert_eq!(
+            events.iter().map(|e| e.raw_bytes).sum::<u64>(),
+            (result.raw_bytes + failed.raw_bytes) as u64
+        );
+        store.shutdown().await;
         assert_eq!(
             std::fs::read_to_string(root.join("base.txt"))
                 .unwrap()

@@ -56,7 +56,13 @@ pub struct LocalOlemGain {
     pub raw_log_bytes: u64,
     pub folded_log_bytes: u64,
     pub log_saved_bytes: u64,
+    pub expanded_log_bytes: u64,
+    pub expanded_log_events: usize,
+    pub spill_reads: usize,
+    pub spill_read_bytes: u64,
+    /// Gross savings retain the published positive-only metric.
     pub total_saved_bytes: u64,
+    pub net_saved_bytes: i128,
     pub redaction_count: u64,
     pub by_tool: BTreeMap<String, ToolTelemetryTotals>,
 }
@@ -69,6 +75,8 @@ pub struct EstimatedLocalSavings {
     pub saved_tokens_log_folding: u64,
     pub total_saved_tokens: u64,
     pub estimated_cost_saved_usd: f64,
+    pub net_saved_tokens: i128,
+    pub net_cost_saved_usd: f64,
     pub formula: String,
 }
 
@@ -245,6 +253,9 @@ pub async fn compute_gain_report(
     let estimated_cost_saved_usd =
         round_usd(total_saved_tokens as f64 * DEFAULT_INPUT_USD_PER_MTOK / 1_000_000.0);
 
+    let net = local_olem.net_saved_bytes;
+    let unit = i128::from(BYTES_PER_TOKEN_ESTIMATE);
+    let net_saved_tokens = net.signum() * ((net.abs() + unit - 1) / unit);
     let estimated = EstimatedLocalSavings {
         provenance: MetricProvenance::Estimated,
         bytes_per_token: BYTES_PER_TOKEN_ESTIMATE,
@@ -252,8 +263,12 @@ pub async fn compute_gain_report(
         saved_tokens_log_folding: saved_tokens_fold,
         total_saved_tokens,
         estimated_cost_saved_usd,
+        net_saved_tokens,
+        net_cost_saved_usd: round_usd(
+            net_saved_tokens as f64 * DEFAULT_INPUT_USD_PER_MTOK / 1_000_000.0,
+        ),
         formula: format!(
-            "ceil(saved_bytes / {BYTES_PER_TOKEN_ESTIMATE}) * ${DEFAULT_INPUT_USD_PER_MTOK:.2}/1M input tokens"
+            "gross sums ceil(bytes / {unit}) per category, net uses signed ceil(abs(gross_bytes - expanded_log_bytes - spill_read_bytes) / {unit}), ${DEFAULT_INPUT_USD_PER_MTOK:.2}/1M input tokens"
         ),
     };
 
@@ -357,21 +372,36 @@ async fn load_local_telemetry(
         .load_telemetry_totals(worktree_id.map(str::to_owned), 50_000)
         .await?;
     let mut total = ToolTelemetryTotals::default();
-    for tool in by_tool.values() {
-        total.add(tool)?;
+    let mut spill_reads = 0;
+    let mut spill_read_bytes = 0;
+    for (name, tool) in &by_tool {
+        if name == olem_store::SPILL_READ_TOOL {
+            spill_reads = tool.events;
+            spill_read_bytes = tool.folded_bytes;
+        } else {
+            total.add(tool)?;
+        }
     }
+    let gross = total
+        .saved_read_bytes
+        .checked_add(total.saved_log_bytes)
+        .context("telemetry_events total saved bytes overflow")?;
     Ok(LocalOlemGain {
         db_path: Some(store.db_path().to_string_lossy().into_owned()),
-        event_count: total.events,
+        event_count: total.events + spill_reads,
         duplicate_read_saved_bytes: total.saved_read_bytes,
         raw_log_bytes: total.raw_bytes,
         folded_log_bytes: total.folded_bytes,
         log_saved_bytes: total.saved_log_bytes,
+        expanded_log_bytes: total.expanded_log_bytes,
+        expanded_log_events: total.expanded_log_events,
+        spill_reads,
+        spill_read_bytes,
         redaction_count: total.redaction_count,
-        total_saved_bytes: total
-            .saved_read_bytes
-            .checked_add(total.saved_log_bytes)
-            .context("telemetry_events total saved bytes overflow")?,
+        total_saved_bytes: gross,
+        net_saved_bytes: i128::from(gross)
+            - i128::from(total.expanded_log_bytes)
+            - i128::from(spill_read_bytes),
         by_tool,
     })
 }
@@ -384,20 +414,35 @@ fn aggregate_local_telemetry(db_path: Option<String>, events: &[TelemetryEvent])
         ..Default::default()
     };
     for ev in events {
-        let saved_log = ev.raw_bytes.saturating_sub(ev.folded_bytes);
-        out.duplicate_read_saved_bytes += ev.saved_read_bytes;
-        out.raw_log_bytes += ev.raw_bytes;
-        out.folded_log_bytes += ev.folded_bytes;
-        out.log_saved_bytes += saved_log;
-        out.redaction_count += ev.redaction_count;
-
         let entry = out.by_tool.entry(ev.tool.clone()).or_default();
         entry.events += 1;
         entry.saved_read_bytes += ev.saved_read_bytes;
         entry.raw_bytes += ev.raw_bytes;
         entry.folded_bytes += ev.folded_bytes;
-        entry.saved_log_bytes += saved_log;
         entry.redaction_count += ev.redaction_count;
+        if ev.tool == olem_store::SPILL_READ_TOOL {
+            out.spill_reads += 1;
+            out.spill_read_bytes += ev.folded_bytes;
+            out.net_saved_bytes -= i128::from(ev.folded_bytes);
+            continue;
+        }
+        out.duplicate_read_saved_bytes += ev.saved_read_bytes;
+        out.raw_log_bytes += ev.raw_bytes;
+        out.folded_log_bytes += ev.folded_bytes;
+        out.redaction_count += ev.redaction_count;
+        out.net_saved_bytes += i128::from(ev.saved_read_bytes) + i128::from(ev.raw_bytes)
+            - i128::from(ev.folded_bytes);
+        if ev.raw_bytes < ev.folded_bytes {
+            let added = ev.folded_bytes - ev.raw_bytes;
+            out.expanded_log_events += 1;
+            out.expanded_log_bytes += added;
+            entry.expanded_log_events += 1;
+            entry.expanded_log_bytes += added;
+        } else {
+            let saved = ev.raw_bytes - ev.folded_bytes;
+            out.log_saved_bytes += saved;
+            entry.saved_log_bytes += saved;
+        }
     }
     out.total_saved_bytes = out.duplicate_read_saved_bytes + out.log_saved_bytes;
     out
@@ -1760,11 +1805,19 @@ pub fn render_gain_terminal(report: &GainReport) -> String {
         report.local_olem.folded_log_bytes
     ));
     out.push_str(&format!(
-        "  Secret redactions    : {}\n",
+        "  Output growth        : {} B ({} events)\n  Spill payload read   : {} B ({} pages)\n  Gross / net saved    : {} B / {} B\n  Secret redactions    : {}\n",
+        report.local_olem.expanded_log_bytes,
+        report.local_olem.expanded_log_events,
+        report.local_olem.spill_read_bytes,
+        report.local_olem.spill_reads,
+        report.local_olem.total_saved_bytes,
+        report.local_olem.net_saved_bytes,
         report.local_olem.redaction_count
     ));
     out.push_str(&format!(
-        "[Estimated Local Savings | provenance=estimated] {} tok (~${:.4}) [{}]\n",
+        "[Estimated Local Savings | provenance=estimated] net {} tok (~${:.4}), gross {} tok (~${:.4}) [{}]\n",
+        report.estimated.net_saved_tokens,
+        report.estimated.net_cost_saved_usd,
         report.estimated.total_saved_tokens,
         report.estimated.estimated_cost_saved_usd,
         report.estimated.formula
@@ -2282,6 +2335,9 @@ mod tests {
         assert_eq!(sql.folded_log_bytes, 6_940);
         assert_eq!(sql.redaction_count, 4);
         assert_eq!(sql.total_saved_bytes, 34_005);
+        assert_eq!(sql.expanded_log_events, 2);
+        assert_eq!(sql.expanded_log_bytes, 840);
+        assert_eq!(sql.net_saved_bytes, 33_165);
         assert_eq!(serde_json::to_value(&sql).unwrap(), expected(&events));
 
         let wt1_sql = load_local_telemetry(&store, Some("wt1")).await.unwrap();
@@ -2328,6 +2384,52 @@ mod tests {
                 .iter()
                 .any(|entry| entry.host == "olem" && entry.reason.contains("telemetry_events"))
         );
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_spill_reads_can_make_net_savings_negative() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let store = StoreHandle::open(root.join("test.db")).unwrap();
+        let wt = discover_repo(&root).worktree_id;
+        for (tool, raw, folded) in [
+            ("olem_verify", 120, 20),
+            ("olem_exec", 15, 20),
+            (olem_store::SPILL_READ_TOOL, 51, 51),
+            (olem_store::SPILL_READ_TOOL, 51, 51),
+            (olem_store::SPILL_READ_TOOL, 0, 0),
+        ] {
+            store
+                .record_telemetry(&wt, tool, 0, raw, folded, 0, "")
+                .await
+                .unwrap();
+        }
+        let opts = GainOptions {
+            discover: false,
+            root: root.clone(),
+            claude_dir: Some(root.clone()),
+            codex_dir: Some(root.clone()),
+            agy_dir: Some(root.clone()),
+            dsh_dir: Some(root.clone()),
+            pi_dir: Some(root.clone()),
+            json: true,
+        };
+        let report = compute_gain_report(&root, &opts, Some(&store))
+            .await
+            .unwrap();
+        let gain = &report.local_olem;
+        assert_eq!((gain.raw_log_bytes, gain.folded_log_bytes), (135, 40));
+        assert_eq!((gain.spill_reads, gain.spill_read_bytes), (3, 102));
+        assert_eq!(gain.expanded_log_bytes, 5);
+        assert_eq!(gain.total_saved_bytes, 100);
+        assert_eq!(gain.net_saved_bytes, -7);
+        assert_eq!(report.estimated.net_saved_tokens, -2);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["local_olem"]["net_saved_bytes"],
+            -7
+        );
+        assert!(render_gain_terminal(&report).contains("100 B / -7 B"));
         store.shutdown().await;
     }
 

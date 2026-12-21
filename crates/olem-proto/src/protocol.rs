@@ -308,6 +308,9 @@ pub struct SpillPage {
     pub spill_id: String,
     pub total_chunks: usize,
     pub offset: usize,
+    /// Offset in the same ranked query, only when another matching chunk exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     pub chunks: Vec<SpillChunkView>,
 }
 
@@ -1199,8 +1202,7 @@ pub struct VerifyResponse {
     /// Mutation results or an explanation of why automatic sampling was skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutation_report: Option<MutationReport>,
-    /// Optional persistence warning when verification completed in memory,
-    /// but persisting the terminal operation state to SQLite failed.
+    /// Verification completed, but its log or terminal operation state could not be persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence_warning: Option<String>,
     /// Segmented local snapshot/execution phase timings and file/hash/memory counters.

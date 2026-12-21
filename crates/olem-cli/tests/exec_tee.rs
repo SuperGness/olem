@@ -21,6 +21,247 @@ fn tee_path(root: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn first_exec_archives_safe_lines_and_gain_charges_only_the_requested_pages() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let line = |name| format!("{} {name} {}\n", "x".repeat(540), "y".repeat(540));
+    let first = line("FIRST");
+    let second = line("SECOND");
+    let hidden = "fixture_cookie_value";
+    let log = format!("{first}{second}password={hidden}\nerror: check failed\n");
+    fs::write(root.join("input.txt"), &log).unwrap();
+    let output = shell(root, "cat input.txt; exit 17")
+        .env_remove("OLEM_EXEC_STREAM")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(!stdout.contains("FIRST") && !stdout.contains("SECOND") && !stdout.contains(hidden));
+    let id = std::str::from_utf8(&output.stderr)
+        .unwrap()
+        .trim()
+        .strip_prefix("spill_id=")
+        .unwrap();
+    let read = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_olem"))
+            .args(["explore", "--root"])
+            .arg(root)
+            .args(["--spill-id", id, "--spill-limit", "1"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let page = &response["results"][0];
+        assert_eq!(page["chunks"].as_array().unwrap().len(), 1);
+        page["chunks"][0]["content"].as_str().unwrap().to_owned()
+    };
+    let page = read(&["--spill-offset", "1"]);
+    assert!(page.contains("SECOND") && !page.contains("FIRST") && !page.contains(hidden));
+    assert!(page.contains(olem_firewall::REDACTED_MARKER));
+    assert_eq!(read(&["--spill-query", "FIRST"]), first);
+    let logs = root.join("logs");
+    fs::create_dir(&logs).unwrap();
+    let mut gain = Command::new(env!("CARGO_BIN_EXE_olem"));
+    gain.args(["gain", "--json", "--root"]).arg(root);
+    for flag in [
+        "--claude-dir",
+        "--pi-dir",
+        "--codex-dir",
+        "--dsh-dir",
+        "--agy-dir",
+    ] {
+        gain.arg(flag).arg(&logs);
+    }
+    let report = gain.output().unwrap();
+    assert!(report.status.success(), "{report:?}");
+    let json: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    let local = &json["local_olem"];
+    assert_eq!(local["raw_log_bytes"], log.len());
+    assert_eq!(
+        local["folded_log_bytes"],
+        output.stdout.len() + output.stderr.len()
+    );
+    assert_eq!(local["spill_reads"], 2);
+    assert_eq!(local["spill_read_bytes"], first.len() + page.len());
+    assert!(local["net_saved_bytes"].as_i64().unwrap() < 0);
+}
+
+#[test]
+fn successful_long_json_remains_retrievable_after_the_tee_is_removed() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let json = serde_json::json!({"value": format!("{}INNER{}", "x".repeat(250), "y".repeat(250))});
+    let log = format!("{json}\n");
+    fs::write(root.join("input.txt"), &log).unwrap();
+    let output = shell(root, "cat input.txt")
+        .env_remove("OLEM_EXEC_STREAM")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!tee_path(root).exists());
+    assert!(output.stdout.len() + output.stderr.len() < log.len());
+    let id = std::str::from_utf8(&output.stderr)
+        .unwrap()
+        .trim()
+        .strip_prefix("spill_id=")
+        .unwrap();
+    let page = olem_store::query_spill_readonly(
+        &olem_proto::discover_repo(root).db_path(),
+        id,
+        None,
+        0,
+        1,
+    )
+    .unwrap();
+    assert_eq!(page.chunks[0].content, log);
+}
+
+#[tokio::test]
+async fn spill_failure_preserves_exit_code_and_safe_output() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let db = olem_proto::discover_repo(root).db_path();
+    let store = olem_store::StoreHandle::open(&db).unwrap();
+    store.shutdown().await;
+    rusqlite::Connection::open(&db).unwrap().execute_batch(
+        "CREATE TRIGGER reject_spill BEFORE INSERT ON spills BEGIN SELECT RAISE(FAIL, 'spill fixture refused'); END;"
+    ).unwrap();
+    let hidden = "fixture_cookie_value";
+    let log = format!(
+        "error: before {}IMPORTANT{}\npassword={hidden}\n",
+        "x".repeat(260),
+        "y".repeat(260)
+    );
+    fs::write(root.join("input.txt"), log).unwrap();
+    for code in [17, 0] {
+        let output = shell(root, &format!("cat input.txt; exit {code}"))
+            .env_remove("OLEM_EXEC_STREAM")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let text = std::str::from_utf8(&output.stdout).unwrap();
+        let warnings = std::str::from_utf8(&output.stderr).unwrap();
+        assert!(text.contains("IMPORTANT") && text.contains(olem_firewall::REDACTED_MARKER));
+        assert!(!text.contains(hidden) && !warnings.contains(hidden));
+        assert!(
+            warnings.contains("spill fixture refused") && !warnings.contains("spill_id="),
+            "{warnings}"
+        );
+        if code != 0 {
+            assert!(warnings.contains("last-fail.log"));
+            assert!(
+                fs::read_to_string(tee_path(root))
+                    .unwrap()
+                    .contains("IMPORTANT")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_small_failure_is_cheaper_to_show_than_to_fold_and_retrieve() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let log = "PASS first_test.ts\nPASS second_test.ts\nerror: failed\n";
+    let output = shell(root, &format!("printf '{log}'; exit 5"))
+        .env_remove("OLEM_EXEC_STREAM")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(output.stdout, log.as_bytes());
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn closed_output_pipe_does_not_panic_or_claim_savings_for_undelivered_logs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    for (status, expected) in [(17, 17), (0, 128 + libc::SIGPIPE)] {
+        let mut child = shell(
+            root,
+            &format!("while [ ! -e ready ]; do sleep 0.01; done; printf done; exit {status}"),
+        )
+        .env_remove("OLEM_EXEC_STREAM")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        drop(child.stdout.take());
+        fs::write(root.join("ready"), "").unwrap();
+        let out = child.wait_with_output().unwrap();
+        fs::remove_file(root.join("ready")).unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("stdout") && !err.contains("panicked"), "{err}");
+    }
+    let db = rusqlite::Connection::open(olem_proto::discover_repo(root).db_path()).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM telemetry_events WHERE tool='olem_exec'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn unavailable_tee_warnings_are_counted_and_closed_stderr_preserves_the_failure() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let repo = olem_proto::discover_repo(root);
+    fs::create_dir_all(repo.olem_data_dir()).unwrap();
+    fs::write(repo.tee_dir(), "not a directory").unwrap();
+    let script = "printf 'complete\\n'; exit 17";
+    // Close the reader before spawn. The lock warning can precede child output.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let broken = shell(root, script)
+        .env_remove("OLEM_EXEC_STREAM")
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(broken.status.code(), Some(17), "{broken:?}");
+    assert_eq!(broken.stdout, b"complete\n");
+
+    let normal = shell(root, script)
+        .env_remove("OLEM_EXEC_STREAM")
+        .output()
+        .unwrap();
+    assert_eq!(normal.status.code(), Some(17), "{normal:?}");
+    assert_eq!(normal.stdout, broken.stdout);
+    let warnings = std::str::from_utf8(&normal.stderr).unwrap();
+    assert!(
+        warnings.contains("cannot reserve last-fail.log"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("failed to write failure log"),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("failure log saved"), "{warnings}");
+    let db = rusqlite::Connection::open(repo.db_path()).unwrap();
+    let (count, bytes): (usize, usize) = db
+        .query_row(
+            "SELECT count(*), sum(folded_bytes) FROM telemetry_events WHERE tool='olem_exec'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (count, bytes),
+        (1, normal.stdout.len() + normal.stderr.len())
+    );
+}
+
+#[test]
 fn inherited_pipe_cannot_outlive_the_exec_deadline_and_report_success() {
     let dir = tempdir().unwrap();
     let out = shell(dir.path(), "echo before-timeout; sleep 4 & exit 0")

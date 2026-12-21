@@ -268,7 +268,7 @@ enum Commands {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
-    /// Search source files and read ranges, symbols or outlines from a worktree or Git commit.
+    /// Search or read source code, or retrieve a saved log by spill ID.
     #[command(group(
         ArgGroup::new("source")
             .args(["lexical", "regex", "ast", "files", "outline", "read", "spill_id"])
@@ -297,10 +297,18 @@ enum Commands {
         lang: Option<String>,
         #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         outline: Vec<String>,
+        /// Retrieve redacted chunks using the spill_id returned by exec, verify or explore.
         #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         spill_id: Option<String>,
+        /// Filter and rank matching chunks. Omit to read in the original order.
         #[arg(long, requires = "spill_id")]
         spill_query: Option<String>,
+        /// Skip this many matching chunks (zero-based).
+        #[arg(long, requires = "spill_id")]
+        spill_offset: Option<usize>,
+        /// Return 1 to 50 matching chunks. Defaults to 5.
+        #[arg(long, requires = "spill_id", value_parser = clap::value_parser!(u8).range(1..=50))]
+        spill_limit: Option<u8>,
     },
     /// Apply a JSON ApplyRequest file with AST syntax gate and optional inline verification.
     Apply {
@@ -328,7 +336,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_network: bool,
     },
-    /// Execute a test/check command through Olem's firewall distiller with raw failure teeing.
+    /// Run a command with compact non-interactive output and a redacted failure log.
     Exec {
         /// Run the command in this directory, independent of the repository metadata root.
         #[arg(long)]
@@ -1304,20 +1312,13 @@ impl ExecSink {
         Ok(())
     }
 
-    fn finish(mut self) -> (String, bool) {
+    fn finish(mut self) -> (String, Result<()>) {
         self.end_stream(0);
         self.end_stream(1);
         self.merged.extend_from_slice(self.notices.as_bytes());
-        let saved = match self.flush_tee(true) {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!(
-                    "[olem exec] failed to write failure log {}: {err}",
-                    self.path.display()
-                );
-                false
-            }
-        };
+        let saved = self
+            .flush_tee(true)
+            .with_context(|| format!("failed to write failure log {}", self.path.display()));
         let output = if self.streams.iter().all(|s| s.dropped_bytes == 0) {
             String::from_utf8_lossy(&self.merged).into_owned()
         } else {
@@ -1330,6 +1331,13 @@ impl ExecSink {
         };
         (output, saved)
     }
+}
+
+fn exit_exec_error(code: i32, message: std::fmt::Arguments<'_>) -> ! {
+    use std::io::Write;
+    // stderr itself may be the closed pipe. Never replace the command status with a panic.
+    let _ = writeln!(std::io::stderr().lock(), "[olem exec] {message}");
+    std::process::exit(code)
 }
 
 async fn capture_exec_pipes(
@@ -1617,6 +1625,8 @@ async fn async_main(command: Commands) -> Result<()> {
             outline,
             spill_id,
             spill_query,
+            spill_offset,
+            spill_limit,
         } => {
             let mut queries = Vec::new();
             for p in lexical {
@@ -1662,8 +1672,8 @@ async fn async_main(command: Commands) -> Result<()> {
                 queries.push(ExploreQuery::Spill {
                     spill_id: id,
                     query: spill_query,
-                    offset: Some(0),
-                    limit: Some(5),
+                    offset: spill_offset,
+                    limit: spill_limit.map(usize::from),
                 });
             }
 
@@ -1746,7 +1756,7 @@ async fn async_main(command: Commands) -> Result<()> {
             }
         }
         Commands::Exec { root, cwd, command } => {
-            use std::io::IsTerminal;
+            use std::io::{IsTerminal, Write};
 
             let repo = discover_repo(&root);
             let cwd = cwd.as_deref().unwrap_or(&repo.worktree_root);
@@ -1778,20 +1788,37 @@ async fn async_main(command: Commands) -> Result<()> {
             proc_cmd.process_group(0);
             olem_proto::configure_no_window_tokio(&mut proc_cmd, true);
 
-            let mut child = proc_cmd
-                .spawn()
-                .with_context(|| format!("failed to execute `{}`", command.join(" ")))?;
+            let mut child = proc_cmd.spawn().unwrap_or_else(|err| {
+                let code = match err.kind() {
+                    #[cfg(unix)]
+                    std::io::ErrorKind::NotFound if cwd.is_dir() => 127,
+                    #[cfg(unix)]
+                    std::io::ErrorKind::PermissionDenied => 126,
+                    _ => 1,
+                };
+                exit_exec_error(
+                    code,
+                    format_args!(
+                        "failed to execute `{}` in {}: {err}",
+                        resolved_prog.display(),
+                        cwd.display()
+                    ),
+                )
+            });
             let tree_guard = olem_proto::ProcessTreeGuard::attach_tokio_child(
                 &child,
                 olem_proto::JobQuotaLimits::default(),
             );
 
             // Never let one command's periodic flush or success cleanup touch another's log.
+            let mut notices = String::new();
             let tee_dir = repo.tee_dir();
             let owner = match olem_proto::try_lock_file(&tee_dir.join("exec.lock")) {
                 Ok(lease) => lease,
                 Err(err) => {
-                    eprintln!("[olem exec] cannot reserve last-fail.log: {err:#}");
+                    notices.push_str(&format!(
+                        "[olem exec] cannot reserve last-fail.log: {err:#}\n"
+                    ));
                     None
                 }
             };
@@ -1815,18 +1842,19 @@ async fn async_main(command: Commands) -> Result<()> {
             let (exit_code, timed_out) =
                 match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run).await
                 {
-                    Ok(Ok((status, ()))) => (
-                        status
-                            .code()
-                            .unwrap_or(if status.success() { 0 } else { 1 }),
-                        false,
-                    ),
+                    Ok(Ok((status, ()))) => (olem_proto::proc_exec::shell_exit_code(status), false),
                     failure => {
                         tree_guard.kill_tree();
                         let _ = child.kill().await;
                         if let Ok(Err(err)) = failure {
                             sink.push_notice(&format!("\n[olem exec] {err:#}\n"));
-                            sink.finish();
+                            let (_, saved) = sink.finish();
+                            if let Err(failure) = saved {
+                                notices.push_str(&format!("[olem exec] {failure:#}\n"));
+                            }
+                            if !notices.is_empty() {
+                                return Err(err.context(notices));
+                            }
                             return Err(err);
                         }
                         (124, true)
@@ -1837,60 +1865,113 @@ async fn async_main(command: Commands) -> Result<()> {
                     "\n[olem exec] command timed out after {timeout_secs}s and process group was terminated.\n"
                 ));
             }
-            let (combined, tee_written) = sink.finish();
+            let capture_truncated = sink.streams.iter().any(|s| s.dropped_bytes > 0);
+            let (combined, saved) = sink.finish();
             let succeeded = exit_code == 0 && !timed_out;
-            let tee_path_saved = if succeeded {
-                if tee_written && let Err(err) = std::fs::remove_file(&live_tee_path) {
-                    eprintln!(
-                        "[olem exec] failed to remove {}: {err}",
-                        live_tee_path.display()
-                    );
+            let tee_path_saved = match saved {
+                Err(err) => {
+                    notices.push_str(&format!("[olem exec] {err:#}\n"));
+                    None
                 }
-                None
-            } else {
-                tee_written.then_some(live_tee_path)
+                Ok(()) if succeeded => {
+                    if let Err(err) = std::fs::remove_file(&live_tee_path) {
+                        notices.push_str(&format!(
+                            "[olem exec] failed to remove {}: {err}\n",
+                            live_tee_path.display()
+                        ));
+                    }
+                    None
+                }
+                Ok(()) => Some(live_tee_path),
             };
 
-            let store_opt = if repo.db_path().exists() {
-                olem_store::StoreHandle::open(repo.db_path()).ok()
-            } else {
-                None
-            };
-            let processed = olem_firewall::process_output(
-                store_opt.as_ref(),
-                "olem_exec",
-                &combined,
-                Some("error FAILED panicked assertion timeout"),
-            )
-            .await?;
-
-            if let Some(store) = store_opt {
-                if processed.raw_bytes > 0 {
-                    let _ = store
+            // Live output has already been forwarded verbatim. It cannot earn folding savings.
+            let mut show_tee = owner.is_none() || timed_out || capture_truncated;
+            if !stream_live && !combined.is_empty() {
+                let store = match olem_store::StoreHandle::open(repo.db_path()) {
+                    Ok(store) => Some(store),
+                    Err(err) => {
+                        notices.push_str(&format!(
+                            "[olem exec] recovery and telemetry unavailable: {err:#}\n"
+                        ));
+                        show_tee = true;
+                        None
+                    }
+                };
+                let processed = olem_firewall::process_output(
+                    store.as_ref(),
+                    olem_firewall::LogSource::Exec,
+                    &combined,
+                )
+                .await;
+                if let Some(warning) = processed.spill_warning {
+                    notices.push_str(&format!("[olem exec] {warning}\n"));
+                    show_tee = true;
+                }
+                let mut text = processed.text;
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                if let Some(id) = processed.spill_id
+                    && !text.contains(&id)
+                {
+                    notices.push_str(&format!("spill_id={id}\n"));
+                }
+                if show_tee && let Some(tp) = tee_path_saved.as_ref() {
+                    notices.push_str(&format!(
+                        "[olem exec] raw failure log saved: {}\n",
+                        tp.display()
+                    ));
+                }
+                let mut stdout = std::io::stdout();
+                let sent = stdout
+                    .write_all(text.as_bytes())
+                    .and_then(|_| stdout.flush())
+                    .map_err(|e| ("stdout", e));
+                let reported = std::io::stderr()
+                    .write_all(notices.as_bytes())
+                    .map_err(|e| ("stderr", e));
+                if let Err((stream, err)) = sent.and(reported) {
+                    if let Some(store) = store {
+                        store.shutdown().await;
+                    }
+                    let code = match err.kind() {
+                        _ if !succeeded => exit_code,
+                        #[cfg(unix)]
+                        std::io::ErrorKind::BrokenPipe => 128 + libc::SIGPIPE,
+                        _ => 1,
+                    };
+                    exit_exec_error(code, format_args!("failed to write {stream}: {err}"));
+                }
+                if let Some(store) = store {
+                    if let Err(err) = store
                         .record_telemetry(
                             &repo.worktree_id,
                             "olem_exec",
                             0,
                             processed.raw_bytes as u64,
-                            processed.folded_bytes as u64,
+                            (text.len() + notices.len()) as u64,
                             processed.redaction_count as u64,
-                            command.first().map(String::as_str).unwrap_or("exec"),
+                            &command[0],
                         )
-                        .await;
+                        .await
+                    {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "[olem exec] failed to record telemetry: {err:#}"
+                        );
+                    }
+                    store.shutdown().await;
                 }
-                store.shutdown().await;
-            }
-
-            if !stream_live && !processed.text.is_empty() {
-                println!("{}", processed.text);
-            }
-            if let Some(ref sid) = processed.spill_id {
-                eprintln!("[olem exec] full output spilled: spill_id={sid}");
-            }
-            if let Some(tp) = tee_path_saved
-                && (owner.is_none() || timed_out || combined.len() > processed.text.len())
-            {
-                eprintln!("[olem exec] raw failure log saved: {}", tp.display());
+            } else {
+                if show_tee && let Some(tp) = tee_path_saved {
+                    notices.push_str(&format!(
+                        "[olem exec] raw failure log saved: {}\n",
+                        tp.display()
+                    ));
+                }
+                // A failed warning on a closed stderr cannot change the command's status.
+                let _ = std::io::stderr().write_all(notices.as_bytes());
             }
             if !succeeded {
                 std::process::exit(exit_code);
@@ -2914,7 +2995,12 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let (output, saved) = sink.finish();
         assert_eq!(output, "cannot persist this line\n");
-        assert!(!saved);
+        assert!(
+            saved
+                .unwrap_err()
+                .to_string()
+                .contains("failed to write failure log")
+        );
         assert!(path.is_dir());
     }
 
@@ -2934,7 +3020,7 @@ mod tests {
         sink.end_stream(1);
         sink.end_stream(0);
         let (small_combined, small_tee) = sink.finish();
-        assert!(small_tee);
+        small_tee.unwrap();
         assert_eq!(small_combined, "out one\nerr one\nout partial\nerr par\n");
 
         // Flood stdout past 1 MiB: early root-cause error in 128 KiB head AND late error in 896 KiB tail survive!
@@ -2951,7 +3037,7 @@ mod tests {
         flood_sink.push_notice("[notice]\n");
         let (combined, tee_written) = flood_sink.finish();
 
-        assert!(tee_written);
+        tee_written.unwrap();
         assert!(
             combined.starts_with(early_err),
             "head root-cause must survive"
@@ -2983,7 +3069,7 @@ mod tests {
         }
         sink.push_notice("[timeout]\n");
         let (_combined, tee_written) = sink.finish();
-        assert!(tee_written);
+        tee_written.unwrap();
         let bytes = std::fs::read(&tee_path).unwrap();
         assert!(
             bytes.len() <= cap,
@@ -3058,7 +3144,7 @@ mod tests {
             let mut sink = ExecSink::new_with_limits(&log, 6, tail.len(), 4096);
             sink.push(0, format!("start\n{header}\n{tail}").as_bytes());
             let (summary, saved) = sink.finish();
-            assert!(saved);
+            saved.unwrap();
             for text in [summary, std::fs::read_to_string(&log).unwrap()] {
                 assert!(!text.contains(value), "{text}");
                 assert!(text.contains("error: expected failure"), "{text}");

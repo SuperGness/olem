@@ -36,6 +36,22 @@ async fn disconnected_response_pipe_does_not_wait_for_an_open_request_pipe() {
 mod test_git;
 
 #[test]
+fn spill_pagination_requires_an_id_and_a_bounded_page_size() {
+    for args in [
+        vec!["--files", "*", "--spill-offset", "1"],
+        vec!["--spill-id", "s", "--spill-limit", "0"],
+        vec!["--spill-id", "s", "--spill-limit", "51"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_olem"))
+            .arg("explore")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+}
+
+#[test]
 fn explore_reads_a_git_ref_and_signals_missing_slices() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

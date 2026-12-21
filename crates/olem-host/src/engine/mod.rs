@@ -607,20 +607,25 @@ struct SessionReadPlan {
 }
 
 /// Owned by a single response. No source files or session locks are retained while waiting for IPC.
-pub(crate) struct PendingSliceCommit {
+pub(crate) struct PendingExploreCommit {
+    slices: Option<PendingSliceCommit>,
+    telemetry: Option<ExploreTelemetry>,
+}
+
+struct PendingSliceCommit {
     shard: SessionShard,
     observed_clear_epoch: u64,
     loaded: Vec<(String, ReadKey, ReadSpanRecord)>,
     hits: ReadRanges,
     peek: bool,
     saved_bytes: usize,
-    telemetry: Option<ExploreTelemetry>,
 }
 
 struct ExploreTelemetry {
     worktree_id: String,
     budget: Option<explore_budget::BudgetReport>,
     redacted_paths: usize,
+    spill_reads: Vec<u64>,
 }
 
 pub(crate) type KeyedAsyncLocks<K = String> = HashMap<K, Weak<tokio::sync::Mutex<()>>>;

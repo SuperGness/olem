@@ -323,7 +323,7 @@ impl OlemEngine {
     }
 
     pub async fn verify(&self, req: VerifyRequest) -> Result<VerifyResponse> {
-        let (root, vresp) = self.verify_with_telemetry(&req).await?;
+        let (root, vresp) = self.verify_before_fix_clues(&req).await?;
         self.record_verify_outcome_for_fix_clues(&root, &req.changed_files, &vresp)
             .await;
         Ok(vresp)
@@ -331,32 +331,12 @@ impl OlemEngine {
 
     // For tracked operations, the receipt transaction selects the winning attempt
     // before recording fix clues. Standalone verification can record them immediately.
-    pub(crate) async fn verify_with_telemetry(
+    pub(crate) async fn verify_before_fix_clues(
         &self,
         req: &VerifyRequest,
     ) -> Result<(PathBuf, VerifyResponse)> {
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let vresp = olem_verify::run_verify(&root, req, Some(&self.store)).await?;
-        let wt_repo = discover_repo(&root);
-        if let Err(err) = self
-            .store
-            .record_telemetry(
-                &wt_repo.worktree_id,
-                "olem_verify",
-                0,
-                vresp.raw_bytes as u64,
-                vresp.folded_bytes as u64,
-                0,
-                &vresp.toolchain,
-            )
-            .await
-        {
-            olem_proto::log_daemon_event(
-                "warn",
-                "verify_telemetry_failed",
-                &format!("worktree={} error={err:#}", wt_repo.worktree_id),
-            );
-        }
         Ok((root, vresp))
     }
 

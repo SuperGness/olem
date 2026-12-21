@@ -4,6 +4,321 @@ use olem_proto::{FileEdit, SliceRequest};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn failed_verification_recovers_redacted_log_before_line_or_mcp_clipping() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let engine = OlemEngine::open(root).unwrap();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let command = format!(
+        "{python} -c \"import sys; sys.stdout.buffer.write(open('failure.txt', 'rb').read()); sys.exit(7)\""
+    );
+    let left = "x".repeat(210);
+    let right = "y".repeat(175);
+    let assertion = format!(
+        "AssertionError: values differ\nleft: {left}EXPECTED{right}\nright: {left}ACTUAL{right}\n"
+    );
+    let noisy = (0..500)
+        .map(|i| format!("processed order item {i}\n"))
+        .collect::<String>();
+    let medium = (0..150)
+        .map(|i| format!("detail record for input {i}\n"))
+        .collect::<String>();
+    for (body, needle) in [
+        (assertion.clone(), "EXPECTED"),
+        (format!("{assertion}{noisy}"), "ACTUAL"),
+        (format!("{medium}error: unable to continue\n"), "input 76"),
+    ] {
+        let secret = "private_fixture_value";
+        let log = format!("{body}password={secret}\n");
+        fs::write(root.join("failure.txt"), &log).unwrap();
+        let response = engine
+            .verify(VerifyRequest {
+                commands: vec![command.clone()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.exit_code, 7, "{response:?}");
+        let shown = crate::mcp::render_verify_mcp_text(&response);
+        assert!(
+            !shown.contains(secret) && !shown.contains(needle),
+            "{shown}"
+        );
+        let id = response.spill_id.expect("recoverable failure");
+        assert!(shown.contains(&id), "{shown}");
+        let page = engine
+            .explore(ExploreRequest {
+                queries: vec![ExploreQuery::Spill {
+                    spill_id: id,
+                    query: None,
+                    offset: None,
+                    limit: Some(50),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ExploreResultItem::Spill(page) = &page.results[0] else {
+            panic!("{page:?}")
+        };
+        let recovered = page
+            .chunks
+            .iter()
+            .map(|chunk| chunk.content.as_str())
+            .collect::<String>();
+        assert!(
+            recovered.contains(&body),
+            "{needle} missing in recovered log"
+        );
+        assert!(recovered.contains(olem_firewall::REDACTED_MARKER));
+        assert!(!recovered.contains(secret));
+    }
+    let events = engine
+        .store
+        .load_telemetry_events(Some(discover_repo(root).worktree_id), 10)
+        .await
+        .unwrap();
+    let verified: Vec<_> = events.iter().filter(|e| e.tool == "olem_verify").collect();
+    assert_eq!(verified.len(), 3, "{events:?}");
+    assert!(
+        verified.iter().all(|e| e.redaction_count == 1),
+        "{verified:?}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn spill_cost_tracks_only_delivered_pages_without_advancing_source_history() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let engine = OlemEngine::open(root).unwrap();
+    let first = format!("needle {}\n", "码".repeat(350));
+    let body = format!("{first}{}\n", "y".repeat(700));
+    let id = engine
+        .store
+        .spill_put("test", &body)
+        .await
+        .unwrap()
+        .spill_id;
+    engine.register_session_meta("reader", root);
+    let shard = engine.session_shard_get("reader").unwrap();
+    let initial_seq = shard.lock().call_seq;
+    let query = |pattern: &str| ExploreQuery::Spill {
+        spill_id: id.clone(),
+        query: Some(pattern.into()),
+        offset: None,
+        limit: Some(1),
+    };
+    let request = ExploreRequest {
+        defer_session_commit: true,
+        queries: vec![query("needle"), query("missing")],
+        ..Default::default()
+    };
+    let prepare = || engine.prepare_explore(request.clone(), Some("reader"), None);
+    drop(prepare().await.unwrap());
+    for _ in 0..2 {
+        let (_, pending) = prepare().await.unwrap();
+        engine.commit_explore(pending.unwrap());
+    }
+    assert_eq!(shard.lock().call_seq, initial_seq);
+    // Await a write queued after the asynchronous telemetry events.
+    engine.store.kv_put("barrier", "done").await.unwrap();
+    let events = engine
+        .store
+        .load_telemetry_events(Some(discover_repo(root).worktree_id), 10)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .all(|e| e.tool == olem_store::SPILL_READ_TOOL && e.detail.is_empty())
+    );
+    assert_eq!(
+        events.iter().map(|e| e.folded_bytes).sum::<u64>(),
+        first.len() as u64 * 2
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn spill_pages_respect_host_budget_and_charge_only_complete_chunks() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let engine = OlemEngine::open(root).unwrap();
+    let body = (0..60)
+        .map(|i| format!("example{i:02} {}\n", "码".repeat(350)))
+        .collect::<String>();
+    let id = engine
+        .store
+        .spill_put("test", &body)
+        .await
+        .unwrap()
+        .spill_id;
+    let query = |offset| ExploreQuery::Spill {
+        spill_id: id.clone(),
+        query: None,
+        offset: Some(offset),
+        limit: Some(50),
+    };
+    let cap = olem_proto::DSH_TOTAL_INLINE_CAP_BYTES;
+    let mut delivered = 0;
+    for mixed in [false, true] {
+        let mut queries = vec![query(0)];
+        if mixed {
+            queries.push(ExploreQuery::Files {
+                pattern: "*.md".into(),
+                path: None,
+                glob: None,
+                max_results: None,
+            });
+        }
+        let response = engine
+            .explore(ExploreRequest {
+                queries,
+                max_inline_bytes: Some(cap),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let text = crate::mcp::render_explore_mcp_text(&response);
+        assert!(text.len() <= cap, "{} > {cap}", text.len());
+        let ExploreResultItem::Spill(page) = &response.results[0] else {
+            panic!("lost entire page: {text}")
+        };
+        let shown = page
+            .chunks
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<String>();
+        assert!(!shown.is_empty() && body.starts_with(&shown));
+        assert_eq!(page.next_offset, Some(page.chunks.len()));
+        assert!(text.contains(&format!("next_offset={}", page.chunks.len())));
+        if mixed {
+            assert!(text.contains("*.md"));
+        }
+        delivered += shown.len();
+    }
+    // A full batch still needs room for each deferred offset and empty page.
+    let count = olem_proto::MAX_EXPLORE_QUERIES;
+    for budget in [2048, cap] {
+        let response = engine
+            .explore(ExploreRequest {
+                queries: (0..count - 1).chain([60]).map(query).collect(),
+                max_inline_bytes: Some(budget),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let text = crate::mcp::render_explore_mcp_text(&response);
+        assert!(text.len() <= budget, "{} > {budget}", text.len());
+        assert_eq!(response.results.len(), count, "{text}");
+        assert!(
+            matches!(&response.results[0], ExploreResultItem::Spill(_)),
+            "{text}"
+        );
+        assert!(
+            matches!(&response.results[count - 1], ExploreResultItem::Spill(page) if page.offset == 60 && page.chunks.is_empty())
+        );
+        for (index, item) in response.results.iter().take(count - 1).enumerate() {
+            match item {
+                ExploreResultItem::Spill(page) => {
+                    assert_eq!(page.offset, index);
+                    assert!(!page.chunks.is_empty());
+                    delivered += page.chunks.iter().map(|c| c.content.len()).sum::<usize>();
+                }
+                ExploreResultItem::Note { text } => {
+                    assert!(
+                        text.contains(&id) && text.contains(&format!("offset={index}")),
+                        "{text}"
+                    );
+                }
+                _ => panic!("unexpected page {index}: {item:?}"),
+            }
+        }
+    }
+    engine.store.kv_put("barrier", "done").await.unwrap();
+    let events = engine
+        .store
+        .load_telemetry_events(Some(discover_repo(root).worktree_id), 2 * count + 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.tool == olem_store::SPILL_READ_TOOL)
+            .map(|e| e.folded_bytes)
+            .sum::<u64>(),
+        delivered as u64
+    );
+    assert!(
+        events.iter().all(|e| e.raw_bytes == e.folded_bytes),
+        "omitted pages cannot earn savings: {events:?}"
+    );
+    let cli = engine
+        .explore(ExploreRequest {
+            queries: vec![query(0)],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&cli.results[0], ExploreResultItem::Spill(page) if page.chunks.len() == 50 && page.next_offset == Some(50))
+    );
+    let batch = engine
+        .explore(ExploreRequest {
+            queries: vec![query(10), query(58)],
+            max_inline_bytes: Some(cap),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(crate::mcp::render_explore_mcp_text(&batch).len() <= cap);
+    assert!(
+        matches!(&batch.results[0], ExploreResultItem::Spill(page) if !page.chunks.is_empty() && page.next_offset == Some(10 + page.chunks.len()))
+    );
+    assert!(
+        matches!(&batch.results[1], ExploreResultItem::Spill(page) if page.chunks.len() == 2 && page.next_offset.is_none())
+    );
+    let wide = engine
+        .store
+        .spill_put("test", "x".repeat(2300))
+        .await
+        .unwrap();
+    let too_wide = ExploreQuery::Spill {
+        spill_id: wide.spill_id,
+        query: None,
+        offset: None,
+        limit: None,
+    };
+    let mixed = engine
+        .explore(ExploreRequest {
+            queries: vec![too_wide.clone(), query(0)],
+            max_inline_bytes: Some(2048),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(&mixed.results[0], ExploreResultItem::Note { text } if text.contains("max_inline_bytes >= "))
+    );
+    assert!(matches!(&mixed.results[1], ExploreResultItem::Spill(page) if page.chunks.len() == 1));
+    let error = engine
+        .explore(ExploreRequest {
+            queries: vec![too_wide],
+            max_inline_bytes: Some(2048),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("one spill chunk requires"),
+        "{error}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_limit_evicts_the_least_recently_used_even_with_same_second_attaches() {
     let dir = tempdir().unwrap();
     let engine = OlemEngine::open(dir.path()).unwrap();
