@@ -2073,31 +2073,20 @@ fn format_bash_path_arg(p: &Path) -> String {
     escaped
 }
 
-pub(crate) fn rewrite_bash_for_olem(
-    exe: &Path,
-    root: &Path,
-    tool_input: &serde_json::Map<String, Value>,
-) -> Option<Value> {
-    let raw_cmd = tool_input.get("command").and_then(Value::as_str)?;
-    let cmd = raw_cmd.trim();
-    if cmd.is_empty() || is_already_olem_command(cmd) {
-        return None;
-    }
-
-    // Shell redirections and pipelines have their own output and exit status.
-    if cmd.contains('|')
-        || cmd.contains('>')
-        || cmd.contains('<')
-        || cmd.contains('&')
-        || cmd.contains(';')
-        || cmd.contains('\n')
-        || cmd.contains('\r')
-        || cmd.contains('`')
+// Only shell separators before the command can be discarded. A final space
+// or tab may be escaped and belong to the last argument.
+fn standalone_bash_command(input: &str) -> Option<&str> {
+    let cmd = input.trim_start_matches([' ', '\t']);
+    if cmd.is_empty()
+        || cmd.contains(['|', '>', '<', '&', ';', '\n', '\r', '`'])
         || cmd.contains("$(")
     {
         return None;
     }
+    Some(cmd)
+}
 
+fn supported_check(cmd: &str) -> Option<&'static str> {
     const ALLOWED_PREFIXES: &[&str] = &[
         "cargo test",
         "cargo nextest",
@@ -2125,12 +2114,23 @@ pub(crate) fn rewrite_bash_for_olem(
         "ctest",
     ];
 
-    let matches_allowed = ALLOWED_PREFIXES.iter().any(|prefix| {
+    ALLOWED_PREFIXES.iter().copied().find(|prefix| {
         cmd == *prefix
             || cmd
                 .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-    });
+                .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    })
+}
+
+pub(crate) fn rewrite_bash_for_olem(
+    exe: &Path,
+    root: &Path,
+    tool_input: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    let cmd = standalone_bash_command(tool_input.get("command")?.as_str()?)?;
+    if is_already_olem_command(cmd) {
+        return None;
+    }
     let is_dotenv_read_probe = {
         const PROBE_BINS: &[&str] = &["cat", "head", "tail", "grep", "rg", "awk", "sed"];
         let mut toks = cmd.split_whitespace();
@@ -2143,7 +2143,7 @@ pub(crate) fn rewrite_bash_for_olem(
                 lower == ".env" || lower.starts_with(".env.")
             })
     };
-    if !matches_allowed && !is_dotenv_read_probe {
+    if !is_dotenv_read_probe && supported_check(cmd).is_none() {
         return None;
     }
 
