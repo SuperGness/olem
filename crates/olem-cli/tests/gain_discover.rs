@@ -1,0 +1,99 @@
+use serde_json::{Value, json};
+use std::fs;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[tokio::test]
+async fn discovery_can_read_cached_sessions_without_changing_provider_totals_or_saving_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let repo = olem_proto::discover_repo(root);
+    let store = olem_store::StoreHandle::open(repo.db_path()).unwrap();
+    store.shutdown().await;
+    let empty = root.join("empty");
+    let pi = root.join("pi");
+    fs::create_dir(&empty).unwrap();
+    fs::create_dir(&pi).unwrap();
+    let path = pi.join("session.jsonl");
+    let header = json!({"type":"session", "cwd":root});
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let turn = json!({"type":"message", "message": {
+        "role":"assistant", "timestamp":now,
+        "usage":{"input":123, "cacheRead":4, "cacheWrite":2, "output":32},
+        "content":[
+            {"type":"toolCall", "id":"r", "name":"read", "arguments":{"path":"not_for_metrics.rs"}},
+            {"type":"toolCall", "id":"v", "name":"mcp__olem__olem_verify", "arguments":{}},
+            {"type":"toolCall", "id":"b", "name":"bash", "arguments":{"command":"cargo test not_for_metrics"}}
+        ]
+    }});
+    let session = format!("{header}\n{turn}\n");
+    fs::write(&path, &session).unwrap();
+    // A file rejected by the usage scanner must not contribute partial discovery counts.
+    let mut broken = session.into_bytes();
+    broken.push(0xff);
+    fs::write(pi.join("unreadable.jsonl"), broken).unwrap();
+    let run = |extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_olem"));
+        cmd.args(["gain", "--root"])
+            .arg(root)
+            .arg("--pi-dir")
+            .arg(&pi);
+        for flag in ["--claude-dir", "--codex-dir", "--dsh-dir", "--agy-dir"] {
+            cmd.arg(flag).arg(&empty);
+        }
+        let output = cmd.args(extra).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("not_for_metrics"));
+        text
+    };
+    let normal: Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert!(normal.get("discovery").is_none());
+    let report: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+    assert_eq!(report["measured"], normal["measured"]);
+    let found = &report["discovery"]["hosts"]["pi"];
+    assert_eq!(found["session_files"], 1);
+    assert_eq!(found["cached_session_files"], 0);
+    assert_eq!(found["direct_olem_calls"], 1);
+    assert_eq!(found["direct_use_ratio"], 0.5);
+    assert_eq!(found["native_candidates"]["read"], 1);
+    assert_eq!(found["possible_hook_rewrites"]["cargo test"], 1);
+    assert!(run(&["--discover"]).contains("share=50.0%"));
+    let next = json!({"type":"message", "message": {
+        "role":"assistant", "timestamp":now,
+        "content":[{"type":"toolCall", "id":"r", "name":"read", "arguments":{}}]
+    }});
+    fs::write(pi.join("next.jsonl"), format!("{header}\n{next}\n")).unwrap();
+    let merged: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+    let found = &merged["discovery"]["hosts"]["pi"];
+    assert_eq!(found["session_files"], 2);
+    assert_eq!(found["cached_session_files"], 1);
+    assert_eq!(found["direct_olem_calls"], 1);
+    assert_eq!(found["native_candidates"]["read"], 2);
+    assert_eq!(found["direct_use_ratio"], 1.0 / 3.0);
+    // Appends need the original session cwd and ID set, neither of which is cached.
+    let mut appended = next.clone();
+    appended["message"]["content"][0]["id"] = json!("late");
+    fs::write(&path, format!("{header}\n{turn}\n{next}\n{appended}\n")).unwrap();
+    let changed: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+    let found = &changed["discovery"]["hosts"]["pi"];
+    assert_eq!(found["cached_session_files"], 1);
+    assert_eq!(found["native_candidates"]["read"], 3);
+    assert_eq!(found["direct_use_ratio"], 0.25);
+    let store = olem_store::StoreHandle::open(repo.db_path()).unwrap();
+    let key = format!(
+        "gain-jsonl-v2:pi:{}",
+        olem_proto::normalize_canon_path(&path).display()
+    );
+    let watermark = store.load_log_watermark(key).await.unwrap().unwrap();
+    assert!(
+        !serde_json::to_string(&watermark)
+            .unwrap()
+            .contains("not_for_metrics")
+    );
+    store.shutdown().await;
+}

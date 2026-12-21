@@ -1,0 +1,634 @@
+//! Inspect structured tool requests, never command output or free-form messages.
+use super::{JsonlHost, MetricProvenance, parse_iso8601_utc_secs};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+const WINDOW_DAYS: i64 = 7;
+const WINDOW_SECS: i64 = WINDOW_DAYS * 86_400;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Discovery {
+    #[serde(skip)]
+    worktree_id: String,
+    worktree_root: PathBuf,
+    since_unix_secs: i64,
+    until_unix_secs: i64,
+    provenance: MetricProvenance,
+    hosts: BTreeMap<String, Coverage>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Coverage {
+    session_files: usize,
+    cached_session_files: usize,
+    direct_olem_calls: usize,
+    native_candidates: BTreeMap<String, usize>,
+    possible_hook_rewrites: BTreeMap<String, usize>,
+    missing_timestamp: usize,
+    missing_workspace: usize,
+    direct_use_ratio: Option<f64>,
+}
+
+/// Only aggregate counts go into the existing per-file watermark.
+#[derive(Serialize, Deserialize)]
+pub(super) struct CachedCoverage {
+    worktree_id: String,
+    scanned_at: i64,
+    expires_at: i64,
+    counts: Coverage,
+}
+
+impl Discovery {
+    pub(super) fn new(repo: &olem_proto::RepoIdentity, now: i64) -> Self {
+        Self {
+            worktree_id: repo.worktree_id.clone(),
+            worktree_root: repo.worktree_root.clone(),
+            since_unix_secs: now - WINDOW_SECS,
+            until_unix_secs: now,
+            provenance: MetricProvenance::Estimated,
+            hosts: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn session(&mut self, host: JsonlHost, modified_ns: u64) -> Option<Session<'_>> {
+        let coverage = self.hosts.entry(host.name().into()).or_default();
+        if modified_ns != 0 && ((modified_ns / 1_000_000_000) as i64) < self.since_unix_secs {
+            return None;
+        }
+        Some(Session {
+            host,
+            root: &self.worktree_root,
+            worktree_id: &self.worktree_id,
+            window: self.since_unix_secs..=self.until_unix_secs,
+            expires_at: self.until_unix_secs + WINDOW_SECS + 1,
+            totals: coverage,
+            coverage: Coverage::default(),
+            cwd: None,
+            last_dir: None,
+            seen: HashSet::new(),
+            cli: None,
+        })
+    }
+
+    pub(super) fn finish(&mut self) {
+        for host in self.hosts.values_mut() {
+            let known = host.direct_olem_calls + host.native_candidates.values().sum::<usize>();
+            if known > 0 {
+                host.direct_use_ratio = Some(host.direct_olem_calls as f64 / known as f64);
+            }
+        }
+    }
+
+    pub(super) fn render(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "\n[Discovery | last {WINDOW_DAYS} days | provenance=estimated] {}",
+            self.worktree_root.display()
+        );
+        out.push_str("  Direct share = explicit Olem requests / (explicit Olem + native candidates). Possible hook rewrites are excluded.\n");
+        if self.hosts.is_empty() {
+            out.push_str("  No Claude, Codex or Pi session logs found.\n");
+        }
+        for (host, data) in &self.hosts {
+            let share = data
+                .direct_use_ratio
+                .map_or_else(|| "n/a".to_owned(), |v| format!("{:.1}%", v * 100.0));
+            let _ = writeln!(
+                out,
+                "  {host}: matched session files={} cached={} direct={} share={share}",
+                data.session_files, data.cached_session_files, data.direct_olem_calls
+            );
+            for (label, counts) in [
+                ("native candidates", &data.native_candidates),
+                ("possible hook rewrites", &data.possible_hook_rewrites),
+            ] {
+                let mut ranked: Vec<_> = counts.iter().collect();
+                ranked.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+                for (category, count) in ranked {
+                    let _ = writeln!(out, "    {label}: {category} x{count}");
+                }
+            }
+            if data.missing_workspace + data.missing_timestamp > 0 {
+                let _ = writeln!(
+                    out,
+                    "    skipped: {} without workspace, {} without timestamp",
+                    data.missing_workspace, data.missing_timestamp
+                );
+            }
+        }
+    }
+}
+
+pub(super) struct Session<'a> {
+    host: JsonlHost,
+    root: &'a Path,
+    worktree_id: &'a str,
+    window: std::ops::RangeInclusive<i64>,
+    expires_at: i64,
+    totals: &'a mut Coverage,
+    coverage: Coverage,
+    cwd: Option<PathBuf>,
+    last_dir: Option<(PathBuf, bool)>,
+    seen: HashSet<String>,
+    cli: Option<clap::Command>,
+}
+
+impl Session<'_> {
+    pub(super) fn cache(&self) -> Option<CachedCoverage> {
+        let now = *self.window.end();
+        (now < self.expires_at).then(|| CachedCoverage {
+            worktree_id: self.worktree_id.to_owned(),
+            scanned_at: now,
+            expires_at: self.expires_at,
+            counts: self.coverage.clone(),
+        })
+    }
+
+    pub(super) fn restore(&mut self, cached: Option<CachedCoverage>) -> bool {
+        let Some(cached) = cached else { return false };
+        if cached.worktree_id != self.worktree_id
+            || !(cached.scanned_at..cached.expires_at).contains(self.window.end())
+        {
+            return false;
+        }
+        self.coverage = cached.counts;
+        self.totals.cached_session_files += self.coverage.session_files;
+        true
+    }
+
+    /// Publish this file only after the usage scanner has read it successfully.
+    pub(super) fn commit(self) {
+        let file = self.coverage;
+        self.totals.session_files += file.session_files;
+        self.totals.direct_olem_calls += file.direct_olem_calls;
+        self.totals.missing_timestamp += file.missing_timestamp;
+        self.totals.missing_workspace += file.missing_workspace;
+        for (total, counts) in [
+            (&mut self.totals.native_candidates, file.native_candidates),
+            (
+                &mut self.totals.possible_hook_rewrites,
+                file.possible_hook_rewrites,
+            ),
+        ] {
+            for (category, count) in counts {
+                *total.entry(category).or_default() += count;
+            }
+        }
+    }
+
+    pub(super) fn observe(&mut self, event: &Value) {
+        let kind = event["type"].as_str().unwrap_or_default();
+        let payload = &event["payload"];
+        let cwd = match self.host {
+            JsonlHost::Codex if matches!(kind, "session_meta" | "turn_context") => &payload["cwd"],
+            JsonlHost::Claude => &event["cwd"],
+            JsonlHost::Pi if kind == "session" => &event["cwd"],
+            _ => &Value::Null,
+        };
+        if let Some(dir) = cwd.as_str() {
+            self.cwd = Some(PathBuf::from(dir));
+        }
+        let message = &event["message"];
+        let time = || {
+            event["timestamp"]
+                .as_str()
+                .and_then(parse_iso8601_utc_secs)
+                .or_else(|| message["timestamp"].as_i64().map(|ms| ms / 1_000))
+        };
+        match self.host {
+            JsonlHost::Codex if kind == "response_item" && payload["type"] == "function_call" => {
+                let parsed;
+                let args = if let Some(encoded) = payload["arguments"].as_str() {
+                    let Ok(value) = serde_json::from_str::<Value>(encoded) else {
+                        return;
+                    };
+                    parsed = value;
+                    &parsed
+                } else {
+                    &payload["arguments"]
+                };
+                self.call(time(), &payload["call_id"], &payload["name"], args);
+            }
+            JsonlHost::Claude if kind == "assistant" => {
+                for part in message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["type"] == "tool_use")
+                {
+                    self.call(time(), &part["id"], &part["name"], &part["input"]);
+                }
+            }
+            JsonlHost::Pi if kind == "message" && message["role"] == "assistant" => {
+                for part in message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["type"] == "toolCall")
+                {
+                    self.call(time(), &part["id"], &part["name"], &part["arguments"]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn call(&mut self, time: Option<i64>, id: &Value, name: &Value, args: &Value) {
+        let Some(call) = name
+            .as_str()
+            .and_then(|n| classify(self.host, n, args, &mut self.cli))
+        else {
+            return;
+        };
+        if let Some(t) = time {
+            if t > *self.window.end() {
+                self.expires_at = self.expires_at.min(t);
+                return;
+            }
+            if t < *self.window.start() {
+                return;
+            }
+            // The lower bound of the rolling window is inclusive.
+            self.expires_at = self.expires_at.min(t + WINDOW_SECS + 1);
+        }
+        // Match the MCP router's priority before falling back to the session directory.
+        let explicit = if matches!(call, Call::Mcp) {
+            std::iter::once("worktree_root")
+                .chain(olem_proto::query_args::ROOT_ALIASES)
+                .filter_map(|key| args[key].as_str().map(str::trim))
+                .find(|dir| !dir.is_empty())
+        } else {
+            args["workdir"].as_str().or_else(|| args["cwd"].as_str())
+        };
+        let mut dir = self.cwd.clone().unwrap_or_default();
+        if let Some(path) = explicit {
+            dir.push(path);
+        }
+        // A relative CLI root is resolved from the tool's working directory.
+        // An absolute path replaces it, even when the session lacks a cwd.
+        if let Call::Cli(Some(root)) = &call {
+            dir.push(root);
+        }
+        if !dir.is_absolute() {
+            self.coverage.missing_workspace += 1;
+            return;
+        }
+        if self.last_dir.as_ref().is_none_or(|(last, _)| last != &dir) {
+            let canon = olem_proto::normalize_canon_path(&dir);
+            // Directory membership below the root can change when a nested repository
+            // is created or removed. Re-evaluate those sessions without caching paths.
+            if canon != self.root && (canon.starts_with(self.root) || dir != canon) {
+                self.expires_at = *self.window.end();
+            }
+            let matches = canon == self.root
+                || (canon.starts_with(self.root)
+                    && !canon
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                    && !canon
+                        .ancestors()
+                        .take_while(|p| *p != self.root)
+                        .any(|p| p.join(".git").exists()));
+            self.last_dir = Some((dir, matches));
+        }
+        if !matches!(self.last_dir, Some((_, true))) {
+            return;
+        }
+        if time.is_none() {
+            self.coverage.missing_timestamp += 1;
+            return;
+        }
+        if let Some(id) = id.as_str().filter(|s| !s.is_empty())
+            && !self.seen.insert(id.into())
+        {
+            return;
+        }
+        self.coverage.session_files = 1;
+        match call {
+            Call::Mcp | Call::Cli(_) => self.coverage.direct_olem_calls += 1,
+            Call::Native(label) => {
+                *self
+                    .coverage
+                    .native_candidates
+                    .entry(label.into())
+                    .or_default() += 1
+            }
+            Call::PossibleHookRewrite(label) => {
+                *self
+                    .coverage
+                    .possible_hook_rewrites
+                    .entry(label.into())
+                    .or_default() += 1
+            }
+        }
+    }
+}
+
+enum Call {
+    Mcp,
+    Cli(Option<PathBuf>),
+    Native(&'static str),
+    PossibleHookRewrite(&'static str),
+}
+
+fn classify(
+    host: JsonlHost,
+    name: &str,
+    args: &Value,
+    cli: &mut Option<clap::Command>,
+) -> Option<Call> {
+    let name = name
+        .strip_prefix("mcp__olem__")
+        .or_else(|| name.strip_prefix("mcp__olem."))
+        .unwrap_or(name);
+    let cmd = match name {
+        "olem_explore" | "olem_impact" | "olem_apply" | "olem_verify" | "olem_code_mode" => {
+            return Some(Call::Mcp);
+        }
+        "Read" | "read" | "read_file" => return Some(Call::Native("read")),
+        "Grep" | "Glob" | "grep" | "find" => return Some(Call::Native("search")),
+        "exec_command" => args["cmd"].as_str()?,
+        "Bash" | "bash" | "shell_command" => args["command"].as_str()?,
+        _ => return None,
+    };
+    let cmd = crate::standalone_bash_command(cmd)?;
+    if let Some(check) = crate::supported_check(cmd) {
+        // Claude and Pi may log the model's original input before the hook ran.
+        return Some(match host {
+            JsonlHost::Claude | JsonlHost::Pi => Call::PossibleHookRewrite(check),
+            JsonlHost::Codex => Call::Native(check),
+        });
+    }
+    let (program, rest) = if let Some(quote @ ('\'' | '"')) = cmd.chars().next() {
+        cmd[1..].split_once(quote)?
+    } else {
+        cmd.split_once([' ', '\t'])?
+    };
+    let arg = rest.split_whitespace().next()?;
+    let executable = program.rsplit(['/', '\\']).next()?;
+    match (executable, arg) {
+        ("olem" | "olem.exe", "explore" | "apply" | "verify" | "exec" | "exec-slice") => {
+            if !rest.contains("--root") {
+                return Some(Call::Cli(None));
+            }
+            // Parse the recorded argv without executing it. Clap knows where the
+            // child command starts and which quoted values belong to --cmd.
+            use clap::CommandFactory;
+            let words = shlex::split(rest)?;
+            let flags = cli
+                .get_or_insert_with(crate::Cli::command)
+                .find_subcommand_mut(arg)?
+                .try_get_matches_from_mut(words)
+                .ok()?;
+            Some(Call::Cli(flags.get_one::<PathBuf>("root").cloned()))
+        }
+        ("git", "diff" | "log" | "show" | "status") => Some(Call::Native("git inspection")),
+        ("cat" | "head" | "tail", _) if !cmd.contains(".env") => Some(Call::Native("read")),
+        ("rg" | "grep", _) if !cmd.contains(".env") => Some(Call::Native("search")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    const WHEN: &str = "2026-02-01T10:15:00Z";
+
+    #[test]
+    fn host_timestamps_respect_offsets_and_reject_invalid_dates() {
+        let now = parse_iso8601_utc_secs(WHEN).unwrap();
+        for timestamp in ["2026-02-01T18:15:00.123+08:00", "2026-02-01T06:45:00-0330"] {
+            assert_eq!(parse_iso8601_utc_secs(timestamp), Some(now));
+        }
+        for invalid in [
+            "2026-02-01T10:15:00+9999999999999900:50",
+            "2026-02-01T10:15:00-00:61",
+            "2026-02-01T10:15:00bad",
+            "2026-02-29T10:15:00Z",
+        ] {
+            assert_eq!(parse_iso8601_utc_secs(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn cached_discovery_expires_at_the_first_window_change_and_stays_with_its_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = olem_proto::discover_repo(tmp.path());
+        let other = olem_proto::discover_repo(&tmp.path().join("other"));
+        let now = parse_iso8601_utc_secs(WHEN).unwrap();
+        let cached = |timestamp| {
+            let mut report = Discovery::new(&repo, now);
+            let mut session = report.session(JsonlHost::Pi, 0).unwrap();
+            session.observe(&json!({"type":"session", "cwd":repo.worktree_root}));
+            session.observe(&json!({"type":"message","message":{"role":"assistant", "timestamp":timestamp * 1000, "content":[
+                {"type":"toolCall", "name":"read", "arguments":{"path":"not-persisted.rs"}}
+            ]}}));
+            session.cache().unwrap()
+        };
+        let reuse = |repo, time, cache| {
+            Discovery::new(repo, time)
+                .session(JsonlHost::Pi, 0)
+                .unwrap()
+                .restore(Some(cache))
+        };
+        assert!(reuse(&repo, now + WINDOW_SECS, cached(now)));
+        assert!(!reuse(&repo, now + WINDOW_SECS + 1, cached(now)));
+        assert!(reuse(&repo, now + 1, cached(now + 2)));
+        assert!(!reuse(&repo, now + 2, cached(now + 2)));
+        assert!(!reuse(&repo, now - 1, cached(now)));
+        assert!(!reuse(&other, now, cached(now)));
+        assert!(
+            !serde_json::to_string(&cached(now))
+                .unwrap()
+                .contains("not-persisted")
+        );
+    }
+
+    #[test]
+    fn structured_calls_are_scoped_by_time_and_worktree_without_echoing_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = olem_proto::normalize_canon_path(tmp.path());
+        let root = base.join("repo");
+        let nested = root.join("other");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let now = parse_iso8601_utc_secs(WHEN).unwrap();
+        let mut report = Discovery::new(&olem_proto::discover_repo(&root), now);
+        let mut session = report.session(JsonlHost::Codex, 0).unwrap();
+        let invoke = |id: &str, name: &str, args: Value, time: &str| {
+            json!({
+                "type":"response_item", "timestamp":time,
+                "payload":{"type":"function_call", "name": name, "call_id":id, "arguments": args.to_string()}
+            })
+        };
+        session.observe(&invoke("unscoped", "olem_explore", json!({}), WHEN));
+        session.observe(&json!({"type":"session_meta", "payload":{"cwd":root}}));
+        for (i, cmd) in [
+            "cargo test -p never_print_me",
+            "git status",
+            "rg never_print_me",
+            "cat main.rs",
+            "git push",
+            "pytest | head",
+            "olem gain",
+            "cargo tester",
+            "echo olem exec",
+            "cat .env",
+        ]
+        .iter()
+        .enumerate()
+        {
+            session.observe(&invoke(
+                &i.to_string(),
+                "exec_command",
+                json!({"cmd":cmd}),
+                WHEN,
+            ));
+        }
+        for _ in 0..2 {
+            session.observe(&invoke(
+                "mcp1",
+                "mcp__olem__olem_explore",
+                json!({"cwd":root.join("src")}),
+                WHEN,
+            ));
+        }
+        session.observe(&invoke("mcp2", "olem_apply", json!({"cwd":nested}), WHEN));
+        for key in [
+            "worktree_root",
+            "workspace_root",
+            "repo_root",
+            "root",
+            "project_root",
+        ] {
+            session.observe(&invoke(key, "olem_verify", json!({(key):nested}), WHEN));
+        }
+        session.observe(&invoke(
+            "priority",
+            "olem_verify",
+            json!({"cwd":root, "worktree_root":nested}),
+            WHEN,
+        ));
+        session.observe(&invoke(
+            "shell",
+            "exec_command",
+            json!({"workdir":base.join("repo-other"), "cmd":"pytest"}),
+            WHEN,
+        ));
+        session.observe(&invoke(
+            "old",
+            "olem_explore",
+            json!({}),
+            "2026-01-25T10:14:59Z",
+        ));
+        session.observe(&invoke(
+            "new",
+            "olem_apply",
+            json!({}),
+            "2026-02-01T10:16:00Z",
+        ));
+        session.observe(&invoke("no-date", "olem_verify", json!({}), "bad date"));
+        session.observe(&json!({"type":"turn_context", "payload":{"cwd":base}}));
+        session.observe(&invoke("elsewhere", "olem_verify", json!({}), WHEN));
+        session.commit();
+        report.finish();
+        let codex = &report.hosts["codex"];
+        assert_eq!(codex.direct_olem_calls, 1);
+        assert_eq!(codex.session_files, 1);
+        assert_eq!(codex.missing_timestamp, 1);
+        assert_eq!(codex.missing_workspace, 1);
+        assert_eq!(codex.direct_use_ratio, Some(0.2));
+        assert_eq!(codex.native_candidates["cargo test"], 1);
+        assert_eq!(codex.native_candidates["read"], 1);
+        assert_eq!(codex.native_candidates["git inspection"], 1);
+        let mut output = serde_json::to_string(&report).unwrap();
+        report.render(&mut output);
+        assert!(!output.contains("never_print_me"));
+    }
+
+    #[test]
+    fn cli_root_overrides_the_tool_directory_but_child_arguments_do_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = olem_proto::normalize_canon_path(tmp.path());
+        let nested = root.join("other project");
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        let now = parse_iso8601_utc_secs(WHEN).unwrap();
+        let absolute = format!(
+            "olem verify --root={} --cmd test",
+            crate::format_bash_path_arg(&nested)
+        );
+        for (dir, expected) in [(&root, 4), (&nested, 3)] {
+            let mut report = Discovery::new(&olem_proto::discover_repo(dir), now);
+            let mut session = report.session(JsonlHost::Codex, 0).unwrap();
+            for (cmd, workdir) in [
+                (absolute.as_str(), None),
+                ("olem exec --root", Some(&nested)),
+                ("olem exec cargo test --root other", Some(&root)),
+                (
+                    r#"olem verify --root 'other project' --cmd 'cargo test'"#,
+                    Some(&root),
+                ),
+                (
+                    r#""/my tools/olem" exec --cwd . --root="other project" -- cargo test"#,
+                    Some(&root),
+                ),
+                (
+                    "olem exec --root .. --cwd . -- cargo test --root other",
+                    Some(&nested),
+                ),
+                (
+                    r#"olem exec -- cargo test --root 'other project'"#,
+                    Some(&root),
+                ),
+                (
+                    r#"olem verify --cmd 'cargo test --root other'"#,
+                    Some(&root),
+                ),
+            ] {
+                session.observe(&json!({"type":"response_item", "timestamp":WHEN,
+                    "payload":{"type":"function_call", "name":"exec_command",
+                        "arguments":{"cmd":cmd, "workdir":workdir}}}));
+            }
+            session.commit();
+            let found = &report.hosts["codex"];
+            assert_eq!(found.direct_olem_calls, expected, "{dir:?}");
+            assert_eq!(found.missing_workspace, 0);
+        }
+    }
+
+    #[test]
+    fn possible_pre_hook_commands_are_separate_from_known_opportunities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = olem_proto::normalize_canon_path(tmp.path());
+        let now = parse_iso8601_utc_secs(WHEN).unwrap();
+        let mut report = Discovery::new(&olem_proto::discover_repo(&root), now);
+        let mut claude = report.session(JsonlHost::Claude, 0).unwrap();
+        claude.observe(&json!({"type":"assistant", "timestamp":WHEN, "cwd":root, "message":{"content":[
+            {"type":"text", "text":"run npm test"},
+            {"type":"tool_use", "name":"Bash", "input":{"command":"cargo test"}},
+            {"type":"tool_use", "name":"Read", "input":{"file_path":"source.ts"}},
+            {"type":"tool_use", "name":"Bash", "input":{"command":"\"/path with spaces/olem\" exec --root . -- cargo test"}}
+        ]}}));
+        claude.commit();
+        let mut pi = report.session(JsonlHost::Pi, 0).unwrap();
+        pi.observe(&json!({"type":"session", "cwd":root}));
+        pi.observe(&json!({"type":"message", "message":{"role":"assistant", "timestamp":now*1000, "content":[
+            {"type":"toolCall", "name":"bash", "arguments":{"command":"pytest -q"}}
+        ]}}));
+        pi.commit();
+        report.finish();
+        let claude = &report.hosts["claude"];
+        assert_eq!(claude.possible_hook_rewrites["cargo test"], 1);
+        assert_eq!(claude.native_candidates["read"], 1);
+        assert_eq!(claude.direct_use_ratio, Some(0.5));
+        assert_eq!(report.hosts["pi"].possible_hook_rewrites["pytest"], 1);
+        assert!(report.hosts["pi"].direct_use_ratio.is_none());
+    }
+}

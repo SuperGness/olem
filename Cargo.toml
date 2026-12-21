@@ -39,6 +39,7 @@ rquickjs = { version = "0.15", default-features = false, features = ["std", "all
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+shlex = "2.0.1"
 tempfile = "3.19"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "sync", "time", "signal"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }

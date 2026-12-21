@@ -1,4 +1,7 @@
+mod discover;
+
 use anyhow::{Context, Result};
+use discover::Discovery;
 use olem_proto::discover_repo;
 use olem_proto::protobuf::{
     Field::{Bytes, Number},
@@ -28,6 +31,7 @@ const DEFAULT_OUTPUT_USD_PER_MTOK: f64 = 15.0;
 #[derive(Debug, Clone)]
 pub struct GainOptions {
     pub root: PathBuf,
+    pub discover: bool,
     pub claude_dir: Option<PathBuf>,
     pub codex_dir: Option<PathBuf>,
     pub agy_dir: Option<PathBuf>,
@@ -159,6 +163,8 @@ pub struct GainReport {
     pub measured: Vec<MeasuredHostUsage>,
     pub missing: Vec<MissingUsageReport>,
     pub antigravity_dual_layer: AgyDualLayerReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<Discovery>,
 }
 
 pub async fn run_gain(opts: &GainOptions) -> Result<GainReport> {
@@ -202,10 +208,18 @@ pub async fn compute_gain_report(
     store: Option<&StoreHandle>,
 ) -> Result<GainReport> {
     // 1. Local Olem telemetry (100% traceable to `telemetry_events` rows in SQLite, scoped to this worktree)
-    let worktree_id = discover_repo(canon_root).worktree_id;
+    let repo = discover_repo(canon_root);
+    let mut discovery = if opts.discover {
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .as_secs() as i64;
+        Some(Discovery::new(&repo, now))
+    } else {
+        None
+    };
     let mut missing = Vec::new();
     let local_olem = if let Some(store) = store {
-        match load_local_telemetry(store, Some(&worktree_id)).await {
+        match load_local_telemetry(store, Some(&repo.worktree_id)).await {
             Ok(totals) => totals,
             Err(error) => {
                 let path = store.db_path();
@@ -294,10 +308,10 @@ pub async fn compute_gain_report(
         }
     };
     if let Some(dir) = claude_dir {
-        record(parse_jsonl_logs(&dir, JsonlHost::Claude, store).await?);
+        record(parse_jsonl_logs(&dir, JsonlHost::Claude, store, discovery.as_mut()).await?);
     }
     if let Some(dir) = codex_dir {
-        record(parse_jsonl_logs(&dir, JsonlHost::Codex, store).await?);
+        record(parse_jsonl_logs(&dir, JsonlHost::Codex, store, discovery.as_mut()).await?);
     }
     if let Some(dir) = dsh_dir {
         record(parse_dsh_logs_cached(&dir, store).await?);
@@ -305,7 +319,7 @@ pub async fn compute_gain_report(
     if let Some(dir) = pi_dir {
         let sessions = dir.join("sessions");
         let root = if sessions.is_dir() { &sessions } else { &dir };
-        record(parse_jsonl_logs(root, JsonlHost::Pi, store).await?);
+        record(parse_jsonl_logs(root, JsonlHost::Pi, store, discovery.as_mut()).await?);
     }
     let agy_dirs = if let Some(dir) = &opts.agy_dir {
         vec![dir.clone()]
@@ -321,7 +335,11 @@ pub async fn compute_gain_report(
     let (agy_usage, agy_report) = parse_antigravity_dual_layer(&agy_dirs, store).await?;
     record(agy_usage);
 
+    if let Some(report) = &mut discovery {
+        report.finish();
+    }
     Ok(GainReport {
+        discovery,
         worktree_root: canon_root.to_string_lossy().to_string(),
         local_olem,
         estimated,
@@ -465,7 +483,12 @@ impl TokenUsage {
         Ok(())
     }
 
-    fn record(&mut self, bytes: &[u8], host: JsonlHost) -> Result<()> {
+    fn record(
+        &mut self,
+        bytes: &[u8],
+        host: JsonlHost,
+        session: Option<&mut discover::Session<'_>>,
+    ) -> Result<()> {
         let line = std::str::from_utf8(bytes)?.trim();
         if !line.starts_with('{') {
             return Ok(());
@@ -473,6 +496,9 @@ impl TokenUsage {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return Ok(());
         };
+        if let Some(session) = session {
+            session.observe(&v);
+        }
         let event = v.get("type").and_then(Value::as_str);
         let (usage, expected) = match host {
             JsonlHost::Pi => {
@@ -654,6 +680,8 @@ struct JsonlCache {
     guards: [String; 2],
     committed: TokenUsage,
     terminal: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discovery: Option<discover::CachedCoverage>,
 }
 
 fn jsonl_guards(file: &mut File, size: u64) -> std::io::Result<[String; 2]> {
@@ -681,6 +709,7 @@ async fn cached_jsonl_usage(
     path: &Path,
     host: JsonlHost,
     store: Option<&StoreHandle>,
+    discovery: Option<&mut Discovery>,
 ) -> Result<TokenUsage> {
     let path = olem_proto::try_normalize_canon_path(path)?;
     let source_key = format!("gain-jsonl-v2:{}:{}", host.name(), path.to_string_lossy());
@@ -688,15 +717,22 @@ async fn cached_jsonl_usage(
     let stamp = jsonl_stamp(&path, &file.metadata()?);
     let mut offset = 0;
     let mut committed = TokenUsage::default();
+    // Changed discovery inputs need a full pass. The directory context and call IDs
+    // used for deduplication are deliberately not persisted.
+    let mut session = discovery.and_then(|report| report.session(host, stamp.modified_ns));
     if let Some((saved_offset, cache)) = load_usage_state::<JsonlCache>(store, &source_key).await
+        && (session.is_none() || (cache.stamp == stamp && cache.discovery.is_some()))
         && cache.stamp.identity == stamp.identity
         && saved_offset <= cache.stamp.size
         && cache.stamp.size <= stamp.size
         && jsonl_guards(&mut file, cache.stamp.size)? == cache.guards
     {
-        if cache.stamp == stamp {
+        if cache.stamp == stamp && session.as_mut().is_none_or(|s| s.restore(cache.discovery)) {
             let mut totals = cache.committed;
             totals.add(&cache.terminal)?;
+            if let Some(session) = session {
+                session.commit();
+            }
             return Ok(totals);
         }
         if stamp.size > cache.stamp.size {
@@ -715,10 +751,10 @@ async fn cached_jsonl_usage(
             break;
         }
         if line.last() == Some(&b'\n') {
-            committed.record(&line, host)?;
+            committed.record(&line, host, session.as_mut())?;
             offset += n as u64;
         } else {
-            terminal.record(&line, host)?;
+            terminal.record(&line, host, session.as_mut())?;
             break;
         }
     }
@@ -735,9 +771,13 @@ async fn cached_jsonl_usage(
                 guards,
                 committed,
                 terminal,
+                discovery: session.as_ref().and_then(discover::Session::cache),
             };
             save_usage_state(store, source_key, &cache.stamp, offset, &cache).await;
         }
+    }
+    if let Some(session) = session {
+        session.commit();
     }
     Ok(totals)
 }
@@ -786,6 +826,7 @@ async fn parse_jsonl_logs(
     dir: &Path,
     host: JsonlHost,
     store: Option<&StoreHandle>,
+    mut discovery: Option<&mut Discovery>,
 ) -> Result<(MeasuredHostUsage, MissingUsageReport)> {
     let (depth, reason) = match host {
         JsonlHost::Claude => (
@@ -806,7 +847,7 @@ async fn parse_jsonl_logs(
     });
     let mut scan = UsageScan::default();
     for path in &files {
-        match cached_jsonl_usage(path, host, store).await {
+        match cached_jsonl_usage(path, host, store, discovery.as_deref_mut()).await {
             Ok(usage) => scan.add_file(path, &usage)?,
             Err(error) if error.is::<std::io::Error>() || error.is::<std::str::Utf8Error>() => {
                 olem_proto::log_daemon_event(
@@ -1629,35 +1670,64 @@ fn round_usd(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-/// Zero-dependency RFC3339 / ISO-8601 timestamp parser returning Unix epoch seconds.
+/// Host timestamps use ISO 8601 with optional fractions and a UTC offset.
 pub fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 19 {
+    let number = |part: &str| {
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<i64>().ok()
+    };
+    if s.get(4..5)? != "-"
+        || s.get(7..8)? != "-"
+        || !matches!(s.get(10..11)?, "T" | "t" | " ")
+        || s.get(13..14)? != ":"
+        || s.get(16..17)? != ":"
+    {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    let year = number(s.get(0..4)?)?;
+    let month = number(s.get(5..7)?)?;
+    let day = number(s.get(8..10)?)?;
+    let hour = number(s.get(11..13)?)?;
+    let min = number(s.get(14..16)?)?;
+    let sec = number(s.get(17..19)?)?;
+    let max_day = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
-    let days = days_from_civil(year, month, day);
-    let mut epoch = days * 86_400 + hour * 3_600 + min * 60 + sec;
-
-    // Parse optional timezone suffix (`+HH:MM` / `-HH:MM`) after optional fractional seconds
-    let rest = &s[19..];
-    let tz = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    if let Some(sign_rest) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
-        let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
-        let (hh_s, mm_s) = sign_rest.split_once(':').unwrap_or((sign_rest, "0"));
-        if let (Ok(hh), Ok(mm)) = (hh_s.parse::<i64>(), mm_s.parse::<i64>()) {
-            epoch -= sign * (hh * 3_600 + mm * 60);
+    let mut tz = &s[19..];
+    if let Some(fraction) = tz.strip_prefix('.') {
+        tz = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        if tz.len() == fraction.len() {
+            return None;
         }
     }
-    Some(epoch)
+    let epoch = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + min * 60 + sec;
+    let sign = match tz.as_bytes() {
+        b"" | b"Z" | b"z" => return Some(epoch),
+        [b'+', ..] => 1,
+        [b'-', ..] => -1,
+        _ => return None,
+    };
+    let hours = number(tz.get(1..3)?)?;
+    let minutes = match tz.len() {
+        3 => 0,
+        5 => number(tz.get(3..)?)?,
+        6 => number(tz.get(3..)?.strip_prefix(':')?)?,
+        _ => return None,
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(epoch - sign * (hours * 3_600 + minutes * 60))
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
@@ -1700,6 +1770,9 @@ pub fn render_gain_terminal(report: &GainReport) -> String {
         report.estimated.formula
     ));
 
+    if let Some(discovery) = &report.discovery {
+        discovery.render(&mut out);
+    }
     out.push_str("\n[Measured Provider Cache & Token Usage | provenance=measured]\n");
     if report.measured.is_empty() {
         out.push_str("  (no host logs found)\n");
@@ -1852,6 +1925,7 @@ mod tests {
         .unwrap();
 
         let opts = GainOptions {
+            discover: false,
             root: root.clone(),
             claude_dir: Some(claude_dir),
             codex_dir: Some(codex_dir),
@@ -2086,6 +2160,7 @@ mod tests {
         .unwrap();
 
         let opts = GainOptions {
+            discover: false,
             root: root.clone(),
             claude_dir: None,
             codex_dir: None,
@@ -2231,6 +2306,7 @@ mod tests {
         assert!(load_local_telemetry(&store, None).await.is_err());
         assert!(load_local_telemetry(&store, Some(&root_wt)).await.is_err());
         let opts = GainOptions {
+            discover: false,
             root: root.clone(),
             claude_dir: Some(root.clone()),
             codex_dir: Some(root.clone()),
@@ -2293,7 +2369,7 @@ mod tests {
             let usage = serde_json::json!({"usage":{"cache_read_input_tokens":count}});
             fs::write(logs.path().join(name), usage.to_string()).unwrap();
         }
-        let error = parse_jsonl_logs(logs.path(), JsonlHost::Claude, None)
+        let error = parse_jsonl_logs(logs.path(), JsonlHost::Claude, None, None)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("cache read token total overflow"));
@@ -2325,7 +2401,7 @@ mod tests {
         .unwrap();
 
         async fn scan(dir: &Path, store: Option<&StoreHandle>) -> [u64; 8] {
-            let (m, miss) = parse_jsonl_logs(dir, JsonlHost::Claude, store)
+            let (m, miss) = parse_jsonl_logs(dir, JsonlHost::Claude, store, None)
                 .await
                 .unwrap();
             [
@@ -2405,6 +2481,7 @@ mod tests {
         let empty_dir = dir.path().join("empty");
         fs::create_dir_all(&empty_dir).unwrap();
         let opts = GainOptions {
+            discover: false,
             root: root.clone(),
             claude_dir: Some(empty_dir.clone()),
             codex_dir: Some(empty_dir.clone()),
@@ -2605,6 +2682,7 @@ mod tests {
         let empty_dir = dir.path().join("empty");
         fs::create_dir_all(&empty_dir).unwrap();
         let opts = GainOptions {
+            discover: false,
             root: root.clone(),
             claude_dir: Some(empty_dir.clone()),
             codex_dir: Some(empty_dir.clone()),

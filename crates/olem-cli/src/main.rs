@@ -488,6 +488,9 @@ enum Commands {
     },
     /// Show local Olem telemetry savings and measured/estimated/missing host token & cache analytics.
     Gain {
+        /// Show this worktree's explicit Olem requests and possible alternatives in the last 7 days.
+        #[arg(long)]
+        discover: bool,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(long)]
@@ -1905,6 +1908,7 @@ async fn async_main(command: Commands) -> Result<()> {
             }
         }
         Commands::Gain {
+            discover,
             root,
             claude_dir,
             codex_dir,
@@ -1914,6 +1918,7 @@ async fn async_main(command: Commands) -> Result<()> {
             json,
         } => {
             let opts = gain::GainOptions {
+                discover,
                 root,
                 claude_dir,
                 codex_dir,
