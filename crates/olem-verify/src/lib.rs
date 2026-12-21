@@ -145,6 +145,7 @@ struct SuiteResult {
     exit: i32,
     tests: Option<usize>,
     empty: bool,
+    last_output: std::ops::Range<usize>,
 }
 
 struct VerifyRun<'a> {
@@ -164,6 +165,7 @@ impl VerifyRun<'_> {
         mut fallback_checks: Option<&mut Vec<ShellCheckResult>>,
     ) -> Result<SuiteResult> {
         let start = self.output.len();
+        let mut last_output = start..start;
         let dir = sub.exec_dir(self.snapshot);
         let explicit = sub.toolchain == "custom-shell";
         let mut exit = 0;
@@ -191,7 +193,7 @@ impl VerifyRun<'_> {
             .await?;
             exit = result.exit_code;
             let clean_start = Instant::now();
-            let body = append_cleaned_command_output(
+            last_output = append_cleaned_command_output(
                 &mut self.output,
                 &cmd,
                 &result,
@@ -200,7 +202,7 @@ impl VerifyRun<'_> {
             );
             self.clean_ns += clean_start.elapsed().as_nanos() as u64;
             if explicit {
-                let output = &self.output[body];
+                let output = &self.output[last_output.clone()];
                 let mut empty_python = false;
                 for runner in infer_toolchains_in_command(&cmd) {
                     let mut record = |n: usize| {
@@ -248,7 +250,12 @@ impl VerifyRun<'_> {
                 && (exit == 0
                     || (exit == 5 && matches!(sub.toolchain.as_str(), "pytest" | "unittest")))
         };
-        Ok(SuiteResult { exit, tests, empty })
+        Ok(SuiteResult {
+            exit,
+            tests,
+            empty,
+            last_output,
+        })
     }
 }
 
@@ -845,7 +852,7 @@ async fn run_verify_with_hook_inner(
 
     for (index, sub) in plan.subplans.iter_mut().enumerate() {
         if Instant::now() >= run.deadline {
-            failure.get_or_insert((index, 124));
+            failure.get_or_insert((index, 124, 0..0));
             commands_succeeded = false;
             for pending in &plan.subplans[index..] {
                 plan.extra_uncovered.push(format!(
@@ -885,7 +892,7 @@ async fn run_verify_with_hook_inner(
         commands_succeeded &= outcome.exit == 0;
         empty_suite |= outcome.empty;
         if outcome.exit != 0 && !outcome.empty {
-            failure.get_or_insert((index, outcome.exit));
+            failure.get_or_insert((index, outcome.exit, outcome.last_output));
         }
         if let Some(n) = outcome.tests {
             executed_test_count = Some(executed_test_count.unwrap_or(0).saturating_add(n));
@@ -897,8 +904,8 @@ async fn run_verify_with_hook_inner(
     let zero_tests_executed = empty_suite && failure.is_none();
     let baseline_passed = commands_succeeded && !empty_suite;
     let mut all_passed = baseline_passed;
-    let mut final_exit = match failure {
-        Some((_, exit)) => exit,
+    let mut final_exit = match &failure {
+        Some((_, exit, _)) => *exit,
         None if explicit_cmds && !commands_succeeded => 5,
         None if empty_suite => 68,
         None => 0,
@@ -932,7 +939,7 @@ async fn run_verify_with_hook_inner(
         }
     }
     let actual_executed_targets = run.commands.clone();
-    let diagnostic_snapshot = if let Some((index, exit)) = failure
+    let diagnostic_snapshot = if let Some((index, exit, output)) = failure
         && exit != 124
         && !local
     {
@@ -943,7 +950,7 @@ async fn run_verify_with_hook_inner(
                 &sub.exec_dir(&snap_path),
                 &canon_target_dir,
                 &sub.toolchain,
-                &run.output,
+                &run.output[output],
                 &actual_executed_targets[executed_ranges[index].clone()],
             )
             .await,
@@ -8213,6 +8220,24 @@ mod tests {
                 "{runner}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn diagnostic_uses_only_the_failed_commands_output() {
+        let root = tempdir().unwrap();
+        let report = run_full(
+            root.path(),
+            vec![
+                "echo lint: 0 errors, 12 warnings".into(),
+                "echo [warn] page.tsx && echo [warn] Code style issues found && exit 1".into(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.exit_code, 1);
+        assert!(report.output.contains("0 errors, 12 warnings"));
+        let reason = report.diagnostic_snapshot.unwrap().reason;
+        assert!(reason.contains("Code style issues found"), "{reason}");
     }
 
     #[tokio::test]

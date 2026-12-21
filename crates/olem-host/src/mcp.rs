@@ -1016,7 +1016,7 @@ pub fn tool_definitions_with_options(
         .read_only(),
         McpToolDef::new(
             "olem_apply",
-            "AST edits",
+            "Each line edit needs rev",
             json!({
                 "type": "object",
                 "required": ["edits"],
@@ -1033,7 +1033,7 @@ pub fn tool_definitions_with_options(
         ),
         McpToolDef::new(
             "olem_verify",
-            "Test snapshot",
+            "Snapshot. mutate=mutation tests",
             json!({
                 "type": "object",
                 "properties": {
@@ -4641,10 +4641,10 @@ impl OlemMcpServer {
     pub fn base_instructions(&self) -> &'static str {
         match self.mode {
             OlemMode::Lite => {
-                "Olem (lite): olem_explore, olem_apply (AST-gated edit+verify), olem_verify."
+                "Olem (lite): olem_explore, olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back)."
             }
             OlemMode::Full | OlemMode::Ultra => {
-                "Olem: olem_explore, olem_apply (AST-gated edit+verify), olem_verify, olem_impact, olem_code_mode (sync TS)."
+                "Olem: olem_explore, olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back), olem_impact, olem_code_mode (sync TS, olem.read, callers/callees, callChain/callPath, tests/changes)."
             }
         }
     }
@@ -5053,6 +5053,10 @@ mod tests {
                 let has_cwd = t.input_schema["properties"].get("cwd").is_some();
                 assert_eq!(has_cwd, dynamic_root, "tool {} cwd schema mismatch", t.name);
             }
+            let apply = tools.iter().find(|t| t.name == "olem_apply").unwrap();
+            let verify = tools.iter().find(|t| t.name == "olem_verify").unwrap();
+            assert!(apply.description.contains("rev"));
+            assert!(verify.description.contains("mutation tests"));
             let cm = tools.iter().find(|t| t.name == "olem_code_mode").unwrap();
             assert!(
                 cm.description.contains("olem.explore")

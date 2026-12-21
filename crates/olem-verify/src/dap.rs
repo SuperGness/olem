@@ -1102,7 +1102,10 @@ fn extract_failure_reason(output: &str) -> String {
                 truncate_chars(&format!("{} | {}", line.trim(), next), 180, "...")
             };
         }
-        if line.trim_start().starts_with("assertion") || line.trim_start().starts_with("error[E") {
+        if line.trim_start().starts_with("assertion")
+            || line.contains("AssertionError:")
+            || line.trim_start().starts_with("error[E")
+        {
             return truncate_chars(line.trim(), 180, "...");
         }
     }
@@ -1112,6 +1115,7 @@ fn extract_failure_reason(output: &str) -> String {
             let low = l.to_ascii_lowercase();
             low.contains("fail") || low.contains("error") || low.contains("assert")
         })
+        .or_else(|| lines.iter().rev().find(|line| !line.trim().is_empty()))
         .map_or_else(
             || "test verification failed".into(),
             |l| truncate_chars(l.trim(), 180, "..."),
@@ -2119,6 +2123,15 @@ mod tests {
             );
             assert!(!snap3.source_slice.is_empty());
         }
+    }
+
+    #[test]
+    fn failed_assertion_takes_priority_over_unrelated_log_messages() {
+        let log = "WARN login failed\n[ERROR] Tests run: 1, Failures: 1, Errors: 0\njava.lang.AssertionError: Status expected:<201> but was:<404>\n";
+        assert_eq!(
+            extract_failure_reason(log),
+            "java.lang.AssertionError: Status expected:<201> but was:<404>"
+        );
     }
 
     #[test]
