@@ -12,9 +12,60 @@ struct Target {
     selector: String,
 }
 
+/// Cargo metadata can describe a prerequisite binary and libtest parallelism.
+/// Never interpolate a command supplied by the repository.
+#[derive(Default)]
+struct TestSetup {
+    build: Option<(String, String)>,
+    threads: Option<std::num::NonZeroUsize>,
+}
+
+fn test_setups(raw: &str) -> Result<HashMap<String, TestSetup>> {
+    let mut setups = HashMap::<String, TestSetup>::new();
+    if !raw.contains("metadata.olem.test.") {
+        return Ok(setups);
+    }
+    for (section, field, value) in toml_fields::settings(raw) {
+        let Some(target) = section.strip_prefix("package.metadata.olem.test.") else {
+            continue;
+        };
+        let name = super::cargo_key(target);
+        let setup = setups
+            .entry(format!("--test {}", quote_shell_arg(&name)))
+            .or_default();
+        match field {
+            "build-bin" => {
+                let spec = toml_fields::string(value).context("build-bin must be a string")?;
+                let (package, bin) = spec
+                    .split_once(':')
+                    .context("build-bin expects package:binary")?;
+                for name in [package, bin] {
+                    anyhow::ensure!(
+                        !name.is_empty()
+                            && !name.starts_with('-')
+                            && name
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')),
+                        "invalid Cargo name in {section}.build-bin"
+                    );
+                }
+                setup.build = Some((package.to_owned(), bin.to_owned()));
+            }
+            "test-threads" => {
+                setup.threads = Some(value.parse().with_context(|| {
+                    format!("{section}.test-threads expects a positive integer")
+                })?)
+            }
+            _ => anyhow::bail!("unknown {section}.{field}"),
+        }
+    }
+    Ok(setups)
+}
+
 pub(crate) struct Package {
     root: PathBuf,
     command: String,
+    setups: HashMap<String, TestSetup>,
     targets: Vec<Target>,
     modules: HashMap<String, Modules>,
 }
@@ -57,7 +108,9 @@ impl Package {
         let dir = parent_rel_dir(path);
         let root = worktree.join(dir);
         let raw = read_regular_file(&worktree.join(path))?;
-        let manifest = parse_cargo_manifest(std::str::from_utf8(&raw)?);
+        let raw = std::str::from_utf8(&raw)?;
+        let manifest = parse_cargo_manifest(raw);
+        let setups = test_setups(raw)?;
         let mut edition = manifest.workspace_edition.clone();
         if manifest.edition.is_none() && edition.is_none() && !manifest.targets.is_empty() {
             for ancestor in Path::new(dir).ancestors().skip(1) {
@@ -137,6 +190,7 @@ impl Package {
         Ok(Self {
             root,
             command,
+            setups,
             targets,
             modules: HashMap::new(),
         })
@@ -146,9 +200,26 @@ impl Package {
         if !self.root.join(file).is_file() {
             return Ok(None);
         }
-        let prefix = &self.command;
+        let render = |target: &Target, module: Option<&str>| {
+            let setup = self.setups.get(&target.selector);
+            let mut cmd = String::new();
+            if let Some((package, bin)) = setup.and_then(|s| s.build.as_ref()) {
+                cmd.push_str(&format!("cargo build -p {package} --bin {bin} && "));
+            }
+            cmd.push_str(&self.command);
+            cmd.push(' ');
+            cmd.push_str(&target.selector);
+            if let Some(module) = module.filter(|_| !inline) {
+                cmd.push(' ');
+                cmd.push_str(&quote_shell_arg(&format!("{module}::")));
+            }
+            if let Some(threads) = setup.and_then(|s| s.threads) {
+                cmd.push_str(&format!(" -- --test-threads={threads}"));
+            }
+            cmd
+        };
         if let Some(target) = self.targets.iter().find(|t| t.entry == file) {
-            return Ok(Some(format!("{prefix} {}", target.selector)));
+            return Ok(Some(render(target, None)));
         }
         let mut command = None;
         for target in &self.targets {
@@ -160,12 +231,7 @@ impl Package {
             if command.is_some() {
                 return Ok(None);
             }
-            let mut cmd = format!("{prefix} {}", target.selector);
-            if !inline {
-                cmd.push(' ');
-                cmd.push_str(&quote_shell_arg(&format!("{module}::")));
-            }
-            command = Some(cmd);
+            command = Some(render(target, Some(&module)));
         }
         Ok(command)
     }
@@ -270,4 +336,37 @@ fn module_path(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    #[test]
+    fn setup_applies_only_to_the_named_test_and_preserves_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let raw = "[package]\nname='example'\n[package.metadata.olem.test.client]\nbuild-bin='demo-cli:demo'\ntest-threads=1\n";
+        std::fs::write(root.join("Cargo.toml"), raw).unwrap();
+        std::fs::create_dir_all(root.join("tests/client")).unwrap();
+        std::fs::write(root.join("tests/client/main.rs"), "mod smoke;").unwrap();
+        std::fs::write(root.join("tests/client/smoke.rs"), "").unwrap();
+        std::fs::write(root.join("tests/other.rs"), "").unwrap();
+        let mut pkg = Package::load(root, "Cargo.toml").unwrap();
+        for (path, want) in [
+            (
+                "tests/client/main.rs",
+                "cargo build -p demo-cli --bin demo && cargo test --test client -- --test-threads=1",
+            ),
+            (
+                "tests/client/smoke.rs",
+                "cargo build -p demo-cli --bin demo && cargo test --test client smoke:: -- --test-threads=1",
+            ),
+            ("tests/other.rs", "cargo test --test other"),
+        ] {
+            assert_eq!(pkg.command(path, false).unwrap().as_deref(), Some(want));
+        }
+        assert!(test_setups(&raw.replace("demo-cli:demo", "demo-cli:demo && other")).is_err());
+        assert!(test_setups(&raw.replace("threads=1", "threads=0")).is_err());
+    }
 }

@@ -217,6 +217,14 @@ return olem.callers("OrderService.create", {
 
 `olem_code_mode` 返回 `truncated: true` 时，输出只包含部分结果。如果剩余空间足够放下结束符，Olem 会保留已读到的对象和数组结构，省略未写完的字符串、数值等内容。即使 JSON 可以解析，也要检查 `truncated`。需要完整结果时，可缩小查询范围、分批返回数据或调高 `max_output_bytes`。宿主的消息长度上限仍然有效。
 
+如果某个 Rust 集成测试依赖可执行文件，或需要控制并发数，可以在所属包的 `Cargo.toml` 中配置测试建议。以下两项均可省略，分别指定要构建的 `包名:二进制名` 和测试线程数，只对指定的测试目标生效。
+
+```toml
+[package.metadata.olem.test.code_mode_sandbox]
+build-bin = "olem-cli:olem"
+test-threads = 1
+```
+
 ### 会话内的结构差异
 
 首次在 Code Mode 中执行 `return olem.changes({paths: ["src/orders.ts"]})`，保存响应中的 `revision`。修改文件后，在同一 MCP 会话中执行下一次查询。
