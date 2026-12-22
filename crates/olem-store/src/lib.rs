@@ -1444,6 +1444,7 @@ impl StoreHandle {
         worktree_id: impl Into<String>,
         lang: impl Into<String>,
         callers: Vec<(String, String)>,
+        include_overloads: bool,
     ) -> Result<Option<SemanticIndexSnapshot>> {
         if callers.is_empty() {
             return Ok(None);
@@ -1456,6 +1457,7 @@ impl StoreHandle {
                     &entry.header.config_hash,
                     &entry.header.tree_stamp,
                     &callers,
+                    include_overloads,
                 )
             })
             .await?

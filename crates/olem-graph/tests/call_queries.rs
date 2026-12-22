@@ -101,6 +101,167 @@ fn call_path_accepts_returned_definition_and_endpoint_ids_as_names() {
 }
 
 #[test]
+fn scoped_private_endpoint_can_exist_only_in_another_files_calls() {
+    let mut incoming = edge("client", 4, "Service.run");
+    incoming.from_file = "client.ts".into();
+    incoming.to_line = 12;
+    let mut unrelated = edge("other", 5, "Service.run");
+    unrelated.from_file = "client.ts".into();
+    unrelated.to_file = "another.ts".into();
+    let g = graph(vec![unrelated, incoming.clone()], vec![]);
+    for query in ["flow.ts#run", "flow.ts#Service.run@endpoint"] {
+        let result = run(&g, query, CallQuery::default());
+        let target = &result.analysis.unwrap().targets[0];
+        assert_eq!(target.status, SymbolStatus::Found);
+        assert_eq!(target.candidates[0].line, 12);
+        let walk = result.traversal.unwrap();
+        assert_eq!(walk.edges.len(), 1);
+        assert_eq!(walk.edges[0].edge, incoming);
+    }
+}
+
+#[test]
+fn path_scopes_keep_nested_endpoints_and_support_file_only_ids() {
+    let mut group = edge("main", 1, "dispatch");
+    group.to_file = "src".into();
+    let mut nested = edge("main", 2, "dispatch");
+    nested.to_file = "src/sub/jobs.ts".into();
+    let g = graph(vec![group, nested], vec![]);
+    let select = |path: &str| {
+        let req = ImpactRequest {
+            symbols: vec!["dispatch".into()],
+            paths: vec![path.into()],
+            calls: Some(CallQuery::default()),
+            ..Default::default()
+        };
+        analyze_calls(std::slice::from_ref(&g), &req)
+            .unwrap()
+            .analysis
+            .unwrap()
+            .targets
+            .remove(0)
+    };
+    for path in ["src", "src/"] {
+        let matches = select(path);
+        assert_eq!(matches.status, SymbolStatus::Ambiguous);
+        assert_eq!(matches.candidates.len(), 2);
+    }
+    let one = select("src/sub/jobs.ts");
+    assert_eq!(one.status, SymbolStatus::Found);
+    let by_id = run(
+        &g,
+        "",
+        CallQuery {
+            symbol_id: Some(one.candidates[0].id.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(by_id.traversal.unwrap().edges[0].edge.from_line, 2);
+}
+
+#[test]
+fn batching_charges_the_visit_budget_in_breadth_first_order() {
+    let mut edges = vec![
+        edge("start", 1, "first"),
+        edge("start", 2, "busy"),
+        edge("start", 3, "last"),
+        edge("first", 4, "near"),
+        edge("last", 5, "far"),
+    ];
+    edges.extend((6..=16_390).map(|line| edge("busy", line, "other")));
+    let g = graph(edges, vec![]);
+    let path = |to: &str| {
+        run(
+            &g,
+            "start",
+            CallQuery {
+                direction: CallDirection::Callees,
+                to: Some(to.into()),
+                depth: 2,
+                ..Default::default()
+            },
+        )
+    };
+    let near = path("near");
+    assert!(near.analysis.unwrap().scan_complete);
+    assert_eq!(near.traversal.unwrap().path_found, Some(true));
+    let far = path("far");
+    assert_eq!(far.analysis.unwrap().unresolved_reasons, ["visit_limit"]);
+    assert_eq!(far.traversal.unwrap().path_found, None);
+}
+
+#[test]
+fn same_file_frontier_preserves_overloads_evidence_and_shortest_path_order() {
+    let mut first = edge("start", 2, "Api.run");
+    first.to_line = 20;
+    let mut second = edge("start", 3, "Api.run");
+    second.to_line = 10;
+    let mut precise = edge("Api::run", 23, "finish");
+    precise.source = EdgeSource::Scip;
+    let mut inferred = precise.clone();
+    inferred.source = EdgeSource::SyntaxInferred;
+    let mut dynamic = edge("Worker.run", 32, "finish");
+    dynamic.source = EdgeSource::DynamicCandidate;
+    let graphs = [
+        graph(
+            vec![
+                first,
+                second,
+                edge("start", 4, "Worker.run"),
+                edge("Api::run", 11, "finish"),
+                edge("Other.run", 17, "ignored"),
+                inferred,
+                dynamic,
+            ],
+            vec![
+                def("start", 1, "start()"),
+                def("Api.run", 10, "run()"),
+                def("Api.run", 20, "run(i)"),
+                def("finish", 40, "finish()"),
+            ],
+        ),
+        graph(vec![precise, edge("Worker::run", 33, "last")], vec![]),
+    ];
+    let query = |to, limit| {
+        analyze_calls(
+            &graphs,
+            &ImpactRequest {
+                symbols: vec!["start".into()],
+                calls: Some(CallQuery {
+                    direction: CallDirection::Callees,
+                    depth: 2,
+                    limit,
+                    to,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let sites = |walk: &olem_proto::CallTraversal| {
+        walk.edges
+            .iter()
+            .map(|step| step.edge.from_line)
+            .collect::<Vec<_>>()
+    };
+    let complete = query(None, 64).traversal.unwrap();
+    assert_eq!(sites(&complete), [2, 3, 4, 23, 11, 33]);
+    assert_eq!(complete.edges[3].edge.source, EdgeSource::Scip);
+    assert_eq!(complete.candidates.len(), 1);
+    assert_eq!(complete.candidates[0].from_line, 32);
+    let limited = query(None, 4);
+    assert_eq!(sites(&limited.traversal.unwrap()), [2, 3, 4, 23]);
+    assert_eq!(
+        limited.analysis.unwrap().unresolved_reasons,
+        ["result_limit"]
+    );
+    let path = query(Some("finish".into()), 64).traversal.unwrap();
+    assert_eq!(path.path_found, Some(true));
+    assert_eq!(sites(&path), [2, 23]);
+}
+
+#[test]
 fn direct_and_dynamic_calls_on_one_line_preserve_both_kinds_of_evidence() {
     let direct = edge("A", 2, "B");
     let mut candidate = direct.clone();
@@ -149,6 +310,110 @@ fn compact_budget_preserves_counts_and_keeps_references_out_of_the_walk() {
 }
 
 #[test]
+fn path_budget_keeps_the_route_before_source_previews() {
+    let names = [
+        "checkout",
+        "assemble",
+        "allocate",
+        "authorize",
+        "persist",
+        "submit",
+        "charge",
+    ];
+    let g = graph(
+        names
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| edge(pair[0], i + 1, pair[1]))
+            .collect(),
+        vec![
+            def("checkout", 1, "checkout()"),
+            def("charge", 7, "charge()"),
+        ],
+    );
+    for compact in [false, true] {
+        let query = CallQuery {
+            direction: CallDirection::Callees,
+            depth: 8,
+            to: Some("charge".into()),
+            compact,
+            include_source: Some(true),
+            max_tokens: Some(800),
+            ..Default::default()
+        };
+        let mut report = run(&g, "checkout", query.clone());
+        for step in &mut report.traversal.as_mut().unwrap().edges {
+            step.source_line = Some("// 订单支付记录".repeat(32));
+        }
+        let text = report.call_json(usize::MAX, &query).unwrap();
+        assert!(text.len() <= 3200);
+        let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(data["path_found"], true);
+        assert_eq!(data["analysis"]["truncated"], true);
+        assert_eq!(data["analysis"]["inferred_calls"], 6);
+        assert_eq!(
+            data["analysis"]["unresolved_reasons"],
+            serde_json::json!(["output_budget"])
+        );
+        let steps = data["edges"].as_array().unwrap();
+        assert_eq!(steps.len(), 6);
+        for (i, step) in steps.iter().enumerate() {
+            assert_eq!(step["hop"], i + 1);
+            let dest = if compact {
+                &step["to"][0]
+            } else {
+                &step["to_symbol"]
+            };
+            assert_eq!(dest, names[i + 1]);
+            assert_eq!(step["source"], "syntax_inferred");
+        }
+        assert!(steps[0]["source_line"].is_string());
+        assert!(steps[5].get("source_line").is_none());
+
+        // Set the transport cap to exactly what fits without optional details.
+        let bytes_only = CallQuery {
+            max_tokens: None,
+            ..query.clone()
+        };
+        let with_previews = |n| {
+            let mut answer = run(&g, "checkout", bytes_only.clone());
+            for step in answer.traversal.as_mut().unwrap().edges.iter_mut().take(n) {
+                step.source_line = Some("\tcall(\"支付\", path\\file);".repeat(10));
+            }
+            answer
+        };
+        let mut partial = with_previews(2);
+        let analysis = partial.analysis.as_mut().unwrap();
+        analysis.truncated = true;
+        analysis.incomplete("output_budget");
+        let expected = partial.call_json(usize::MAX, &bytes_only).unwrap();
+        assert_eq!(
+            with_previews(6)
+                .call_json(expected.len(), &bytes_only)
+                .unwrap(),
+            expected
+        );
+
+        let mut minimal = run(&g, "checkout", bytes_only.clone());
+        let analysis = minimal.analysis.as_mut().unwrap();
+        analysis.truncated = true;
+        analysis.incomplete("output_budget");
+        for target in &mut analysis.targets {
+            target.candidates.clear();
+        }
+        let required = minimal.call_json(usize::MAX, &bytes_only).unwrap();
+        let capped = |cap| run(&g, "checkout", bytes_only.clone()).call_json(cap, &bytes_only);
+        assert_eq!(capped(required.len()).unwrap(), required);
+        let shorter: serde_json::Value =
+            serde_json::from_str(&capped(required.len() - 1).unwrap()).unwrap();
+        assert_eq!(shorter["edges"].as_array().unwrap().len(), 5);
+        assert_eq!(shorter["edges"][4]["hop"], 5);
+        assert_eq!(shorter["analysis"]["inferred_calls"], 6);
+        assert!(capped(1).unwrap_err().to_string().contains("output budget"));
+    }
+}
+
+#[test]
 fn recommendations_merge_evidence_and_count_hidden_tests_once() {
     let paths = ["z.test.ts", "b.test.ts", "c.test.ts", "a.test.ts"];
     let mut rows = Vec::new();
@@ -165,6 +430,16 @@ fn recommendations_merge_evidence_and_count_hidden_tests_once() {
         rows.push(e);
     }
     let response = ImpactResponse {
+        analysis: Some(olem_proto::CallAnalysis {
+            scan_complete: true,
+            ..Default::default()
+        }),
+        test_search: Some(olem_proto::TestSearch {
+            max_caller_hops: 2,
+            incomplete_files: 0,
+            walk_failed: false,
+            no_search_terms: false,
+        }),
         affected_tests: paths.iter().map(|p| p.to_string()).collect(),
         inferred_edges: rows,
         co_changes: ["z.test.ts", "history.test.ts"]
@@ -180,13 +455,17 @@ fn recommendations_merge_evidence_and_count_hidden_tests_once() {
             .collect(),
         ..Default::default()
     };
-    let report = |expand| {
+    let report = |expand, limit| {
         serde_json::from_str::<serde_json::Value>(
-            &olem_graph::related_tests(&response, expand, None).unwrap(),
+            &olem_graph::related_tests(&response, expand, limit).unwrap(),
         )
         .unwrap()
     };
-    let summary = report(false);
+    let summary = report(false, None);
+    assert_eq!(summary["test_search"]["status"], "candidates_found");
+    assert_eq!(summary["test_search"]["coverage_measured"], false);
+    assert_eq!(summary["omitted_by_filter"], 2);
+    assert_eq!(summary["omitted_by_limit"], 0);
     assert_eq!(summary["total"], 5);
     assert_eq!(summary["omitted"], 2);
     assert_eq!(
@@ -197,12 +476,78 @@ fn recommendations_merge_evidence_and_count_hidden_tests_once() {
         summary["tests"][0]["reasons"],
         serde_json::json!(["direct", "dependency", "co_change"])
     );
-    let all = report(true);
+    let limited = report(false, Some(1));
+    assert_eq!(limited["omitted_by_filter"], 2);
+    assert_eq!(limited["omitted_by_limit"], 2);
+    assert_eq!(limited["omitted"], 4);
+    let hidden = report(true, Some(0));
+    assert_eq!(hidden["test_search"]["status"], "candidates_hidden");
+    assert_eq!(hidden["omitted_by_filter"], 0);
+    assert_eq!(hidden["omitted_by_limit"], 5);
+    let all = report(true, None);
     assert!(summary["tests"][0].get("evidence").is_none());
     assert_eq!(all["tests"][0]["evidence"][2]["confidence"], 0.75);
     assert_eq!(all["tests"][1]["evidence"][0]["reason"], "indirect");
     assert_eq!(all["tests"][3]["path"], "history.test.ts");
     assert_eq!(all["tests"][4]["path"], "a.test.ts");
+}
+
+#[test]
+fn test_discovery_distinguishes_empty_ambiguous_and_partially_parsed_results() {
+    let report = |files: &[(&str, &[u8])], target: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("flow.ts"), "export function charge() {}\n").unwrap();
+        for (name, data) in files {
+            std::fs::write(dir.path().join(name), data).unwrap();
+        }
+        let snapshot = olem_graph::index_typescript_worktree(dir.path(), "wt").unwrap();
+        let response = olem_graph::analyze_impact_shared(
+            dir.path(),
+            &[Arc::new(snapshot)],
+            &[],
+            &[target.into()],
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        serde_json::from_str::<serde_json::Value>(
+            &olem_graph::related_tests(&response, false, None).unwrap(),
+        )
+        .unwrap()
+    };
+    let clean = report(&[], "flow.ts#charge");
+    let search = &clean["test_search"];
+    assert_eq!(search["status"], "no_candidates_in_scope", "{clean}");
+    assert_eq!(search["max_caller_hops"], 2);
+    assert_eq!(search["scope_limited"], true);
+    assert_eq!(search["complete"], true);
+    let missing = report(&[], "absent");
+    assert_eq!(missing["test_search"]["status"], "inconclusive");
+    let ambiguous = report(&[("other.ts", b"export function charge() {}\n")], "charge");
+    assert_eq!(ambiguous["test_search"]["status"], "inconclusive");
+    let broken = report(
+        &[("broken.test.ts", b"// charge\nfunction unclosed(\n")],
+        "charge",
+    );
+    assert_eq!(broken["test_search"]["status"], "inconclusive", "{broken}");
+    assert_eq!(broken["test_search"]["incomplete_files"], 1);
+    let mixed = report(
+        &[
+            ("broken.test.ts", b"// charge\nfunction unclosed(\n"),
+            (
+                "good.test.ts",
+                b"import {charge} from './flow';\nexport function check() { charge(); }\n",
+            ),
+        ],
+        "charge",
+    );
+    assert_eq!(
+        mixed["test_search"]["status"], "candidates_found",
+        "{mixed}"
+    );
+    assert_eq!(mixed["test_search"]["complete"], false);
+    assert_eq!(mixed["tests"][0]["path"], "good.test.ts");
 }
 
 #[test]

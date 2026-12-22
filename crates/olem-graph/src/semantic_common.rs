@@ -641,10 +641,22 @@ pub(crate) fn optional_file(path: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) type CompilerStamps = (String, String, HashMap<String, [u8; 32]>);
+pub(crate) struct CompilerStamps {
+    pub config_hash: String,
+    pub tree_stamp: String,
+    pub hashes: HashMap<String, [u8; 32]>,
+    /// Project configuration before adding graph-only SCIP inputs.
+    pub syntax_config: blake3::Hash,
+}
+
+impl CompilerStamps {
+    pub(crate) fn into_stamps(self) -> (String, String) {
+        (self.config_hash, self.tree_stamp)
+    }
+}
 
 pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
-    root: &Path,
+    scip: Option<blake3::Hash>,
     mut config: blake3::Hasher,
     config_files: impl IntoIterator<Item = (&'a str, P)>,
     sources: &[(&str, &Path)],
@@ -659,10 +671,12 @@ pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
     for (rel, path) in config_files {
         record(&mut config, rel, &cached_file_blake3(path.as_ref())?);
     }
-    let scip = crate::scip_wire::compiler_scip_path(root);
-    if optional_file(&scip)? {
-        config.update(b"scip:").update(&cached_file_blake3(&scip)?);
-    }
+    let syntax_config = config.finalize();
+    let graph_config = if let Some(digest) = scip {
+        config.update(b"scip:").update(digest.as_bytes()).finalize()
+    } else {
+        syntax_config
+    };
 
     let io_bucket = olem_proto::current_disk_io_bucket();
     let digests = sources
@@ -678,11 +692,12 @@ pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
         record(&mut tree, rel, &hash);
         hashes.insert(rel.to_owned(), hash);
     }
-    Ok((
-        config.finalize().to_hex().to_string(),
-        tree.finalize().to_hex().to_string(),
+    Ok(CompilerStamps {
+        config_hash: graph_config.to_hex().to_string(),
+        tree_stamp: tree.finalize().to_hex().to_string(),
         hashes,
-    ))
+        syntax_config,
+    })
 }
 
 pub struct AllSemanticStamps {
@@ -695,6 +710,7 @@ pub struct AllSemanticStamps {
     pub gdscript: (String, String),
     pub php: (String, String),
     pub scip: (String, String),
+    pub freshness: crate::IndexFreshness,
 }
 
 // Sort once by normalized path. Each language consumes exactly the same file
@@ -746,10 +762,11 @@ impl AllSemanticStamps {
         crate::semantic_rust::run_on_semantic_pool(|| {
             let canon_root = semantic_root(root)?;
             let walked = collect_walk_files_cached(&canon_root)?;
-            let (rs_cfg, rs_tree, _) =
-                crate::semantic_rust::rust_stamps_from_walk(&canon_root, &walked)?;
-            let ((ts_cfg, ts_tree, _), _) =
-                crate::semantic_ts::ts_stamps_from_walk(&canon_root, &walked)?;
+            let overlay = crate::scip_wire::ScipOverlay::load(&canon_root, "all")?;
+            let rust =
+                crate::semantic_rust::rust_stamps_from_walk(&walked, &overlay)?.into_stamps();
+            let (ts, _) = crate::semantic_ts::ts_stamps_from_walk(&canon_root, &walked, &overlay)?;
+            let ts = ts.into_stamps();
 
             let [go, java, python, cpp, gdscript, php] = stamp_languages(
                 &walked,
@@ -762,17 +779,17 @@ impl AllSemanticStamps {
                     crate::semantic_php::LANGUAGE,
                 ],
             )?;
-            let scip = crate::scip_wire::read_scip_overlay(&canon_root)?.stamps;
             Ok(Self {
-                rust: (rs_cfg, rs_tree),
-                ts: (ts_cfg, ts_tree),
+                rust,
+                ts,
                 go,
                 java,
                 python,
                 cpp,
                 gdscript,
                 php,
-                scip,
+                scip: overlay.stamps(),
+                freshness: overlay.freshness(&canon_root),
             })
         })
     }
@@ -793,6 +810,7 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
             gdscript: crate::compute_gdscript_stamps(root),
             php: crate::compute_php_stamps(root),
             scip: crate::compute_scip_stamps(root),
+            freshness: crate::IndexFreshness::default(),
         }
     })
 }

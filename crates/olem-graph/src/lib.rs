@@ -2,6 +2,8 @@ pub use olem_proto::arena_csr;
 pub mod calls;
 pub mod cochange;
 pub mod contracts;
+mod freshness;
+pub use freshness::IndexFreshness;
 mod related_tests;
 pub use related_tests::related_tests;
 pub(crate) mod fswatch;
@@ -51,7 +53,9 @@ pub use outline::{
     extract_outline, extract_sfc_script_blocks, find_import_block_span, find_symbol_spans,
     find_symbol_spans_in, leading_attributed_start_byte,
 };
-pub use scip_wire::{compute_scip_stamps, index_external_scip_worktree};
+pub use scip_wire::{
+    compute_scip_stamps, index_external_scip_with_freshness, index_external_scip_worktree,
+};
 pub use search::{
     execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,
     fallback_multiword_lexical_search, invalidate_walk_cache_for_root, is_sensitive_path,

@@ -1,9 +1,9 @@
 use anyhow::{Context as AnyhowContext, Result};
 use olem_graph::{
     ImpactInput, analyze_impact, backward_slice, compute_cochanges, index_cpp_worktree,
-    index_external_scip_worktree, index_gdscript_worktree, index_go_worktree, index_java_worktree,
-    index_php_worktree, index_python_worktree, index_rust_worktree, index_typescript_worktree,
-    is_sensitive_path, search::execute_explore_cancellable,
+    index_external_scip_with_freshness, index_gdscript_worktree, index_go_worktree,
+    index_java_worktree, index_php_worktree, index_python_worktree, index_rust_worktree,
+    index_typescript_worktree, is_sensitive_path, search::execute_explore_cancellable,
 };
 use olem_proto::git_snapshot::{GitSnapshot, normalize_path};
 use olem_proto::query_args::{
@@ -296,11 +296,28 @@ pub struct WorkerEnvelope {
     pub request: CodeModeRequest,
 }
 
+// Reuse one consistent snapshot, including its diagnostics, for this script.
+struct LocalIndex {
+    snapshots: Vec<olem_proto::SemanticIndexSnapshot>,
+    freshness: olem_graph::IndexFreshness,
+    graph: std::sync::OnceLock<Arc<olem_proto::SegmentedSemanticGraph>>,
+}
+
+impl LocalIndex {
+    fn graph(&self) -> Arc<olem_proto::SegmentedSemanticGraph> {
+        self.graph
+            .get_or_init(|| {
+                let csr = olem_proto::CsrSemanticGraph::from_snapshots(&self.snapshots);
+                Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr))
+            })
+            .clone()
+    }
+}
+
 struct SdkBridge {
     previous_revisions: Vec<olem_proto::ChangeSnapshot>,
     pending_revisions: Mutex<Vec<olem_proto::ChangeSnapshot>>,
-    local_index: Mutex<Option<Arc<Vec<olem_proto::SemanticIndexSnapshot>>>>,
-    local_graph: Mutex<Option<Arc<olem_proto::SegmentedSemanticGraph>>>,
+    local_index: Mutex<Option<Arc<LocalIndex>>>,
     worktree_root: PathBuf,
     daemon_socket: Option<PathBuf>,
     db_path: Option<PathBuf>,
@@ -792,26 +809,27 @@ impl SdkBridge {
             }
         }
 
+        let index = self.local_index()?;
         if let Some(query) = &req.calls {
-            let graph = self.local_graph()?;
-            return olem_graph::calls::query_calls(
+            let mut resp = olem_graph::calls::query_calls(
                 &self.worktree_root,
-                vec![graph],
+                vec![index.graph()],
                 &req,
+                &index.freshness,
                 olem_firewall::redact_secrets_keep_lines,
-            )?
-            .call_json(usize::MAX, query);
+            )?;
+            return resp.call_json(usize::MAX, query);
         }
-        let snaps = self.local_snapshots()?;
         let mut resp = analyze_impact(ImpactInput {
             worktree_root: &self.worktree_root,
-            snapshots: &snaps,
+            snapshots: &index.snapshots,
             prev_exports: &[],
             symbols: &req.symbols,
             paths: &req.paths,
             line: req.line,
             var: req.var.as_deref(),
         })?;
+        index.freshness.annotate(&req, &mut resp);
         if let Some((expand, limit)) = tests {
             return olem_graph::related_tests(&resp, expand, limit);
         }
@@ -821,20 +839,7 @@ impl SdkBridge {
         Ok(serde_json::to_string(&resp)?)
     }
 
-    // A read-only script uses one consistent view. Nothing survives the worker.
-    fn local_graph(&self) -> Result<Arc<olem_proto::SegmentedSemanticGraph>> {
-        let mut cache = self.local_graph.lock();
-        if let Some(graph) = cache.as_ref() {
-            return Ok(graph.clone());
-        }
-        let snaps = self.local_snapshots()?;
-        let csr = olem_proto::CsrSemanticGraph::from_snapshots(snaps.as_slice());
-        let graph = Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr));
-        *cache = Some(graph.clone());
-        Ok(graph)
-    }
-
-    fn local_snapshots(&self) -> Result<Arc<Vec<olem_proto::SemanticIndexSnapshot>>> {
+    fn local_index(&self) -> Result<Arc<LocalIndex>> {
         let mut cache = self.local_index.lock();
         if let Some(snaps) = cache.as_ref() {
             return Ok(snaps.clone());
@@ -861,13 +866,21 @@ impl SdkBridge {
             }
         }
         self.check_deadline()?;
-        if let Some(scip) = index_external_scip_worktree(&self.worktree_root, &wt.worktree_id)? {
+        let (scip, freshness) =
+            index_external_scip_with_freshness(&self.worktree_root, &wt.worktree_id)?;
+        if let Some(scip) = scip
+            && !scip.edges.is_empty()
+        {
             snaps.push(scip);
         }
         self.check_deadline()?;
-        let snaps = Arc::new(snaps);
-        *cache = Some(snaps.clone());
-        Ok(snaps)
+        let index = Arc::new(LocalIndex {
+            snapshots: snaps,
+            freshness,
+            graph: Default::default(),
+        });
+        *cache = Some(index.clone());
+        Ok(index)
     }
 
     fn changes_json(&self, raw: &str) -> Result<String> {
@@ -927,7 +940,7 @@ impl SdkBridge {
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
         } else {
-            let graph = self.local_graph()?;
+            let graph = self.local_index()?.graph();
             Box::new(olem_proto::ChangeSnapshot::collect(&[graph], scope)?)
         };
         let output = current.report(previous, summary)?;
@@ -1293,7 +1306,6 @@ fn execute_worker_envelope_at(
         previous_revisions: envelope.request.previous_revisions,
         pending_revisions: Mutex::default(),
         local_index: Mutex::default(),
-        local_graph: Mutex::default(),
         worktree_root: envelope.worktree_root,
         daemon_socket: envelope.daemon_socket,
         db_path: envelope.db_path,

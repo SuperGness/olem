@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 use tree_sitter::Node;
 
 use crate::grammars::parse_tree;
-use crate::scip_wire::compiler_scip_edges;
+use crate::scip_wire::ScipOverlay;
 use crate::search::collect_walk_files_cached;
 use crate::semantic_common::{
     CompilerStamps, SemanticParsedFileCache, analyzer_config, compiler_stamps, field,
@@ -325,15 +325,20 @@ pub fn compute_ts_stamps(root: &Path) -> (String, String) {
     crate::semantic_rust::run_on_semantic_pool(|| {
         let canon_root = semantic_root(root)?;
         let walked = collect_walk_files_cached(&canon_root)?;
-        ts_stamps_from_walk(&canon_root, &walked)
+        ts_stamps_from_walk(
+            &canon_root,
+            &walked,
+            &ScipOverlay::load(&canon_root, "typescript")?,
+        )
     })
-    .map(|((cfg, tree, _), _)| (cfg, tree))
+    .map(|(stamps, _)| stamps.into_stamps())
     .unwrap_or_else(report_invalid_stamp)
 }
 
 pub(crate) fn ts_stamps_from_walk(
     canon_root: &Path,
     walked: &[crate::search::WalkedFileEntry],
+    scip: &ScipOverlay,
 ) -> Result<(CompilerStamps, TsConfigResolved)> {
     let src_files: Vec<(&str, &Path)> = walked
         .iter()
@@ -369,7 +374,7 @@ pub(crate) fn ts_stamps_from_walk(
     cfg_paths.sort();
     cfg_paths.dedup();
     let stamps = compiler_stamps(
-        canon_root,
+        scip.digest("typescript"),
         cfg_hasher,
         cfg_paths.into_iter().map(|rel| (rel, canon_root.join(rel))),
         &src_files,
@@ -1500,9 +1505,9 @@ pub(crate) fn test_imports(
     source: &str,
     names: Option<&HashSet<&str>>,
     mut target: impl FnMut(&str) -> bool,
-) -> bool {
+) -> (bool, bool) {
     let Some(tree) = parse_tree(grammar, source) else {
-        return false;
+        return (false, false);
     };
     let mut matched = false;
     let mut namespaces = HashSet::new();
@@ -1590,7 +1595,8 @@ pub(crate) fn test_imports(
         }
         false
     });
-    matched || members.iter().any(|base| namespaces.contains(*base))
+    let linked = matched || members.iter().any(|base| namespaces.contains(*base));
+    (linked, !tree.root_node().has_error())
 }
 
 impl ParsedTsFile {
@@ -2559,7 +2565,14 @@ fn index_typescript_worktree_inner(
         LazyLock::new(|| SemanticParsedFileCache::compiler(75));
     let root = semantic_root(root)?;
     let walked = collect_walk_files_cached(&root)?;
-    let ((config_hash, tree_stamp, hashes), config) = ts_stamps_from_walk(&root, &walked)?;
+    let scip = ScipOverlay::load(&root, "typescript")?;
+    let (stamps, config) = ts_stamps_from_walk(&root, &walked, &scip)?;
+    let CompilerStamps {
+        config_hash,
+        tree_stamp,
+        hashes,
+        ..
+    } = stamps;
     let files = CACHE.parse(
         &root,
         &walked,
@@ -2672,7 +2685,7 @@ fn index_typescript_worktree_inner(
                 )
             })
     };
-    let mut edges = compiler_scip_edges(&root, "typescript")?;
+    let mut edges = scip.into_edges(&root).unwrap_or_default();
     let covered: HashSet<_> = edges.iter().map(|e| e.from_file.clone()).collect();
     for ((rel, file), targets) in files.iter().zip(&links) {
         if covered.contains(rel) {

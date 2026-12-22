@@ -1175,6 +1175,9 @@ impl SegmentedSemanticGraph {
             ));
         }
         let edge_keys = sorted_keys(edge_keys);
+        if symbols.len() > 1 {
+            self.include_caller_overloads(arena, &edge_keys, &[], &mut exports);
+        }
 
         SemanticIndexSnapshot {
             worktree_id: worktree_id.into(),
@@ -1189,6 +1192,77 @@ impl SegmentedSemanticGraph {
         }
     }
 
+    /// Keep the declaration boundaries needed to join calls in a projected
+    /// path. Without them two different overloads can appear to be one caller.
+    fn include_caller_overloads(
+        &self,
+        arena: &StringArena,
+        keys: &[SegEdgeKey],
+        external: &[(String, String)],
+        exports: &mut Vec<ExportedSymbolSig>,
+    ) {
+        // A compiler overlay can supply calls while their declarations only
+        // exist in the language index. Resolve those names in this arena.
+        let local = keys.iter().filter_map(|&key| {
+            let e = self.edge_at(key);
+            (e.kind() == EdgeKind::Calls && e.source() != crate::EdgeSource::DynamicCandidate)
+                .then(|| (e.from_file, arena.sym_tail_id(e.from_sym)))
+        });
+        let names = external
+            .iter()
+            .map(|(file, name)| (file, name))
+            .chain(exports.iter().map(|e| (&e.file, &e.symbol)));
+        let mut wanted = local
+            .chain(names.filter_map(|(file, name)| {
+                Some((
+                    arena.lookup_file_id(file)?,
+                    arena.lookup_tail_id(crate::symbol_tail_name(name))?,
+                ))
+            }))
+            .collect::<Vec<_>>();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut counts = HashMap::<u32, usize>::new();
+        let mut extra = Vec::<&CompactExport>::new();
+        for group in wanted.chunk_by(|a, b| a.0 == b.0) {
+            let Some(segment) = self.file_segment(group[0].0) else {
+                continue;
+            };
+            if segment.exports.len() < 2 {
+                continue;
+            }
+            counts.clear();
+            for ex in &segment.exports {
+                if group
+                    .binary_search_by_key(&arena.sym_tail_id(ex.sym), |p| p.1)
+                    .is_ok()
+                {
+                    *counts.entry(ex.sym).or_default() += 1;
+                }
+            }
+            extra.extend(
+                segment
+                    .exports
+                    .iter()
+                    .filter(|ex| counts.get(&ex.sym).is_some_and(|&n| n > 1)),
+            );
+        }
+        if !extra.is_empty() {
+            let present = exports
+                .iter()
+                .map(|ex| (ex.file.as_str(), ex.symbol.as_str(), ex.line))
+                .collect::<HashSet<_>>();
+            extra.retain(|ex| {
+                !present.contains(&(
+                    arena.file_str(ex.file),
+                    arena.sym_str(ex.sym),
+                    ex.line as usize,
+                ))
+            });
+            exports.extend(extra.into_iter().map(|ex| arena.materialize_export(ex)));
+        }
+    }
+
     pub fn query_second_hop_batch(
         &self,
         worktree_id: &str,
@@ -1196,6 +1270,7 @@ impl SegmentedSemanticGraph {
         config_hash: &str,
         tree_stamp: &str,
         callers: &[(String, String)],
+        include_overloads: bool,
     ) -> Option<SemanticIndexSnapshot> {
         if callers.is_empty() {
             return None;
@@ -1206,7 +1281,11 @@ impl SegmentedSemanticGraph {
             .iter()
             .map(|(file, symbol)| (file.as_str(), symbol.as_str()));
         let edge_keys = sorted_keys(self.second_hop_edge_keys(arena, caller_refs));
-        if edge_keys.is_empty() {
+        let mut exports = Vec::new();
+        if include_overloads {
+            self.include_caller_overloads(arena, &edge_keys, callers, &mut exports);
+        }
+        if edge_keys.is_empty() && exports.is_empty() {
             return None;
         }
         let edges = edge_keys
@@ -1219,7 +1298,7 @@ impl SegmentedSemanticGraph {
             config_hash: config_hash.into(),
             tree_stamp: tree_stamp.into(),
             edges,
-            exports: Vec::new(),
+            exports,
         })
     }
 
@@ -1253,6 +1332,76 @@ impl SegmentedSemanticGraph {
         } else {
             for seg in self.seg_by_seq.iter().flatten() {
                 read(seg);
+            }
+        }
+    }
+
+    /// A path selector includes descendants. Only use an exact segment lookup
+    /// when the graph has no nested paths under the same name.
+    pub fn is_file_scope(&self, path: &str) -> bool {
+        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        g.arena.lookup_file_id(path).is_some()
+            && !g.arena.file_index.keys().any(|other| {
+                other
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+
+    /// Visit edges that may identify a private symbol, in source segment order.
+    /// A target file need not have a source segment of its own.
+    pub fn visit_endpoint_edges(
+        &self,
+        file: Option<&str>,
+        tail: Option<&str>,
+        mut visit: impl FnMut(&StringArena, CompactEdge) -> bool,
+    ) {
+        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        let arena = &g.arena;
+        let tail = match tail {
+            Some(name) => match arena.lookup_tail_id(name) {
+                Some(id) => Some(id),
+                None => return,
+            },
+            None => None,
+        };
+        let mut offer = |e: CompactEdge| {
+            tail.is_some_and(|id| {
+                arena.sym_tail_id(e.from_sym) != id && arena.sym_tail_id(e.to_sym) != id
+            }) || visit(arena, e)
+        };
+        let Some(file) = file else {
+            for seg in self.seg_by_seq.iter().flatten() {
+                if !seg.edges.iter().copied().all(&mut offer) {
+                    break;
+                }
+            }
+            return;
+        };
+        let Some(id) = arena.lookup_file_id(file) else {
+            return;
+        };
+        // Reverse postings are ordered by (segment, row). Splice the complete
+        // source segment into that sequence once, including its local calls.
+        let incoming = self.rev_file_edges(id);
+        let mut rest = incoming;
+        if let Some(seq) = self.file_to_seq.get(id as usize).copied().flatten() {
+            let before = incoming.partition_point(|&key| unpack_edge_key(key).0 < seq);
+            let after = incoming.partition_point(|&key| unpack_edge_key(key).0 <= seq);
+            let segment = self.file_segment(id).unwrap();
+            if !incoming[..before]
+                .iter()
+                .map(|&key| self.edge_at(key))
+                .chain(segment.edges.iter().copied())
+                .all(&mut offer)
+            {
+                return;
+            }
+            rest = &incoming[after..];
+        }
+        for &key in rest {
+            if !offer(self.edge_at(key)) {
+                break;
             }
         }
     }
@@ -1447,6 +1596,67 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_lookup_preserves_scan_order_across_segment_replacements() {
+        let call = |from, name, line, to| {
+            mk_edge((from, name, line), (to, "Api::run", 7), EdgeKind::Calls)
+        };
+        let initial = SemanticIndexSnapshot {
+            edges: vec![
+                call("a.rs", "first", 1, "b.rs"),
+                call("b.rs", "local", 2, "b.rs"),
+                call("b.rs", "out", 3, "only_target.rs"),
+                mk_edge(
+                    ("b.rs", "Api::run", 4),
+                    ("c.rs", "other", 1),
+                    EdgeKind::Calls,
+                ),
+                call("c.rs", "last", 5, "b.rs"),
+                call("d.rs", "unrelated", 6, "c.rs"),
+            ],
+            ..test_semantic::rust_snapshot("t0")
+        };
+        let (graph, _) = SegmentedSemanticGraph::build_and_encode_snapshot(&initial);
+        let update = SemanticDeltaUpdate {
+            dirty_files: vec!["b.rs".into()],
+            edges: vec![call("b.rs", "replacement", 8, "b.rs")],
+            ..test_semantic::rust_delta("t0", "t1")
+        };
+        let (_, changed, _) = graph.apply_delta(&update, false);
+        for g in [&graph, &changed] {
+            let mut all = Vec::new();
+            g.visit_sources(None, |arena, _, edges| {
+                all.extend(edges.iter().map(|&e| arena.materialize_edge(e)));
+            });
+            for file in [
+                None,
+                Some("b.rs"),
+                Some("only_target.rs"),
+                Some("absent.rs"),
+            ] {
+                for tail in [None, Some("run"), Some("out"), Some("missing")] {
+                    let expected: Vec<_> = all
+                        .iter()
+                        .filter(|e| {
+                            file.is_none_or(|f| e.from_file == f || e.to_file == f)
+                                && tail.is_none_or(|s| {
+                                    crate::symbol_tail_name(&e.from_symbol) == s
+                                        || crate::symbol_tail_name(&e.to_symbol) == s
+                                })
+                        })
+                        .map(|e| e.from_line)
+                        .collect();
+                    let mut actual = Vec::new();
+                    g.visit_endpoint_edges(file, tail, |_, e| {
+                        actual.push(e.from_line as usize);
+                        true
+                    });
+                    assert_eq!(actual, expected, "file={file:?}, tail={tail:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn trait_lookups_follow_additions_and_removals_in_the_same_graph() {
         let initial = SegmentedSemanticGraph::empty();
         let edge = mk_edge(
@@ -1631,7 +1841,7 @@ mod tests {
 
         let callers = vec![("mid.rs".into(), "B::mid_v2".into())];
         let seg_batch = next_seg
-            .query_second_hop_batch("wt", "rust", "cfg", "t1", &callers)
+            .query_second_hop_batch("wt", "rust", "cfg", "t1", &callers, false)
             .unwrap();
         let leg_ids = second_hop_edges(
             &next_legacy,

@@ -1,5 +1,5 @@
 //! Symbol lookup and bounded, directed call queries over immutable index revisions.
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,6 +13,9 @@ use olem_proto::{
 };
 
 use crate::impact::is_test_path;
+
+mod paths;
+pub(crate) use paths::impact_paths;
 
 const MAX_CANDIDATES: usize = 32;
 const MAX_VISITS: usize = 16_384;
@@ -34,13 +37,23 @@ fn qualified_match(name: &str, requested: &str) -> bool {
 
 // The Rust index may include the crate root where a compiler bridge omits
 // it. Both endpoints must still agree on the file and every named owner.
-fn node_name<'a>(file: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
-    let name = if file.ends_with(".rs") {
+fn unrooted<'a>(file: &str, name: &'a str) -> &'a str {
+    if file.ends_with(".rs") {
         name.strip_prefix("crate::").unwrap_or(name)
     } else {
         name
-    };
-    canonical(name)
+    }
+}
+
+fn node_name<'a>(file: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+    canonical(unrooted(file, name))
+}
+
+fn matches_node(file: &str, name: &str, expected: &str) -> bool {
+    let name = unrooted(file, name);
+    // Normalizing a separator always produces a dot. An unqualified query
+    // can reject unrelated methods without allocating a normalized name.
+    name == expected || expected.contains('.') && canonical(name) == expected
 }
 
 fn candidate(arena: &StringArena, ex: &CompactExport) -> SymbolCandidate {
@@ -283,28 +296,38 @@ fn select(
     };
     let requested = canonical(raw_name);
     analysis.scope_limited |= file_filter.is_some();
+    // An ID with a single separator identifies its file without parsing the
+    // signature or guessing where a private member's '#' belongs.
+    let file_filter = file_filter.or_else(|| {
+        let (file, rest) = id?.split_once('#')?;
+        (!rest.contains('#')).then_some(file)
+    });
     let mut defs = Vec::new();
     let mut endpoints = BTreeMap::new();
     let in_scope = |file: &str| {
         file_filter.is_none_or(|f| f == file) && (scope.is_empty() || path_in_scope(&scope, file))
     };
     let tail = olem_proto::symbol_tail_name(&requested);
-    let matches = |name: &str| {
-        requested.is_empty()
-            || (olem_proto::symbol_tail_name(name) == tail && qualified_match(name, &requested))
-    };
+    let tail_filter = (!requested.is_empty()).then_some(tail);
     for graph in graphs {
         graph.visit_sources(file_filter, |arena, exports, _| {
-            if defs.len() > MAX_CANDIDATES {
+            if defs.len() > MAX_CANDIDATES || exports.is_empty() {
+                return;
+            }
+            let tail_id = tail_filter.and_then(|name| arena.lookup_tail_id(name));
+            if tail_filter.is_some() && tail_id.is_none() {
                 return;
             }
             for ex in exports {
+                if tail_id.is_some_and(|id| arena.sym_tail_id(ex.sym) != id) {
+                    continue;
+                }
                 let file = arena.file_str(ex.file);
                 if id.is_some_and(|key| {
                     !key.strip_prefix(file)
                         .is_some_and(|rest| rest.starts_with('#'))
-                }) || !matches(arena.sym_str(ex.sym))
-                    || !in_scope(file)
+                }) || !in_scope(file)
+                    || !requested.is_empty() && !qualified_match(arena.sym_str(ex.sym), &requested)
                 {
                     continue;
                 }
@@ -334,53 +357,57 @@ fn select(
         && id.is_none_or(|key| key.ends_with("@endpoint"))
     {
         for graph in graphs {
-            graph.visit_sources(None, |arena, _, edges| {
-                for &e in edges {
-                    if endpoints.len() > MAX_CANDIDATES {
-                        break;
-                    }
-                    if !is_contract(arena, e)
-                        && !e.unresolved_call(arena)
-                        && (e.kind() != EdgeKind::Calls
-                            || e.source() == EdgeSource::DynamicCandidate)
+            let file = file_filter.or_else(|| {
+                let [path] = paths else { return None };
+                let path = path.trim_end_matches('/');
+                graph.is_file_scope(path).then_some(path)
+            });
+            graph.visit_endpoint_edges(file, tail_filter, |arena, e| {
+                if !is_contract(arena, e)
+                    && !e.unresolved_call(arena)
+                    && (e.kind() != EdgeKind::Calls || e.source() == EdgeSource::DynamicCandidate)
+                {
+                    return true;
+                }
+                for (file, sym, line) in [
+                    (e.from_file, e.from_sym, 0),
+                    (e.to_file, e.to_sym, e.to_line),
+                ] {
+                    let name = arena.sym_str(sym);
+                    let path = arena.file_str(file);
+                    if !path.is_empty()
+                        && in_scope(path)
+                        && (requested.is_empty()
+                            || olem_proto::symbol_tail_name(name) == tail
+                                && qualified_match(name, &requested))
+                        && id.is_none_or(|key| {
+                            key.strip_prefix(path)
+                                .is_some_and(|rest| rest.starts_with('#'))
+                        })
                     {
-                        continue;
-                    }
-                    for (file, sym, line) in [
-                        (e.from_file, e.from_sym, 0),
-                        (e.to_file, e.to_sym, e.to_line),
-                    ] {
-                        let name = arena.sym_str(sym);
-                        let path = arena.file_str(file);
-                        if !path.is_empty()
-                            && in_scope(path)
-                            && matches(name)
-                            && id.is_none_or(|key| {
-                                key.strip_prefix(path)
-                                    .is_some_and(|rest| rest.starts_with('#'))
-                            })
-                        {
-                            let key = format!("{path}#{name}@endpoint");
-                            if id.is_some_and(|i| i != key) {
-                                continue;
-                            }
-                            let hit =
-                                endpoints
-                                    .entry(key.clone())
-                                    .or_insert_with(|| SymbolCandidate {
-                                        file: path.into(),
-                                        symbol: name.into(),
-                                        id: key,
-                                        signature: String::new(),
-                                        line: 0,
-                                    });
-                            if line != 0 {
-                                hit.line = line as usize;
-                            }
+                        let key = format!("{path}#{name}@endpoint");
+                        if id.is_some_and(|i| i != key) {
+                            continue;
+                        }
+                        let hit = endpoints
+                            .entry(key.clone())
+                            .or_insert_with(|| SymbolCandidate {
+                                file: path.into(),
+                                symbol: name.into(),
+                                id: key,
+                                signature: String::new(),
+                                line: 0,
+                            });
+                        if line != 0 {
+                            hit.line = line as usize;
                         }
                     }
                 }
+                endpoints.len() <= MAX_CANDIDATES
             });
+            if endpoints.len() > MAX_CANDIDATES {
+                break;
+            }
         }
         defs.extend(endpoints.into_values());
     }
@@ -404,6 +431,52 @@ struct Node {
     symbol: String,
     // Use definition line as a discriminator only for overloaded symbols.
     overload: Option<usize>,
+}
+
+/// Outgoing calls share a segment per file. Group only sources on this BFS
+/// level, and keep row positions separate for each immutable graph.
+#[derive(Default)]
+struct SourceBatch<'a> {
+    names: Vec<&'a str>,
+    by_graph: HashMap<usize, HashMap<&'a str, Vec<usize>>>,
+}
+
+impl<'a> SourceBatch<'a> {
+    fn for_level(level: &'a [(Node, bool)]) -> HashMap<&'a str, Self> {
+        let mut files = HashMap::<&str, Self>::new();
+        if level.len() > 1 {
+            for (node, incoming) in level {
+                if !incoming {
+                    files
+                        .entry(&node.file)
+                        .or_default()
+                        .names
+                        .push(&node.symbol);
+                }
+            }
+        }
+        files
+    }
+
+    fn positions(
+        &mut self,
+        graph: usize,
+        node: &Node,
+        arena: &StringArena,
+        rows: &[CompactEdge],
+    ) -> &[usize] {
+        let groups = self.by_graph.entry(graph).or_insert_with(|| {
+            let mut groups: HashMap<_, _> = self.names.iter().map(|&s| (s, Vec::new())).collect();
+            for (i, row) in rows.iter().enumerate() {
+                let name = node_name(&node.file, arena.sym_str(row.from_sym));
+                if let Some(positions) = groups.get_mut(name.as_ref()) {
+                    positions.push(i);
+                }
+            }
+            groups
+        });
+        &groups[node.symbol.as_str()]
+    }
 }
 
 fn allowed(path: &str, query: &CallQuery, scope: &HashSet<&str>) -> bool {
@@ -445,6 +518,14 @@ struct Walk<'a> {
     emitted: HashSet<SiteKey>,
 }
 
+fn overload_line(starts: &[usize], line: usize, caller: bool) -> usize {
+    if !caller {
+        return line;
+    }
+    let pos = starts.partition_point(|n| *n <= line);
+    if pos == 0 { 0 } else { starts[pos - 1] }
+}
+
 impl Walk<'_> {
     fn node(&mut self, file: &str, name: &str, line: usize, caller: bool) -> Node {
         if !self.overloads.contains_key(file) {
@@ -467,14 +548,9 @@ impl Walk<'_> {
             self.overloads.insert(file.into(), lines);
         }
         let symbol = node_name(file, name).into_owned();
-        let overload = self.overloads[file].get(&symbol).map(|starts| {
-            if caller {
-                let pos = starts.partition_point(|n| *n <= line);
-                if pos == 0 { 0 } else { starts[pos - 1] }
-            } else {
-                line
-            }
-        });
+        let overload = self.overloads[file]
+            .get(&symbol)
+            .map(|starts| overload_line(starts, line, caller));
         Node {
             file: file.into(),
             symbol,
@@ -487,10 +563,16 @@ impl Walk<'_> {
         self.analysis.incomplete(reason);
     }
 
-    fn neighbors(&mut self, node: &Node, incoming: bool) -> Vec<SemanticEdge> {
+    fn neighbors(
+        &mut self,
+        node: &Node,
+        incoming: bool,
+        mut batch: Option<&mut SourceBatch<'_>>,
+    ) -> Vec<SemanticEdge> {
         let mut edges = Vec::new();
         let mut exhausted = false;
-        for graph in self.graphs {
+        let grouped = batch.is_some();
+        for (index, graph) in self.graphs.iter().enumerate() {
             let mut add = |arena: &StringArena, e: CompactEdge| {
                 let unresolved = e.unresolved_call(arena);
                 if !(e.kind() == EdgeKind::Calls
@@ -506,7 +588,7 @@ impl Walk<'_> {
                 } else {
                     &node.symbol
                 };
-                if node_name(&node.file, arena.sym_str(sym)) != expected {
+                if !grouped && !matches_node(&node.file, arena.sym_str(sym), expected) {
                     return true;
                 }
                 let other = arena.file_str(if incoming { e.from_file } else { e.to_file });
@@ -529,9 +611,17 @@ impl Walk<'_> {
                 );
             } else {
                 graph.visit_sources(Some(&node.file), |arena, _, rows| {
-                    for &e in rows {
-                        if !add(arena, e) {
-                            break;
+                    if let Some(batch) = &mut batch {
+                        for &i in batch.positions(index, node, arena, rows) {
+                            if !add(arena, rows[i]) {
+                                break;
+                            }
+                        }
+                    } else {
+                        for &e in rows {
+                            if !add(arena, e) {
+                                break;
+                            }
                         }
                     }
                 });
@@ -569,6 +659,93 @@ impl Walk<'_> {
         edges
     }
 
+    // The segment and symbol filters already matched this endpoint. Only an
+    // overloaded name needs a second check against its definition line.
+    fn follow(
+        &mut self,
+        current: &Node,
+        incoming: bool,
+        hop: usize,
+        mut edge: SemanticEdge,
+    ) -> Option<(Node, CallStep, bool)> {
+        if current.overload.is_some() && !(incoming && edge.to_file.is_empty()) {
+            let here = if incoming {
+                self.node(&edge.to_file, &edge.to_symbol, edge.to_line, false)
+            } else {
+                self.node(&edge.from_file, &edge.from_symbol, edge.from_line, true)
+            };
+            if here != *current {
+                return None;
+            }
+        }
+        let fresh = self.emitted.insert((
+            edge.from_file.clone(),
+            edge.from_symbol.clone(),
+            edge.from_line,
+            edge.to_file.clone(),
+            edge.to_symbol.clone(),
+            edge.to_line,
+            edge.kind,
+            edge.source == EdgeSource::DynamicCandidate,
+        ));
+        let contract = edge.kind == EdgeKind::References && edge.detail.starts_with("contract:");
+        if edge.unresolved_reason().is_some() {
+            edge.source = EdgeSource::DynamicCandidate;
+        } else if edge.kind != EdgeKind::Calls && !(contract && self.query.include_contracts) {
+            if fresh {
+                self.analysis.references += 1;
+                if self.result.references.len() < self.query.limit {
+                    self.result.references.push(CallStep {
+                        hop,
+                        edge,
+                        source_line: None,
+                    });
+                } else {
+                    self.truncate("reference_limit");
+                }
+            }
+            return None;
+        }
+        let next = if incoming {
+            self.node(&edge.from_file, &edge.from_symbol, edge.from_line, true)
+        } else {
+            self.node(&edge.to_file, &edge.to_symbol, edge.to_line, false)
+        };
+        if edge.source == EdgeSource::DynamicCandidate
+            || edge.to_file.is_empty()
+            || next.overload == Some(0)
+        {
+            if fresh {
+                self.analysis.unresolved_candidates += 1;
+                self.analysis
+                    .incomplete(if let Some(reason) = edge.unresolved_reason() {
+                        reason
+                    } else if contract {
+                        "ambiguous_contract"
+                    } else if edge.to_file.is_empty() {
+                        "unknown_target"
+                    } else {
+                        "dynamic_dispatch"
+                    });
+                if self.result.candidates.len() < self.query.limit {
+                    self.result.candidates.push(edge);
+                } else {
+                    self.truncate("candidate_limit");
+                }
+            }
+            return None;
+        }
+        Some((
+            next,
+            CallStep {
+                hop,
+                edge,
+                source_line: None,
+            },
+            fresh,
+        ))
+    }
+
     fn walk(&mut self, start: &Node, end: Option<&Node>) {
         if end == Some(start) {
             self.result.path_found = Some(true);
@@ -577,7 +754,7 @@ impl Walk<'_> {
         // Share the breadth-first queue, but never change direction mid-path.
         // The first occurrence of a site is then its nearest hop on either side.
         let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
+        let mut level = Vec::new();
         let mut parent = HashMap::<Node, (Node, CallStep)>::new();
         for incoming in [true, false] {
             if matches!(
@@ -586,124 +763,88 @@ impl Walk<'_> {
             ) {
                 continue;
             }
-            visited.insert((start.clone(), incoming));
-            queue.push_back((start.clone(), 0, incoming));
+            if end.is_none() {
+                visited.insert((start.clone(), incoming));
+            }
+            level.push((start.clone(), incoming));
         }
-        while let Some((current, depth, incoming)) = queue.pop_front() {
-            if depth == self.query.depth {
-                if end.is_some() {
-                    self.analysis.incomplete("depth_limit");
-                }
-                break;
-            }
-            for mut edge in self.neighbors(&current, incoming) {
-                let from = self.node(&edge.from_file, &edge.from_symbol, edge.from_line, true);
-                let to = self.node(&edge.to_file, &edge.to_symbol, edge.to_line, false);
-                let (here, next) = if incoming { (to, from) } else { (from, to) };
-                if current != here && !(incoming && edge.to_file.is_empty()) {
-                    continue;
-                }
-                let identity = (
-                    edge.from_file.clone(),
-                    edge.from_symbol.clone(),
-                    edge.from_line,
-                    edge.to_file.clone(),
-                    edge.to_symbol.clone(),
-                    edge.to_line,
-                    edge.kind,
-                    edge.source == EdgeSource::DynamicCandidate,
-                );
-                let fresh = self.emitted.insert(identity);
-                let contract =
-                    edge.kind == EdgeKind::References && edge.detail.starts_with("contract:");
-                if edge.unresolved_reason().is_some() {
-                    edge.source = EdgeSource::DynamicCandidate;
-                } else if edge.kind != EdgeKind::Calls
-                    && !(contract && self.query.include_contracts)
-                {
-                    if fresh {
-                        self.analysis.references += 1;
-                        if self.result.references.len() < self.query.limit {
-                            self.result.references.push(CallStep {
-                                hop: depth + 1,
-                                edge,
-                                source_line: None,
-                            });
-                        } else {
-                            self.truncate("reference_limit");
-                        }
-                    }
-                    continue;
-                }
-                if edge.source == EdgeSource::DynamicCandidate
-                    || edge.to_file.is_empty()
-                    || next.overload == Some(0)
-                {
-                    if fresh {
-                        self.analysis.unresolved_candidates += 1;
-                        self.analysis
-                            .incomplete(if let Some(reason) = edge.unresolved_reason() {
-                                reason
-                            } else if contract {
-                                "ambiguous_contract"
-                            } else if edge.to_file.is_empty() {
-                                "unknown_target"
-                            } else {
-                                "dynamic_dispatch"
-                            });
-                        if self.result.candidates.len() < self.query.limit {
-                            self.result.candidates.push(edge);
-                        } else {
-                            self.truncate("candidate_limit");
-                        }
-                    }
-                    continue;
-                }
-                let step = CallStep {
-                    hop: depth + 1,
-                    edge,
-                    source_line: None,
+        for depth in 0..self.query.depth {
+            let mut batches = SourceBatch::for_level(&level);
+            let mut next_level = Vec::new();
+            for (i, (current, incoming)) in level.iter().enumerate() {
+                let incoming = *incoming;
+                let batch = if incoming {
+                    None
+                } else {
+                    batches
+                        .get_mut(current.file.as_str())
+                        .filter(|b| b.names.len() > 1)
                 };
-                let first = visited.insert((next.clone(), incoming));
-                if end.is_some() {
-                    if !first {
+                for edge in self.neighbors(current, incoming, batch) {
+                    let Some((next, step, fresh)) = self.follow(current, incoming, depth + 1, edge)
+                    else {
                         continue;
-                    }
-                    parent.insert(next.clone(), (current.clone(), step));
-                    if Some(&next) == end {
-                        let mut cur = next;
-                        while let Some((prev, step)) = parent.remove(&cur) {
+                    };
+                    if let Some(target) = end {
+                        // A directed path already records the first parent of each node.
+                        if next == *start || parent.contains_key(&next) {
+                            continue;
+                        }
+                        parent.insert(next.clone(), (current.clone(), step));
+                        if &next == target {
+                            let mut cur = next;
+                            while let Some((prev, step)) = parent.remove(&cur) {
+                                self.result.edges.push(step);
+                                cur = prev;
+                            }
+                            self.result.edges.reverse();
+                            self.result.path_found = Some(true);
+                            if self.result.edges.len() > self.query.limit {
+                                self.result.edges.truncate(self.query.limit);
+                                self.truncate("result_limit");
+                            }
+                            return;
+                        }
+                    } else {
+                        if fresh {
+                            if self.result.edges.len() == self.query.limit {
+                                self.truncate("result_limit");
+                                return;
+                            }
                             self.result.edges.push(step);
-                            cur = prev;
                         }
-                        self.result.edges.reverse();
-                        self.result.path_found = Some(true);
-                        if self.result.edges.len() > self.query.limit {
-                            self.result.edges.truncate(self.query.limit);
-                            self.truncate("result_limit");
+                        if !visited.insert((next.clone(), incoming)) {
+                            continue;
                         }
-                        return;
                     }
-                } else if fresh {
-                    if self.result.edges.len() == self.query.limit {
-                        self.truncate("result_limit");
-                        return;
-                    }
-                    self.result.edges.push(step);
+                    next_level.push((next, incoming));
                 }
-                if first {
-                    queue.push_back((next, depth + 1, incoming));
+                if self.remaining == 0 && (i + 1 < level.len() || !next_level.is_empty()) {
+                    self.truncate("visit_limit");
+                    return;
                 }
             }
-            if self.remaining == 0 && !queue.is_empty() {
-                self.truncate("visit_limit");
-                break;
+            if next_level.is_empty() {
+                return;
             }
+            level = next_level;
+        }
+        if end.is_some() {
+            self.analysis.incomplete("depth_limit");
         }
     }
 }
 
+/// Analyze snapshots alone, without worktree diagnostics.
 pub fn analyze_calls(graphs: &[Graph], request: &ImpactRequest) -> Result<ImpactResponse> {
+    analyze_indexed_calls(graphs, request, None)
+}
+
+fn analyze_indexed_calls(
+    graphs: &[Graph],
+    request: &ImpactRequest,
+    freshness: Option<&crate::IndexFreshness>,
+) -> Result<ImpactResponse> {
     request.validate_calls()?;
     let query = request.calls.as_ref().expect("call query");
     let started = Instant::now();
@@ -782,12 +923,18 @@ pub fn analyze_calls(graphs: &[Graph], request: &ImpactRequest) -> Result<Impact
             walk.analysis.contract_links += 1;
         }
     }
-    Ok(ImpactResponse {
+    let mut response = ImpactResponse {
         analysis: Some(walk.analysis),
         traversal: Some(walk.result),
         duration_ms: started.elapsed().as_millis() as u64,
         ..Default::default()
-    })
+    };
+    if let Some(freshness) = freshness {
+        // An unsuccessful path has no output edges. The overload cache already
+        // records every file whose nodes the traversal resolved along the way.
+        freshness.annotate_with_visits(request, &mut response, walk.overloads.keys());
+    }
+    Ok(response)
 }
 
 /// File access is restricted to explicit contract and source requests. Redact
@@ -796,6 +943,7 @@ pub fn query_calls(
     root: &std::path::Path,
     mut graphs: Vec<Graph>,
     request: &ImpactRequest,
+    freshness: &crate::IndexFreshness,
     redact: fn(&str) -> (String, usize),
 ) -> Result<ImpactResponse> {
     let query = request.calls.as_ref().expect("call query");
@@ -804,7 +952,7 @@ pub fn query_calls(
         let csr = olem_proto::CsrSemanticGraph::from_snapshots([&snapshot]);
         graphs.push(Arc::new(SegmentedSemanticGraph::from_legacy_csr(&csr)));
     }
-    let mut response = analyze_calls(&graphs, request)?;
+    let mut response = analyze_indexed_calls(&graphs, request, Some(freshness))?;
     if query
         .include_source
         .unwrap_or(query.format == olem_proto::CallFormat::Detailed)

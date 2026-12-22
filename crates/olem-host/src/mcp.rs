@@ -2946,6 +2946,29 @@ impl<'a> ImpactText<'a> {
             if !out.is_empty() {
                 out.push('\n');
             }
+            if let Some(index) = &a.index_status {
+                if index.scip_stale_count > 0 {
+                    let plural = if index.scip_stale_count == 1 { "" } else { "s" };
+                    out.push_str(&format!(
+                        "[SCIP out of date for {} relevant file{plural}",
+                        index.scip_stale_count
+                    ));
+                    if !index.scip_stale_files.is_empty() {
+                        out.push_str(&format!(": {}", index.scip_stale_files.join(", ")));
+                    }
+                    out.push_str(". Regenerate the SCIP index to refresh exact calls.]\n");
+                }
+                if let Some(issue) = index.watcher {
+                    let reason = match issue {
+                        olem_proto::WatcherIssue::Disabled => "disabled",
+                        olem_proto::WatcherIssue::Unavailable => "unavailable",
+                        olem_proto::WatcherIssue::Stopped => "stopped",
+                    };
+                    out.push_str(&format!(
+                        "[File watcher {reason}. Using on-demand file checks.]\n"
+                    ));
+                }
+            }
             out.push_str(&format!(
                 "[Indexed calls: {} exact, {} inferred, {} unresolved",
                 a.exact_calls, a.inferred_calls, a.unresolved_candidates
@@ -2961,6 +2984,38 @@ impl<'a> ImpactText<'a> {
                 out.push_str(", truncated");
             }
             out.push(']');
+            if let Some(search) = &resp.test_search {
+                let complete = search.complete(a);
+                let count = resp.affected_tests.len();
+                let matches = match (count, complete) {
+                    (0, true) => "no candidates in this scope".to_owned(),
+                    (0, false) => "no candidates confirmed".to_owned(),
+                    (1, _) => "1 candidate".to_owned(),
+                    _ => format!("{count} candidates"),
+                };
+                out.push_str(&format!(
+                    "\n[Test search: up to {} caller hops plus imports and names, {matches}",
+                    search.max_caller_hops
+                ));
+                if !complete {
+                    out.push_str(", incomplete");
+                }
+                if search.no_search_terms {
+                    out.push_str(", no searchable names");
+                }
+                if search.incomplete_files != 0 {
+                    let plural = if search.incomplete_files == 1 {
+                        ""
+                    } else {
+                        "s"
+                    };
+                    out.push_str(&format!(
+                        ", {} file{plural} not fully inspected",
+                        search.incomplete_files
+                    ));
+                }
+                out.push_str(", coverage not measured]");
+            }
             for entry in a
                 .targets
                 .iter()
@@ -3039,6 +3094,22 @@ impl<'a> ImpactText<'a> {
                 out.push_str(&impact_more_lines_note(part.dropped));
             }
             out.extend(std::iter::repeat_n('\n', part.after));
+        }
+        if let Some(index) = resp.analysis.as_ref().and_then(|a| a.index_status.as_ref())
+            && index.scip_stale_elsewhere > 0
+        {
+            let plural = if index.scip_stale_elsewhere == 1 {
+                ""
+            } else {
+                "s"
+            };
+            let note = format!(
+                "\n[SCIP out of date in {} other file{plural}]",
+                index.scip_stale_elsewhere
+            );
+            if out.len() + note.len() <= cap {
+                out.push_str(&note);
+            }
         }
         let mut visible = out.len();
         if out.len() > cap {
@@ -3145,6 +3216,24 @@ fn render_impact_u_shaped_capped_with_delivered(
         };
         out.push(source_prelude(&descriptors, &guidance), None);
     }
+    out.list("Call Paths", resp.call_paths.iter(), cap, |path| {
+        let mut names = path[0].edge.from_symbol.clone();
+        let mut sites = Vec::with_capacity(path.len() + 1);
+        for step in path {
+            let edge = &step.edge;
+            names.push_str(" -> ");
+            names.push_str(&edge.to_symbol);
+            sites.push(format!(
+                "{}:{} {}",
+                edge.from_file,
+                edge.from_line,
+                edge.source.as_str()
+            ));
+        }
+        let end = &path.last().expect("call path").edge;
+        sites.push(format!("{}:{}", end.to_file, end.to_line));
+        format!("  {names} [{}]", sites.join(" -> "))
+    });
     out.lines("Signature Changes", &resp.signature_changes);
     if !resp.co_changes.is_empty() {
         let mut dedup: Vec<&olem_proto::CoChangeMatch> = Vec::new();
@@ -3311,7 +3400,7 @@ fn render_impact_u_shaped_capped_with_delivered(
     out.finish(resp, cap)
 }
 
-const IMPACT_SACRIFICE_ORDER: [&str; 8] = [
+const IMPACT_SACRIFICE_ORDER: [&str; 9] = [
     "=== Suggested Checks",
     "=== Associated Tests",
     "=== Slice ",
@@ -3320,6 +3409,7 @@ const IMPACT_SACRIFICE_ORDER: [&str; 8] = [
     "=== Dynamic Candidates",
     "=== Exact Edges",
     "=== Git Co-Changes",
+    "=== Call Paths",
 ];
 
 fn impact_more_lines_note(n: usize) -> String {
@@ -6847,6 +6937,41 @@ export function outer(c:any){dynamic(c);}"#,
     }
 
     #[test]
+    fn impact_shows_relevant_index_issues_first_and_other_files_only_when_they_fit() {
+        let response = ImpactResponse {
+            analysis: Some(olem_proto::CallAnalysis {
+                index_status: Some(olem_proto::IndexStatus {
+                    scip_stale_count: 1,
+                    scip_stale_files: vec!["stale.ts".into()],
+                    scip_stale_elsewhere: 5,
+                    watcher: Some(olem_proto::WatcherIssue::Stopped),
+                }),
+                unresolved_reasons: vec!["stale_scip".into()],
+                ..Default::default()
+            }),
+            test_search: Some(olem_proto::TestSearch {
+                max_caller_hops: 2,
+                incomplete_files: 1,
+                walk_failed: false,
+                no_search_terms: false,
+            }),
+            ..Default::default()
+        };
+        let full = render_impact_u_shaped(&response);
+        assert!(
+            full.starts_with("[SCIP out of date for 1 relevant file: stale.ts"),
+            "{full}"
+        );
+        assert!(full.contains("File watcher stopped"));
+        assert!(full.contains(
+            "no candidates confirmed, incomplete, 1 file not fully inspected, coverage not measured"
+        ));
+        assert!(full.ends_with("[SCIP out of date in 5 other files]"));
+        let capped = render_impact_u_shaped_capped(&response, full.len() - 1);
+        assert_eq!(capped, full.rsplit_once('\n').unwrap().0);
+    }
+
+    #[test]
     fn impact_warnings_render_at_the_top_and_survive_the_cap() {
         let edge = |i: usize| {
             olem_proto::SemanticEdge::new(
@@ -7619,6 +7744,17 @@ export function outer(c:any){dynamic(c);}"#,
                 && text.contains("1 inferred")
                 && !text.contains("have 0 references"),
             "{text}"
+        );
+        assert!(
+            text.contains("no candidates in this scope, coverage not measured"),
+            "{text}"
+        );
+        let multi = srv
+            .expect_ok("olem_impact", json!({"symbols":["checkout","pay"]}))
+            .await;
+        assert!(
+            multi.contains("Call Paths (1)") && multi.contains("checkout -> pay"),
+            "{multi}"
         );
         let result=srv.expect_ok("olem_impact",json!({"symbols":["checkout"],"calls":{"direction":"callees","depth":3,"to":"pay"}})).await;
         let graph: Value = serde_json::from_str(&result).unwrap();

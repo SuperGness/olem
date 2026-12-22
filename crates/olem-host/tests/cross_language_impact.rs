@@ -113,6 +113,152 @@ async fn exact_id_keeps_same_file_scip_calls_after_reopening() {
 }
 
 #[tokio::test]
+async fn scip_relocates_a_stale_definition_on_each_edit_and_after_reopening() {
+    use olem_graph::scip_wire::{
+        SCIP_ROLE_DEFINITION, ScipDocument, ScipIndex, ScipOccurrence, encode_scip_index,
+    };
+    use olem_proto::{CallDirection, CallQuery};
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let document = |file: &str, range, symbol_roles| ScipDocument {
+        relative_path: file.into(),
+        language: "python".into(),
+        occurrences: vec![ScipOccurrence {
+            range,
+            symbol_roles,
+            symbol: "scip-python python pkg 1 api/charge().".into(),
+        }],
+        ..Default::default()
+    };
+    let index = encode_scip_index(&ScipIndex {
+        documents: vec![
+            document("api.py", vec![0, 4, 10], SCIP_ROLE_DEFINITION),
+            document("cart.py", vec![1, 4, 10], 0),
+        ],
+    });
+    write_file(root.join("cart.py"), "def checkout():\n    charge()\n");
+    fs::write(root.join("index.scip"), index).unwrap();
+    let indexed = SystemTime::now() - Duration::from_secs(3600);
+    for (name, time) in [
+        ("cart.py", indexed - Duration::from_secs(60)),
+        ("index.scip", indexed),
+    ] {
+        fs::File::options()
+            .write(true)
+            .open(root.join(name))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    let open = || OlemEngine::open_with_db(&root, root.join("impact.sqlite")).unwrap();
+    let request = || ImpactRequest {
+        symbols: vec!["checkout".into()],
+        calls: Some(CallQuery {
+            direction: CallDirection::Callees,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let engine = open();
+    let api = root.join("api.py");
+    for line in [3, 6] {
+        fs::write(
+            &api,
+            format!("{}def charge(): pass\n", "\n".repeat(line - 1)),
+        )
+        .unwrap();
+        let result = engine.impact(request()).await.unwrap();
+        let analysis = result.analysis.unwrap();
+        let status = analysis.index_status.unwrap();
+        assert_eq!(status.scip_stale_count, 1);
+        assert_eq!(status.scip_stale_files, ["api.py"]);
+        assert_eq!(status.scip_stale_elsewhere, 0);
+        assert!(!analysis.scan_complete);
+        assert!(
+            analysis
+                .unresolved_reasons
+                .iter()
+                .any(|r| r == "stale_scip")
+        );
+        let walk = result.traversal.unwrap();
+        let exact: Vec<_> = walk
+            .edges
+            .iter()
+            .filter(|s| s.edge.source == EdgeSource::Scip)
+            .collect();
+        assert_eq!(exact.len(), 1, "{walk:?}");
+        assert_eq!(exact[0].edge.to_line, line);
+    }
+    engine.shutdown().await;
+    fs::write(&api, "\n\n\n\n\ndef refund(): pass\n").unwrap();
+    let reopened = open();
+    let walk = reopened.impact(request()).await.unwrap().traversal.unwrap();
+    assert!(
+        walk.edges.iter().all(|s| s.edge.source != EdgeSource::Scip),
+        "{walk:?}"
+    );
+    // A successful refresh with no edges replaces the old graph too.
+    let (cfg, tree) = olem_graph::compute_scip_stamps(&root);
+    assert_eq!(
+        reopened
+            .store
+            .semantic_snapshot_header(&reopened.repo.worktree_id, "scip")
+            .await
+            .unwrap(),
+        Some((cfg, tree, 0))
+    );
+    reopened.shutdown().await;
+    let restored = open();
+    let cached = restored.impact(request()).await.unwrap().traversal.unwrap();
+    assert!(
+        cached
+            .edges
+            .iter()
+            .all(|s| s.edge.source != EdgeSource::Scip)
+    );
+    fs::write(&api, "\ndef charge(): pass\n").unwrap();
+    let walk = restored.impact(request()).await.unwrap().traversal.unwrap();
+    assert!(
+        walk.edges
+            .iter()
+            .any(|s| s.edge.source == EdgeSource::Scip && s.edge.to_line == 2)
+    );
+    // A regenerated index supersedes the stale state even with the graph cached.
+    fs::write(&api, "def charge(): pass\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(root.join("index.scip"))
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    let refreshed = restored.impact(request()).await.unwrap().analysis.unwrap();
+    assert!(
+        !refreshed
+            .unresolved_reasons
+            .iter()
+            .any(|r| r == "stale_scip")
+    );
+    assert!(
+        refreshed
+            .index_status
+            .is_none_or(|s| s.scip_stale_count + s.scip_stale_elsewhere == 0)
+    );
+    fs::remove_file(&api).unwrap();
+    let missing = restored
+        .impact(ImpactRequest {
+            paths: vec!["api.py".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let status = missing.analysis.unwrap().index_status.unwrap();
+    assert_eq!(status.scip_stale_files, ["api.py"]);
+    restored.shutdown().await;
+}
+
+#[tokio::test]
 async fn exact_id_keeps_callers_whose_snapshot_does_not_own_the_definition() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
@@ -183,6 +329,110 @@ async fn exact_id_keeps_callers_whose_snapshot_does_not_own_the_definition() {
         assert_eq!(callers, expected, "{symbol}");
     }
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn projected_scip_calls_keep_overloads_declared_in_the_language_index() {
+    use olem_graph::scip_wire::{ScipDocument, ScipIndex, encode_scip_index};
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let file = "Flow.java";
+    write_file(
+        root.join(file),
+        "class Flow {\n  void checkout() { submit(42); }\n  void submit(int cents) {}\n  void submit(String name) { charge(); }\n  void charge() {}\n}\n",
+    );
+    fs::write(
+        root.join("index.scip"),
+        encode_scip_index(&ScipIndex {
+            documents: vec![ScipDocument {
+                relative_path: file.into(),
+                language: "java".into(),
+                ..Default::default()
+            }],
+        }),
+    )
+    .unwrap();
+    let wt = olem_proto::discover_repo(&root).worktree_id;
+    let mut java = olem_graph::index_java_worktree(&root, &wt).unwrap();
+    assert_eq!(
+        java.exports
+            .iter()
+            .filter(|e| e.symbol == "Flow::submit")
+            .count(),
+        2
+    );
+    // Model calls only resolved by the external compiler. The language
+    // projection contains the overload declarations but no call sites.
+    java.edges.clear();
+    let java = Arc::new(java);
+    let symbols = ["Flow::checkout".to_owned(), "Flow::charge".to_owned()];
+    for (dest, extra_callers) in [(3, 0), (4, 0), (3, 1024)] {
+        let db = root.join(format!("impact-{dest}-{extra_callers}.sqlite"));
+        let engine = OlemEngine::open_with_db(&root, &db).unwrap();
+        let mut scip = olem_graph::index_external_scip_worktree(&root, &wt)
+            .unwrap()
+            .unwrap();
+        for (from, site, to, target) in [
+            ("Flow::checkout", 2, "Flow::submit", dest),
+            ("Flow::submit", 4, "Flow::charge", 5),
+        ] {
+            scip.edges.push(SemanticEdge::new(
+                (file, from, site),
+                (file, to, target),
+                EdgeKind::Calls,
+                EdgeSource::Scip,
+                "",
+            ));
+        }
+        scip.edges.extend((0..extra_callers).map(|id| {
+            SemanticEdge::new(
+                (file, format!("other{id}"), id + 10),
+                (file, "Flow::charge", 5),
+                EdgeKind::Calls,
+                EdgeSource::Scip,
+                "",
+            )
+        }));
+        let snapshots = [java.clone(), Arc::new(scip)];
+        let full =
+            analyze_impact_shared(&root, &snapshots, &[], &symbols, &[], None, None).unwrap();
+        assert_eq!(full.exact_edges.len(), 2 + extra_callers);
+        assert_eq!(full.call_paths.len(), usize::from(dest == 4));
+        for snapshot in snapshots {
+            engine
+                .store
+                .save_semantic_index_shared(snapshot)
+                .await
+                .unwrap();
+        }
+        engine.shutdown().await;
+        let reopened = OlemEngine::open_with_db(&root, &db).unwrap();
+        let projected = reopened
+            .impact(ImpactRequest {
+                symbols: symbols.to_vec(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(projected.exact_edges, full.exact_edges);
+        assert_eq!(
+            projected.call_paths.len(),
+            full.call_paths.len(),
+            "{:?}",
+            projected.call_paths
+        );
+        if extra_callers != 0 {
+            let analysis = projected.analysis.as_ref().unwrap();
+            assert!(
+                analysis
+                    .unresolved_reasons
+                    .iter()
+                    .any(|r| r == "cross_language_hop_limit")
+            );
+            assert!(!projected.test_search.as_ref().unwrap().complete(analysis));
+        }
+        reopened.shutdown().await;
+    }
 }
 
 #[tokio::test]

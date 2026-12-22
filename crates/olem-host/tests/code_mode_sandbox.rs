@@ -345,9 +345,11 @@ async fn issue5_call_reports_and_http_links_match_in_both_backends() {
         const path=olem.callPath({from:'checkout',to:'load',includeContracts:true});
         const local=olem.callPath({from:'checkout',to:'load'});
         const tests=olem.tests('submit',{expand:true});
+        const examples=olem.callers({symbols:['checkout','submit']}).call_paths;
+        const hidden=olem.tests('submit',{limit:0});
         const initial=olem.changes({paths:['client.ts'], include:['calls']});
         const diff=olem.changes({since:initial.revision});
-        return {short,full,path,local,tests, diff:[diff.added,diff.removed,diff.changed], kinds:initial.items.map(x=>x.kind)};
+        return {short,full,path,local,tests,examples,hidden, diff:[diff.added,diff.removed,diff.changed], kinds:initial.items.map(x=>x.kind)};
     "#;
     let local = local_worker(&root, script, deadlines(12_000, 13_000)).await;
     assert_eq!(local.status, CodeModeStatus::Ok, "{local:?}");
@@ -372,6 +374,15 @@ async fn issue5_call_reports_and_http_links_match_in_both_backends() {
     assert_eq!(result["tests"]["tests"][0]["rank"], "direct");
     assert_eq!(result["tests"]["tests"][1]["rank"], "indirect");
     assert_eq!(result["tests"]["total"], 2);
+    assert_eq!(result["tests"]["test_search"]["max_caller_hops"], 2);
+    assert_eq!(result["tests"]["test_search"]["coverage_measured"], false);
+    assert_eq!(
+        result["hidden"]["test_search"]["status"],
+        "candidates_hidden"
+    );
+    assert_eq!(result["hidden"]["omitted_by_limit"], 2);
+    assert_eq!(result["examples"][0][0]["from_symbol"], "checkout");
+    assert_eq!(result["examples"][0][0]["to_symbol"], "submit");
     assert_eq!(result["diff"], serde_json::json!([[], [], []]));
     assert_eq!(result["kinds"], serde_json::json!(["calls"]));
     let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
@@ -393,6 +404,108 @@ async fn issue5_call_reports_and_http_links_match_in_both_backends() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&remote.output).unwrap(),
         result
+    );
+}
+
+#[tokio::test]
+async fn index_warnings_follow_the_files_visited_by_the_query_in_both_backends() {
+    use olem_graph::scip_wire::{ScipDocument, ScipIndex, encode_scip_index};
+    use std::time::SystemTime;
+
+    if rerun_with_env(
+        index_warnings_follow_the_files_visited_by_the_query_in_both_backends,
+        &[("OLEM_DISABLE_FSWATCH", Some("1"))],
+    )
+    .await
+    {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(
+        root.join("start.ts"),
+        "import {middle} from './mid';\nexport function start() { return middle(); }\n",
+    );
+    write_file(
+        root.join("mid.ts"),
+        "export function middle() { return 1; }\n",
+    );
+    write_file(
+        root.join("end.ts"),
+        "export function finish() { return 2; }\n",
+    );
+    let index = root.join("index.scip");
+    fs::write(
+        &index,
+        encode_scip_index(&ScipIndex {
+            documents: ["mid.ts", "elsewhere.ts"]
+                .map(|file| ScipDocument {
+                    relative_path: file.into(),
+                    language: "typescript".into(),
+                    ..Default::default()
+                })
+                .into(),
+        }),
+    )
+    .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(index)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    let script = r#"
+        const miss = olem.callPath({from:'start',to:'finish',depth:4});
+        const hit = olem.callPath({from:'start',to:'middle',depth:4});
+        const other = olem.callees('finish');
+        const tests = olem.tests('middle');
+        const missing = olem.tests({paths:['gone.ts']});
+        return {miss,hit,other,tests,missing};
+    "#;
+    let local = local_worker(&root, script, deadlines(12_000, 13_000)).await;
+    assert_eq!(local.status, CodeModeStatus::Ok, "{local:?}");
+    let data: serde_json::Value = serde_json::from_str(&local.output).unwrap();
+    let expected = serde_json::json!({"scip_stale_count":1, "scip_stale_files":["mid.ts"], "scip_stale_elsewhere":1, "watcher":"disabled"});
+    for key in ["miss", "hit", "tests"] {
+        assert_eq!(
+            data[key]["analysis"]["index_status"], expected,
+            "{key} {}",
+            data[key]
+        );
+        assert_eq!(data[key]["analysis"]["scan_complete"], false);
+    }
+    assert!(data["miss"].get("path_found").is_none());
+    assert_eq!(data["hit"]["path_found"], true);
+    assert_eq!(data["tests"]["test_search"]["complete"], false);
+    assert_eq!(data["missing"]["test_search"]["status"], "inconclusive");
+    assert_eq!(
+        data["missing"]["analysis"]["unresolved_reasons"],
+        serde_json::json!(["path_not_found"])
+    );
+    assert_eq!(
+        data["other"]["analysis"]["index_status"],
+        serde_json::json!({"scip_stale_elsewhere":2, "watcher":"disabled"})
+    );
+    assert_eq!(data["other"]["analysis"]["scan_complete"], true);
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let sock = root.join("fresh.sock");
+    let task = start_daemon(engine.clone(), &sock, 30).await;
+    let remote = engine
+        .code_mode(
+            CodeModeRequest {
+                worktree_root: Some(root.clone()),
+                code: script.into(),
+                ..deadlines(12_000, 13_000)
+            },
+            Some(&sock),
+        )
+        .await
+        .unwrap();
+    stop_daemon(&sock, task).await;
+    assert_eq!(remote.status, CodeModeStatus::Ok, "{remote:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&remote.output).unwrap(),
+        data
     );
 }
 

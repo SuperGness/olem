@@ -306,6 +306,7 @@ struct SemanticRefreshCtx<'a> {
 }
 
 struct SemanticInputs {
+    freshness: olem_graph::IndexFreshness,
     snapshots: Vec<Arc<SemanticIndexSnapshot>>,
     prev_exports: Vec<ExportedSymbolSig>,
     graphs: Vec<Arc<SegmentedSemanticGraph>>,
@@ -497,6 +498,9 @@ impl OlemEngine {
             && saved_cfg == cfg
         {
             if saved_tree == tree {
+                if size == 0 {
+                    return Ok((IndexRead::Empty, Vec::new()));
+                }
                 if ctx.calls {
                     if let Some(graph) = semantic_read_or_miss(
                         self.store.load_call_graph(id, lang, &cfg, &tree).await,
@@ -607,12 +611,7 @@ impl OlemEngine {
         } else {
             save.await
         };
-        if ctx.calls {
-            saved?;
-            self.semantic_mem_cache.lock().remove(&key);
-            return read_graph().await;
-        }
-        if size <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
+        if !ctx.calls && size <= SEMANTIC_FULL_LOAD_MAX_ITEMS {
             if let Err(err) = saved {
                 olem_proto::log_daemon_event(
                     "warn",
@@ -620,10 +619,19 @@ impl OlemEngine {
                     &format!("worktree={id} lang={lang} error={err:#}"),
                 );
             }
-            return Ok((remember(fresh), prior));
+            if size > 0 {
+                return Ok((remember(fresh), prior));
+            }
+        } else {
+            saved?;
         }
-        saved?;
         self.semantic_mem_cache.lock().remove(&key);
+        if size == 0 {
+            return Ok((IndexRead::Empty, prior));
+        }
+        if ctx.calls {
+            return read_graph().await;
+        }
         drop(fresh);
         olem_proto::release_process_freed_memory();
         let sub = project(Vec::new())
@@ -744,7 +752,12 @@ impl OlemEngine {
                 for lang in projected_langs {
                     if let Some(sub) = self
                         .store
-                        .query_semantic_impact_subgraph_batch(&wt_id, lang, caller_pairs.clone())
+                        .query_semantic_impact_subgraph_batch(
+                            &wt_id,
+                            lang,
+                            caller_pairs.clone(),
+                            symbols.len() > 1,
+                        )
                         .await?
                     {
                         snapshots.push(Arc::new(sub));
@@ -753,6 +766,7 @@ impl OlemEngine {
             }
         }
         Ok(SemanticInputs {
+            freshness: all.freshness,
             snapshots,
             prev_exports,
             graphs,
@@ -770,6 +784,7 @@ impl OlemEngine {
         req.validate_calls()?;
         let worktree_id = wt.worktree_id.clone();
         let SemanticInputs {
+            freshness,
             snapshots,
             prev_exports,
             graphs,
@@ -799,6 +814,7 @@ impl OlemEngine {
                     &root,
                     graphs,
                     &req,
+                    &freshness,
                     olem_firewall::redact_secrets_keep_lines,
                 )
             })
@@ -818,7 +834,7 @@ impl OlemEngine {
                 *csr_cache.lock() = Some(built);
                 graph
             };
-            let resp = analyze_impact_shared_with_csr(
+            let mut resp = analyze_impact_shared_with_csr(
                 olem_graph::ImpactInput {
                     worktree_root: &root,
                     snapshots: &snapshots,
@@ -830,10 +846,14 @@ impl OlemEngine {
                 },
                 &csr,
             )?;
+            freshness.annotate(&req, &mut resp);
             anyhow::Ok((resp, req, root))
         })
         .await??;
         if cross_language_hop_limit_reached {
+            // A skipped batch may contain an intermediate overload boundary.
+            // Direct calls between the selected definitions need no such join.
+            resp.call_paths.retain(|path| path.len() == 1);
             resp.analysis
                 .as_mut()
                 .unwrap()
@@ -844,19 +864,6 @@ impl OlemEngine {
             );
         }
 
-        for p in &req.paths {
-            match fs::metadata(root.join(p)) {
-                Ok(meta) if !meta.is_file() && !meta.is_dir() => resp.warnings.push(format!(
-                    "path '{p}' is not a regular file; callers/tests below are name-based matches only"
-                )),
-                Ok(_) => {}
-                Err(_) => {
-                    resp.analysis.as_mut().unwrap().incomplete("path_not_found");
-                    resp.warnings.push(format!(
-                    "path '{p}' not found in workspace; callers/tests below are name-based matches only"
-                ))},
-            }
-        }
         if let Some(line) = req.line
             && resp.slice.is_none()
             && !resp

@@ -181,6 +181,8 @@ olem.callChain("OrderService.create", { direction: "both", depth: 3, includeTest
 olem.callPath({ from: "OrderController.create", to: "PaymentService.pay", depth: 8 })
 ```
 
+同时分析多个符号时，例如 `return olem.callers({symbols: ["checkout", "charge"]})`，Olem 会用本次查到的调用关系生成 `call_paths`。MCP 的 `olem_impact` 在 `Call Paths` 中展示同样的示例。最多展示 3 条，每条最多 6 步，附调用位置和证据来源。没有展示路径时，可以用 `olem.callPath` 指定起点和终点继续查找。
+
 MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出发，沿调用方向寻找一条最短路径。
 
 ```json
@@ -191,6 +193,7 @@ MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出�
 - `callers` 和 `callees` 分别向上、向下查询。`both` 从同一起点分别向两个方向查找。深度范围为 1 到 16，单向查询默认 1 层，`callChain` 默认 3 层，`callPath` 默认 8 层。`limit` 限制返回数量，默认 64，最大 512。
 - `analysis.targets` 记录符号定位状态。出现 `ambiguous` 时，可将候选项中 `id=` 后的完整值直接传回 `olem_impact` 的 `symbols`，也可用 `symbols: ["src/payments.ts#PaymentService.pay"]` 限定文件。完整 ID 还会核对定义行号和签名，定义移动或签名改变后需要重新查询。
 - 在 Code Mode 中可用 `olem.callees({ symbolId: id })` 或 `signature` 选择定义。路径查询也可用 `fromId` 和 `toId`。
+- `analysis.index_status` 只在有提示时出现。`scip_stale_count` 统计本次涉及的过期或缺失文件，`scip_stale_files` 最多列出 3 个示例，`scip_stale_elsewhere` 只统计其他文件。出现 `stale_scip` 时，重新生成外部 SCIP 索引可刷新精确调用关系。`watcher` 说明文件监听被关闭、无法启动或已停止，Olem 仍会按需校验文件。
 - `edges` 按层级或路径顺序返回调用位置和来源。导入、普通引用和历史共变不会形成调用路径。动态候选单独列在 `candidates` 中。路径查询返回 `path_found`，若搜索受限且未找到路径，则不提供否定结论。
 - `analysis.scan_complete` 只说明指定范围内的静态索引查询是否完成。请同时查看 `scope_limited`、`truncated` 和 `unresolved_reasons`。即使没有返回调用，运行时注入、反射或动态下标仍可能引用目标。删除符号前应核对这些用法。
 
@@ -224,6 +227,8 @@ return olem.callers("OrderService.create", {
 - 详细格式默认附带脱敏后的调用行。`includeSource` 可显式开关源码。`includeReferences: true` 单列 `references`，不会沿普通引用继续遍历。
 - `maxTokens` 用离线 `o200k_base` 对调用查询返回的 JSON 计数，同时保留原有的每 Token 4 字节上限。仅在设置预算且有必要计数时加载词表。超出预算时保留分析状态和计数，标记 `truncated`。如果连元数据也放不下，查询会提示缩小范围。其他模型的实际计数可能不同。Code Mode 脚本的完整输出另受 `max_output_bytes` 限制。
 - `return olem.tests("OrderService.create")` 按直接调用、间接调用、依赖、历史共变、名称匹配排序。同一文件合并依据，按最强依据计数。默认最多展示前 16 个有调用或依赖证据的测试，`counts` 包含全部分组，`omitted` 是未展示的数量。第二个参数 `{expand: true}` 展开完整列表，`evidence` 会列出已知的调用位置、导入依据或共同修改次数和置信度。可用 `limit` 指定上限。推荐结果不会自动执行。
+
+`olem.tests` 最多向上查两层调用方，也会查导入、名称等证据。`test_search.complete` 表示本次静态搜索是否完成，`coverage_measured` 为 `false`。返回空列表时，`no_candidates_in_scope` 表示本次范围内没找到候选，`inconclusive` 表示信息不足，`candidates_hidden` 表示候选都被隐藏。`omitted_by_filter` 和 `omitted_by_limit` 分别统计默认筛选和数量上限省略了多少项。参见[查询示例和实测数据](docs/olem-spannercg-impact-2026-12-22.md)。
 
 `olem_code_mode` 返回 `truncated: true` 时，输出只包含部分结果。如果剩余空间足够放下结束符，Olem 会保留已读到的对象和数组结构，省略未写完的字符串、数值等内容。即使 JSON 可以解析，也要检查 `truncated`。需要完整结果时，可缩小查询范围、分批返回数据或调高 `max_output_bytes`。宿主的消息长度上限仍然有效。
 

@@ -95,11 +95,9 @@ fn is_schema_or_migration_path(rel: &str) -> bool {
         || path.contains("schema")
 }
 
-fn has_rust_inline_tests(abs_path: &Path) -> bool {
-    olem_proto::read_regular_file(abs_path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .is_some_and(|text| !crate::search::rust_cfg_test_line_ranges(&text).is_empty())
+fn has_rust_inline_tests(abs_path: &Path) -> Result<bool> {
+    let text = String::from_utf8(olem_proto::read_regular_file(abs_path)?)?;
+    Ok(!crate::search::rust_cfg_test_line_ranges(&text).is_empty())
 }
 
 fn discover_affected_tests(
@@ -107,9 +105,16 @@ fn discover_affected_tests(
     touched_files: &BTreeSet<String>,
     touched_symbols: &BTreeSet<&str>,
     paths_only: bool,
-    test_imports: &mut Vec<String>,
-    warnings: &mut Vec<String>,
+    response: &mut ImpactResponse,
 ) -> Vec<String> {
+    let search = response.test_search.insert(olem_proto::TestSearch {
+        max_caller_hops: 2,
+        incomplete_files: 0,
+        walk_failed: false,
+        no_search_terms: false,
+    });
+    let warnings = &mut response.warnings;
+    let mut first_error = None;
     let mut found: BTreeSet<String> = BTreeSet::new();
 
     // 1. Any directly touched file that is itself a test file or contains Rust `#[test]`
@@ -121,68 +126,126 @@ fn discover_affected_tests(
             rs_candidates.push(rel);
         }
     }
-    let inline = |&rel: &&String| {
-        has_rust_inline_tests(&canon_root.join(rel)).then(|| format!("{rel} (inline unit tests)"))
+    let inline = |&rel: &&String| match has_rust_inline_tests(&canon_root.join(rel)) {
+        Ok(true) => Some(Ok(format!("{rel} (inline unit tests)"))),
+        Ok(false) => None,
+        Err(err) => Some(Err(format!(
+            "affected test discovery incomplete: path={rel} error={err}"
+        ))),
     };
-    if rs_candidates.len() >= 16 {
-        found.par_extend(rs_candidates.par_iter().filter_map(inline));
+    let inline_tests: Vec<_> = if rs_candidates.len() >= 16 {
+        rs_candidates.par_iter().filter_map(inline).collect()
     } else {
-        found.extend(rs_candidates.iter().filter_map(inline));
-    }
-
-    let names: HashSet<_> = touched_symbols
-        .iter()
-        .map(|s| symbol_tail_name(s))
-        .filter(|s| s.len() >= 3 && !s.starts_with('<'))
-        .collect();
-    let mut needles: HashSet<_> = names.clone();
-    for f in touched_files {
-        if let Some(stem) = Path::new(f).file_stem().and_then(|s| s.to_str())
-            && stem.len() >= 3
-            && !matches!(stem, "lib" | "mod" | "main" | "index")
-        {
-            needles.insert(stem);
+        rs_candidates.iter().filter_map(inline).collect()
+    };
+    for result in inline_tests {
+        match result {
+            Ok(path) => {
+                found.insert(path);
+            }
+            Err(err) => {
+                search.incomplete_files += 1;
+                first_error.get_or_insert(err);
+            }
         }
     }
 
-    if needles.is_empty() {
+    if let Some(err) = first_error {
+        warnings.push(err);
+    }
+    let names: HashSet<_> = touched_symbols
+        .iter()
+        .map(|s| symbol_tail_name(s))
+        .filter(|s| !s.is_empty() && !s.starts_with('<'))
+        .collect();
+    let tsconfig =
+        std::sync::LazyLock::new(|| crate::semantic_ts::load_tsconfig_resolved(canon_root));
+    let mut needles = names.clone();
+    let mut modules = HashSet::new();
+    for f in touched_files {
+        let Some(stem) = Path::new(f).file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.len() >= 3 && !matches!(stem, "lib" | "mod" | "main" | "index") {
+            needles.insert(stem);
+        }
+        if paths_only && is_ts_source_file(f) {
+            let stem = stem.strip_suffix(".d").unwrap_or(stem);
+            if stem == "index" {
+                // Directory imports such as './' need not mention any name.
+                modules.extend(["import", "export", "require"]);
+            } else {
+                modules.insert(stem);
+            }
+        }
+    }
+    if needles.is_empty() && modules.is_empty() {
+        search.no_search_terms = true;
         return found.into_iter().collect();
     }
 
     let walked = match collect_walk_files_cached(canon_root) {
         Ok(files) => files,
         Err(err) => {
+            search.walk_failed = true;
             warnings.push(format!("affected test discovery incomplete: {err}"));
             return found.into_iter().collect();
         }
     };
 
-    let candidates =
-        crate::trigram::query_literal_files(canon_root, &walked, needles.iter().copied(), None);
-    let ts = std::sync::LazyLock::new(|| {
-        let known: HashSet<_> = walked
+    let known = std::sync::LazyLock::new(|| {
+        walked
             .iter()
             .filter(|e| is_ts_source_file(&e.rel_path))
             .map(|e| norm_rel_path(&e.rel_path))
-            .collect();
-        (
-            crate::semantic_ts::load_tsconfig_resolved(canon_root),
-            known,
-        )
+            .collect::<HashSet<_>>()
     });
+    if !modules.is_empty() {
+        // Exact aliases are cheap to resolve once. Common wildcard mappings
+        // such as @/* -> src/* already preserve the target module name.
+        for (alias, targets) in &tsconfig.paths {
+            if !alias.contains('*') {
+                if crate::semantic_ts::resolve_ts_module_specifier("", alias, &tsconfig, &known)
+                    .is_some_and(|(path, _)| touched_files.contains(&path))
+                {
+                    modules.insert(alias);
+                }
+            } else if !targets
+                .iter()
+                .all(|target| target == "*" || target.ends_with("/*"))
+            {
+                let fixed = alias.split('*').max_by_key(|s| s.len()).unwrap();
+                if fixed.is_empty() {
+                    modules.extend(["import", "export", "require"]);
+                } else {
+                    modules.insert(fixed);
+                }
+            }
+        }
+    }
+    let candidates = crate::trigram::query_literal_files(
+        canon_root,
+        &walked,
+        needles.union(&modules).copied(),
+        None,
+    );
     let matching_test = |entry: &WalkedFileEntry| {
         let rel = norm_rel_path_cow(&entry.rel_path);
         if !is_test_target(&rel) || found.contains(rel.as_ref()) {
             return None;
         }
+        let module_import = is_ts_source_file(&rel) && !touched_files.is_empty();
+        let terms = if module_import && !modules.is_empty() {
+            &modules
+        } else {
+            &needles
+        };
         match try_load_search_text(&entry.abs_path) {
-            Ok(Some(text)) if needles.iter().any(|n| text.contains(n)) => {
-                let module_import = is_ts_source_file(&rel) && !touched_files.is_empty();
-                let linked = if module_import {
+            Ok(Some(text)) if terms.iter().any(|n| text.contains(n)) => {
+                let (linked, complete) = if module_import {
                     let matched = |specifier: &str| {
-                        let (config, known) = &*ts;
                         crate::semantic_ts::resolve_ts_module_specifier(
-                            &rel, specifier, config, known,
+                            &rel, specifier, &tsconfig, &known,
                         )
                         .is_some_and(|(path, _)| touched_files.contains(&path))
                     };
@@ -194,36 +257,66 @@ fn discover_affected_tests(
                     )
                 } else {
                     let mut linked = false;
-                    code_references(entry.grammar, &text, &needles, |name, _, import| {
-                        linked |= import || names.contains(name);
-                    });
-                    linked
+                    let complete =
+                        code_references(entry.grammar, &text, &needles, |name, _, import| {
+                            linked |= import || names.contains(name);
+                        });
+                    (linked, complete)
                 };
-                linked.then(|| Ok((rel.into_owned(), module_import)))
+                // A recoverable parser error can still yield positive evidence.
+                (linked || !complete)
+                    .then(|| Ok((rel.into_owned(), module_import, linked, complete)))
             }
             Err(err) => Some(Err(format!(
                 "affected test discovery incomplete: path={rel} error={err}"
             ))),
-            _ => None,
+            Ok(None) => Some(Err(format!(
+                "affected test discovery incomplete: binary or oversized file {rel}"
+            ))),
+            Ok(Some(_)) => None,
         }
     };
-    let matched: Vec<_> = if let Some(ids) = candidates {
-        ids.par_iter()
+    let matched: Vec<_> = if let Some(indexed) = candidates {
+        let mut skipped = indexed
+            .skipped_root_ids()
+            .map(|idx| walked[idx].rel_path.as_str())
+            .filter(|rel| is_test_target(rel) && !found.contains(*rel));
+        if let Some(path) = skipped.next() {
+            search.incomplete_files += 1 + skipped.count();
+            warnings.push(format!(
+                "affected test discovery incomplete: binary or oversized file {path}"
+            ));
+        }
+        indexed
+            .hits
+            .par_iter()
             .filter_map(|&(idx, _)| matching_test(&walked[idx]))
             .collect()
     } else {
         walked.par_iter().filter_map(matching_test).collect()
     };
+    let mut first_error = None;
     for result in matched {
         match result {
-            Ok((path, module_import)) => {
-                if module_import {
-                    test_imports.push(path.clone());
+            Ok((path, module_import, linked, complete)) => {
+                if !complete {
+                    search.incomplete_files += 1;
                 }
-                found.insert(path);
+                if linked {
+                    if module_import {
+                        response.test_imports.push(path.clone());
+                    }
+                    found.insert(path);
+                }
             }
-            Err(err) => warnings.push(err),
+            Err(err) => {
+                search.incomplete_files += 1;
+                first_error.get_or_insert(err);
+            }
         }
+    }
+    if let Some(err) = first_error {
+        warnings.push(err);
     }
     found.into_iter().collect()
 }
@@ -443,14 +536,15 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             touched.insert(edge.from_file.clone());
         }
     }
-    response.affected_tests = discover_affected_tests(
-        &canon_root,
-        &touched,
-        &symbols,
-        !first.queries.has_symbols(),
-        &mut response.test_imports,
-        &mut response.warnings,
-    );
+    if first.queries.has_symbols() || !target_paths.is_empty() {
+        response.affected_tests = discover_affected_tests(
+            &canon_root,
+            &touched,
+            &symbols,
+            !first.queries.has_symbols(),
+            &mut response,
+        );
+    }
     response.suggested_checks = build_offline_suggested_checks(
         worktree_root,
         &touched,
@@ -469,13 +563,44 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             .warnings
             .push(format!("lexical audit incomplete: {err:#}"));
     }
-    response.analysis = Some(crate::calls::impact_analysis(
+    let mut analysis = crate::calls::impact_analysis(
         &csr.arena,
         &first.definitions,
         input.symbols,
         &target_paths,
         &response,
-    ));
+    );
+    // A name match for a missing selector does not establish a complete test
+    // search. Run this check in the shared path for the host and local worker.
+    let secondary_warnings = response.warnings.len();
+    for path in &target_paths {
+        match fs::metadata(canon_root.join(path)) {
+            Ok(meta) if meta.is_file() || meta.is_dir() => continue,
+            Ok(_) => {
+                analysis.incomplete("not_regular_file");
+                response.warnings.push(format!("path '{path}' is not a regular file; callers/tests below are name-based matches only"));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                analysis.incomplete("path_not_found");
+                response.warnings.push(format!("path '{path}' not found in workspace; callers/tests below are name-based matches only"));
+            }
+            Err(e) => {
+                analysis.incomplete("path_unavailable");
+                response
+                    .warnings
+                    .push(format!("cannot inspect '{path}': {e}"));
+            }
+        }
+    }
+    // Report invalid selectors before downstream test-discovery diagnostics.
+    response.warnings.rotate_left(secondary_warnings);
+    response.call_paths = crate::calls::impact_paths(csr, &analysis, &response);
+    response.analysis = Some(analysis);
     response.duration_ms = t0.elapsed().as_millis() as u64;
     Ok(response)
 }
@@ -713,6 +838,19 @@ fn audit_unresolved_lexical_callsites(
     let walked = collect_walk_files_cached(root)?;
     let candidates =
         crate::trigram::query_literal_files(root, &walked, tails.iter().copied(), None);
+    let mut incomplete = false;
+    if let Some(idx) = &candidates
+        && let Some(skipped) = idx
+            .skipped_root_ids()
+            .find(|&id| is_code_grammar_for_lexical_audit(walked[id].grammar))
+    {
+        incomplete = true;
+        response.warnings.push(format!(
+            "lexical audit incomplete: path={} error=binary or oversized source",
+            walked[skipped].rel_path
+        ));
+    }
+    let candidates = candidates.map(|idx| idx.hits);
     if candidates
         .as_ref()
         .is_some_and(|ids| ids.len() > MAX_LEXICAL_AUDIT_FILES * 2)
@@ -747,7 +885,6 @@ fn audit_unresolved_lexical_callsites(
 
     let mut matched_files = 0;
     let hits = &mut response.unresolved_lexical_hits;
-    let mut incomplete = false;
     for idx in 0..candidates.as_ref().map_or(walked.len(), Vec::len) {
         let entry = &walked[candidates.as_ref().map_or(idx, |ids| ids[idx].0)];
         if !is_code_grammar_for_lexical_audit(entry.grammar) {
@@ -1389,6 +1526,120 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn test_discovery_checks_short_names_and_index_module_imports() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("src/index.ts"), "export function x() {}\n");
+        write_file(root.join("imports.test.ts"), "import './src';\n");
+        write_file(
+            root.join("binding.test.ts"),
+            "import { x as act } from './src';\n",
+        );
+        write_file(root.join("other.test.ts"), "// x from src\n");
+        let snapshot = crate::index_typescript_worktree(root, "wt").unwrap();
+        let by_path = impact(
+            root,
+            std::slice::from_ref(&snapshot),
+            &[],
+            &["src/index.ts".into()],
+        );
+        assert_eq!(
+            by_path.affected_tests,
+            ["binding.test.ts", "imports.test.ts"]
+        );
+        let by_symbol = impact(root, &[snapshot], &["x".into()], &[]);
+        assert_eq!(by_symbol.affected_tests, ["binding.test.ts"]);
+    }
+
+    #[test]
+    fn path_only_test_search_matches_aliases_without_parsing_unrelated_tests() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("tsconfig.json"),
+            r##"{"compilerOptions":{"paths":{"#core":["./src/payments.ts"], "#pkg/*":["./src/*/orders.ts"], "#other":["./src/other.ts"], "@/*":["./src/*"]}}}"##,
+        );
+        write_file(
+            root.join("src/payments.ts"),
+            "export function charge() {}\n",
+        );
+        write_file(
+            root.join("src/shop/orders.ts"),
+            "export function order() {}\n",
+        );
+        write_file(root.join("direct.test.ts"), "import '#core';\n");
+        write_file(root.join("alias.test.ts"), "import '#pkg/shop';\n");
+        write_file(root.join("src/other.ts"), "export const something = 1;\n");
+        write_file(
+            root.join("other.test.ts"),
+            "import '#other';\n// @/other\nfunction unclosed(\n",
+        );
+        for (target, test) in [
+            ("src/payments.ts", "direct.test.ts"),
+            ("src/shop/orders.ts", "alias.test.ts"),
+        ] {
+            let response = impact(root, &[], &[], &[target.into()]);
+            assert_eq!(response.affected_tests, [test]);
+            assert_eq!(response.test_search.unwrap().incomplete_files, 0);
+        }
+    }
+
+    #[test]
+    fn test_discovery_reports_when_there_are_no_searchable_names() {
+        let dir = tempdir().unwrap();
+        write_file(dir.path().join("mod.rs"), "// no declarations\n");
+        let response = impact(dir.path(), &[], &[], &["mod.rs".into()]);
+        let scope = response.test_search.as_ref().unwrap();
+        assert!(scope.no_search_terms);
+        assert!(!scope.complete(response.analysis.as_ref().unwrap()));
+        let report: serde_json::Value =
+            serde_json::from_str(&crate::related_tests(&response, false, None).unwrap()).unwrap();
+        assert_eq!(report["test_search"]["status"], "inconclusive");
+    }
+
+    #[test]
+    fn test_discovery_counts_unsearchable_files_with_and_without_trigrams() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("billing.ts"), "export function charge() {}\n");
+        let large = root.join("huge.test.ts");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(crate::search::MAX_SEARCHABLE_FILE_BYTES as u64 + 1)
+            .unwrap();
+        let binary = root.join("blob.test.ts");
+        fs::write(&binary, b"\x00\x01\x02\x00").unwrap();
+        let report = || impact(root, &[], &[], &["billing.ts".into()]);
+        let check = |expected| {
+            let response = report();
+            let scope = response.test_search.as_ref().unwrap();
+            assert_eq!(scope.incomplete_files, expected, "{:?}", response.warnings);
+            assert_eq!(
+                scope.complete(response.analysis.as_ref().unwrap()),
+                expected == 0
+            );
+        };
+        check(2);
+        for i in 0..crate::trigram::TRIGRAM_MIN_FILES {
+            write_file(root.join(format!("dummy_{i}.txt")), "hello\n");
+        }
+        check(2);
+        assert!(crate::trigram::trigram_index_stats(root).is_some());
+        fs::write(&large, "// ordinary text\n").unwrap();
+        crate::invalidate_walk_cache_for_root(root);
+        check(1);
+        fs::write(&binary, "// ordinary text\n").unwrap();
+        crate::invalidate_walk_cache_for_root(root);
+        check(0);
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(crate::search::MAX_SEARCHABLE_FILE_BYTES as u64 + 1)
+            .unwrap();
+        crate::invalidate_walk_cache_for_root(root);
+        check(1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn line_slice_on_a_fifo_path_returns_a_warning_instead_of_blocking() {
@@ -1765,9 +2016,9 @@ version = "1.0.0"
             "// #[test]\nconst S: &str = r\"#[cfg(test)] mod example {}\";\n",
         )
         .unwrap();
-        assert!(!has_rust_inline_tests(&file));
+        assert!(!has_rust_inline_tests(&file).unwrap());
         std::fs::write(&file, "#[cfg(all(unix, test))]\nfn check() {}\n").unwrap();
-        assert!(has_rust_inline_tests(&file));
+        assert!(has_rust_inline_tests(&file).unwrap());
     }
 
     #[test]
@@ -2201,6 +2452,8 @@ version = "1.0.0"
             !resp.affected_tests.iter().any(|t| t.contains("bad.rs")),
             "non-UTF8 .rs file must not be treated as inline unit tests"
         );
+        assert_eq!(resp.test_search.as_ref().unwrap().incomplete_files, 1);
+        assert!(resp.warnings.iter().any(|w| w.contains("src/bad.rs")));
         let expected_go = if cfg!(windows) {
             "go test \"./pkg/my svc\""
         } else {

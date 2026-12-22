@@ -254,17 +254,37 @@ pub(crate) fn lowercase(path: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn is_spec_file(path: &str) -> bool {
-    path.ends_with(".spec.ts") || path.ends_with(".spec.js")
+    [
+        ".spec.ts",
+        ".spec.tsx",
+        ".spec.js",
+        ".spec.jsx",
+        ".spec.mjs",
+        ".spec.cjs",
+    ]
+    .iter()
+    .any(|suffix| path.ends_with(suffix))
 }
 
 pub(crate) fn has_test_marker(path: &str) -> bool {
     path.starts_with("tests/")
+        || path.starts_with("test/")
+        || path.contains("/test/")
         || path.contains("/tests/")
         || path.contains("/__tests__/")
         || is_spec_file(path)
-        || ["_test.rs", "_tests.rs", ".test.ts", ".test.tsx", ".test.js"]
-            .iter()
-            .any(|suffix| path.ends_with(suffix))
+        || [
+            "_test.rs",
+            "_tests.rs",
+            ".test.ts",
+            ".test.tsx",
+            ".test.js",
+            ".test.jsx",
+            ".test.mjs",
+            ".test.cjs",
+        ]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
 }
 
 /// Test paths used to prioritize related files in search and failure diagnostics.
@@ -272,9 +292,7 @@ pub fn is_test_like_rel_path(path: &str) -> bool {
     if path.contains('\\') {
         return is_test_like_rel_path(&path.replace('\\', "/"));
     }
-    has_test_marker(path)
-        || path.starts_with("test/")
-        || path.rsplit('/').next().unwrap().starts_with("test_")
+    has_test_marker(path) || path.rsplit('/').next().unwrap().starts_with("test_")
 }
 
 pub fn is_aux_or_archive_rel(rel: &str) -> bool {

@@ -111,12 +111,34 @@ pub fn related_tests(
         }
     }
     tests.sort_by_key(|test| test.rank);
+    let eligible = tests.len();
     if let Some(n) = limit.or((!expand).then_some(16)) {
         tests.truncate(n);
     }
     let total = counts.values().sum::<usize>();
+    let search = response.test_search.as_ref().map(|scope| {
+        let analysis = response.analysis.as_ref().expect("impact analysis");
+        let complete = scope.complete(analysis);
+        let status = if !tests.is_empty() {
+            "candidates_found"
+        } else if total > 0 {
+            "candidates_hidden"
+        } else if complete {
+            "no_candidates_in_scope"
+        } else {
+            "inconclusive"
+        };
+        serde_json::json!({
+            "status": status, "max_caller_hops": scope.max_caller_hops,
+            "scope_limited": analysis.scope_limited, "complete": complete,
+            "incomplete_files": scope.incomplete_files, "walk_failed": scope.walk_failed,
+            "no_search_terms": scope.no_search_terms, "coverage_measured": false
+        })
+    });
     Ok(serde_json::to_string(&serde_json::json!({
         "analysis":response.analysis, "tests":tests, "counts":counts,
-        "total":total, "omitted":total - tests.len(), "warnings":response.warnings
+        "total":total, "omitted":total - tests.len(), "warnings":response.warnings,
+        "omitted_by_filter":total - eligible, "omitted_by_limit":eligible - tests.len(),
+        "test_search":search
     }))?)
 }

@@ -215,10 +215,14 @@ pub(crate) fn impact_followup_slice_requests(
             .iter()
             .find(|p| is_safe_rel_workspace_file(root, p))
     };
-    let target_paths: HashSet<_> = req.paths.iter().map(String::as_str).collect();
+    let target_paths: HashSet<_> = req.paths.iter().chain(target).map(String::as_str).collect();
+    let mut direct = HashSet::new();
     for edge in links() {
         let path = edge.from_file.as_str();
         let outside = edge.from_file != edge.to_file && !target_paths.contains(path);
+        if outside && !is_hop2_detail(&edge.detail) && edge.from_line > 0 {
+            direct.insert(path);
+        }
         let sites = match (outside, edge.from_symbol.as_str()) {
             (false, "<module>") => continue,
             (true, "<module>") => &mut modules,
@@ -228,9 +232,18 @@ pub(crate) fn impact_followup_slice_requests(
         sites.record(path, edge.from_line);
     }
 
+    // A broad impact result can fill the entire source budget with examples
+    // and second-hop callers before the first production call site.
+    external.order.sort_by_key(|&path| {
+        (
+            !direct.contains(path),
+            path.split('/').any(|p| matches!(p, "examples" | "benches")),
+            is_test_like_rel_path(path),
+        )
+    });
     let mut requests = Vec::new();
     let selected_target = target.and_then(|target| {
-        let mut lines = internal.lines.remove(target.as_str()).unwrap_or_default();
+        let mut lines = Vec::new();
         lines.extend(req.line);
         lines.extend(definition.map(|c| c.line));
         if let Some(slice) = &resp.slice
@@ -238,13 +251,30 @@ pub(crate) fn impact_followup_slice_requests(
         {
             lines.push(slice.target_line);
         }
-        lines.extend(edges().filter(|e| &e.to_file == target).map(|e| e.to_line));
+        lines.extend(
+            links()
+                .filter(|e| &e.to_file == target && !is_hop2_detail(&e.detail))
+                .map(|e| e.to_line),
+        );
+        // Reserve windows for the definitions first. A distant same-file
+        // caller can use the second window when only one definition is shown.
+        let mut ranges = merge_line_windows(&lines, 12, 22, 12, 90, 2);
+        if let Some(callers) = internal.lines.remove(target.as_str()) {
+            if ranges.is_empty() {
+                ranges = merge_line_windows(&callers, 12, 22, 12, 90, 2);
+            } else if let [(lo, hi)] = ranges.as_slice()
+                && let Some(&caller) = callers.iter().find(|&&line| line < *lo || line > *hi)
+            {
+                lines.push(caller);
+                ranges = merge_line_windows(&lines, 12, 22, 12, 90, 2);
+            }
+        }
         push_slices(
             &mut requests,
             root,
             target,
             IMPACT_LIMIT,
-            merge_line_windows(&lines, 12, 22, 12, 90, 2),
+            ranges,
             definition
                 .map(|c| c.symbol.as_str())
                 .or_else(|| req.symbols.first().map(String::as_str)),
@@ -253,6 +283,10 @@ pub(crate) fn impact_followup_slice_requests(
         .then_some(target.as_str())
     });
     let mut seen: HashSet<_> = selected_target.into_iter().collect();
+    let direct_test = resp.affected_tests.iter().any(|test| {
+        let path = test.split_once("::").map_or(test.as_str(), |(p, _)| p);
+        direct.contains(path) && external.lines.contains_key(path)
+    });
     let mut tests = resp
         .affected_tests
         .iter()
@@ -269,11 +303,20 @@ pub(crate) fn impact_followup_slice_requests(
                                 .filter(|s| !s.is_empty()),
                         )
                     });
+            if direct_test && !direct.contains(path) && symbol.is_none() {
+                return None;
+            }
             let max = if symbol.is_some() {
                 256 * 1024
             } else {
                 IMPACT_LIMIT.bytes
             };
+            if direct.contains(path)
+                && let Some(lines) = external.lines.get(path)
+                && is_safe_rel_workspace_file(root, path)
+            {
+                return Some((path, symbol, merge_line_windows(lines, 12, 18, 10, 60, 1)));
+            }
             (Some(path) != selected_target
                 && is_safe_rel_workspace_file(root, path)
                 && is_small_file_candidate_meta(root, path, max))
@@ -354,6 +397,11 @@ pub(crate) fn impact_followup_slice_requests(
             .co_changes
             .iter()
             .filter(|c| c.confidence >= 0.5 && c.support >= 2)
+            .filter(|c| {
+                target_paths.is_empty()
+                    || target_paths.contains(c.target_file.as_str())
+                    || target_paths.contains(c.co_file.as_str())
+            })
             .flat_map(|c| [&c.co_file, &c.target_file])
         {
             if requests.len() == cap {
@@ -2092,6 +2140,52 @@ duration_ms: 5,
             s <= 85 && e >= 85,
             "fallback range ({s}, {e}) must include anchor line 85"
         );
+    }
+
+    #[test]
+    fn impact_followup_prefers_direct_test_sites_over_unrelated_helpers() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for path in [
+            "src/mcp.rs",
+            "tests/common.rs",
+            "src/client.rs",
+            "examples/bench.rs",
+            "other.rs",
+        ] {
+            write_file(root.join(path), "fn caller() {}\n");
+        }
+        write_file(root.join("tests/real.rs"), &"// test line\n".repeat(500));
+        let mut resp = synthetic_impact(3);
+        for (edge, path) in resp.inferred_edges.iter_mut().zip([
+            "examples/bench.rs",
+            "tests/real.rs",
+            "src/client.rs",
+        ]) {
+            edge.from_file = path.into();
+            edge.from_line = 120;
+        }
+        resp.affected_tests = vec!["tests/common.rs".into(), "tests/real.rs".into()];
+        resp.co_changes.push(olem_proto::CoChangeMatch {
+            target_file: "examples/bench.rs".into(),
+            co_file: "other.rs".into(),
+            support: 5,
+            total_target_commits: 5,
+            confidence: 1.0,
+            examples: vec![],
+        });
+        let slices = impact_followup_slice_requests(root, &ImpactRequest::default(), &resp);
+        let paths: Vec<_> = slices.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "src/mcp.rs",
+                "src/client.rs",
+                "tests/real.rs",
+                "examples/bench.rs"
+            ]
+        );
+        assert_eq!(slices[2].start_line, Some(108));
     }
 
     #[test]

@@ -161,9 +161,33 @@ pub struct SymbolResolution {
     pub candidates: Vec<SymbolCandidate>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatcherIssue {
+    Disabled,
+    Unavailable,
+    Stopped,
+}
+
+/// Query-specific diagnostics. Other stale documents are counted without
+/// exposing unrelated paths or marking the current index walk incomplete.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct IndexStatus {
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub scip_stale_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scip_stale_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub scip_stale_elsewhere: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watcher: Option<WatcherIssue>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CallAnalysis {
     pub targets: Vec<SymbolResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_status: Option<IndexStatus>,
     pub exact_calls: usize,
     pub inferred_calls: usize,
     #[serde(default, skip_serializing_if = "is_zero_count")]
@@ -211,6 +235,72 @@ pub struct CallTraversal {
     pub path_found: Option<bool>,
 }
 
+impl CallTraversal {
+    /// A resolved path has up to 16 ordered steps and one candidate per end.
+    /// Charge only the JSON we remove, then recheck the complete response.
+    /// A token-only overflow removes one item before recounting.
+    fn trim_path(
+        &mut self,
+        analysis: &mut CallAnalysis,
+        compact: bool,
+        excess_bytes: usize,
+    ) -> Result<bool> {
+        fn json_len(buf: &mut Vec<u8>, item: impl Serialize) -> Result<usize> {
+            buf.clear();
+            serde_json::to_writer(&mut *buf, &item)?;
+            Ok(buf.len())
+        }
+
+        let mut removed = 0;
+        let mut buf = Vec::new();
+        for line in self
+            .edges
+            .iter_mut()
+            .rev()
+            .filter_map(|s| s.source_line.take())
+        {
+            if removed + line.len() >= excess_bytes {
+                return Ok(true);
+            }
+            // Count the escaped string plus its key and the separating comma.
+            removed += ",\"source_line\":".len() + json_len(&mut buf, line)?;
+            if removed >= excess_bytes {
+                return Ok(true);
+            }
+        }
+        for c in analysis.targets.iter_mut().flat_map(|t| &mut t.candidates) {
+            if !c.signature.is_empty() {
+                removed += ",\"signature\":".len() + json_len(&mut buf, &c.signature)?;
+                c.signature.clear();
+                if removed >= excess_bytes {
+                    return Ok(true);
+                }
+            }
+        }
+        for target in analysis.targets.iter_mut().rev() {
+            if let Some(candidate) = target.candidates.pop() {
+                removed += json_len(&mut buf, candidate)?;
+                if removed >= excess_bytes {
+                    return Ok(true);
+                }
+            }
+        }
+        // If the route alone is too large, preserve the longest prefix.
+        while let Some(step) = self.edges.pop() {
+            removed += if compact {
+                json_len(&mut buf, CompactSite::from(&step))?
+            } else {
+                json_len(&mut buf, step)?
+            };
+            removed += usize::from(!self.edges.is_empty());
+            if removed >= excess_bytes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl ImpactResponse {
     /// MCP and Code Mode expose the same ordered walk. Keep JSON valid even
     /// when a host's inline budget cannot fit all the call sites.
@@ -227,6 +317,9 @@ impl ImpactResponse {
         let compact = query.compact || query.format == CallFormat::Compact;
         let analysis = self.analysis.as_mut().expect("call analysis");
         let traversal = self.traversal.as_mut().expect("call traversal");
+        const TOO_SMALL: &str =
+            "call query metadata exceeds the output budget, narrow the selector";
+        let found_path = traversal.path_found == Some(true);
         loop {
             let json = if compact {
                 compact_json(analysis, traversal)?
@@ -254,7 +347,14 @@ impl ImpactResponse {
             }
             analysis.truncated = true;
             analysis.incomplete("output_budget");
-            if !traversal.references.is_empty() {
+            if let Some(status) = analysis
+                .index_status
+                .as_mut()
+                .filter(|s| !s.scip_stale_files.is_empty())
+            {
+                // The count still identifies a stale result if examples do not fit.
+                status.scip_stale_files.pop();
+            } else if !traversal.references.is_empty() {
                 traversal
                     .references
                     .truncate(traversal.references.len() / 2);
@@ -262,6 +362,11 @@ impl ImpactResponse {
                 traversal
                     .candidates
                     .truncate(traversal.candidates.len() / 2);
+            } else if found_path {
+                ensure!(
+                    traversal.trim_path(analysis, compact, json.len().saturating_sub(cap))?,
+                    TOO_SMALL
+                );
             } else if !traversal.edges.is_empty() {
                 traversal.edges.truncate(
                     ((traversal.edges.len() as u128 * allowed as u128) / json.len() as u128)
@@ -275,7 +380,7 @@ impl ImpactResponse {
             {
                 t.candidates.truncate(t.candidates.len() / 2);
             } else {
-                anyhow::bail!("call query metadata exceeds the output budget, narrow the selector");
+                anyhow::bail!(TOO_SMALL);
             }
         }
     }
@@ -292,6 +397,59 @@ fn token_budget_checks_dense_json_even_when_the_byte_limit_fits() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn long_stale_file_samples_are_dropped_before_call_evidence() {
+    for compact in [false, true] {
+        let mut response = ImpactResponse {
+            analysis: Some(CallAnalysis {
+                index_status: Some(IndexStatus {
+                    scip_stale_count: 7,
+                    scip_stale_files: vec!["nested/".repeat(200)],
+                    ..Default::default()
+                }),
+                unresolved_reasons: vec!["stale_scip".into()],
+                ..Default::default()
+            }),
+            traversal: Some(CallTraversal {
+                path_found: Some(true),
+                edges: vec![CallStep {
+                    hop: 1,
+                    source_line: None,
+                    edge: SemanticEdge::new(
+                        ("a.ts", "start", 1),
+                        ("b.ts", "end", 2),
+                        crate::EdgeKind::Calls,
+                        crate::EdgeSource::SyntaxInferred,
+                        "",
+                    ),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let json = response
+            .call_json(
+                700,
+                &CallQuery {
+                    compact,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(json.len() <= 700);
+        let body: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(body["analysis"]["index_status"]["scip_stale_count"], 7);
+        assert!(
+            body["analysis"]["index_status"]
+                .get("scip_stale_files")
+                .is_none()
+        );
+        assert_eq!(body["edges"].as_array().unwrap().len(), 1);
+        assert_eq!(body["path_found"], true);
+    }
 }
 
 #[cfg(test)]
@@ -337,22 +495,37 @@ fn check_call_json_budgets() {
     assert!(limited.contains("output_budget"));
 }
 
-fn compact_json(analysis: &CallAnalysis, walk: &CallTraversal) -> Result<String> {
-    #[derive(Serialize)]
-    struct Site<'a> {
-        hop: usize,
-        from: (&'a str, &'a str, usize),
-        to: (&'a str, &'a str, usize),
-        source: crate::EdgeSource,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        contract: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        source_line: Option<&'a str>,
+#[derive(Serialize)]
+struct CompactSite<'a> {
+    hop: usize,
+    from: (&'a str, &'a str, usize),
+    to: (&'a str, &'a str, usize),
+    source: crate::EdgeSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_line: Option<&'a str>,
+}
+
+impl<'a> From<&'a CallStep> for CompactSite<'a> {
+    fn from(step: &'a CallStep) -> Self {
+        let e = &step.edge;
+        Self {
+            hop: step.hop,
+            from: (&e.from_symbol, &e.from_file, e.from_line),
+            to: (&e.to_symbol, &e.to_file, e.to_line),
+            source: e.source,
+            contract: e.detail.strip_prefix("contract:"),
+            source_line: step.source_line.as_deref(),
+        }
     }
+}
+
+fn compact_json(analysis: &CallAnalysis, walk: &CallTraversal) -> Result<String> {
     #[derive(Serialize)]
     struct Compact<'a> {
         analysis: &'a CallAnalysis,
-        edges: Vec<Site<'a>>,
+        edges: Vec<CompactSite<'a>>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         references: &'a Vec<CallStep>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -360,21 +533,7 @@ fn compact_json(analysis: &CallAnalysis, walk: &CallTraversal) -> Result<String>
         #[serde(skip_serializing_if = "Option::is_none")]
         path_found: Option<bool>,
     }
-    let edges = walk
-        .edges
-        .iter()
-        .map(|step| {
-            let e = &step.edge;
-            Site {
-                hop: step.hop,
-                from: (&e.from_symbol, &e.from_file, e.from_line),
-                to: (&e.to_symbol, &e.to_file, e.to_line),
-                source: e.source,
-                contract: e.detail.strip_prefix("contract:"),
-                source_line: step.source_line.as_deref(),
-            }
-        })
-        .collect();
+    let edges = walk.edges.iter().map(CompactSite::from).collect();
     Ok(serde_json::to_string(&Compact {
         analysis,
         edges,

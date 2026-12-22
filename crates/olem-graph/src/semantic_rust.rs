@@ -15,7 +15,7 @@ use tree_sitter::Node;
 pub(crate) mod test_targets;
 
 use crate::grammars::parse_tree;
-use crate::scip_wire::compiler_scip_edges;
+use crate::scip_wire::ScipOverlay;
 use crate::search::{WalkedFileEntry, collect_walk_files_cached};
 use crate::semantic_common::{
     CompilerStamps, SemanticParsedFileCache, analyzer_config, compiler_stamps, join_source_path,
@@ -57,6 +57,7 @@ struct CompactRustDef {
     line: u32,
     kind: RustItemKind,
     is_pub: bool,
+    takes_self: bool,
 }
 
 impl CompactRustDef {
@@ -124,7 +125,7 @@ struct RustCallSite {
 type RustTraitImpl = (String, String, String, usize, Vec<(String, usize)>);
 
 /// Bump whenever Rust semantic resolution rules change so stale SQLite snapshots invalidate.
-pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v17";
+pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v18";
 
 static SEMANTIC_POOL_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -146,15 +147,15 @@ pub fn compute_rust_stamps(root: &Path) -> (String, String) {
     run_on_semantic_pool(|| {
         let canon_root = semantic_root(root)?;
         let walked = collect_walk_files_cached(&canon_root)?;
-        rust_stamps_from_walk(&canon_root, &walked)
+        rust_stamps_from_walk(&walked, &ScipOverlay::load(&canon_root, "rust")?)
     })
-    .map(|(cfg, tree, _)| (cfg, tree))
+    .map(CompilerStamps::into_stamps)
     .unwrap_or_else(report_invalid_stamp)
 }
 
 pub(crate) fn rust_stamps_from_walk(
-    canon_root: &Path,
     walked: &[crate::search::WalkedFileEntry],
+    scip: &ScipOverlay,
 ) -> Result<CompilerStamps> {
     let mut cfg_files: Vec<(&str, &Path)> = Vec::new();
     let mut rs_files: Vec<(&str, &Path)> = Vec::new();
@@ -174,7 +175,7 @@ pub(crate) fn rust_stamps_from_walk(
     }
 
     compiler_stamps(
-        canon_root,
+        scip.digest("rust"),
         analyzer_config(RUST_SEMANTIC_ANALYZER_VERSION),
         cfg_files,
         &rs_files,
@@ -563,6 +564,7 @@ fn collect_rust_cargo_pkgs_from_walk(
 
 struct PreparedRustWorkspace {
     root: PathBuf,
+    scip: ScipOverlay,
     walked: Arc<Vec<WalkedFileEntry>>,
     config_hash: String,
     tree_stamp: String,
@@ -571,11 +573,11 @@ struct PreparedRustWorkspace {
     packages: CargoLayout,
 }
 
-fn compute_rust_pkg_layout_key(config_hash: &str, packages: &CargoLayout) -> String {
-    // Config covers the manifests. The presence of an actual target file can
-    // change the enclosing unit even when no Cargo.toml was edited.
+fn compute_rust_pkg_layout_key(syntax_config: blake3::Hash, packages: &CargoLayout) -> String {
+    // Manifest and target changes can alter module ownership. Updated SCIP
+    // bindings change the graph but do not invalidate unchanged Rust syntax.
     let mut h = blake3::Hasher::new();
-    h.update(config_hash.as_bytes());
+    h.update(syntax_config.as_bytes());
     let mut paths: Vec<_> = packages
         .roots
         .keys()
@@ -598,11 +600,18 @@ fn compute_rust_pkg_layout_key(config_hash: &str, packages: &CargoLayout) -> Str
 fn prepare_rust_workspace(root: &Path) -> Result<PreparedRustWorkspace> {
     let root = semantic_root(root)?;
     let walked = collect_walk_files_cached(&root)?;
-    let (config_hash, tree_stamp, hashes) = rust_stamps_from_walk(&root, &walked)?;
+    let scip = ScipOverlay::load(&root, "rust")?;
+    let CompilerStamps {
+        config_hash,
+        tree_stamp,
+        hashes,
+        syntax_config,
+    } = rust_stamps_from_walk(&walked, &scip)?;
     let packages = collect_rust_cargo_pkgs_from_walk(&root, &walked)?;
-    let pkg_layout_key = compute_rust_pkg_layout_key(&config_hash, &packages).into();
+    let pkg_layout_key = compute_rust_pkg_layout_key(syntax_config, &packages).into();
     Ok(PreparedRustWorkspace {
         root,
+        scip,
         walked,
         config_hash,
         tree_stamp,
@@ -1156,7 +1165,20 @@ impl<'a> RustFileAst<'a> {
                 line,
             });
         }
+        // A dot call requires a receiver. A same-named associated function
+        // such as Snapshot::collect cannot implement iter.collect().
+        let takes_self = qualified.is_some()
+            && node
+                .child_by_field_name("parameters")
+                .is_some_and(|params| {
+                    params.named_children(&mut params.walk()).any(|p| {
+                        p.kind() == "self_parameter"
+                            || p.child_by_field_name("pattern")
+                                .is_some_and(|pat| pat.kind() == "self")
+                    })
+                });
         self.defs.push(CompactRustDef {
+            takes_self,
             sub_mod: (module != self.file_module).then(|| module.into()),
             name: name.into(),
             qualified: qualified.map(String::into_boxed_str),
@@ -1816,7 +1838,16 @@ fn compute_rust_file_fingerprints(
         std::collections::hash_map::DefaultHasher::new(),
     );
     for d in defs {
-        (&d.sub_mod, &d.name, &d.qualified, d.kind, d.line, d.is_pub).hash(&mut def_h);
+        (
+            &d.sub_mod,
+            &d.name,
+            &d.qualified,
+            d.kind,
+            d.line,
+            d.is_pub,
+            d.takes_self,
+        )
+            .hash(&mut def_h);
     }
     let mut ref_hashes = Vec::new();
     for imp in imports {
@@ -2578,7 +2609,9 @@ fn resolve_rust_files_subset(
             let method = |name: &str, owner_file: usize, allow_self: bool| {
                 let owner_unit = &extracted_files[owner_file].1.unit_id;
                 let matching = by_qualified.get(name)?.iter().copied().filter(|&dr| {
-                    &file_of(dr).unit_id == owner_unit && (allow_self || !recursive(dr))
+                    &file_of(dr).unit_id == owner_unit
+                        && (!is_method || definition(dr).takes_self)
+                        && (allow_self || !recursive(dr))
                 });
                 nearest(matching, |dr| u8::from(dr.file_idx as usize != owner_file))
             };
@@ -2668,7 +2701,7 @@ fn resolve_rust_files_subset(
                 let candidates = ids
                     .iter()
                     .copied()
-                    .filter(|&dr| definition(dr).qualified.is_some() && !recursive(dr));
+                    .filter(|&dr| definition(dr).takes_self && !recursive(dr));
                 let scoped: Vec<_> = candidates
                     .clone()
                     .filter(|&dr| {
@@ -3104,6 +3137,7 @@ fn index_rust_worktree_inner(
     let extracted_files = prepared.extract_files()?;
     let PreparedRustWorkspace {
         root: canon_root,
+        scip,
         config_hash,
         tree_stamp,
         packages,
@@ -3115,7 +3149,7 @@ fn index_rust_worktree_inner(
         .flat_map(|(_, ext)| ext.exports.iter().cloned())
         .collect();
 
-    let exact_seed_edges = compiler_scip_edges(&canon_root, "rust")?;
+    let exact_seed_edges = scip.into_edges(&canon_root).unwrap_or_default();
     let exact_covered_from_files: HashSet<String> = exact_seed_edges
         .iter()
         .map(|e| e.from_file.clone())
@@ -3232,6 +3266,48 @@ mod tests {
         assert!(
             matches!(&pkg.dev_deps["other"], CargoDepTarget::WorkspaceLib {pkg_dir, ..} if pkg_dir == "two")
         );
+    }
+
+    #[test]
+    fn dot_calls_exclude_static_functions_but_keep_typed_receivers() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='demo'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            r#"pub struct Snapshot;
+impl Snapshot {
+    pub fn collect() -> Self { Self }
+    pub fn consume(self: Box<Self>) {}
+    pub fn len(&self) -> usize { 0 }
+}
+fn unrelated() { let _: Vec<_> = (0..5).collect(); }
+fn real(s: Box<Snapshot>) { Snapshot::collect(); s.len(); s.consume(); }
+"#,
+        );
+        let graph = index_rust_worktree(root, "demo").unwrap();
+        let calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .collect();
+        assert!(
+            !calls
+                .iter()
+                .any(|e| e.from_symbol == "unrelated" && e.to_symbol == "Snapshot::collect"),
+            "{calls:?}"
+        );
+        for name in ["Snapshot::collect", "Snapshot::consume", "Snapshot::len"] {
+            assert!(
+                calls
+                    .iter()
+                    .any(|e| e.from_symbol == "real" && e.to_symbol == name),
+                "{name}: {calls:?}"
+            );
+        }
     }
 
     #[test]
@@ -3612,6 +3688,73 @@ mod scip_freshness_tests {
             snap.edges
         );
         assert!(!from("src/b.rs", EdgeSource::Scip));
+    }
+
+    #[test]
+    fn scip_rebinding_reuses_unchanged_rust_syntax_and_all_stale_edits_use_a_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='cart'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            "pub mod api;\npub mod cart;\npub mod extra;\n",
+        );
+        let api = root.join("src/api.rs");
+        let cart = root.join("src/cart.rs");
+        fs::write(&api, "pub fn charge() {}\n").unwrap();
+        fs::write(&cart, "pub fn checkout() {\n    crate::api::charge();\n}\n").unwrap();
+        fs::write(root.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        write_mixed_scip(
+            root,
+            "rust",
+            "rust-analyzer cargo cart 0.1.0 api/charge().",
+            ["src/api.rs", "src/cart.rs", "src/extra.rs"],
+            1,
+        );
+        let caller = || {
+            let workspace = prepare_rust_workspace(root).unwrap();
+            let (_, parsed) = workspace
+                .extract_files()
+                .unwrap()
+                .into_iter()
+                .find(|(path, _)| path == "src/cart.rs")
+                .unwrap();
+            (workspace.config_hash, parsed)
+        };
+        let (old_config, original) = caller();
+        fs::write(&api, "\n\npub fn charge() {}\n").unwrap();
+        let (new_config, cached) = caller();
+        assert_ne!(old_config, new_config);
+        assert!(
+            Arc::ptr_eq(&original, &cached),
+            "unchanged caller was reparsed"
+        );
+
+        set_mtime(&cart, std::time::SystemTime::now());
+        let tracker = Mutex::new(Vec::new());
+        let base = index_rust_worktree_inner(root, "cart", &tracker).unwrap();
+        fs::write(&api, "\n\n\npub fn charge() {}\n").unwrap();
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "cart",
+            &config,
+            &base.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .expect("syntax-only edit should remain incremental");
+        assert!(
+            delta
+                .edges
+                .iter()
+                .any(|e| e.from_symbol == "checkout" && e.to_symbol == "charge" && e.to_line == 4)
+        );
+        assert!(!delta.dirty_files.iter().any(|p| p == "src/extra.rs"));
     }
 
     #[test]

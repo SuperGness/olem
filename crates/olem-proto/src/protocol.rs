@@ -1555,6 +1555,26 @@ pub struct ImpactRequest {
     pub run_checks: bool,
 }
 
+/// Bounds of the test discovery pass. The call graph and file discovery can
+/// each be incomplete independently of how many candidates the UI displays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestSearch {
+    pub max_caller_hops: usize,
+    pub incomplete_files: usize,
+    pub walk_failed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_search_terms: bool,
+}
+
+impl TestSearch {
+    pub fn complete(&self, analysis: &CallAnalysis) -> bool {
+        !self.no_search_terms
+            && !self.walk_failed
+            && self.incomplete_files == 0
+            && analysis.scan_complete
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImpactResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1563,6 +1583,9 @@ pub struct ImpactResponse {
     pub analysis: Option<CallAnalysis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traversal: Option<CallTraversal>,
+    /// Directed examples among resolved selectors, using only the reported edges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_paths: Vec<Vec<crate::CallStep>>,
     pub exact_edges: Vec<SemanticEdge>,
     pub inferred_edges: Vec<SemanticEdge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1577,6 +1600,8 @@ pub struct ImpactResponse {
     pub caller_slices: Vec<FileSliceResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub affected_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_search: Option<TestSearch>,
     /// Tests linked through resolved module imports outside the projected call graph.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub test_imports: Vec<String>,

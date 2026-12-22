@@ -530,7 +530,15 @@ fn load_cached_search_entry_with_stamp(
 pub(crate) fn cached_file_blake3(abs_path: &Path) -> Result<[u8; 32]> {
     let context = || format!("stage=semantic_hash path={}", abs_path.display());
     let meta = std::fs::metadata(abs_path).with_context(context)?;
-    let stamp = file_stamp_from_meta(abs_path, &meta);
+    cached_file_blake3_with_meta(abs_path, &meta)
+}
+
+pub(crate) fn cached_file_blake3_with_meta(
+    abs_path: &Path,
+    meta: &std::fs::Metadata,
+) -> Result<[u8; 32]> {
+    let context = || format!("stage=semantic_hash path={}", abs_path.display());
+    let stamp = file_stamp_from_meta(abs_path, meta);
     if let Some(hash) = stamp.and_then(|s| FILE_HASHES.get(abs_path, s)) {
         return Ok(hash);
     }
@@ -552,6 +560,7 @@ struct CachedWalkEntry {
     files: Arc<Vec<WalkedFileEntry>>,
     redacted_paths: Vec<String>,
     watch_seq: AtomicU64,
+    watch_start_failed: bool,
     verified_epoch: AtomicU64,
 }
 
@@ -559,6 +568,24 @@ type WalkCacheKey = (PathBuf, Option<String>);
 
 static WALK_CACHE: LazyLock<RwLock<HashMap<WalkCacheKey, Arc<CachedWalkEntry>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// A small worktree may deliberately use directory checks without requesting a watcher.
+pub(crate) fn watcher_issue(canon_root: &Path) -> Option<olem_proto::WatcherIssue> {
+    use olem_proto::WatcherIssue;
+    if crate::fswatch::watcher_disabled() {
+        return Some(WatcherIssue::Disabled);
+    }
+    match crate::fswatch::root_watcher_health(canon_root) {
+        Some(true) => None,
+        Some(false) => Some(WatcherIssue::Stopped),
+        None => WALK_CACHE
+            .read()
+            .ok()?
+            .get(&(canon_root.to_owned(), None))?
+            .watch_start_failed
+            .then_some(WatcherIssue::Unavailable),
+    }
+}
 
 fn is_walk_entry_fresh(canon_root: &Path, is_root_walk: bool, entry: &CachedWalkEntry) -> bool {
     let cur_epoch = current_walk_invalidation_epoch();
@@ -4039,15 +4066,15 @@ fn walk_scope(
     if !cache_overflow && !watched_dirs.is_empty() {
         // Small walks already stat every directory. Avoid blocking on FSEventStreamStart
         // for them, but refresh existing directory filters and keep Linux inotify registration.
-        let init_watch_seq = if is_root_walk
+        let request_watch = is_root_walk
             && (!cfg!(target_os = "macos")
                 || watched_dirs.len() >= WALK_WATCH_MIN_DIRS
                 || files_arc.len() >= crate::trigram::TRIGRAM_MIN_FILES
-                || crate::fswatch::has_root_watcher(canon_root))
-        {
-            crate::fswatch::ensure_root_watcher(canon_root, Some(&watched_dirs)).unwrap_or(0)
+                || crate::fswatch::root_watcher_health(canon_root).is_some());
+        let watch_seq = if request_watch {
+            crate::fswatch::ensure_root_watcher(canon_root, Some(&watched_dirs))
         } else {
-            0
+            None
         };
         if let Ok(mut guard) = WALK_CACHE.write() {
             if guard.len() >= WALK_CACHE_MAX_ENTRIES {
@@ -4060,7 +4087,8 @@ fn walk_scope(
                     watched_ignores,
                     files: Arc::clone(&files_arc),
                     redacted_paths: local_redacted,
-                    watch_seq: AtomicU64::new(init_watch_seq),
+                    watch_seq: AtomicU64::new(watch_seq.unwrap_or(0)),
+                    watch_start_failed: request_watch && watch_seq.is_none(),
                     // The initial walk predates watcher registration. Verify the
                     // directory stamps once before trusting event-only refreshes.
                     verified_epoch: AtomicU64::new(0),
@@ -4796,7 +4824,12 @@ print("$NAME")
         std::fs::remove_file(file).unwrap();
         assert!(collect_walk_files_cached(&root).unwrap().is_empty());
         #[cfg(target_os = "macos")]
-        assert!(!crate::fswatch::has_root_watcher(&root));
+        {
+            assert!(crate::fswatch::root_watcher_health(&root).is_none());
+            if !crate::fswatch::watcher_disabled() {
+                assert_eq!(watcher_issue(&root), None);
+            }
+        }
     }
 
     #[test]

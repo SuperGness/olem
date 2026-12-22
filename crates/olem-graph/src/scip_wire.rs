@@ -5,14 +5,15 @@ use olem_proto::protobuf::{
 };
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, Lock, SemanticEdge};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use crate::outline::{extract_outline_with_tree, walk_preorder};
 use crate::semantic_common::{
-    empty_tree_stamp, optional_file, report_invalid_stamp, semantic_root,
+    empty_tree_stamp, join_source_path, optional_file, report_invalid_stamp, semantic_root,
 };
 
 pub const SCIP_ROLE_DEFINITION: i32 = 0x1;
@@ -253,21 +254,34 @@ pub(crate) enum ScipDocState {
     Missing,
 }
 
-pub(crate) fn scip_doc_state(
-    worktree_root: &Path,
-    rel: &str,
-    index_mtime: Option<SystemTime>,
-) -> ScipDocState {
-    let full = worktree_root.join(rel);
-    if !full.is_file() {
+fn scip_doc_state(meta: &std::fs::Metadata, index_mtime: Option<SystemTime>) -> ScipDocState {
+    if !meta.is_file() {
         return ScipDocState::Missing;
     }
-    let Some(index_mtime) = index_mtime else {
-        return ScipDocState::Fresh;
-    };
-    match std::fs::metadata(&full).and_then(|m| m.modified()) {
-        Ok(t) if t <= index_mtime => ScipDocState::Fresh,
-        _ => ScipDocState::Stale,
+    if let Some(index_mtime) = index_mtime
+        && !meta.modified().is_ok_and(|t| t <= index_mtime)
+    {
+        return ScipDocState::Stale;
+    }
+    ScipDocState::Fresh
+}
+
+impl ScipDocument {
+    fn matches_language(&self, language: &str) -> bool {
+        match language {
+            "rust" => {
+                self.language.eq_ignore_ascii_case("rust") || self.relative_path.ends_with(".rs")
+            }
+            "typescript" => {
+                self.language.eq_ignore_ascii_case("typescript")
+                    || self.language.eq_ignore_ascii_case("typescriptreact")
+                    || self.language.eq_ignore_ascii_case("javascript")
+                    || [".ts", ".tsx", ".js", ".jsx"]
+                        .iter()
+                        .any(|ext| self.relative_path.ends_with(ext))
+            }
+            _ => true,
+        }
     }
 }
 
@@ -275,21 +289,65 @@ fn normalize_symbol_separators(name: &str) -> String {
     name.replace("::", ".")
 }
 
-fn resolve_stale_def_line(
-    spans: &[(usize, usize, String)],
-    short: &str,
-    scip_line: usize,
-) -> Option<usize> {
-    let want = normalize_symbol_separators(short);
-    let want_last = want.rsplit('.').next().unwrap_or(&want);
-    let pick = |matches: &dyn Fn(&str) -> bool| {
-        spans
+type Span = (usize, usize, String);
+
+/// The current outline is in source order. Prefer the full name, then the
+/// nearest short-name match, breaking equal distances toward the earlier line.
+#[derive(Default)]
+struct DefinitionLines {
+    full: HashMap<String, Vec<usize>>,
+    short: HashMap<String, Vec<usize>>,
+}
+
+impl DefinitionLines {
+    fn from_spans(spans: &[Span]) -> Self {
+        let mut lines = Self::default();
+        for (start, _, name) in spans {
+            let full = normalize_symbol_separators(name);
+            let short = full.rsplit('.').next().unwrap();
+            lines.short.entry(short.into()).or_default().push(*start);
+            lines.full.entry(full).or_default().push(*start);
+        }
+        lines
+    }
+
+    fn nearest(&self, name: &str, line: usize) -> Option<usize> {
+        let name = normalize_symbol_separators(name);
+        let matches = self
+            .full
+            .get(&name)
+            .or_else(|| self.short.get(name.rsplit('.').next().unwrap()))?;
+        let next = matches.partition_point(|&start| start < line);
+        matches[next.saturating_sub(1)..(next + 1).min(matches.len())]
             .iter()
-            .filter(|(_, _, name)| matches(&normalize_symbol_separators(name)))
-            .map(|(s, _, _)| *s)
-            .min_by_key(|s| (s.abs_diff(scip_line), *s))
-    };
-    pick(&|n| n == want).or_else(|| pick(&|n| n.rsplit('.').next() == Some(want_last)))
+            .copied()
+            .min_by_key(|&start| (start.abs_diff(line), start))
+    }
+}
+
+/// Resolve each referenced line once, regardless of SCIP occurrence order.
+/// The shortest covering span wins, with outline order as the tie-breaker.
+fn enclosing_by_line(spans: &[Span], lines: impl Iterator<Item = usize>) -> BTreeMap<usize, &str> {
+    let mut owners: BTreeMap<_, _> = lines.map(|line| (line, "<module>")).collect();
+    let mut active = BinaryHeap::new();
+    let mut next = 0;
+    for (&line, owner) in &mut owners {
+        while next < spans.len() && spans[next].0 <= line {
+            let (start, end, _) = spans[next];
+            if end >= line {
+                active.push(Reverse((end - start, next)));
+            }
+            next += 1;
+        }
+        while let Some(&Reverse((_, i))) = active.peek() {
+            if spans[i].1 >= line {
+                *owner = spans[i].2.as_str();
+                break;
+            }
+            active.pop();
+        }
+    }
+    owners
 }
 
 // A SCIP method descriptor identifies a callable, including when its value is
@@ -380,57 +438,44 @@ pub fn extract_edges_from_scip(
     source: EdgeSource,
     index_mtime: Option<SystemTime>,
 ) -> Option<Vec<SemanticEdge>> {
-    let mut matching_docs: Vec<(&ScipDocument, ScipDocState)> = Vec::new();
+    let mut matching_docs = Vec::new();
     for doc in &index.documents {
-        let norm_rel = doc.relative_path.replace('\\', "/");
-        if norm_rel.is_empty() {
+        if !doc.matches_language(lang_filter) {
             continue;
         }
-        let lang_match = match lang_filter {
-            "rust" => doc.language.eq_ignore_ascii_case("rust") || norm_rel.ends_with(".rs"),
-            "typescript" => {
-                doc.language.eq_ignore_ascii_case("typescript")
-                    || doc.language.eq_ignore_ascii_case("typescriptreact")
-                    || doc.language.eq_ignore_ascii_case("javascript")
-                    || norm_rel.ends_with(".ts")
-                    || norm_rel.ends_with(".tsx")
-                    || norm_rel.ends_with(".js")
-                    || norm_rel.ends_with(".jsx")
-            }
-            _ => true,
+        let Some(norm_rel) = join_source_path("", &doc.relative_path) else {
+            continue;
         };
-        if !lang_match {
+        let Ok(meta) = std::fs::metadata(worktree_root.join(&norm_rel)) else {
             continue;
-        }
-        let state = scip_doc_state(worktree_root, &norm_rel, index_mtime);
+        };
+        let state = scip_doc_state(&meta, index_mtime);
         if state == ScipDocState::Missing {
             continue;
         }
-        matching_docs.push((doc, state));
+        matching_docs.push((doc, state, norm_rel));
     }
 
-    if matching_docs.is_empty() {
-        return None;
-    }
+    (!matching_docs.is_empty())
+        .then(|| extract_document_edges(worktree_root, matching_docs, source))
+}
 
-    // Map SCIP symbol -> (rel_path, def_line, short_name)
-    let mut defs: HashMap<String, (String, usize, String)> = HashMap::new();
-    let doc_rels: Vec<String> = matching_docs
+fn extract_document_edges(
+    worktree_root: &Path,
+    matching_docs: Vec<(&ScipDocument, ScipDocState, String)>,
+    source: EdgeSource,
+) -> Vec<SemanticEdge> {
+    // Stale files can only supply targets. No source can emit an edge.
+    if !matching_docs
         .iter()
-        .map(|(doc, _)| {
-            if doc.relative_path.contains('\\') {
-                doc.relative_path.replace('\\', "/")
-            } else {
-                doc.relative_path.clone()
-            }
-        })
-        .collect();
+        .any(|(_, state, _)| *state == ScipDocState::Fresh)
+    {
+        return Vec::new();
+    }
 
-    type DocEnclosingSpans = (String, Vec<(usize, usize, String)>, Vec<CallSite>);
-    let extracted_spans: Vec<DocEnclosingSpans> = doc_rels
+    let files: HashMap<_, _> = matching_docs
         .par_iter()
-        .zip(&matching_docs)
-        .filter_map(|(rel, (doc, state))| {
+        .filter_map(|(doc, state, rel)| {
             let full = worktree_root.join(rel);
             let src_arc = crate::search::load_cached_search_text(&full)
                 .or_else(|| std::fs::read_to_string(&full).ok().map(Arc::<str>::from))?;
@@ -442,114 +487,89 @@ pub fn extract_edges_from_scip(
                 .map(|tree| call_sites(tree, &src_arc, doc.position_encoding))
                 .unwrap_or_default();
             let outline = extract_outline_with_tree(rel, grammar, &src_arc, tree.as_ref());
-            let mut spans: Vec<(usize, usize, String)> = outline
+            let mut spans: Vec<Span> = outline
                 .symbols
                 .into_iter()
                 .map(|s| (s.start_line, s.end_line, s.name))
                 .collect();
-            spans.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
-            Some((rel.clone(), spans, sites))
+            spans.sort_by_key(|(s, e, _)| (*s, Reverse(*e)));
+            Some((rel.as_str(), (spans, sites)))
         })
         .collect();
 
-    let mut file_enclosing: HashMap<String, Vec<(usize, usize, String)>> =
-        HashMap::with_capacity(matching_docs.len());
-    let mut sites_by_file = HashMap::new();
-    for (rel, spans, sites) in extracted_spans {
-        sites_by_file.insert(rel.clone(), sites);
-        file_enclosing.insert(rel, spans);
-    }
-
-    for ((doc, state), rel) in matching_docs.iter().zip(&doc_rels) {
+    // Keep the first definition in document order. Only stale documents need
+    // an index of the current declaration lines.
+    let mut defs: HashMap<&str, (&str, usize, String)> = HashMap::new();
+    let mut fresh_files = HashSet::new();
+    for (doc, state, rel) in &matching_docs {
+        let rel = rel.as_str();
+        let stale = if *state == ScipDocState::Fresh {
+            fresh_files.insert(rel);
+            None
+        } else {
+            let Some((spans, _)) = files.get(rel) else {
+                continue;
+            };
+            Some(DefinitionLines::from_spans(spans))
+        };
         for occ in &doc.occurrences {
             if occ.is_definition() && !occ.symbol.is_empty() && !occ.symbol.starts_with("local ") {
                 let short = short_scip_symbol_name(&occ.symbol);
-                let line = if *state == ScipDocState::Fresh {
-                    occ.start_line_1based()
-                } else {
-                    let Some(line) = file_enclosing.get(rel).and_then(|spans| {
-                        resolve_stale_def_line(spans, &short, occ.start_line_1based())
-                    }) else {
+                let mut line = occ.start_line_1based();
+                if let Some(lines) = &stale {
+                    let Some(current) = lines.nearest(&short, line) else {
                         continue;
                     };
-                    line
-                };
-                defs.entry(occ.symbol.clone())
-                    .or_insert_with(|| (rel.clone(), line, short));
+                    line = current;
+                }
+                defs.entry(&occ.symbol).or_insert((rel, line, short));
             }
         }
     }
 
-    let find_enclosing = |rel: &str, line: usize| -> String {
-        if let Some(spans) = file_enclosing.get(rel) {
-            // Spans are sorted by `start_line` ascending; binary-search upper bound where `start <= line`.
-            let upper = spans.partition_point(|(s, _, _)| *s <= line);
-            let mut best: Option<(usize, &str)> = None;
-            for (s, e, name) in spans[..upper].iter().rev() {
-                if *e >= line {
-                    let width = e.saturating_sub(*s);
-                    if best.is_none_or(|(bw, _)| width <= bw) {
-                        best = Some((width, name.as_str()));
-                    }
-                }
-            }
-            if let Some((_, name)) = best {
-                return name.to_string();
-            }
-        }
-        "<module>".to_string()
-    };
-
     let mut edges = Vec::new();
     let mut seen = HashSet::new();
-
-    let fresh_files: HashSet<&str> = matching_docs
-        .iter()
-        .zip(&doc_rels)
-        .filter(|((_, state), _)| *state == ScipDocState::Fresh)
-        .map(|(_, rel)| rel.as_str())
-        .collect();
-
-    for (doc, state) in &matching_docs {
+    for (doc, state, rel) in &matching_docs {
         if *state != ScipDocState::Fresh {
             continue;
         }
-        let rel = doc.relative_path.replace('\\', "/");
-        for occ in &doc.occurrences {
-            if occ.is_definition() || occ.symbol.is_empty() || occ.symbol.starts_with("local ") {
-                continue;
-            }
-            let Some((to_file, to_line, to_sym)) = defs.get(&occ.symbol) else {
-                continue;
-            };
+        let rel = rel.as_str();
+        let refs: Vec<_> = doc
+            .occurrences
+            .iter()
+            .filter(|occ| !occ.is_definition())
+            .filter_map(|occ| Some((occ, defs.get(occ.symbol.as_str())?)))
+            .collect();
+        let (spans, sites): (&[Span], &[CallSite]) = files
+            .get(rel)
+            .map_or((&[], &[]), |(spans, sites)| (spans, sites));
+        let owners = enclosing_by_line(spans, refs.iter().map(|(occ, _)| occ.start_line_1based()));
+        for (occ, &(to_file, to_line, ref to_sym)) in refs {
             let from_line = occ.start_line_1based();
-            let from_sym = find_enclosing(&rel, from_line);
-            if *to_file == rel && *to_sym == from_sym {
+            let from_sym = owners[&from_line];
+            if to_file == rel && to_sym == from_sym {
                 continue;
             }
             let kind = if occ.is_import() {
                 EdgeKind::Imports
-            } else if sites_by_file
-                .get(&rel)
-                .is_some_and(|sites| is_call(sites, occ))
-            {
+            } else if is_call(sites, occ) {
                 EdgeKind::Calls
             } else {
                 EdgeKind::References
             };
             let key = (
-                rel.clone(),
-                from_sym.clone(),
+                rel,
+                from_sym,
                 from_line,
-                to_file.clone(),
-                to_sym.clone(),
-                *to_line,
+                to_file,
+                to_sym.as_str(),
+                to_line,
                 kind,
             );
             if seen.insert(key) {
                 edges.push(SemanticEdge::new(
-                    (rel.clone(), from_sym, from_line),
-                    (to_file.clone(), to_sym.clone(), *to_line),
+                    (rel, from_sym, from_line),
+                    (to_file, to_sym, to_line),
                     kind,
                     source,
                     format!("scip:{}", occ.symbol),
@@ -558,14 +578,16 @@ pub fn extract_edges_from_scip(
         }
 
         for sym_info in &doc.symbols {
-            let Some((from_file, from_line, from_sym)) = defs.get(&sym_info.symbol) else {
+            let Some(&(from_file, from_line, ref from_sym)) = defs.get(sym_info.symbol.as_str())
+            else {
                 continue;
             };
-            if !fresh_files.contains(from_file.as_str()) {
+            if !fresh_files.contains(from_file) {
                 continue;
             }
             for rel_item in &sym_info.relationships {
-                let Some((to_file, to_line, to_sym)) = defs.get(&rel_item.symbol) else {
+                let Some(&(to_file, to_line, ref to_sym)) = defs.get(rel_item.symbol.as_str())
+                else {
                     continue;
                 };
                 let kind = if rel_item.is_implementation {
@@ -576,18 +598,18 @@ pub fn extract_edges_from_scip(
                     EdgeKind::References
                 };
                 let key = (
-                    from_file.clone(),
-                    from_sym.clone(),
-                    *from_line,
-                    to_file.clone(),
-                    to_sym.clone(),
-                    *to_line,
+                    from_file,
+                    from_sym.as_str(),
+                    from_line,
+                    to_file,
+                    to_sym.as_str(),
+                    to_line,
                     kind,
                 );
                 if seen.insert(key) {
                     edges.push(SemanticEdge::new(
-                        (from_file.clone(), from_sym.clone(), *from_line),
-                        (to_file.clone(), to_sym.clone(), *to_line),
+                        (from_file, from_sym, from_line),
+                        (to_file, to_sym, to_line),
                         kind,
                         source,
                         format!("scip_rel:{}->{}", sym_info.symbol, rel_item.symbol),
@@ -597,69 +619,179 @@ pub fn extract_edges_from_scip(
         }
     }
 
-    Some(edges)
+    edges
 }
 
 pub const SCIP_OVERLAY_VERSION: &str = "scip-overlay-v4";
 
-pub(crate) struct ScipOverlay {
-    pub stamps: (String, String),
-    data: Option<(Arc<ScipIndex>, Option<SystemTime>)>,
+struct ScipSource {
+    ordinal: usize,
+    rel: String,
+    state: ScipDocState,
+    hash: [u8; 32],
 }
 
-pub(crate) fn read_scip_overlay(root: &Path) -> Result<ScipOverlay> {
-    let path = std::env::var("OLEM_SCIP_PATH")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map_or_else(|| root.join("index.scip"), PathBuf::from);
-    let mut cfg = blake3::Hasher::new();
-    cfg.update(SCIP_OVERLAY_VERSION.as_bytes());
-    if !optional_file(&path)? {
-        return Ok(ScipOverlay {
-            stamps: (cfg.finalize().to_hex().to_string(), empty_tree_stamp()),
-            data: None,
-        });
+impl ScipSource {
+    fn load(
+        root: &Path,
+        mtime: SystemTime,
+        ordinal: usize,
+        doc: &ScipDocument,
+    ) -> Result<Option<Self>> {
+        let Some(rel) = join_source_path("", &doc.relative_path) else {
+            return Ok(None);
+        };
+        let full = root.join(&rel);
+        let meta = match std::fs::metadata(&full) {
+            Ok(meta) => meta,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("stage=scip_stat path={}", full.display()));
+            }
+        };
+        let state = scip_doc_state(&meta, Some(mtime));
+        if state == ScipDocState::Missing {
+            return Ok(None);
+        }
+        // Fresh files provide caller names and call sites. Stale files
+        // still provide current definition lines after each edit.
+        let hash = crate::search::cached_file_blake3_with_meta(&full, &meta)?;
+        Ok(Some(Self {
+            ordinal,
+            rel,
+            state,
+            hash,
+        }))
     }
-    cfg.update(b"\0").update(path.to_string_lossy().as_bytes());
-    let (index, hash) = load_scip_index_memoized(&path)?;
-    let mtime = scip_index_mtime(&path);
-    let mut states: Vec<_> = index
-        .documents
-        .par_iter()
-        .map(|doc| {
-            let rel = doc.relative_path.replace('\\', "/");
-            let state = scip_doc_state(root, &rel, mtime);
-            (rel, state as u8)
+}
+
+struct ScipInputs {
+    index: Arc<ScipIndex>,
+    index_hash: [u8; 32],
+    sources: Vec<ScipSource>,
+}
+
+pub(crate) struct ScipOverlay {
+    config_hash: String,
+    inputs: Option<ScipInputs>,
+}
+
+impl ScipOverlay {
+    /// A batch stamp check visits all documents once. An individual compiler
+    /// visits only its own documents and reuses them when extracting edges.
+    pub(crate) fn load(root: &Path, language: &str) -> Result<Self> {
+        let path = std::env::var("OLEM_SCIP_PATH")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map_or_else(|| root.join("index.scip"), PathBuf::from);
+        let mut cfg = blake3::Hasher::new();
+        cfg.update(SCIP_OVERLAY_VERSION.as_bytes());
+        if !optional_file(&path)? {
+            return Ok(Self {
+                config_hash: cfg.finalize().to_hex().to_string(),
+                inputs: None,
+            });
+        }
+        cfg.update(b"\0").update(path.to_string_lossy().as_bytes());
+        let (index, index_hash) = load_scip_index_memoized(&path)?;
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .with_context(|| format!("stage=scip_mtime path={}", path.display()))?;
+        let io_bucket = olem_proto::current_disk_io_bucket();
+        let sources = index
+            .documents
+            .par_iter()
+            .enumerate()
+            .filter(|(_, doc)| doc.matches_language(language))
+            .filter_map(|(ordinal, doc)| {
+                let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
+                ScipSource::load(root, mtime, ordinal, doc).transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            config_hash: cfg.finalize().to_hex().to_string(),
+            inputs: Some(ScipInputs {
+                index,
+                index_hash,
+                sources,
+            }),
         })
-        .collect();
-    states.sort();
-    let mut tree = blake3::Hasher::new();
-    tree.update(blake3::Hash::from_bytes(hash).to_hex().as_bytes());
-    for (rel, state) in states {
-        tree.update(rel.as_bytes())
-            .update(b"\0")
-            .update(&[state])
-            .update(b"\n");
     }
-    Ok(ScipOverlay {
-        stamps: (
-            cfg.finalize().to_hex().to_string(),
-            tree.finalize().to_hex().to_string(),
-        ),
-        data: Some((index, mtime)),
-    })
+
+    pub(crate) fn digest(&self, language: &str) -> Option<blake3::Hash> {
+        let inputs = self.inputs.as_ref()?;
+        let mut tree = blake3::Hasher::new();
+        tree.update(&inputs.index_hash);
+        let mut has_fresh_source = false;
+        // The index fixes paths and document order. Include the ordinal so two
+        // identical files stay distinguishable if one disappears.
+        for source in &inputs.sources {
+            if inputs.index.documents[source.ordinal].matches_language(language) {
+                has_fresh_source |= source.state == ScipDocState::Fresh;
+                tree.update(&(source.ordinal as u64).to_le_bytes())
+                    .update(&[source.state as u8])
+                    .update(&source.hash);
+            }
+        }
+        // With no eligible callers the compiler uses syntax alone. Keep source
+        // edits in its tree stamp so Rust can still update incrementally.
+        (language == "all" || has_fresh_source).then(|| tree.finalize())
+    }
+
+    /// Use the all-language document states already collected for the stamp.
+    pub(crate) fn freshness(&self, root: &Path) -> crate::IndexFreshness {
+        let mut status = crate::IndexFreshness {
+            watcher: crate::search::watcher_issue(root),
+            ..Default::default()
+        };
+        if let Some(inputs) = &self.inputs {
+            // Missing source files have no entry in `sources`. Both sequences
+            // retain SCIP document order, so no additional file reads are needed.
+            let mut sources = inputs.sources.iter().peekable();
+            for (i, doc) in inputs.index.documents.iter().enumerate() {
+                if let Some(source) = sources.next_if(|s| s.ordinal == i) {
+                    if source.state == ScipDocState::Stale {
+                        status.stale.insert(source.rel.clone());
+                    }
+                } else if let Some(rel) = join_source_path("", &doc.relative_path) {
+                    status.stale.insert(rel);
+                }
+            }
+        }
+        status
+    }
+
+    pub(crate) fn stamps(&self) -> (String, String) {
+        let tree = self
+            .digest("all")
+            .map_or_else(empty_tree_stamp, |h| h.to_hex().to_string());
+        (self.config_hash.clone(), tree)
+    }
+
+    pub(crate) fn into_edges(self, root: &Path) -> Option<Vec<SemanticEdge>> {
+        let inputs = self.inputs?;
+        let docs = inputs
+            .sources
+            .into_iter()
+            .map(|s| (&inputs.index.documents[s.ordinal], s.state, s.rel))
+            .collect();
+        Some(extract_document_edges(root, docs, EdgeSource::Scip))
+    }
 }
 
 /// Returns the empty-tree digest only if there is no external index.
 pub fn compute_scip_stamps(root: &Path) -> (String, String) {
     semantic_root(root)
-        .and_then(|root| read_scip_overlay(&root))
-        .map(|overlay| overlay.stamps)
+        .and_then(|root| ScipOverlay::load(&root, "all"))
+        .map(|overlay| overlay.stamps())
         .unwrap_or_else(report_invalid_stamp)
-}
-
-pub(crate) fn scip_index_mtime(scip_path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(scip_path).and_then(|m| m.modified()).ok()
 }
 
 const SCIP_MEMO_CAP: usize = 4;
@@ -701,55 +833,50 @@ fn load_scip_index_memoized(scip_path: &Path) -> Result<(Arc<ScipIndex>, [u8; 32
     Ok((decoded, hash))
 }
 
-pub(crate) fn compiler_scip_path(root: &Path) -> PathBuf {
-    std::env::var("OLEM_SCIP_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| root.join("index.scip"))
-}
-
-pub(crate) fn compiler_scip_edges(root: &Path, language: &str) -> Result<Vec<SemanticEdge>> {
-    let path = compiler_scip_path(root);
-    if !optional_file(&path)? {
-        return Ok(Vec::new());
-    }
-    let (index, _) = load_scip_index_memoized(&path)?;
-    Ok(extract_edges_from_scip(
-        root,
-        &index,
-        language,
-        EdgeSource::Scip,
-        scip_index_mtime(&path),
-    )
-    .unwrap_or_default())
-}
-
 /// Loads `EdgeSource::Scip` exact edges from an external SCIP index across ALL languages in the worktree
 /// (Go, Java, Python, C/C++, Rust, TypeScript/JS).
+/// An absent index yields `None`. A valid index can have zero active edges,
+/// in which case its stamps still replace the previous snapshot.
 pub fn index_external_scip_worktree(
     root: &Path,
     worktree_id: &str,
 ) -> anyhow::Result<Option<olem_proto::SemanticIndexSnapshot>> {
     let canon_root = semantic_root(root)?;
-    let overlay = read_scip_overlay(&canon_root)?;
-    let (config_hash, tree_stamp) = overlay.stamps;
-    let Some((index, mtime)) = overlay.data else {
-        return Ok(None);
-    };
-    let Some(edges) = extract_edges_from_scip(&canon_root, &index, "all", EdgeSource::Scip, mtime)
-    else {
-        return Ok(None);
-    };
-    if edges.is_empty() {
-        return Ok(None);
+    let overlay = ScipOverlay::load(&canon_root, "all")?;
+    Ok(overlay.into_snapshot(&canon_root, worktree_id))
+}
+
+/// The standalone Code Mode worker builds its graph without a host stamp pass.
+pub fn index_external_scip_with_freshness(
+    root: &Path,
+    worktree_id: &str,
+) -> Result<(
+    Option<olem_proto::SemanticIndexSnapshot>,
+    crate::IndexFreshness,
+)> {
+    let root = semantic_root(root)?;
+    let overlay = ScipOverlay::load(&root, "all")?;
+    let freshness = overlay.freshness(&root);
+    Ok((overlay.into_snapshot(&root, worktree_id), freshness))
+}
+
+impl ScipOverlay {
+    fn into_snapshot(
+        self,
+        root: &Path,
+        worktree_id: &str,
+    ) -> Option<olem_proto::SemanticIndexSnapshot> {
+        let (config_hash, tree_stamp) = self.stamps();
+        let edges = self.into_edges(root)?;
+        Some(olem_proto::SemanticIndexSnapshot {
+            worktree_id: worktree_id.to_string(),
+            lang: "scip".to_string(),
+            config_hash,
+            tree_stamp,
+            edges,
+            exports: Vec::new(),
+        })
     }
-    Ok(Some(olem_proto::SemanticIndexSnapshot {
-        worktree_id: worktree_id.to_string(),
-        lang: "scip".to_string(),
-        config_hash,
-        tree_stamp,
-        edges,
-        exports: Vec::new(),
-    }))
 }
 
 #[cfg(test)]
@@ -941,6 +1068,48 @@ mod scip_freshness_tests {
     }
 
     #[test]
+    fn stale_definition_lookup_prefers_the_full_name_then_distance_and_line() {
+        let spans = [
+            (2, 4, "First::run".into()),
+            (5, 6, "Other.run".into()),
+            (8, 9, "First.run".into()),
+            (10, 11, "Other::run".into()),
+            (14, 15, "run".into()),
+        ];
+        let index = DefinitionLines::from_spans(&spans);
+        assert_eq!(index.nearest("First.run", 5), Some(2));
+        assert_eq!(index.nearest("First::run", 9), Some(8));
+        assert_eq!(index.nearest("Unknown.run", 6), Some(5));
+        assert_eq!(index.nearest("Unknown::run", 9), Some(8));
+        assert_eq!(index.nearest("run", 2), Some(14));
+        assert_eq!(index.nearest("First.run", 1), Some(2));
+        assert_eq!(index.nearest("Other.run", 20), Some(10));
+        assert_eq!(index.nearest("gone", 1), None);
+    }
+
+    #[test]
+    fn unordered_reference_lines_match_the_narrowest_span_in_outline_order() {
+        let spans = [
+            (2, 14, "outer".into()),
+            (2, 5, "left".into()),
+            (4, 7, "right".into()),
+            (5, 5, "first".into()),
+            (5, 5, "second".into()),
+            (11, 12, "last".into()),
+        ];
+        let lines = [16, 5, 3, 5, 4, 9, 8, 11, 1, 7, 6, 14, 2, 12];
+        let owners = enclosing_by_line(&spans, lines.into_iter());
+        for line in lines {
+            let expected = spans
+                .iter()
+                .filter(|(start, end, _)| *start <= line && line <= *end)
+                .min_by_key(|(start, end, _)| end - start)
+                .map_or("<module>", |(_, _, name)| name.as_str());
+            assert_eq!(owners[&line], expected, "line {line}");
+        }
+    }
+
+    #[test]
     fn scip_references_are_not_calls_even_on_the_same_line() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1033,6 +1202,67 @@ mod scip_freshness_tests {
         let edges =
             extract_edges_from_scip(dir.path(), &idx, "rust", EdgeSource::Scip, Some(t)).unwrap();
         assert!(edges.iter().any(|e| e.kind == EdgeKind::Calls));
+    }
+
+    #[test]
+    fn compiler_stamps_follow_their_own_scip_callers_when_only_mtime_changes() {
+        let (dir, t) = setup();
+        let root = dir.path();
+        let mut mixed = index();
+        let sym = "scip-typescript npm demo 1.0.0 api/charge().";
+        mixed.documents.push(doc(
+            "typescript",
+            "cart.ts",
+            vec![occ(0, sym, SCIP_ROLE_DEFINITION), occ(2, sym, 0)],
+        ));
+        let ts = root.join("cart.ts");
+        std::fs::write(
+            &ts,
+            "function charge() {}\nfunction checkout() {\n  charge();\n}\n",
+        )
+        .unwrap();
+        set_mtime(&ts, t - Duration::from_secs(60));
+        let path = root.join("index.scip");
+        std::fs::write(&path, encode_scip_index(&mixed)).unwrap();
+        set_mtime(&path, t);
+        let stamps = || crate::AllSemanticStamps::load(root).unwrap();
+        let edges = |lang| {
+            ScipOverlay::load(root, lang)
+                .unwrap()
+                .into_edges(root)
+                .unwrap()
+        };
+        let fresh = stamps();
+        assert!(!edges("rust").is_empty());
+        assert!(!edges("typescript").is_empty());
+
+        set_mtime(&root.join("caller.rs"), t + Duration::from_secs(60));
+        let stale_rs = stamps();
+        assert!(edges("rust").is_empty());
+        assert_ne!(fresh.rust, stale_rs.rust);
+        assert_eq!(fresh.ts, stale_rs.ts);
+        assert_eq!(crate::compute_rust_stamps(root), stale_rs.rust);
+
+        set_mtime(&ts, t + Duration::from_secs(60));
+        let stale_ts = stamps();
+        assert!(edges("typescript").is_empty());
+        assert_ne!(stale_rs.ts, stale_ts.ts);
+        assert_eq!(stale_rs.rust, stale_ts.rust);
+        assert_eq!(crate::compute_ts_stamps(root), stale_ts.ts);
+
+        set_mtime(&root.join("callee.rs"), t + Duration::from_secs(60));
+        let all_stale = stamps();
+        assert!(
+            ScipOverlay::load(root, "all")
+                .unwrap()
+                .into_edges(root)
+                .unwrap()
+                .is_empty()
+        );
+        make_stale(root, "callee.rs", "\npub fn callee() {}\n", t);
+        let edited = stamps();
+        assert_eq!(all_stale.rust.0, edited.rust.0);
+        assert_ne!(all_stale.rust.1, edited.rust.1);
     }
 
     #[test]

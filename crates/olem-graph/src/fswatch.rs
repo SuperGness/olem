@@ -1200,8 +1200,19 @@ fn watcher_registry() -> &'static Mutex<HashMap<PathBuf, Arc<platform::PlatformW
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn has_root_watcher(canon_root: &Path) -> bool {
-    watcher_registry().lock().contains_key(canon_root)
+pub(crate) fn root_watcher_health(canon_root: &Path) -> Option<bool> {
+    watcher_registry()
+        .lock()
+        .get(canon_root)
+        .map(|w| w.shared.healthy.load(Ordering::Acquire))
+}
+
+pub(crate) fn watcher_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("OLEM_DISABLE_FSWATCH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    })
 }
 
 /// Starts or updates the filesystem watcher and returns its current sequence.
@@ -1209,11 +1220,7 @@ pub(crate) fn ensure_root_watcher(
     canon_root: &Path,
     dirs: Option<&[(PathBuf, FileStamp)]>,
 ) -> Option<u64> {
-    static DISABLED: OnceLock<bool> = OnceLock::new();
-    if *DISABLED.get_or_init(|| {
-        std::env::var("OLEM_DISABLE_FSWATCH")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    }) {
+    if watcher_disabled() {
         return None;
     }
     let existing = {
@@ -1459,6 +1466,7 @@ mod tests {
         let dirs = vec![(canon.clone(), d0), (canon.join("sub"), d1)];
 
         let seq0 = ensure_root_watcher(&canon, Some(&dirs)).expect("watcher starts");
+        assert_eq!(crate::search::watcher_issue(&canon), None);
         // Quiet poll latency check
         let t0 = std::time::Instant::now();
         match query_watch_delta(&canon, seq0) {
@@ -1499,6 +1507,12 @@ mod tests {
         assert!(
             !events_got.is_empty(),
             "expected FSEvents delivery within 400ms"
+        );
+        let watcher = watcher_registry().lock()[&canon].clone();
+        watcher.shared.healthy.store(false, Ordering::Release);
+        assert_eq!(
+            crate::search::watcher_issue(&canon),
+            Some(olem_proto::WatcherIssue::Stopped)
         );
     }
 
