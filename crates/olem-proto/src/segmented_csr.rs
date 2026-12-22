@@ -1442,6 +1442,39 @@ impl SegmentedSemanticGraph {
         }
     }
 
+    /// A target may have incoming edges without a source segment of its own.
+    /// Skip unresolved edges and short posting lists before visiting any edges.
+    pub fn incoming_files(&self, min_edges: usize) -> Vec<String> {
+        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        self.rev_file
+            .iter()
+            .enumerate()
+            .filter(|(_, edges)| edges.len() >= min_edges)
+            .map(|(id, _)| g.arena.file_str(id as u32))
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Visit only calls bound to this file, without scanning its outgoing edges
+    /// or looking up unrelated symbols that happen to have the same name.
+    pub fn visit_file_callers(
+        &self,
+        file: &str,
+        mut visit: impl FnMut(&StringArena, CompactEdge) -> bool,
+    ) {
+        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(id) = g.arena.lookup_file_id(file) else {
+            return;
+        };
+        for &key in self.rev_file_edges(id) {
+            let edge = self.edge_at(key);
+            if edge.kind() == EdgeKind::Calls && !visit(&g.arena, edge) {
+                break;
+            }
+        }
+    }
+
     pub fn visit_incoming(
         &self,
         file: &str,

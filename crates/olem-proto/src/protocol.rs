@@ -912,6 +912,9 @@ impl ApplyResponse {
     }
 }
 
+/// Distinct external source files needed to qualify one function for automatic mutation.
+pub const HIGH_IMPACT_CALLERS: usize = 3;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VerifyRequest {

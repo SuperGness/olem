@@ -14,12 +14,13 @@ use tree_sitter::Node;
 
 pub(crate) mod test_targets;
 
+use crate::candidate_calls::CandidateSources;
 use crate::grammars::parse_tree;
 use crate::scip_wire::ScipOverlay;
 use crate::search::{WalkedFileEntry, collect_walk_files_cached};
 use crate::semantic_common::{
-    CompilerStamps, SemanticParsedFileCache, analyzer_config, compiler_stamps, join_source_path,
-    normalize_sig, report_invalid_stamp, semantic_root,
+    CompilerStamps, ResolutionScope, SemanticParsedFileCache, analyzer_config, compiler_stamps,
+    join_source_path, normalize_sig, report_invalid_stamp, semantic_root,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -388,6 +389,7 @@ fn parent_rel_dir(file: &str) -> &str {
 fn collect_rust_cargo_pkgs_from_walk(
     root: &Path,
     walked: &[crate::search::WalkedFileEntry],
+    scope: ResolutionScope,
 ) -> Result<CargoLayout> {
     let mut manifests = Vec::new();
     let mut workspace = HashMap::new();
@@ -419,7 +421,10 @@ fn collect_rust_cargo_pkgs_from_walk(
     let mut layout = CargoLayout::default();
     let mut unique = HashMap::new();
     let target_file = |dir: &str, path: &str| {
-        normalize_cargo_rel_path(root, dir, path).filter(|path| files.contains(path.as_str()))
+        normalize_cargo_rel_path(root, dir, path).filter(|path| {
+            files.contains(path.as_str())
+                || (scope == ResolutionScope::Candidates && root.join(path).is_file())
+        })
     };
     for (dir, name, manifest) in &manifests {
         let dir = *dir;
@@ -607,7 +612,7 @@ fn prepare_rust_workspace(root: &Path) -> Result<PreparedRustWorkspace> {
         hashes,
         syntax_config,
     } = rust_stamps_from_walk(&walked, &scip)?;
-    let packages = collect_rust_cargo_pkgs_from_walk(&root, &walked)?;
+    let packages = collect_rust_cargo_pkgs_from_walk(&root, &walked, ResolutionScope::Worktree)?;
     let pkg_layout_key = compute_rust_pkg_layout_key(syntax_config, &packages).into();
     Ok(PreparedRustWorkspace {
         root,
@@ -1005,6 +1010,7 @@ type RustFields = HashMap<(String, String), HashMap<String, String>>;
 #[derive(Default)]
 struct RustFileAst<'a> {
     path: &'a str,
+    scope: ResolutionScope,
     file_module: &'a str,
     source: &'a str,
     defs: Vec<CompactRustDef>,
@@ -1016,9 +1022,10 @@ struct RustFileAst<'a> {
 }
 
 impl<'a> RustFileAst<'a> {
-    fn parse(path: &'a str, file_module: &'a str, source: &'a str) -> Self {
+    fn parse(path: &'a str, file_module: &'a str, source: &'a str, scope: ResolutionScope) -> Self {
         let mut file = Self {
             path,
+            scope,
             file_module,
             source,
             ..Self::default()
@@ -1040,7 +1047,31 @@ impl<'a> RustFileAst<'a> {
         file
     }
 
+    fn exclude_test(&self, node: Node<'_>) -> bool {
+        if self.scope == ResolutionScope::Worktree
+            || !matches!(node.kind(), "mod_item" | "function_item" | "impl_item")
+        {
+            return false;
+        }
+        let mut prev = node.prev_sibling();
+        while let Some(attr) = prev {
+            match attr.kind() {
+                "attribute_item"
+                    if crate::search::is_rust_test_attribute(&self.source[attr.byte_range()]) =>
+                {
+                    return true;
+                }
+                "attribute_item" | "line_comment" | "block_comment" => prev = attr.prev_sibling(),
+                _ => break,
+            }
+        }
+        false
+    }
+
     fn definitions(&mut self, node: Node<'_>, module: &str, owner: RustOwner<'_>) {
+        if self.exclude_test(node) {
+            return;
+        }
         let source = self.source;
         let item = match node.kind() {
             "function_item" | "function_signature_item" => RustItemKind::Fn,
@@ -1143,7 +1174,7 @@ impl<'a> RustFileAst<'a> {
             ),
             _ => (None, has_pub_visibility(node, source)),
         };
-        if public {
+        if public && self.scope == ResolutionScope::Worktree {
             let symbol = match (item, owner) {
                 (
                     RustItemKind::Fn,
@@ -1565,6 +1596,9 @@ impl RustFileAst<'_> {
         current_fn: Option<&str>,
         locals: &mut HashMap<String, String>,
     ) {
+        if self.exclude_test(node) {
+            return;
+        }
         let source = self.source;
         let mut binding = None;
         match node.kind() {
@@ -1888,8 +1922,7 @@ fn compute_rust_file_fingerprints(
     )
 }
 
-struct CachedRustFileExtracted {
-    blake3_hash: [u8; 32],
+struct RustFileLinks {
     pkg_dir: Box<str>,
     unit_id: Box<str>,
     mod_path: Box<str>,
@@ -1897,6 +1930,11 @@ struct CachedRustFileExtracted {
     imports: Vec<RustImport>,
     trait_impls: Vec<RustTraitImpl>,
     calls: Vec<RustCallSite>,
+}
+
+struct CachedRustFileExtracted {
+    links: RustFileLinks,
+    blake3_hash: [u8; 32],
     exports: Box<[ExportedSymbolSig]>,
     defs_fingerprint: u64,
     reexport_fingerprint: u64,
@@ -1905,7 +1943,33 @@ struct CachedRustFileExtracted {
     layout: Arc<str>,
 }
 
-impl CachedRustFileExtracted {
+impl RustFileLinks {
+    fn parse(
+        packages: &CargoLayout,
+        rel: &str,
+        text: &str,
+        scope: ResolutionScope,
+    ) -> (Self, Vec<ExportedSymbolSig>) {
+        let (pkg_dir, unit_id, mod_path) = packages.classify(rel);
+        let RustFileAst {
+            defs,
+            imports,
+            trait_impls,
+            calls,
+            exports,
+            ..
+        } = RustFileAst::parse(rel, &mod_path, text, scope);
+        let file = Self {
+            pkg_dir: pkg_dir.into(),
+            unit_id: unit_id.into(),
+            mod_path: mod_path.into(),
+            defs: defs.into_boxed_slice(),
+            imports,
+            trait_impls,
+            calls,
+        };
+        (file, exports)
+    }
     #[inline]
     fn def_mod_path_str<'a>(&'a self, d: &'a CompactRustDef) -> &'a str {
         d.sub_mod.as_deref().unwrap_or(&self.mod_path)
@@ -2009,12 +2073,12 @@ fn build_prev_file_link_meta(
     targets.dedup();
     PrevRustFileLinkMeta {
         blake3_hash: ext.blake3_hash,
-        unit_mod_fp: hash_unit_mod(&ext.unit_id, &ext.mod_path),
+        unit_mod_fp: hash_unit_mod(&ext.links.unit_id, &ext.links.mod_path),
         defs_fingerprint: ext.defs_fingerprint,
         reexport_fingerprint: ext.reexport_fingerprint,
         priv_mod_import_fingerprint: ext.priv_mod_import_fingerprint,
         ref_bloom: ext.ref_bloom.clone(),
-        def_sym_shapes: ext.compute_def_sym_shapes(),
+        def_sym_shapes: ext.links.compute_def_sym_shapes(),
         outgoing_to_files: targets.into_boxed_slice(),
     }
 }
@@ -2030,40 +2094,33 @@ impl PreparedRustWorkspace {
             Some(&self.hashes),
             |hit, _| hit.layout == self.pkg_layout_key,
             |e, text, file_hash| {
-                let (pkg_dir, unit_id, mod_path) = self.packages.classify(&e.rel_path);
-                let RustFileAst {
-                    defs,
-                    imports,
-                    trait_impls,
-                    calls,
-                    exports: exps,
-                    ..
-                } = RustFileAst::parse(&e.rel_path, &mod_path, text);
-                let (defs_fp, reexp_fp, priv_fp, ref_bloom) =
-                    compute_rust_file_fingerprints(&defs, &imports, &trait_impls, &calls);
-                let defs_box = defs.into_boxed_slice();
-                let exps_box = exps.into_boxed_slice();
+                let (links, exports) = RustFileLinks::parse(
+                    &self.packages,
+                    &e.rel_path,
+                    text,
+                    ResolutionScope::Worktree,
+                );
+                let (defs_fp, reexp_fp, priv_fp, ref_bloom) = compute_rust_file_fingerprints(
+                    &links.defs,
+                    &links.imports,
+                    &links.trait_impls,
+                    &links.calls,
+                );
                 let approx_bytes = std::mem::size_of::<CachedRustFileExtracted>()
                     + 64
-                    + pkg_dir.len()
-                    + unit_id.len()
-                    + mod_path.len()
-                    + defs_box.len() * (std::mem::size_of::<CompactRustDef>() + 32)
-                    + imports.len() * (std::mem::size_of::<RustImport>() + 64)
-                    + trait_impls.len() * 160
-                    + calls.len() * (std::mem::size_of::<RustCallSite>() + 96)
-                    + exps_box.len() * 160
+                    + links.pkg_dir.len()
+                    + links.unit_id.len()
+                    + links.mod_path.len()
+                    + links.defs.len() * (std::mem::size_of::<CompactRustDef>() + 32)
+                    + links.imports.len() * (std::mem::size_of::<RustImport>() + 64)
+                    + links.trait_impls.len() * 160
+                    + links.calls.len() * (std::mem::size_of::<RustCallSite>() + 96)
+                    + exports.len() * 160
                     + ref_bloom.approx_bytes();
                 let fresh = CachedRustFileExtracted {
+                    links,
                     blake3_hash: file_hash,
-                    pkg_dir: pkg_dir.into_boxed_str(),
-                    unit_id: unit_id.into_boxed_str(),
-                    mod_path: mod_path.into_boxed_str(),
-                    defs: defs_box,
-                    imports,
-                    trait_impls,
-                    calls,
-                    exports: exps_box,
+                    exports: exports.into_boxed_slice(),
                     defs_fingerprint: defs_fp,
                     reexport_fingerprint: reexp_fp,
                     priv_mod_import_fingerprint: priv_fp,
@@ -2082,6 +2139,46 @@ fn resolve_rust_files_subset(
     cargo_pkgs: &CargoLayout,
     exact_covered_from_files: &HashSet<String>,
 ) -> Vec<(usize, Vec<SemanticEdge>)> {
+    let files: Vec<_> = extracted_files
+        .iter()
+        .map(|(rel, file)| (rel.as_str(), &file.links))
+        .collect();
+    resolve_rust_links(
+        &files,
+        subset_indices,
+        cargo_pkgs,
+        exact_covered_from_files,
+        ResolutionScope::Worktree,
+    )
+}
+
+pub(crate) fn candidate_calls(input: CandidateSources<'_>) -> Result<Vec<SemanticEdge>> {
+    let scope = ResolutionScope::Candidates;
+    let packages =
+        collect_rust_cargo_pkgs_from_walk(input.root, &input.entries("Cargo.toml")?, scope)?;
+    let parsed: Vec<_> = input
+        .files
+        .par_iter()
+        .map(|&(rel, text)| RustFileLinks::parse(&packages, rel, text, scope).0)
+        .collect();
+    let files: Vec<_> = input
+        .files
+        .iter()
+        .map(|&(rel, _)| rel)
+        .zip(&parsed)
+        .collect();
+    let linked = resolve_rust_links(&files, None, &packages, &HashSet::new(), scope);
+    Ok(linked.into_iter().flat_map(|(_, edges)| edges).collect())
+}
+
+fn resolve_rust_links(
+    extracted_files: &[(&str, &RustFileLinks)],
+    subset_indices: Option<&[usize]>,
+    cargo_pkgs: &CargoLayout,
+    exact_covered_from_files: &HashSet<String>,
+    scope: ResolutionScope,
+) -> Vec<(usize, Vec<SemanticEdge>)> {
+    let complete = scope == ResolutionScope::Worktree;
     let pkg_by_dir = &cargo_pkgs.by_dir;
     let mut crate_ident_to_lib_units: HashMap<String, Vec<String>> = HashMap::new();
     for pkg in pkg_by_dir.values().filter(|p| p.lib_dir.is_some()) {
@@ -2258,7 +2355,8 @@ fn resolve_rust_files_subset(
                 def_idx: di as u32,
             };
             let mpath = ext.def_mod_path_str(d);
-            for name in std::iter::once(d_name).chain(d.qualified.as_deref()) {
+            let bare = (complete || d.qualified.is_none()).then_some(d_name);
+            for name in bare.into_iter().chain(d.qualified.as_deref()) {
                 by_unit_mod_item
                     .entry((unit_s, mpath, name))
                     .and_modify(|slot| {
@@ -2388,7 +2486,7 @@ fn resolve_rust_files_subset(
         None
     };
 
-    let file_of = |dr: DefRef| &extracted_files[dr.file_idx as usize].1;
+    let file_of = |dr: DefRef| extracted_files[dr.file_idx as usize].1;
     let definition = |dr: DefRef| &file_of(dr).defs[dr.def_idx as usize];
 
     // More than one match at the closest scope means an ambiguous reference.
@@ -2438,6 +2536,9 @@ fn resolve_rust_files_subset(
     let mut impl_method_to_trait_method = HashMap::new();
 
     for (fi, (_, file)) in extracted_files.iter().enumerate() {
+        if !complete {
+            break;
+        }
         let (pkg, unit) = (file.pkg_dir.as_ref(), file.unit_id.as_ref());
         for (module, owner, raw, line, methods) in &file.trait_impls {
             let aliases = &modules.get(&(fi, module)).unwrap_or(&empty).aliases;
@@ -2496,7 +2597,7 @@ fn resolve_rust_files_subset(
     }
 
     let resolve_one_file = |file_idx: usize| -> (usize, Vec<SemanticEdge>) {
-        let (rel, extracted) = &extracted_files[file_idx];
+        let (rel, extracted) = extracted_files[file_idx];
         if exact_covered_from_files.contains(rel) {
             return (file_idx, Vec::new());
         }
@@ -2504,12 +2605,15 @@ fn resolve_rust_files_subset(
         let mut local_seen = HashSet::new();
         let mut link = |symbol: &str, line: usize, target: DefRef, kind, source, detail: String| {
             let def = definition(target);
+            if !complete && (target.file_idx as usize == file_idx || def.kind != RustItemKind::Fn) {
+                return;
+            }
             let name = def.qualified_str();
             if local_seen.insert((symbol.to_owned(), line, target.file_idx, name, kind)) {
                 local_edges.push(SemanticEdge::new(
-                    (rel.clone(), symbol.to_owned(), line),
+                    (rel, symbol.to_owned(), line),
                     (
-                        extracted_files[target.file_idx as usize].0.clone(),
+                        extracted_files[target.file_idx as usize].0,
                         name.to_owned(),
                         def.line as usize,
                     ),
@@ -2526,7 +2630,8 @@ fn resolve_rust_files_subset(
             if let Some(span) = imp.fn_span {
                 locals.push((span, imp, target.as_str()));
             }
-            if !imp.is_glob
+            if complete
+                && !imp.is_glob
                 && let Some(dr) = resolve(target)
                 && dr.file_idx as usize != file_idx
             {
@@ -2610,6 +2715,7 @@ fn resolve_rust_files_subset(
                 let owner_unit = &extracted_files[owner_file].1.unit_id;
                 let matching = by_qualified.get(name)?.iter().copied().filter(|&dr| {
                     &file_of(dr).unit_id == owner_unit
+                        && (complete || dr.file_idx as usize == owner_file)
                         && (!is_method || definition(dr).takes_self)
                         && (allow_self || !recursive(dr))
                 });
@@ -2698,6 +2804,10 @@ fn resolve_rust_files_subset(
                     }
                 }
 
+                if !complete {
+                    // An untyped receiver cannot be resolved by uniqueness in a subset.
+                    continue;
+                }
                 let candidates = ids
                     .iter()
                     .copied()
@@ -2834,7 +2944,8 @@ fn resolve_rust_files_subset(
                         continue;
                     }
                 }
-                if !extern_alias_heads.contains(head)
+                if complete
+                    && !extern_alias_heads.contains(head)
                     && !alias.is_some_and(|p| {
                         external(p.trim_start_matches("::").split("::").next().unwrap())
                     })
@@ -2866,7 +2977,7 @@ fn resolve_rust_files_subset(
                     EdgeSource::SyntaxInferred,
                     format!("rust_mod_call:{call_mod}::{callee}"),
                 );
-            } else if let Some(ids) = by_name.get(callee) {
+            } else if complete && let Some(ids) = by_name.get(callee) {
                 let public = ids.iter().copied().filter(|&dr| {
                     let def = definition(dr);
                     dr.file_idx as usize != file_idx
@@ -2982,23 +3093,29 @@ fn try_index_rust_worktree_delta_inner(
                         return Ok(None);
                     }
                     if ext.priv_mod_import_fingerprint != empty_fp {
-                        priv_import_scopes
-                            .push((ext.unit_id.to_string(), ext.mod_path.to_string()));
+                        priv_import_scopes.push((
+                            ext.links.unit_id.to_string(),
+                            ext.links.mod_path.to_string(),
+                        ));
                     }
                     changed_or_added.push(fi);
                     def_changed_files.insert(rel.clone());
-                    affected_hashes.extend(ext.compute_def_sym_shapes().iter().map(|&(h, _)| h));
+                    affected_hashes
+                        .extend(ext.links.compute_def_sym_shapes().iter().map(|&(h, _)| h));
                 }
                 Some(old_meta) => {
                     if old_meta.blake3_hash != ext.blake3_hash
-                        || old_meta.unit_mod_fp != hash_unit_mod(&ext.unit_id, &ext.mod_path)
+                        || old_meta.unit_mod_fp
+                            != hash_unit_mod(&ext.links.unit_id, &ext.links.mod_path)
                     {
                         if old_meta.reexport_fingerprint != ext.reexport_fingerprint {
                             return Ok(None);
                         }
                         if old_meta.priv_mod_import_fingerprint != ext.priv_mod_import_fingerprint {
-                            priv_import_scopes
-                                .push((ext.unit_id.to_string(), ext.mod_path.to_string()));
+                            priv_import_scopes.push((
+                                ext.links.unit_id.to_string(),
+                                ext.links.mod_path.to_string(),
+                            ));
                         }
                         changed_or_added.push(fi);
                         if old_meta.defs_fingerprint != ext.defs_fingerprint {
@@ -3006,7 +3123,7 @@ fn try_index_rust_worktree_delta_inner(
                             add_symmetric_diff_def_shapes_to_hashes(
                                 &mut affected_hashes,
                                 &old_meta.def_sym_shapes,
-                                &ext.compute_def_sym_shapes(),
+                                &ext.links.compute_def_sym_shapes(),
                             );
                         }
                     }
@@ -3030,9 +3147,10 @@ fn try_index_rust_worktree_delta_inner(
                     continue;
                 }
                 let priv_hit = priv_import_scopes.iter().any(|(u, mp)| {
-                    ext.unit_id.as_ref() == u.as_str()
-                        && (ext.mod_path.as_ref() == mp.as_str()
+                    ext.links.unit_id.as_ref() == u.as_str()
+                        && (ext.links.mod_path.as_ref() == mp.as_str()
                             || ext
+                                .links
                                 .mod_path
                                 .strip_prefix(mp.as_str())
                                 .is_some_and(|r| r.starts_with("::")))
@@ -3326,7 +3444,7 @@ fn real(s: Box<Snapshot>) { Snapshot::collect(); s.len(); s.consume(); }
     assert!(matches!(probe(), Ok(_), // not_called()
     ));
 }"#;
-        let ast = RustFileAst::parse("src/lib.rs", "crate", source);
+        let ast = RustFileAst::parse("src/lib.rs", "crate", source, ResolutionScope::Worktree);
         let calls: Vec<_> = ast
             .calls
             .iter()

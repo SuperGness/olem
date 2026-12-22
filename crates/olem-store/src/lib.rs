@@ -22,6 +22,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+mod callers;
+use callers::CallerSummaries;
+pub use callers::{CachedCallGraph, StoredCallers};
+
 pub const CURRENT_SCHEMA_VERSION: i32 = 6;
 
 const SPILL_CHUNK_TARGET_BYTES: usize = 1200;
@@ -422,6 +426,7 @@ impl DbTarget {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SemanticHeader {
+    updated_at_ms: i64,
     config_hash: String,
     tree_stamp: String,
     edge_count: usize,
@@ -456,6 +461,7 @@ impl StoredGraph {
             worktree_id,
             lang,
             header: SemanticHeader {
+                updated_at_ms: now_unix_ms(),
                 config_hash,
                 tree_stamp,
                 edge_count: graph.edge_count(),
@@ -471,16 +477,21 @@ struct PendingDelta {
     base: SemanticHeader,
     next: StoredGraph,
     plan: SegmentedDeltaPlan,
+    callers: CallerSummaries,
     previous: Vec<ExportedSymbolSig>,
     encode_us: u64,
 }
 
 impl PendingDelta {
-    fn build(base: StoredGraph, delta: &SemanticDeltaUpdate) -> Self {
+    fn build(base: StoredGraph, delta: &SemanticDeltaUpdate) -> Result<Self> {
         let start = Instant::now();
-        let (previous, graph, plan) = base
-            .graph
-            .apply_delta(delta, base.header.segments.is_none());
+        let migrated = base.header.segments.is_none();
+        let (previous, graph, plan) = base.graph.apply_delta(delta, migrated);
+        let callers = if migrated {
+            CallerSummaries::full(&graph)?
+        } else {
+            CallerSummaries::delta(&base.graph, &graph, &plan)?
+        };
         let next = StoredGraph::new(
             base.worktree_id,
             base.lang,
@@ -488,13 +499,14 @@ impl PendingDelta {
             delta.tree_stamp.clone(),
             graph,
         );
-        Self {
+        Ok(Self {
             base: base.header,
             next,
             plan,
+            callers,
             previous,
             encode_us: start.elapsed().as_micros() as u64,
-        }
+        })
     }
 }
 
@@ -1195,33 +1207,37 @@ impl StoreHandle {
         &self,
         snapshot: Arc<SemanticIndexSnapshot>,
     ) -> Result<()> {
-        let (entry, encoded, legacy_blob, encode_us) = tokio::task::spawn_blocking(move || {
-            let start = Instant::now();
-            let (graph, encoded) = SegmentedSemanticGraph::build_and_encode_snapshot(&snapshot);
-            // Older recovery tools still read the compact shadow for small indexes.
-            let legacy_blob = (graph.edge_count() + graph.export_count() <= 4_096)
-                .then(|| CsrSemanticGraph::from_snapshots([snapshot.as_ref()]).encode());
-            let entry = StoredGraph::new(
-                snapshot.worktree_id.clone(),
-                snapshot.lang.clone(),
-                snapshot.config_hash.clone(),
-                snapshot.tree_stamp.clone(),
-                graph,
-            );
-            (
-                entry,
-                encoded,
-                legacy_blob,
-                start.elapsed().as_micros() as u64,
-            )
-        })
-        .await
-        .context("CSR segment encode task failed")?;
+        let (entry, encoded, legacy_blob, callers, encode_us) =
+            tokio::task::spawn_blocking(move || {
+                let start = Instant::now();
+                let (graph, encoded) = SegmentedSemanticGraph::build_and_encode_snapshot(&snapshot);
+                let callers = CallerSummaries::full(&graph)?;
+                // Older recovery tools still read the compact shadow for small indexes.
+                let legacy_blob = (graph.edge_count() + graph.export_count() <= 4_096)
+                    .then(|| CsrSemanticGraph::from_snapshots([snapshot.as_ref()]).encode());
+                let entry = StoredGraph::new(
+                    snapshot.worktree_id.clone(),
+                    snapshot.lang.clone(),
+                    snapshot.config_hash.clone(),
+                    snapshot.tree_stamp.clone(),
+                    graph,
+                );
+                Ok::<_, anyhow::Error>((
+                    entry,
+                    encoded,
+                    legacy_blob,
+                    callers,
+                    start.elapsed().as_micros() as u64,
+                ))
+            })
+            .await
+            .context("CSR segment encode task failed")??;
 
         let est = encoded
             .iter()
             .map(|(_, seg)| seg.blob.len() + 64)
             .sum::<usize>()
+            + callers.bytes()
             + 256;
         let key = (entry.worktree_id.clone(), entry.lang.clone());
         let force_overwrite = self.csr_cache.tainted.lock().contains(&key);
@@ -1229,13 +1245,15 @@ impl StoreHandle {
         let (entry, written) = self
             .submit_write(est, move |conn| {
                 let written = with_immediate_tx_metrics(conn, Some(&metrics), |tx| {
-                    db_semantic_save_segments(
+                    let written = db_semantic_save_segments(
                         tx,
                         &entry,
                         &encoded,
                         legacy_blob.as_deref(),
                         force_overwrite,
-                    )
+                    )?;
+                    callers.save(tx, &entry)?;
+                    Ok(written)
                 })?;
                 if written.bytes_written > 4 * 1024 * 1024
                     && let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
@@ -1311,11 +1329,11 @@ impl StoreHandle {
             return Ok(None);
         };
         let (delta, mut pending) = tokio::task::spawn_blocking(move || {
-            let pending = PendingDelta::build(base, &delta);
-            (delta, pending)
+            let pending = PendingDelta::build(base, &delta)?;
+            Ok::<_, anyhow::Error>((delta, pending))
         })
         .await
-        .context("CSR delta encode task failed")?;
+        .context("CSR delta encode task failed")??;
         let plan = &pending.plan;
         let est = plan
             .upserts
@@ -1323,6 +1341,7 @@ impl StoreHandle {
             .map(|(_, seg)| seg.blob.len())
             .sum::<usize>()
             + plan.deletes.len() * 64
+            + pending.callers.bytes()
             + 256;
         let cache = Arc::clone(&self.csr_cache);
         let metrics = Arc::clone(&self.metrics);
@@ -1348,13 +1367,13 @@ impl StoreHandle {
                             delta.lang.clone(),
                             current,
                         )?;
-                        pending = PendingDelta::build(base, &delta);
+                        pending = PendingDelta::build(base, &delta)?;
                     }
                     let migrated = pending.base.segments.is_none();
                     if migrated {
                         db_remove_legacy_snapshot(tx, &pending.next)?;
                     }
-                    let now = now_unix_ms();
+                    let now = pending.next.header.updated_at_ms;
                     db_semantic_upsert_manifest(tx, &pending.next, now)?;
                     let plan = &pending.plan;
                     let mut written = db_semantic_apply_segment_plan(
@@ -1364,6 +1383,7 @@ impl StoreHandle {
                         plan.upserts.iter(),
                         now,
                     )?;
+                    pending.callers.save(tx, &pending.next)?;
                     written.migrated = u64::from(migrated);
                     if !migrated {
                         written.reused = plan.reused_segments as u64;
@@ -1398,6 +1418,21 @@ impl StoreHandle {
             }))
         })
         .await
+    }
+
+    /// Best-effort hints for verification only. Never open SQLite, decode a graph
+    /// or change the eviction order. These graphs can predate the current edit.
+    pub fn cached_call_graphs(&self, worktree: &str) -> Vec<CachedCallGraph> {
+        self.csr_cache
+            .entries
+            .lock()
+            .iter()
+            .filter(|entry| entry.worktree_id == worktree && entry.header.edge_count > 0)
+            .map(|entry| CachedCallGraph {
+                graph: Arc::clone(&entry.graph),
+                updated_at_ms: entry.header.updated_at_ms,
+            })
+            .collect()
     }
 
     /// Pin exactly the revision selected by the host for the whole traversal.
@@ -1858,6 +1893,14 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
          );
          CREATE INDEX IF NOT EXISTS idx_semantic_csr_segments_seq
              ON semantic_csr_segments(worktree_id, lang, segment_seq ASC);
+         CREATE TABLE IF NOT EXISTS semantic_file_callers (
+             worktree_id TEXT NOT NULL,
+             file_path TEXT NOT NULL,
+             lang TEXT NOT NULL,
+             callers_json TEXT NOT NULL,
+             PRIMARY KEY (worktree_id, file_path, lang),
+             FOREIGN KEY (worktree_id, lang) REFERENCES semantic_csr_manifests(worktree_id, lang) ON DELETE CASCADE
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS pending_test_failures (worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL, error_sig TEXT NOT NULL, failed_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, symbol));
          CREATE TABLE IF NOT EXISTS historical_fix_clues (id INTEGER PRIMARY KEY AUTOINCREMENT, worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL, error_sig TEXT NOT NULL, hint TEXT NOT NULL, match_basis TEXT NOT NULL, created_at INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS idx_fix_clues_sym ON historical_fix_clues(symbol, file_path, created_at DESC);
@@ -2624,10 +2667,10 @@ fn db_semantic_header_row(
     // A legacy shadow can coexist with a segmented index. Prefer the manifest,
     // and select both alternatives in the same SQLite snapshot.
     let mut stmt = conn.prepare_cached(
-        "SELECT config_hash, tree_stamp, edge_count, export_count, segment_count, next_seq
+        "SELECT config_hash, tree_stamp, edge_count, export_count, segment_count, next_seq, updated_at
          FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2
          UNION ALL
-         SELECT config_hash, tree_stamp, edge_count, export_count, NULL, NULL
+         SELECT config_hash, tree_stamp, edge_count, export_count, NULL, NULL, updated_at
          FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2
            AND NOT EXISTS (SELECT 1 FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2)",
     )?;
@@ -2638,6 +2681,7 @@ fn db_semantic_header_row(
                 .zip(row.get::<_, Option<u64>>(5)?)
                 .map(|(count, next)| (count, next as i64));
             Ok(SemanticHeader {
+                updated_at_ms: row.get(6)?,
                 config_hash: row.get(0)?,
                 tree_stamp: row.get(1)?,
                 edge_count: row.get(2)?,
@@ -2750,7 +2794,7 @@ fn db_semantic_save_segments(
     legacy_blob: Option<&[u8]>,
     force_overwrite: bool,
 ) -> Result<CsrWriteMetricDelta> {
-    let now = now_unix_ms();
+    let now = entry.header.updated_at_ms;
     let (worktree_id, lang) = (&entry.worktree_id, &entry.lang);
     let migrated = db_remove_legacy_snapshot(conn, entry)?;
 

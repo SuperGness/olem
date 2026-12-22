@@ -1,5 +1,10 @@
 pub use olem_proto::arena_csr;
 pub mod calls;
+mod candidate_calls;
+pub use candidate_calls::{
+    CandidateCalls, CandidateForwarder, candidate_call_family, parse_candidate_tree,
+    resolve_candidate_calls,
+};
 pub mod cochange;
 pub mod contracts;
 mod freshness;

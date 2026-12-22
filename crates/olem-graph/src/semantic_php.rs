@@ -5,11 +5,12 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
+use crate::candidate_calls::CandidateSources;
 use crate::grammars::parse_tree;
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, find_in_hierarchy, first_line_header,
-    optional_file, read_config, relative_source_path,
+    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, find_in_hierarchy,
+    first_line_header, optional_file, read_config, relative_source_path,
 };
 
 pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v5";
@@ -1428,12 +1429,20 @@ pub fn index_php_worktree(root: &Path, worktree_id: &str) -> Result<SemanticInde
     LANGUAGE.index(root, worktree_id, &CACHE, parse_php_file, resolve)
 }
 
+pub(crate) fn candidate_calls(
+    input: CandidateSources<'_>,
+) -> Result<Vec<olem_proto::SemanticEdge>> {
+    input.syntax(None, parse_php_file, resolve)
+}
+
 fn resolve(
     canon_root: &Path,
     _: &[WalkedFileEntry],
     parsed: &[Arc<ParsedPhpFile>],
+    resolution: ResolutionScope,
 ) -> Result<SyntaxGraph> {
-    let mut graph = SyntaxGraph::default();
+    let mut graph = SyntaxGraph::new(resolution);
+    let complete = resolution == ResolutionScope::Worktree;
 
     let psr4 = ComposerPsr4Map::load(canon_root)?;
     let files_by_rel: HashMap<&str, &ParsedPhpFile> = parsed
@@ -1495,7 +1504,11 @@ fn resolve(
                 return Some(*hit);
             }
         }
-        list.first().copied()
+        if complete {
+            list.first().copied()
+        } else {
+            None
+        }
     };
 
     let resolve_type = |pf: &ParsedPhpFile,
@@ -1524,7 +1537,7 @@ fn resolve(
         if let Some(hit) = pick_type(&candidate) {
             return Some(hit);
         }
-        if !trimmed.starts_with('\\') && !trimmed.contains('\\') {
+        if complete && !trimmed.starts_with('\\') && !trimmed.contains('\\') {
             if let Some(hit) = pick_type(trimmed) {
                 return Some(hit);
             }
@@ -1595,20 +1608,20 @@ fn resolve(
     let resolve_func = |pf: &ParsedPhpFile, scope_idx: usize, raw: &str| -> Option<&PhpFuncInfo> {
         let scope = pf.scopes.get(scope_idx)?;
         let candidate = resolve_raw_in_scope(scope, raw, PhpUseKind::Function);
-        if let Some(list) = funcs_by_fqn.get(&candidate.to_ascii_lowercase())
-            && let Some(&hit) = list.first()
-        {
-            return Some(hit);
+        if let Some(list) = funcs_by_fqn.get(&candidate.to_ascii_lowercase()) {
+            return (complete || list.len() == 1).then(|| list[0]);
         }
         // PHP unqualified function calls fall back to global namespace!
         if !raw.contains('\\') {
             let low = raw.trim().to_ascii_lowercase();
-            if let Some(list) = funcs_by_fqn.get(&low)
-                && let Some(&hit) = list.first()
-            {
-                return Some(hit);
+            if !complete && scope.func_uses.contains_key(&low) {
+                return None;
             }
-            if let Some(list) = funcs_by_simple.get(&low)
+            if let Some(list) = funcs_by_fqn.get(&low) {
+                return (complete || list.len() == 1).then(|| list[0]);
+            }
+            if complete
+                && let Some(list) = funcs_by_simple.get(&low)
                 && list.len() == 1
             {
                 return Some(list[0]);

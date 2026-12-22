@@ -3,19 +3,23 @@ use olem_proto::git::slash_path;
 use olem_proto::{
     EdgeKind, EdgeSource, ExportedSymbolSig, GrammarId, SemanticEdge, SemanticIndexSnapshot,
 };
+use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
+use crate::candidate_calls::{
+    CallBindings, CandidateCall, CandidateForwarder, CandidateSources, ForwardRoutes, StaticBinding,
+};
 use crate::grammars::parse_tree;
 use crate::scip_wire::ScipOverlay;
 use crate::search::collect_walk_files_cached;
 use crate::semantic_common::{
-    CompilerStamps, SemanticParsedFileCache, analyzer_config, compiler_stamps, field,
-    join_source_path, normalize_sig, optional_file, read_config, relative_source_path,
+    CompilerStamps, ResolutionScope, SemanticParsedFileCache, analyzer_config, compiler_stamps,
+    field, join_source_path, normalize_sig, optional_file, read_config, relative_source_path,
     report_invalid_stamp, semantic_root, text,
 };
 
@@ -35,13 +39,15 @@ struct TsExport {
     visible: bool,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Binding {
     local: String,
     imported: String,
 }
 
 // All names in one import or re-export share a single module resolution.
-struct ModuleClause {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModuleClause {
     specifier: String,
     line: usize,
     names: Vec<Binding>,
@@ -55,6 +61,7 @@ struct TsUsage {
     target: TsTarget,
 }
 
+#[derive(PartialEq, Eq)]
 enum TsTarget {
     Imported(String),
     Local {
@@ -191,6 +198,7 @@ pub fn load_tsconfig_resolved(root: &Path) -> TsConfigResolved {
 enum AliasScope {
     All,
     Effective,
+    Candidates,
     NoSources,
 }
 
@@ -275,6 +283,10 @@ fn try_load_tsconfig(root: &Path, scope: AliasScope) -> Result<TsConfigResolved>
                     })?;
                 aliases.push((base.to_owned(), paths));
             }
+        }
+        // A bounded source selection only consults the root project config.
+        if matches!(scope, AliasScope::Candidates) {
+            break;
         }
         match config.extends {
             Value::String(ext) => pending.push(dir.join(ext)),
@@ -505,6 +517,52 @@ fn alias(node: Node<'_>, source: &str) -> Option<Binding> {
         local: local.unwrap_or(imported).into(),
         imported: imported.into(),
     })
+}
+
+// A `type` modifier is an anonymous token. An ordinary value named `type`
+// is an identifier and must continue to resolve normally.
+fn type_modifier(node: Node<'_>) -> bool {
+    node.children(&mut node.walk()).any(|n| n.kind() == "type")
+}
+
+/// Public export names that refer to a differently named local declaration.
+/// Ignore re-exports from other files. The module resolver handles those.
+pub fn local_export_aliases(root: Node<'_>, source: &str) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for node in root.named_children(&mut root.walk()) {
+        if node.kind() != "export_statement"
+            || node.child_by_field_name("source").is_some()
+            || type_modifier(node)
+        {
+            continue;
+        }
+        let mut default = false;
+        for part in node.children(&mut node.walk()) {
+            match part.kind() {
+                "default" => default = true,
+                "export_clause" => {
+                    for spec in part.named_children(&mut part.walk()) {
+                        if !type_modifier(spec)
+                            && let Some(binding) = alias(spec, source)
+                            && binding.imported != binding.local
+                        {
+                            names.insert(binding.local, binding.imported);
+                        }
+                    }
+                }
+                "identifier" if default => {
+                    names.insert("default".into(), text(part, source).into());
+                }
+                "function_declaration" | "class_declaration" if default => {
+                    if let Some(name) = field(part, "name", source) {
+                        names.insert("default".into(), name.into());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    names
 }
 
 fn import_clause(clause: Node<'_>, source: &str) -> Vec<Binding> {
@@ -1407,37 +1465,254 @@ fn is_unresolved_builtin(receiver: Node<'_>, member: &str, source: &str) -> bool
     receiver_name.is_some_and(|name| RECEIVERS.contains(&name)) || MEMBERS.contains(&member)
 }
 
-fn parse_ts_file(grammar: GrammarId, source: &str) -> ParsedTsFile {
-    let mut file = ParsedTsFile {
-        grammar,
-        exports: Vec::new(),
-        imports: Vec::new(),
-        reexports: Vec::new(),
-        usages: Vec::new(),
-        type_facts: TsTypeFacts::default(),
+fn module_import(node: Node<'_>, source: &str) -> Option<ModuleClause> {
+    let spec = field(node, "source", source)?;
+    let clause = node
+        .named_children(&mut node.walk())
+        .find(|n| n.kind() == "import_clause")?;
+    Some(ModuleClause {
+        specifier: unquote_js_str(spec),
+        line: node.start_position().row + 1,
+        names: import_clause(clause, source),
+    })
+}
+
+// Track writes in nested functions without collecting usages or type facts.
+// A write to a parameter or a local cannot replace a module-level alias.
+fn mixed_forwarder_bindings<'tree>(
+    root: Node<'tree>,
+    bindings: &mut TsCandidateCalls<'tree, '_>,
+) -> bool {
+    let mut scopes = Vec::new();
+    let mut dynamic = false;
+    crate::outline::walk_preorder(root, |node, depth| {
+        if dynamic || !node.is_named() || node.is_extra() {
+            return false;
+        }
+        if node.kind() == "with_statement"
+            || (matches!(node.kind(), "identifier" | "property_identifier")
+                && matches!(
+                    text(node, bindings.source),
+                    "eval" | "Function" | "globalThis" | "module" | "exports" | "require"
+                ))
+        {
+            dynamic = true;
+            return false;
+        }
+        while scopes.last().is_some_and(|&(level, _, _)| level >= depth) {
+            scopes.pop();
+        }
+        let (_, scope, function) = scopes.last().copied().unwrap_or_default();
+        collect_ts_binding(bindings, node, scope, function);
+        let nested = matches!(
+            node.kind(),
+            "function_declaration" | "method_definition" | "arrow_function" | "function_expression"
+        );
+        if nested
+            || matches!(
+                node.kind(),
+                "statement_block"
+                    | "for_statement"
+                    | "for_in_statement"
+                    | "catch_clause"
+                    | "switch_body"
+            )
+        {
+            let id = node.start_byte() + 1;
+            bindings.parents.insert(id, scope);
+            scopes.push((depth, id, if nested { id } else { function }));
+        }
+        true
+    });
+    for (scope, name) in std::mem::take(&mut bindings.writes) {
+        if bindings
+            .lookup(scope, name)
+            .is_none_or(|(owner, _)| owner == 0)
+        {
+            bindings.bind(0, name, StaticBinding::Unknown);
+        }
+    }
+    !dynamic
+}
+
+pub(crate) fn analyze_forwarder(
+    grammar: GrammarId,
+    root: Node<'_>,
+    source: &str,
+) -> Option<(ForwardRoutes, bool)> {
+    let mut file = ParsedTsFile::empty(grammar);
+    let mut constants = Vec::new();
+    let mut needs_source = false;
+    for node in root
+        .named_children(&mut root.walk())
+        .filter(|n| !n.is_extra())
+    {
+        // Type-only declarations emit no value. A mixed clause can still
+        // forward the remaining runtime names.
+        if matches!(node.kind(), "import_statement" | "export_statement") && type_modifier(node) {
+            continue;
+        }
+        let mut valid = true;
+        crate::outline::walk_preorder(node, |part, _| {
+            if part.is_extra() {
+                return false;
+            }
+            valid &= match part.kind() {
+                "import_statement" | "export_statement" | "import_clause" | "named_imports"
+                | "namespace_import" | "import_specifier" | "export_clause"
+                | "export_specifier" | "identifier" | "string_fragment" => true,
+                "lexical_declaration" => part.child(0).is_some_and(|n| n.kind() == "const"),
+                "variable_declarator" => {
+                    constants.push(part);
+                    part.child_by_field_name("name")
+                        .is_some_and(|n| n.kind() == "identifier")
+                }
+                "string" | "number" | "true" | "false" | "null" => {
+                    node.child_by_field_name("source") == Some(part)
+                        || part
+                            .parent()
+                            .is_some_and(|p| p.kind() == "variable_declarator")
+                }
+                "type" => {
+                    needs_source = true;
+                    true
+                }
+                _ => !part.is_named(),
+            };
+            valid && part.is_named()
+        });
+        if !valid {
+            if matches!(node.kind(), "import_statement" | "export_statement")
+                && node.child_by_field_name("source").is_some()
+            {
+                return None;
+            }
+            needs_source = true;
+        }
+        match node.kind() {
+            "import_statement" => {
+                if let Some(import) = module_import(node, source) {
+                    file.imports.push(import);
+                } else {
+                    // A side-effect import contributes no local binding.
+                    node.child_by_field_name("source")?;
+                    needs_source = true;
+                }
+            }
+            "export_statement" => file.export_statement(node, source, ResolutionScope::Candidates),
+            "lexical_declaration" => {}
+            _ => needs_source = true,
+        }
+    }
+    let mut bindings = ts_candidate_bindings(source, &file.imports);
+    let mut blocked = HashSet::new();
+    if needs_source {
+        if !mixed_forwarder_bindings(root, &mut bindings) {
+            return None;
+        }
+        let imports: HashSet<_> = file
+            .imports
+            .iter()
+            .flat_map(|c| {
+                c.names
+                    .iter()
+                    .map(|b| (&c.specifier, &b.imported, &b.local))
+            })
+            .collect();
+        for clause in &file.reexports {
+            for b in &clause.names {
+                match bindings.lookup(0, &b.local) {
+                    None => continue,
+                    Some((_, StaticBinding::Import))
+                        if imports.contains(&(&clause.specifier, &b.imported, &b.local)) =>
+                    {
+                        continue;
+                    }
+                    _ => {
+                        blocked.insert(b.local.clone());
+                    }
+                }
+            }
+        }
+        if !file.exports.is_empty() && !file.imports.is_empty() {
+            for alias in local_export_aliases(root, source).into_keys() {
+                if bindings.lookup(0, &alias).is_some() {
+                    blocked.insert(alias);
+                }
+            }
+        }
+    } else {
+        for constant in constants {
+            collect_ts_binding(&mut bindings, constant, 0, 0);
+        }
+    }
+    forward_candidate_exports(
+        root,
+        &bindings,
+        &file.imports,
+        &mut file.exports,
+        &mut file.reexports,
+    );
+    blocked.extend(file.exports.into_iter().map(|def| def.name));
+    let mut names = HashSet::new();
+    for clause in &file.reexports {
+        if clause.specifier.is_empty() || clause.names.is_empty() {
+            return None;
+        }
+        for name in &clause.names {
+            if name.local != "*" && !names.insert(&name.local) {
+                blocked.insert(name.local.clone());
+            }
+        }
+    }
+    if !blocked.is_empty() {
+        needs_source = true;
+        // A local export shadows only its own name in export-star. Never
+        // persist a destructuring pattern or an initializer as a name.
+        let simple = blocked.iter().all(|name| {
+            name.chars()
+                .all(|c| c == '_' || c == '$' || c.is_alphanumeric())
+        });
+        let mut star = false;
+        for clause in &mut file.reexports {
+            clause.names.retain(|b| {
+                if b.local == "*" {
+                    star = simple;
+                    simple
+                } else {
+                    !blocked.contains(&b.local)
+                }
+            });
+        }
+        file.reexports.retain(|clause| !clause.names.is_empty());
+        if star {
+            let mut shadowed: Vec<_> = blocked.into_iter().collect();
+            shadowed.sort_unstable();
+            let routes = ForwardRoutes::TypeScriptWithShadows {
+                clauses: file.reexports,
+                shadowed,
+            };
+            return Some((routes, true));
+        }
+    }
+    (!file.reexports.is_empty())
+        .then_some((ForwardRoutes::TypeScript(file.reexports), needs_source))
+}
+
+fn parse_ts_file(grammar: GrammarId, source: &str, scope: ResolutionScope) -> ParsedTsFile {
+    let mut file = ParsedTsFile::empty(grammar);
+    let tree = match scope {
+        ResolutionScope::Worktree => parse_tree(grammar, source),
+        ResolutionScope::Candidates => crate::parse_candidate_tree(grammar, source),
     };
-    let Some(tree) = parse_tree(grammar, source) else {
-        return file;
-    };
+    let Some(tree) = tree else { return file };
     let mut cursor = tree.walk();
     for node in tree.root_node().named_children(&mut cursor) {
         let line = node.start_position().row + 1;
         let mut c = node.walk();
         match node.kind() {
-            "import_statement" => {
-                if let Some(spec) = field(node, "source", source)
-                    && let Some(clause) = node
-                        .named_children(&mut c)
-                        .find(|n| n.kind() == "import_clause")
-                {
-                    file.imports.push(ModuleClause {
-                        specifier: unquote_js_str(spec),
-                        line,
-                        names: import_clause(clause, source),
-                    });
-                }
-            }
-            "export_statement" => file.export_statement(node, source),
+            "import_statement" => file.imports.extend(module_import(node, source)),
+            "export_statement" => file.export_statement(node, source, scope),
             "function_declaration" => file.local_function(node, source),
             "lexical_declaration" | "variable_declaration" => {
                 for decl in node
@@ -1494,7 +1769,7 @@ fn parse_ts_file(grammar: GrammarId, source: &str) -> ParsedTsFile {
             signature: method.signature.clone(),
             visible: false,
         }));
-    file.usages = collect_usages(tree.root_node(), source, &file.imports, &file.type_facts);
+    file.usages = collect_usages(tree.root_node(), source, &mut file, scope);
     file
 }
 
@@ -1600,6 +1875,16 @@ pub(crate) fn test_imports(
 }
 
 impl ParsedTsFile {
+    fn empty(grammar: GrammarId) -> Self {
+        Self {
+            grammar,
+            exports: Vec::new(),
+            imports: Vec::new(),
+            reexports: Vec::new(),
+            usages: Vec::new(),
+            type_facts: TsTypeFacts::default(),
+        }
+    }
     fn local_function(&mut self, node: Node<'_>, source: &str) {
         if let Some(name) = field(node, "name", source) {
             self.exports.push(TsExport {
@@ -1624,7 +1909,11 @@ impl ParsedTsFile {
         });
     }
 
-    fn export_statement(&mut self, node: Node<'_>, source: &str) {
+    fn export_statement(&mut self, node: Node<'_>, source: &str, scope: ResolutionScope) {
+        let values_only = scope == ResolutionScope::Candidates;
+        if values_only && type_modifier(node) {
+            return;
+        }
         let mut c = node.walk();
         let default = node.children(&mut c).any(|n| n.kind() == "default");
         if let Some(decl) = node.child_by_field_name("declaration") {
@@ -1669,6 +1958,7 @@ impl ParsedTsFile {
                     let mut children = part.walk();
                     names.extend(
                         part.named_children(&mut children)
+                            .filter(|&s| !values_only || !type_modifier(s))
                             .filter_map(|s| alias(s, source)),
                     );
                 }
@@ -1684,6 +1974,9 @@ impl ParsedTsFile {
             }
         }
         if let Some(spec) = field(node, "source", source) {
+            if values_only && names.is_empty() {
+                return;
+            }
             self.reexports.push(ModuleClause {
                 specifier: unquote_js_str(spec),
                 line,
@@ -1762,13 +2055,314 @@ impl ParsedTsFile {
     }
 }
 
+type TsCandidateCalls<'tree, 's> = CallBindings<'tree, 's, String>;
+
+fn ts_candidate_bindings<'tree, 's>(
+    source: &'s str,
+    imports: &'s [ModuleClause],
+) -> TsCandidateCalls<'tree, 's> {
+    let mut bindings = CallBindings::new(source);
+    for name in imports.iter().flat_map(|clause| &clause.names) {
+        bindings.bind(
+            0,
+            &name.local,
+            if name.imported == "*" {
+                StaticBinding::Namespace
+            } else {
+                StaticBinding::Import
+            },
+        );
+    }
+    bindings
+}
+
+fn collect_ts_binding<'tree>(
+    bindings: &mut TsCandidateCalls<'tree, '_>,
+    node: Node<'tree>,
+    scope: usize,
+    function: usize,
+) {
+    use StaticBinding::*;
+    let source = bindings.source;
+    let id = node.start_byte() + 1;
+    // Retain type imports for typed receivers, but never call or forward
+    // their local names as runtime bindings.
+    if node.kind() == "import_statement" && source[node.byte_range()].contains("type") {
+        let whole = type_modifier(node);
+        crate::outline::walk_preorder(node, |part, _| {
+            match part.kind() {
+                "import_specifier" => {
+                    if (whole || type_modifier(part))
+                        && let Some(name) =
+                            field(part, "alias", source).or_else(|| field(part, "name", source))
+                    {
+                        bindings.bind(0, name, Unknown);
+                    }
+                    return false;
+                }
+                "identifier" if whole => bindings.bind(0, text(part, source), Unknown),
+                _ => {}
+            }
+            part.is_named()
+        });
+        return;
+    }
+    if node.kind() == "variable_declarator"
+        && let Some(pattern) = node.child_by_field_name("name")
+        && matches!(pattern.kind(), "object_pattern" | "array_pattern")
+        && let Some(value) = node.child_by_field_name("value")
+    {
+        let owner = if node
+            .parent()
+            .is_some_and(|p| p.kind() == "variable_declaration")
+        {
+            function
+        } else {
+            scope
+        };
+        if bindings.unpack(owner, pattern, value).is_some() {
+            return;
+        }
+    }
+    let mut pattern = |owner, target: Node<'tree>, binding| {
+        if target.kind() == "identifier" {
+            bindings.bind(owner, text(target, source), binding);
+        } else {
+            // Destructuring shadows outer names but does not bind the whole value.
+            crate::outline::walk_preorder(target, |part, _| {
+                match part.kind() {
+                    "identifier" | "shorthand_property_identifier_pattern" => {
+                        bindings.bind(owner, text(part, source), Unknown);
+                    }
+                    "member_expression" | "subscript_expression" | "type_annotation" => {
+                        return false;
+                    }
+                    _ => {}
+                }
+                part.is_named()
+            });
+        }
+    };
+    match node.kind() {
+        "function_declaration" | "function_expression" | "arrow_function" | "method_definition" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                match node.kind() {
+                    "function_declaration" => pattern(scope, name, Value(node)),
+                    "function_expression" => pattern(id, name, Unknown),
+                    _ => {}
+                }
+            }
+            if let Some(params) = node.child_by_field_name("parameters") {
+                for (i, param) in params
+                    .named_children(&mut params.walk())
+                    .filter(|n| !n.is_extra())
+                    .enumerate()
+                {
+                    let name = param.child_by_field_name("pattern").unwrap_or(param);
+                    pattern(id, name, Parameter(i));
+                }
+            } else if let Some(param) = node.child_by_field_name("parameter") {
+                pattern(id, param, Parameter(0));
+            }
+        }
+        "variable_declarator" => {
+            let Some(name) = node.child_by_field_name("name") else {
+                return;
+            };
+            let value = node.child_by_field_name("value");
+            // Top-level require bindings were already recorded with the imports.
+            if scope == 0
+                && value.is_some_and(|v| {
+                    v.kind() == "call_expression" && field(v, "function", source) == Some("require")
+                })
+            {
+                return;
+            }
+            let owner = if node
+                .parent()
+                .is_some_and(|p| p.kind() == "variable_declaration")
+            {
+                function
+            } else {
+                scope
+            };
+            pattern(owner, name, value.map_or(Unknown, Value));
+        }
+        "catch_clause" => {
+            if let Some(param) = node.child_by_field_name("parameter") {
+                pattern(id, param, Unknown);
+            }
+        }
+        "class_declaration" | "enum_declaration" | "generator_function_declaration" => {
+            if let Some(name) = field(node, "name", source) {
+                bindings.bind(scope, name, Unknown);
+            }
+        }
+        "assignment_expression"
+        | "augmented_assignment_expression"
+        | "update_expression"
+        | "for_in_statement" => {
+            if let Some(left) = node
+                .child_by_field_name("left")
+                .or_else(|| node.child_by_field_name("argument"))
+            {
+                if node.kind() == "for_in_statement" && node.child_by_field_name("kind").is_some() {
+                    pattern(id, left, Unknown);
+                } else {
+                    crate::outline::walk_preorder(left, |part, _| {
+                        if matches!(
+                            part.kind(),
+                            "identifier" | "shorthand_property_identifier_pattern"
+                        ) {
+                            bindings.writes.push((scope, text(part, source)));
+                        }
+                        part.is_named()
+                            && !matches!(part.kind(), "member_expression" | "subscript_expression")
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ts_candidate_target<'tree>(
+    bindings: &TsCandidateCalls<'tree, '_>,
+    func: Node<'tree>,
+    ctx: ExpressionContext<'_>,
+) -> Option<TsTarget> {
+    let source = ctx.source;
+    if matches!(func.kind(), "identifier" | "shorthand_property_identifier") {
+        let name = text(func, source);
+        return match bindings.lookup(ctx.scope, name)? {
+            (_, StaticBinding::Import | StaticBinding::Namespace) => {
+                Some(TsTarget::Imported(name.to_owned()))
+            }
+            (owner, StaticBinding::Member { object, key })
+                if object.end_byte() <= func.start_byte() =>
+            {
+                let (owner, receiver) = bindings.value(owner, object)?;
+                let base = text(receiver, source);
+                if receiver.kind() != "identifier"
+                    || !matches!(
+                        bindings.lookup(owner, base),
+                        Some((_, StaticBinding::Namespace))
+                    )
+                {
+                    return None;
+                }
+                let member = if key.kind() == "string" {
+                    bindings.member_name(owner, key)?
+                } else {
+                    text(key, source).to_owned()
+                };
+                Some(TsTarget::Imported(format!("{base}.{member}")))
+            }
+            _ => None,
+        };
+    }
+    let (receiver, member) = if func.kind() == "subscript_expression" {
+        let name = bindings.member_name(ctx.scope, func.child_by_field_name("index")?)?;
+        (func.child_by_field_name("object")?, name)
+    } else {
+        member_access(func, source)?
+    };
+    let (scope, object) = bindings.value(ctx.scope, receiver)?;
+    if object.kind() == "identifier" {
+        let name = text(object, source);
+        match bindings.lookup(scope, name) {
+            Some((_, StaticBinding::Namespace)) => {
+                return Some(TsTarget::Imported(format!("{name}.{member}")));
+            }
+            Some((_, StaticBinding::Unknown)) => return None,
+            Some((_, StaticBinding::Parameter(_)))
+                if latest_variable_types(scope, name, ctx.position, ctx.updates).is_none() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let owners = expression_type_refs(receiver, ctx, 0);
+    (!owners.is_empty()).then_some(TsTarget::TypedMember {
+        owners,
+        member,
+        report_unresolved: false,
+    })
+}
+
+// `import {f} from './m'; export {f as g}` has the same destination as
+// `export {f as g} from './m'`. Reuse the resolver's scope and write checks
+// for local aliases, without turning a wrapper function into a direct call.
+fn forward_candidate_exports(
+    root: Node<'_>,
+    bindings: &TsCandidateCalls<'_, '_>,
+    imports: &[ModuleClause],
+    exports: &mut Vec<TsExport>,
+    reexports: &mut Vec<ModuleClause>,
+) {
+    let candidate = |def: &TsExport| matches!(def.kind.as_str(), "export" | "default" | "const");
+    if imports.is_empty() || !exports.iter().any(candidate) {
+        return;
+    }
+    let aliases = local_export_aliases(root, bindings.source);
+    let imported: HashMap<_, _> = imports
+        .iter()
+        .flat_map(|clause| {
+            clause
+                .names
+                .iter()
+                .map(|b| (b.local.as_str(), (&clause.specifier, &b.imported)))
+        })
+        .collect();
+    exports.retain(|def| {
+        if !candidate(def) {
+            return true;
+        }
+        let local = aliases.get(&def.name).unwrap_or(&def.symbol);
+        let name = match bindings.lookup(0, local) {
+            Some((_, StaticBinding::Import)) => local.as_str(),
+            Some((_, StaticBinding::Value(value))) => {
+                let Some((scope, id)) = bindings.value(0, value) else {
+                    return true;
+                };
+                let name = text(id, bindings.source);
+                if id.kind() != "identifier"
+                    || !matches!(
+                        bindings.lookup(scope, name),
+                        Some((_, StaticBinding::Import))
+                    )
+                {
+                    return true;
+                }
+                name
+            }
+            _ => return true,
+        };
+        let (specifier, original) = imported[name];
+        reexports.push(ModuleClause {
+            specifier: specifier.clone(),
+            line: def.line,
+            names: vec![Binding {
+                local: def.name.clone(),
+                imported: original.clone(),
+            }],
+        });
+        false
+    });
+}
+
 // Collect declarations, assignments and call sites from the one parsed tree.
 fn collect_usages(
     root: Node<'_>,
     source: &str,
-    imports: &[ModuleClause],
-    facts: &TsTypeFacts,
+    file: &mut ParsedTsFile,
+    resolution: ResolutionScope,
 ) -> Vec<TsUsage> {
+    let imports = &file.imports;
+    let facts = &file.type_facts;
+    let mut candidates =
+        (resolution == ResolutionScope::Candidates).then(|| ts_candidate_bindings(source, imports));
     let aliases: HashSet<_> = imports
         .iter()
         .flat_map(|clause| &clause.names)
@@ -1803,6 +2397,19 @@ fn collect_usages(
             .map(|(_, caller, scope)| (caller.as_str(), *scope))
             .unwrap_or(("<module>", 0));
         let line = node.start_position().row + 1;
+        if let Some(candidates) = &mut candidates {
+            if matches!(node.kind(), "call_expression" | "new_expression") {
+                candidates.calls.push(CandidateCall {
+                    node,
+                    scope,
+                    function: function_scope,
+                    caller: caller.to_owned(),
+                    owner: class.map(str::to_owned),
+                });
+                return true;
+            }
+            collect_ts_binding(candidates, node, scope, function_scope);
+        }
         let mut usage = |ident: &str, kind| {
             if !ident.is_empty() {
                 raw_usages.push((
@@ -1827,6 +2434,9 @@ fn collect_usages(
             | "switch_body" => {
                 let id = node.start_byte() + 1;
                 updates.parents.insert(id, scope);
+                if let Some(bindings) = &mut candidates {
+                    bindings.parents.insert(id, scope);
+                }
                 scopes.push((depth, id));
                 if node.kind() == "catch_clause"
                     && let Some(param) = field(node, "parameter", source)
@@ -1888,6 +2498,9 @@ fn collect_usages(
                 }
                 let next_scope = node.start_byte() + 1;
                 updates.parents.insert(next_scope, scope);
+                if let Some(bindings) = &mut candidates {
+                    bindings.parents.insert(next_scope, scope);
+                }
                 scopes.push((depth, next_scope));
                 if let Some(params) = node.child_by_field_name("parameters") {
                     for (param, mut types, _) in parameter_items(params, source) {
@@ -2220,6 +2833,45 @@ fn collect_usages(
             },
         });
     }
+    if let Some(mut candidates) = candidates {
+        candidates.resolve(|bindings, site, scope, func| {
+            let ctx = ExpressionContext {
+                source,
+                scope,
+                position: func.start_byte(),
+                class: site.owner.as_deref(),
+                facts,
+                updates: &updates,
+                imports,
+            };
+            if let Some(target) = bindings.dispatch(scope, func, |scope, value| {
+                ts_candidate_target(
+                    bindings,
+                    value,
+                    ExpressionContext {
+                        scope,
+                        position: value.start_byte(),
+                        ..ctx
+                    },
+                )
+            }) {
+                usages.push(TsUsage {
+                    callback: false,
+                    caller: site.caller.clone(),
+                    line: site.node.start_position().row + 1,
+                    kind: EdgeKind::Calls,
+                    target,
+                });
+            }
+        });
+        forward_candidate_exports(
+            root,
+            &candidates,
+            imports,
+            &mut file.exports,
+            &mut file.reexports,
+        );
+    }
     usages
 }
 
@@ -2235,7 +2887,9 @@ type TsExportOrigin = (String, String, usize, String);
 
 type ExportKey<'a> = (&'a str, &'a str);
 type TsRoute<'a> = (&'a str, &'a str, &'a str);
-type TsRedirects<'a> = HashMap<ExportKey<'a>, Vec<TsRoute<'a>>>;
+// An unresolved module in a summary may also export the requested name.
+// Keep that uncertainty separate from a known module without such an export.
+type TsRedirects<'a> = HashMap<ExportKey<'a>, Option<Vec<TsRoute<'a>>>>;
 type TsDefinitions<'a> = HashMap<ExportKey<'a>, &'a TsExport>;
 
 #[derive(Clone, Copy)]
@@ -2251,6 +2905,7 @@ fn resolve_export<'a>(
     root: ExportKey<'a>,
     direct: &TsDefinitions<'a>,
     redirects: &TsRedirects<'a>,
+    scope: ResolutionScope,
 ) -> Option<TsExportOrigin> {
     use ExportState::*;
     let mut states = HashMap::new();
@@ -2266,11 +2921,11 @@ fn resolve_export<'a>(
             }
         }
         let (named, routes) = if let Some(named) = redirects.get(&key) {
-            (true, named)
+            (true, named.as_ref()?)
         } else if name != "default"
             && let Some(stars) = redirects.get(&(file, "*"))
         {
-            (false, stars)
+            (false, stars.as_ref()?)
         } else {
             states.insert(key, Missing);
             continue;
@@ -2299,7 +2954,7 @@ fn resolve_export<'a>(
                         winner = Some((target, route));
                     }
                 }
-                Missing if named && fallback.is_none() => {
+                Missing if named && scope == ResolutionScope::Worktree && fallback.is_none() => {
                     fallback = Some(((next.0, next.1, 1), route));
                 }
                 Cycle => empty = Cycle,
@@ -2580,7 +3235,7 @@ fn index_typescript_worktree_inner(
         Some(&hashes),
         |hit, e| hit.grammar == e.grammar,
         |e, source, _| {
-            let file = parse_ts_file(e.grammar, source);
+            let file = parse_ts_file(e.grammar, source, ResolutionScope::Worktree);
             let names: usize = file
                 .imports
                 .iter()
@@ -2598,22 +3253,106 @@ fn index_typescript_worktree_inner(
             (file, bytes)
         },
     )?;
-    let known: HashSet<_> = files.iter().map(|(rel, _)| rel.clone()).collect();
-    let module = |rel: &str, clause: &ModuleClause| {
-        resolve_ts_module_specifier(rel, &clause.specifier, &config, &known)
-    };
-    let links: Vec<Vec<_>> = files
+    let seed = scip.into_edges(&root).unwrap_or_default();
+    let (edges, exports) = resolve_ts_files(&files, &config, seed, ResolutionScope::Worktree, &[]);
+    Ok(SemanticIndexSnapshot {
+        worktree_id: worktree_id.into(),
+        lang: "typescript".into(),
+        config_hash,
+        tree_stamp,
+        edges,
+        exports,
+    })
+}
+
+type TsForwarder<'a> = (&'a str, &'a [ModuleClause], &'a [String]);
+
+pub(crate) fn candidate_calls(
+    input: CandidateSources<'_>,
+    forwarders: &[&CandidateForwarder],
+    mixed_callers: &mut HashSet<&str>,
+) -> Result<Vec<SemanticEdge>> {
+    let summaries: Vec<TsForwarder<'_>> = forwarders
         .iter()
-        .map(|(rel, file)| {
-            file.reexports
-                .iter()
-                .map(|clause| module(rel, clause))
-                .collect()
+        .filter_map(|module| match &module.routes {
+            ForwardRoutes::TypeScript(clauses) => {
+                Some((module.path(), clauses.as_slice(), &[][..]))
+            }
+            ForwardRoutes::TypeScriptWithShadows { clauses, shadowed } => {
+                Some((module.path(), clauses.as_slice(), shadowed.as_slice()))
+            }
+            _ => None,
         })
+        .collect();
+    let files: Vec<_> = input
+        .files
+        .par_iter()
+        .map(|&(rel, text)| {
+            let grammar = GrammarId::from_path(Path::new(rel));
+            (
+                rel.to_owned(),
+                Arc::new(parse_ts_file(grammar, text, ResolutionScope::Candidates)),
+            )
+        })
+        .collect();
+    if !mixed_callers.is_empty() {
+        for (path, file) in &files {
+            if !file.usages.iter().any(|u| u.kind == EdgeKind::Calls) {
+                mixed_callers.remove(path.as_str());
+            }
+        }
+    }
+    let needs_config = files
+        .iter()
+        .flat_map(|(_, file)| file.imports.iter().chain(&file.reexports))
+        .chain(summaries.iter().flat_map(|(_, clauses, _)| clauses.iter()))
+        .any(|c| !c.specifier.starts_with('.'));
+    let config = if needs_config {
+        try_load_tsconfig(&semantic_root(input.root)?, AliasScope::Candidates)?
+    } else {
+        TsConfigResolved::default()
+    };
+    Ok(resolve_ts_files(
+        &files,
+        &config,
+        Vec::new(),
+        ResolutionScope::Candidates,
+        &summaries,
+    )
+    .0)
+}
+
+fn resolve_ts_files(
+    files: &[(String, Arc<ParsedTsFile>)],
+    config: &TsConfigResolved,
+    mut edges: Vec<SemanticEdge>,
+    scope: ResolutionScope,
+    forwarders: &[TsForwarder<'_>],
+) -> (Vec<SemanticEdge>, Vec<ExportedSymbolSig>) {
+    let known: HashSet<_> = files
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .chain(forwarders.iter().map(|(path, _, _)| path.to_string()))
+        .collect();
+    let module = |rel: &str, clause: &ModuleClause| {
+        resolve_ts_module_specifier(rel, &clause.specifier, config, &known)
+    };
+    let reexports = files
+        .iter()
+        .map(|(rel, file)| (rel.as_str(), file.reexports.as_slice()))
+        .chain(forwarders.iter().map(|&(path, clauses, _)| (path, clauses)));
+    let links: Vec<Vec<_>> = reexports
+        .clone()
+        .map(|(rel, clauses)| clauses.iter().map(|clause| module(rel, clause)).collect())
         .collect();
     let mut exports = Vec::new();
     let mut direct = HashMap::new();
-    let mut redirects = HashMap::<_, Vec<_>>::new();
+    let mut redirects = TsRedirects::new();
+    for &(path, _, shadowed) in forwarders {
+        for name in shadowed {
+            redirects.insert((path, name.as_str()), None);
+        }
+    }
     let files_by_name: HashMap<&str, &ParsedTsFile> = files
         .iter()
         .map(|(rel, file)| (rel.as_str(), file.as_ref()))
@@ -2623,7 +3362,7 @@ fn index_typescript_worktree_inner(
         modules: HashMap::new(),
         members: HashMap::new(),
     };
-    for ((rel, file), targets) in files.iter().zip(&links) {
+    for (rel, file) in files {
         for clause in &file.imports {
             if let Some(target) = module(rel, clause) {
                 types.modules.insert((rel, &clause.specifier), target);
@@ -2642,6 +3381,9 @@ fn index_typescript_worktree_inner(
                     .entry((rel.as_str(), def.name.as_str()))
                     .or_insert(def);
             }
+            if scope == ResolutionScope::Candidates {
+                continue;
+            }
             exports.push(ExportedSymbolSig {
                 file: rel.clone(),
                 symbol: def.symbol.clone(),
@@ -2651,13 +3393,19 @@ fn index_typescript_worktree_inner(
                 sig_hash: blake3::hash(def.signature.as_bytes()).to_hex().to_string(),
             });
         }
-        for (clause, target) in file.reexports.iter().zip(targets) {
+    }
+    for (i, ((rel, clauses), targets)) in reexports.zip(&links).enumerate() {
+        for (clause, target) in clauses.iter().zip(targets) {
             for binding in &clause.names {
                 let routes = redirects
-                    .entry((rel.as_str(), binding.local.as_str()))
-                    .or_default();
+                    .entry((rel, binding.local.as_str()))
+                    .or_insert_with(|| Some(Vec::new()));
                 if let Some((path, via)) = target {
-                    routes.push((path.as_str(), binding.imported.as_str(), via.as_str()));
+                    if let Some(routes) = routes {
+                        routes.push((path.as_str(), binding.imported.as_str(), via.as_str()));
+                    }
+                } else if i >= files.len() {
+                    *routes = None;
                 }
             }
         }
@@ -2674,7 +3422,7 @@ fn index_typescript_worktree_inner(
             ));
         }
         memo.entry((path.to_owned(), name.to_owned()))
-            .or_insert_with(|| resolve_export((path, name), &direct, &redirects))
+            .or_insert_with(|| resolve_export((path, name), &direct, &redirects, scope))
             .as_ref()
             .map(|(origin, symbol, line, chain)| {
                 (
@@ -2685,7 +3433,6 @@ fn index_typescript_worktree_inner(
                 )
             })
     };
-    let mut edges = scip.into_edges(&root).unwrap_or_default();
     let covered: HashSet<_> = edges.iter().map(|e| e.from_file.clone()).collect();
     for ((rel, file), targets) in files.iter().zip(&links) {
         if covered.contains(rel) {
@@ -2697,6 +3444,13 @@ fn index_typescript_worktree_inner(
                         kind,
                         (to_file, to_symbol, to_line, detail): TsExportOrigin,
                         source| {
+            if scope == ResolutionScope::Candidates
+                && (kind != EdgeKind::Calls
+                    || source != EdgeSource::SyntaxInferred
+                    || &to_file == rel)
+            {
+                return;
+            }
             if seen.insert((
                 caller.to_owned(),
                 line,
@@ -2731,14 +3485,16 @@ fn index_typescript_worktree_inner(
                     } else {
                         imported
                     };
-                    let target = resolve(&path, imported, &via).unwrap_or_else(|| {
-                        (
+                    let target = match resolve(&path, imported, &via) {
+                        Some(target) => target,
+                        None if scope == ResolutionScope::Candidates => continue,
+                        None => (
                             path.clone(),
                             fallback.clone(),
                             1,
                             format!("{via}|module_fallback"),
-                        )
-                    });
+                        ),
+                    };
                     bindings.insert(local.as_str(), target.clone());
                     target
                 };
@@ -2765,6 +3521,11 @@ fn index_typescript_worktree_inner(
             }
         }
         for usage in &file.usages {
+            if scope == ResolutionScope::Candidates
+                && (usage.kind != EdgeKind::Calls || usage.callback)
+            {
+                continue;
+            }
             let target = match &usage.target {
                 TsTarget::Local {
                     symbol,
@@ -2775,9 +3536,11 @@ fn index_typescript_worktree_inner(
                     if let Some((ns, member)) = ident.split_once('.')
                         && let Some((path, via)) = namespaces.get(ns)
                     {
-                        Some(resolve(path, member, via).unwrap_or_else(|| {
-                            (path.clone(), member.into(), 1, format!("{via}|ns_member"))
-                        }))
+                        resolve(path, member, via).or_else(|| {
+                            (scope == ResolutionScope::Worktree).then(|| {
+                                (path.clone(), member.into(), 1, format!("{via}|ns_member"))
+                            })
+                        })
                     } else if let Some(hit) = bindings.get(ident.as_str()) {
                         Some(hit.clone())
                     } else {
@@ -2903,14 +3666,7 @@ fn index_typescript_worktree_inner(
             }
         }
     }
-    Ok(SemanticIndexSnapshot {
-        worktree_id: worktree_id.into(),
-        lang: "typescript".into(),
-        config_hash,
-        tree_stamp,
-        edges,
-        exports,
-    })
+    (edges, exports)
 }
 
 #[cfg(test)]

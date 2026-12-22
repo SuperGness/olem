@@ -5,11 +5,12 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
+use crate::candidate_calls::CandidateSources;
 use crate::grammars::parse_tree;
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field, first_line_header, text,
-    walk_method_body,
+    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field,
+    first_line_header, text, walk_method_body,
 };
 
 pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v5";
@@ -641,12 +642,19 @@ pub fn index_java_worktree(root: &Path, worktree_id: &str) -> Result<SemanticInd
     LANGUAGE.index(root, worktree_id, &CACHE, parse_java_file, resolve)
 }
 
+pub(crate) fn candidate_calls(
+    input: CandidateSources<'_>,
+) -> Result<Vec<olem_proto::SemanticEdge>> {
+    input.syntax(None, parse_java_file, resolve)
+}
+
 fn resolve(
     _: &Path,
     _: &[WalkedFileEntry],
     parsed_files: &[Arc<ParsedJavaFile>],
+    scope: ResolutionScope,
 ) -> Result<SyntaxGraph> {
-    let mut graph = SyntaxGraph::default();
+    let mut graph = SyntaxGraph::new(scope);
     let mut by_fqn = HashMap::new();
     let mut duplicates = std::collections::HashSet::new();
     let mut by_pkg_simple = HashMap::new();
@@ -662,10 +670,12 @@ fn resolve(
                 duplicates.insert(ty.fqn.as_str());
             }
             by_pkg_simple.insert((pf.package.as_str(), name), ty.fqn.as_str());
-            by_simple
-                .entry(name)
-                .and_modify(|candidate| *candidate = None)
-                .or_insert(Some(ty.fqn.as_str()));
+            if scope == ResolutionScope::Worktree {
+                by_simple
+                    .entry(name)
+                    .and_modify(|candidate| *candidate = None)
+                    .or_insert(Some(ty.fqn.as_str()));
+            }
             if !is_test {
                 graph.export(&ty.file, &ty.simple_name, ty.kind, &ty.signature, ty.line);
                 for m in &ty.methods {
@@ -696,6 +706,9 @@ fn resolve(
         };
         by_fqn
             .get(name)
+            .filter(|_| {
+                scope == ResolutionScope::Worktree || pf.package.is_empty() || name.contains('.')
+            })
             .map(|ty| ty.fqn.as_str())
             .or_else(|| in_package(&pf.package))
             .or_else(|| {

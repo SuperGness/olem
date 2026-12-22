@@ -5,12 +5,14 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
+use crate::candidate_calls::CandidateSources;
 use crate::grammars::parse_tree;
 use crate::outline::{extract_go_receiver_type, walk_preorder};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, first_line_header, join_source_path,
-    optional_file, read_config, selector_parts, walk_method_body,
+    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, call_selector,
+    first_line_header, join_source_path, optional_file, read_config, selector_parts,
+    walk_method_body,
 };
 
 pub const GO_SEMANTIC_ANALYZER_VERSION: &str = "go-sem-v2";
@@ -58,6 +60,7 @@ struct GoCallSite {
     from_symbol: String,
     line: usize,
     segments: Vec<String>,
+    complete_selector: bool,
     receiver: Option<GoBinding>,
 }
 
@@ -242,12 +245,13 @@ fn walk_go_body_calls(
                 let Some(func) = node.child_by_field_name("function") else {
                     return;
                 };
-                let segments = selector_parts(func, source);
+                let (segments, complete_selector) = call_selector(func, source);
                 if let Some(first) = segments.first() {
                     calls.push(GoCallSite {
                         from_symbol: from_symbol.into(),
                         line: node.start_position().row + 1,
                         receiver: bindings.receiver_type(first),
+                        complete_selector,
                         segments,
                     });
                 }
@@ -406,6 +410,7 @@ fn parse_go_members(
 fn parse_go_modules(
     root: &Path,
     walked: &[WalkedFileEntry],
+    scope: ResolutionScope,
 ) -> Result<HashMap<String, Vec<String>>> {
     let mut manifests: BTreeSet<_> = walked
         .iter()
@@ -416,7 +421,7 @@ fn parse_go_modules(
         .collect();
     // go.work may explicitly select a manifest excluded by the directory walk.
     let workspace = root.join("go.work");
-    if optional_file(&workspace)? {
+    if scope == ResolutionScope::Worktree && optional_file(&workspace)? {
         let mut in_use = false;
         for raw in read_config(&workspace)?.lines() {
             let line = raw.split("//").next().unwrap().trim();
@@ -575,13 +580,20 @@ fn link_go_implementations(
     }
 }
 
+pub(crate) fn candidate_calls(
+    input: CandidateSources<'_>,
+) -> Result<Vec<olem_proto::SemanticEdge>> {
+    input.syntax(Some("go.mod"), parse_go_file, resolve)
+}
+
 fn resolve(
     canon_root: &Path,
     walked: &[WalkedFileEntry],
     files: &[Arc<ParsedGoFile>],
+    scope: ResolutionScope,
 ) -> Result<SyntaxGraph> {
-    let mut graph = SyntaxGraph::default();
-    let mods = parse_go_modules(canon_root, walked)?;
+    let mut graph = SyntaxGraph::new(scope);
+    let mods = parse_go_modules(canon_root, walked, scope)?;
     let mut dirs = HashSet::new();
     let mut packages = HashMap::new();
     let mut declarations = HashMap::new();
@@ -625,7 +637,9 @@ fn resolve(
             interfaces.insert((dir, name.as_str()), (file.rel.as_str(), *line, methods));
         }
     }
-    link_go_implementations(files, &methods, &declarations, &mut graph);
+    if scope == ResolutionScope::Worktree {
+        link_go_implementations(files, &methods, &declarations, &mut graph);
+    }
 
     // A type in a return value or field is relative to the file that declares it.
     let mut imports = HashMap::new();
@@ -670,6 +684,9 @@ fn resolve(
     for file in files {
         let local = &imports[file.rel.as_str()];
         for call in &file.calls {
+            if scope == ResolutionScope::Candidates && !call.complete_selector {
+                continue;
+            }
             let caller = (&*file.rel, &*call.from_symbol, call.line);
             let mut link = |d: &GoDecl, detail: String| {
                 graph.link(

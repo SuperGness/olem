@@ -201,14 +201,24 @@ pub fn collect_symbol_spans_with_tree(
     source: &str,
     tree: &Tree,
 ) -> Vec<SymbolSpan> {
-    collect_tree_symbols(grammar, source, tree, None)
+    collect_tree_symbols(grammar, source, tree, None::<std::iter::Empty<usize>>)
+}
+
+/// Visit just the enclosing declarations for byte offsets in ascending order.
+pub fn symbol_spans_at_offsets(
+    grammar: GrammarId,
+    source: &str,
+    tree: &Tree,
+    offsets: impl Iterator<Item = usize>,
+) -> Vec<SymbolSpan> {
+    collect_tree_symbols(grammar, source, tree, Some(offsets))
 }
 
 fn collect_tree_symbols(
     grammar: GrammarId,
     source: &str,
     tree: &Tree,
-    needle: Option<&str>,
+    offsets: Option<impl Iterator<Item = usize>>,
 ) -> Vec<SymbolSpan> {
     let mut out = Vec::new();
     let mut scopes: Vec<(u32, &str)> = Vec::new();
@@ -225,12 +235,12 @@ fn collect_tree_symbols(
         }
         true
     };
-    if let Some(needle) = needle {
+    if let Some(offsets) = offsets {
         // Matches are in source order. Keep the common ancestors on the
         // cursor so each enclosing declaration is visited at most once.
         let mut cursor = tree.walk();
         let mut skip_to = 0;
-        for (offset, _) in source.match_indices(needle) {
+        for offset in offsets {
             if offset < skip_to {
                 continue;
             }
@@ -381,7 +391,8 @@ pub fn find_symbol_spans_with_tree(
     // Generated names such as Rust trait impls need not appear verbatim.
     let needle =
         (leaf.len() >= 2 && leaf.chars().all(|c| c == '_' || c.is_alphanumeric())).then_some(leaf);
-    let spans = collect_tree_symbols(grammar, source, tree, needle);
+    let offsets = needle.map(|text| source.match_indices(text).map(|(offset, _)| offset));
+    let spans = collect_tree_symbols(grammar, source, tree, offsets);
     let matches = find_symbol_spans_in(&spans, symbol);
     #[cfg(debug_assertions)]
     if needle.is_some() && source.len() <= 16_384 {
@@ -1219,6 +1230,19 @@ fn push_symbol<'a>(
 #[cfg(test)]
 mod p1_outline_tests {
     use super::*;
+
+    #[test]
+    fn offset_lookup_keeps_enclosing_declarations_without_unrelated_siblings() {
+        let source = "struct Cart; impl Cart { fn skip() {} fn total(x: u32) -> u32 { (x + 1) * 2 } }\nfn fee(x: u32) -> u32 { x - 1 }";
+        let tree = parse_tree(GrammarId::Rust, source).unwrap();
+        let offsets = source
+            .match_indices(['+', '*', '-'])
+            .filter(|&(i, _)| !source[i..].starts_with("->"))
+            .map(|(i, _)| i);
+        let found = symbol_spans_at_offsets(GrammarId::Rust, source, &tree, offsets);
+        let names: Vec<_> = found.iter().map(|s| s.qualified_name.as_str()).collect();
+        assert_eq!(names, ["Cart", "Cart::total", "fee"]);
+    }
 
     #[test]
     fn vue_svelte_md_json_toml_yaml_sql_outlines_work() {

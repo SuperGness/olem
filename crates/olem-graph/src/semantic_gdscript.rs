@@ -5,12 +5,13 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
+use crate::candidate_calls::CandidateSources;
 use crate::grammars::parse_tree;
 use crate::outline::{declaration_line, gdscript_symbol_kind, gdscript_symbol_name};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, first_line_header, join_source_path,
-    read_config, relative_source_path, walk_method_body,
+    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, first_line_header,
+    join_source_path, read_config, relative_source_path, walk_method_body,
 };
 
 pub const GDSCRIPT_SEMANTIC_ANALYZER_VERSION: &str = "gd-sem-v3";
@@ -630,13 +631,20 @@ impl GdDef {
     }
 }
 
+pub(crate) fn candidate_calls(
+    input: CandidateSources<'_>,
+) -> Result<Vec<olem_proto::SemanticEdge>> {
+    input.syntax(Some("project.godot"), parse_gd_asset, resolve)
+}
+
 fn resolve<'a>(
     canon_root: &Path,
     walked: &'a [WalkedFileEntry],
     parsed_assets: &'a [Arc<ParsedGdAsset>],
+    scope: ResolutionScope,
 ) -> Result<SyntaxGraph> {
     type Site<'s> = (&'s str, &'s str, usize);
-    let mut graph = SyntaxGraph::default();
+    let mut graph = SyntaxGraph::new(scope);
     let files: HashSet<_> = walked.iter().map(|e| e.rel_path.as_str()).collect();
     let projects: HashSet<_> = files
         .iter()

@@ -60,6 +60,17 @@ pub(crate) struct SyntaxLanguage {
     pub is_config: fn(&str) -> bool,
 }
 
+/// Only a full worktree supplies enough evidence for uniqueness-based inference.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ResolutionScope {
+    #[default]
+    Worktree,
+    Candidates,
+}
+
+pub(crate) type SyntaxResolver<T> =
+    for<'a> fn(&Path, &'a [WalkedFileEntry], &'a [Arc<T>], ResolutionScope) -> Result<SyntaxGraph>;
+
 impl SyntaxLanguage {
     pub fn stamps(self, root: &Path) -> (String, String) {
         crate::semantic_rust::run_on_semantic_pool(|| {
@@ -75,8 +86,7 @@ impl SyntaxLanguage {
         worktree_id: &str,
         cache: &SemanticParsedFileCache<T>,
         parse: fn(&str, &str) -> T,
-        resolve: impl for<'a> FnOnce(&Path, &'a [WalkedFileEntry], &'a [Arc<T>]) -> Result<SyntaxGraph>
-        + Send,
+        resolve: SyntaxResolver<T>,
     ) -> Result<SemanticIndexSnapshot> {
         crate::semantic_rust::run_on_semantic_pool(|| {
             let (root, walked, config_hash, tree_stamp) = get_or_compute_lang_stamps(root, self)?;
@@ -84,7 +94,7 @@ impl SyntaxLanguage {
             let mut graph = if files.is_empty() {
                 SyntaxGraph::default()
             } else {
-                resolve(&root, &walked, &files)?
+                resolve(&root, &walked, &files, ResolutionScope::Worktree)?
             };
             graph.deduplicate();
             Ok(SemanticIndexSnapshot {
@@ -483,11 +493,20 @@ pub(crate) fn walk_method_body<T>(
     });
 }
 
-pub(crate) fn selector_parts(mut node: Node<'_>, source: &str) -> Vec<String> {
+pub(crate) fn selector_parts(node: Node<'_>, source: &str) -> Vec<String> {
+    call_selector(node, source).0
+}
+
+/// The suffix of `factory().pay` alone cannot establish a direct call to `pay`.
+pub(crate) fn call_selector(mut node: Node<'_>, source: &str) -> (Vec<String>, bool) {
     let mut parts = Vec::new();
+    let mut complete = false;
     for _ in 0..6 {
         let (name, base) = match node.kind() {
-            "identifier" | "field_identifier" | "package_identifier" => (Some(node), None),
+            "identifier" | "field_identifier" | "package_identifier" => {
+                complete = true;
+                (Some(node), None)
+            }
             "selector_expression" => (
                 node.child_by_field_name("field"),
                 node.child_by_field_name("operand"),
@@ -509,7 +528,7 @@ pub(crate) fn selector_parts(mut node: Node<'_>, source: &str) -> Vec<String> {
         node = next;
     }
     parts.reverse();
-    parts
+    (parts, complete)
 }
 
 pub(crate) fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
@@ -531,12 +550,23 @@ pub(crate) fn first_line_header(node: Node<'_>, source: &str) -> String {
 
 #[derive(Default)]
 pub(crate) struct SyntaxGraph {
+    scope: ResolutionScope,
     pub edges: Vec<SemanticEdge>,
     exports: Vec<ExportedSymbolSig>,
 }
 
 impl SyntaxGraph {
+    pub fn new(scope: ResolutionScope) -> Self {
+        Self {
+            scope,
+            ..Self::default()
+        }
+    }
+
     pub fn export(&mut self, file: &str, symbol: &str, kind: &str, signature: &str, line: usize) {
+        if self.scope == ResolutionScope::Candidates {
+            return;
+        }
         let signature = normalize_sig(signature, 180);
         self.exports.push(ExportedSymbolSig {
             file: file.into(),
@@ -556,6 +586,11 @@ impl SyntaxGraph {
         source: EdgeSource,
         detail: String,
     ) {
+        if self.scope == ResolutionScope::Candidates
+            && (kind != EdgeKind::Calls || source != EdgeSource::SyntaxInferred || from.0 == to.0)
+        {
+            return;
+        }
         self.edges
             .push(SemanticEdge::new(from, to, kind, source, detail));
     }

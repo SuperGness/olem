@@ -1,16 +1,17 @@
 use anyhow::Result;
 use olem_proto::{EdgeKind, EdgeSource, GrammarId, SemanticIndexSnapshot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
+use crate::candidate_calls::CandidateSources;
 use crate::grammars::parse_tree;
 use crate::outline::{c_declarator_name, c_parameter_list};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field, find_in_hierarchy,
-    first_line_header, relative_source_path, walk_method_body,
+    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field,
+    find_in_hierarchy, first_line_header, relative_source_path, walk_method_body,
 };
 
 pub const CPP_SEMANTIC_ANALYZER_VERSION: &str = "cpp-sem-v2";
@@ -429,12 +430,21 @@ pub fn index_cpp_worktree(root: &Path, worktree_id: &str) -> Result<SemanticInde
     LANGUAGE.index(root, worktree_id, &CACHE, parse_cpp_file, resolve)
 }
 
+pub(crate) fn candidate_calls(
+    input: CandidateSources<'_>,
+) -> Result<Vec<olem_proto::SemanticEdge>> {
+    input.syntax(None, parse_cpp_file, resolve)
+}
+
 fn resolve(
     _: &Path,
     _: &[WalkedFileEntry],
     parsed_files: &[Arc<ParsedCppFile>],
+    scope: ResolutionScope,
 ) -> Result<SyntaxGraph> {
-    let mut graph = SyntaxGraph::default();
+    let mut graph = SyntaxGraph::new(scope);
+    let mut declarations = HashMap::new();
+    let mut ambiguous = HashSet::new();
     let mut by_name: HashMap<_, Vec<_>> = HashMap::new();
     let mut sym_defs = HashMap::new();
     let mut header_decls = Vec::new();
@@ -446,12 +456,20 @@ fn resolve(
             .entry(include_key(&pf.rel))
             .or_default()
             .push(pf.rel.as_str());
+        if scope == ResolutionScope::Candidates {
+            declarations.insert(pf.rel.as_str(), &pf.decls);
+        }
         for d in &pf.decls {
             if !pf.is_test {
                 graph.export(&d.file, &d.symbol, d.kind, &d.signature, d.line);
             }
             if d.is_definition {
-                sym_defs.insert(d.symbol.as_str(), d);
+                if let Some(prev) = sym_defs.insert(d.symbol.as_str(), d)
+                    && scope == ResolutionScope::Candidates
+                    && prev.is_definition
+                {
+                    ambiguous.insert(d.symbol.as_str());
+                }
             } else {
                 header_decls.push(d);
                 sym_defs.entry(d.symbol.as_str()).or_insert(d);
@@ -522,8 +540,17 @@ fn resolve(
                 }
             }
         }
+        // A unique bare name in a partial tree is insufficient. Require a declaration
+        // in the caller or one of its directly included headers.
+        let mut visible = HashSet::new();
+        if scope == ResolutionScope::Candidates {
+            visible.extend(pf.decls.iter().map(|d| d.symbol.as_str()));
+        }
         for inc in &pf.includes {
             if let Some(hdr) = resolve_cpp_include(&pf.rel, &inc.raw_path, &by_name) {
+                if let Some(decls) = declarations.get(hdr) {
+                    visible.extend(decls.iter().map(|d| d.symbol.as_str()));
+                }
                 graph.link(
                     (&pf.rel, "<module>", inc.line),
                     (hdr, "*", 1),
@@ -535,9 +562,15 @@ fn resolve(
         }
         for call in &pf.calls {
             let lookup = |symbol: &str, kind: &str| {
-                sym_defs
-                    .get(symbol)
-                    .map(|&decl| (decl, format!("{kind}:{symbol}")))
+                let decl = *sym_defs.get(symbol)?;
+                if scope == ResolutionScope::Candidates
+                    && (!decl.is_definition
+                        || ambiguous.contains(symbol)
+                        || !visible.contains(symbol))
+                {
+                    return None;
+                }
+                Some((decl, format!("{kind}:{symbol}")))
             };
             let member = |owner: &str, kind: &str| {
                 find_in_hierarchy(owner, parents, |class| {
@@ -566,11 +599,17 @@ fn resolve(
                 let callee = call.callee.as_str();
                 let normalized = callee
                     .rsplit_once("::")
+                    .filter(|_| scope == ResolutionScope::Worktree)
                     .map(|(p, t)| format!("{}::{t}", p.rsplit("::").next().unwrap()));
                 owner
                     .and_then(|cls| member(cls, "cpp_this_call"))
                     .or_else(|| lookup(normalized.as_deref().unwrap_or(callee), "cpp_call"))
-                    .or_else(|| lookup(callee.rsplit("::").next().unwrap(), "cpp_call"))
+                    .or_else(|| {
+                        if scope == ResolutionScope::Candidates {
+                            return None;
+                        }
+                        lookup(callee.rsplit("::").next().unwrap(), "cpp_call")
+                    })
             };
             if let Some((td, detail)) = target_def
                 && !(td.file == pf.rel && td.symbol == call.from_symbol)
