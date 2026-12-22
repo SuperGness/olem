@@ -1849,18 +1849,30 @@ async fn index_worktree_preserves_distinct_unix_filenames() {
 }
 
 #[tokio::test]
-async fn index_worktree_skips_installer_staging_files_only() {
+async fn index_worktree_skips_only_olem_staging_files() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let staging = ".olem-cfg-tmp-11079-5";
-    let source = ".olem-cfg-tmp-11079-5.rs";
-    fs::write(root.join(staging), "pending config").unwrap();
-    fs::write(root.join(source), "fn visible() {}").unwrap();
+    let staging = [
+        ".olem-cfg-tmp-11079-5",
+        ".olem-atomic-stage-dbb1898aa67a852b.tmp",
+    ];
+    let sources = [
+        ".olem-cfg-tmp-11079-5.rs",
+        ".olem-atomic-stage-dbb1898aa67a852b.tmp.rs",
+        ".olem-tmp-00000000000000000000000000000000",
+    ];
+    for name in staging.into_iter().chain(sources) {
+        fs::write(root.join(name), "fn visible() {}").unwrap();
+    }
     let engine = OlemEngine::open(root).unwrap();
     engine.index_worktree(root).await.unwrap();
     let files = engine.visible_indexed_files(root).await.unwrap();
-    assert!(files.iter().any(|file| file == source), "{files:?}");
-    assert!(!files.iter().any(|file| file == staging), "{files:?}");
+    for name in sources {
+        assert!(files.iter().any(|file| file == name), "{files:?}");
+    }
+    for name in staging {
+        assert!(!files.iter().any(|file| file == name), "{files:?}");
+    }
     engine.shutdown().await;
 }
 

@@ -223,9 +223,15 @@ fn is_config_staging_file(name: &str) -> bool {
         })
 }
 
+/// Atomic edits and rollbacks rename these files while a workspace scan can be in progress.
+pub fn is_atomic_staging_file_name(name: &str) -> bool {
+    name.starts_with(".olem-atomic-stage-") && name.ends_with(".tmp")
+}
+
 /// Files that should never be indexed as source code during workspace walks.
 pub fn is_junk_file_name(name: &str) -> bool {
-    is_config_staging_file(name)
+    is_atomic_staging_file_name(name)
+        || is_config_staging_file(name)
         || is_os_or_editor_transient_file_name(name)
         || has_suffix(name, &[".orig", ".bak"])
 }

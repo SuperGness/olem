@@ -4945,7 +4945,7 @@ impl SnapshotIndex {
 
 /// Returns `true` strictly for Olem's own transient atomic-edit and rollback staging files.
 pub fn is_olem_transient_staging_file(name: &str, is_dir: bool) -> bool {
-    !is_dir && name.starts_with(".olem-atomic-stage-") && name.ends_with(".tmp")
+    !is_dir && olem_proto::workspace_filter::is_atomic_staging_file_name(name)
 }
 
 fn is_legacy_olem_tmp_name(name: &str) -> bool {

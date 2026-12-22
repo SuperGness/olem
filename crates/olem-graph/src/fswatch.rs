@@ -409,7 +409,7 @@ fn should_ignore_watched_path_with_config(
     }
     if fname.starts_with(".olem-tmp-")
         || fname.starts_with(".olem-rb-")
-        || (fname.starts_with(".olem-atomic-stage-") && fname.ends_with(".tmp"))
+        || olem_proto::workspace_filter::is_atomic_staging_file_name(fname)
         || (olem_proto::is_junk_file_name(fname) && !olem_proto::is_sensitive_path(abs_path))
     {
         return (true, false);
