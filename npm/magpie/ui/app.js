@@ -15,7 +15,7 @@ const marks = {
 const names = { lite: 'Lite', full: 'Full', prefer: '优先使用', strict: '严格执行', off: '关闭规则' };
 const modeHelp = {
   lite: '提供检索、编辑和验证三个工具。',
-  full: '包含影响分析和 Code Mode，共五个工具。改动核心目录或影响范围广的源码时，验证会自动运行变异测试。',
+  full: '包含影响分析和 Code Mode，共五个工具。是否自动运行变异测试取决于 Olem 版本和验证设置。',
   '': '沿用原有模式。预览时会显示实际配置。',
 };
 const key = location.hash.slice(1);

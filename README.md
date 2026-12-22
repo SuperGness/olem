@@ -31,7 +31,7 @@ npx -y @olemer/cli setup
 npx -y @olemer/cli doctor
 ```
 
-使用 [Magpie](https://usemagpie.ai/) 时，也可以在本仓库根目录运行 `magpie plugin add "$PWD/npm/magpie"`。在侧栏打开 Olem，预览各宿主的配置变更、查看项目节省量和运行状态。插件保留宿主直连方式，无需再往资源库添加 Olem MCP。详见[安装与使用说明](npm/magpie/README.md)。
+使用 Magpie 时，可[打开 Olem 插件详情](https://usemagpie.ai/p/@olemer/magpie)或运行 `magpie plugin add @olemer/magpie`。在侧栏打开 Olem，预览宿主配置变更、查看项目节省量和运行状态。插件保留宿主直连方式，无需在资源库重复添加 Olem MCP。详见[安装与使用说明](npm/magpie/README.md)。
 
 可以先让助手做一次小修改。例如，购物车的 `total(100, 20)` 应返回 `80`，测试却得到了 `120`。让助手找出原因、检查调用方、修复后运行相关测试。下面是本地 Rust 示例中 MCP 返回的关键几行。
 

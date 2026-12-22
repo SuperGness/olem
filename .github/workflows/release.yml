@@ -113,7 +113,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           # Intentionally does NOT start with "release-" so publish's
-          # `pattern: release-*` only picks up binary platform archives.
+          # `pattern: release-*` only picks up distribution artifacts.
           name: changelog-notes
           path: dist/release-notes/release-notes.md
           if-no-files-found: error
@@ -218,6 +218,23 @@ jobs:
           else
             (cd dist/releases && shasum -a 256 "$(basename "$ARCHIVE_FILE")" > "$(basename "$ARCHIVE_FILE").sha256")
           fi
+
+      # The page is platform independent. Older CLI tags predate the plugin.
+      - name: Set up Node.js for the Magpie plugin
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && hashFiles('magpie-plugin.json') != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Test and package Magpie once for all platforms
+        if: matrix.target == 'x86_64-unknown-linux-gnu' && hashFiles('magpie-plugin.json') != ''
+        env:
+          OLEM_TEST_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/olem
+        run: |
+          node --test npm/magpie/test/*.test.mjs
+          python3 scripts/magpie_release.py --out-dir dist/releases
+          (cd dist/releases && sha256sum --check *magpie*.sha256)
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v7

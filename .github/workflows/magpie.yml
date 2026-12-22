@@ -1,0 +1,134 @@
+name: Publish Magpie plugin
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - npm/magpie/package.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: magpie-publish
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'SuperGness/olem' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.pack.outputs.version }}
+      publish: ${{ steps.pack.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.96.0'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: magpie-cli
+      - name: Test host configuration, MCP, browser and release scripts
+        run: |
+          cargo build --locked -p olem-cli
+          npm --prefix npm/magpie ci --ignore-scripts --no-audit --no-fund
+          node --test npm/magpie/test/*.test.mjs npm/magpie/test/browser.mjs
+          python3 -B scripts/test_magpie_release.py
+      - name: Build and verify both archives, check the public npm version
+        id: pack
+        run: |
+          python3 scripts/magpie_release.py --check-npm --github-output "$GITHUB_OUTPUT"
+          cd dist/magpie
+          sha256sum --check *.sha256
+      - name: Dry-run the new npm version
+        if: steps.pack.outputs.publish == 'true'
+        working-directory: dist/magpie
+        run: npm publish --dry-run --ignore-scripts --access public ./*.tgz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: magpie-${{ steps.pack.outputs.version }}
+          path: dist/magpie/*
+          if-no-files-found: error
+          compression-level: 0
+
+  npm:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      # No source checkout or lifecycle scripts in the job that can publish.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: magpie-${{ env.VERSION }}
+          path: bundle
+      - name: Verify the tested artifacts
+        working-directory: bundle
+        run: |
+          sha256sum --check "olemer-magpie-$VERSION.tgz.sha256" "olem-magpie-$VERSION.zip.sha256"
+      - name: Publish the tested tarball with npm provenance
+        if: needs.package.outputs.publish == 'true'
+        working-directory: bundle
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish "./olemer-magpie-$VERSION.tgz" --ignore-scripts --access public --provenance --tag latest
+
+  github:
+    needs: [package, npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: magpie-${{ env.VERSION }}
+          path: bundle
+      - name: Create the plugin release without changing the latest CLI release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd bundle && cat *.sha256 > SHA256SUMS && sha256sum --check SHA256SUMS)
+          tag="magpie-v$VERSION"
+          if gh api "repos/$GH_REPO/releases/tags/$tag" > release.json; then
+            if jq -e '.assets | length > 0' release.json >/dev/null; then
+              gh release download "$tag" --dir existing
+            fi
+            for file in bundle/*; do
+              asset="existing/$(basename "$file")"
+              if [[ -e "$asset" ]]; then
+                cmp "$file" "$asset"
+              else
+                gh release upload "$tag" "$file"
+              fi
+            done
+          else
+            jq -e '.status == "404" or .status == 404' release.json >/dev/null
+            gh release create "$tag" bundle/* --latest=false --target "$GITHUB_SHA" \
+              --title "Olem for Magpie v$VERSION" \
+              --notes '在 Magpie 中安装 `@olemer/magpie`，或校验 SHA256SUMS 后解压 ZIP 并添加本地目录。
+
+          Install with `magpie plugin add @olemer/magpie` or extract the ZIP and add the folder. This release contains the plugin only.
+
+          [Magpie](https://usemagpie.ai/p/@olemer/magpie) · [npm](https://www.npmjs.com/package/@olemer/magpie) · [使用说明 / Guide](https://github.com/SuperGness/olem/tree/main/npm/magpie)'
+          fi

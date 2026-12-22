@@ -1,7 +1,10 @@
 {
   "name": "@olemer/magpie",
   "version": "0.1.0",
-  "description": "在 Magpie 中管理 Olem 的宿主直连、健康检查和项目用量。",
+  "description": "Olem for Magpie · 管理编程助手的 MCP 接入、健康检查和项目用量。Manage coding agents and track token savings.",
+  "homepage": "https://github.com/SuperGness/olem/tree/main/npm/magpie",
+  "bugs": "https://github.com/SuperGness/olem/issues",
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "type": "module",
   "main": "./index.mjs",
   "license": "AGPL-3.0-only",
@@ -10,8 +13,8 @@
     "url": "git+https://github.com/SuperGness/olem.git",
     "directory": "npm/magpie"
   },
-  "keywords": ["magpie", "magpie-page", "magpie-plugin", "olem", "mcp"],
-  "files": ["index.mjs", "lib", "page/index.html", "page/boot.js", "page/icon.svg", "ui", "README.md", "LICENSE"],
+  "keywords": ["magpie", "magpie-page", "magpie-plugin", "olem", "mcp", "codex", "claude-code", "antigravity", "deepseek-harness", "pi"],
+  "files": ["index.mjs", "lib", "page", "ui", "README.md", "LICENSE"],
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:browser": "node --test test/browser.mjs",
@@ -19,6 +22,12 @@
   },
   "devDependencies": { "playwright-core": "1.66.1" },
   "magpie": {
+    "name": "Olem",
+    "summary": {
+      "zh": "为 Claude Code、Codex、Antigravity、DeepSeek Harness 和 Pi 配置 Olem 直连，预览配置变更，检查连接并查看项目节省量。",
+      "en": "Connect five coding agents to Olem over direct MCP, preview changes, check connections and track estimated token savings per project."
+    },
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMjJkM2VlIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzEwYjk4MSIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHBhdGggZD0iTTMyIDQgNTYgMTh2MjhMMzIgNjAgOCA0NlYxOHoiIGZpbGw9Im5vbmUiIHN0cm9rZT0idXJsKCNnKSIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+CiAgPHBhdGggZD0iTTMyIDE4IDQ0IDI1djE0bC0xMiA3LTEyLTdWMjV6IiBmaWxsPSJ1cmwoI2cpIiBvcGFjaXR5PSIuOSIvPgo8L3N2Zz4K",
     "page": {
       "title": "Olem",
       "file": "page/index.html",
