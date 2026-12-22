@@ -266,6 +266,18 @@ impl PositionMap {
         Ok(())
     }
 
+    /// An offset for rereading the unmodified file. Inside a replacement, use
+    /// its left boundary. This approximation must never decide AST acceptance.
+    pub(crate) fn original_anchor(&self, offset: usize) -> usize {
+        let count = self
+            .spans
+            .partition_point(|span| span.current_start <= offset);
+        let Some(span) = self.spans[..count].last() else {
+            return 0;
+        };
+        span.original_start + (offset.min(span.current_end()) - span.current_start)
+    }
+
     /// A zero-width MISSING node cannot touch any edit. A non-empty ERROR
     /// may abut an insertion but cannot touch a deletion or span an edit.
     pub(crate) fn map_current_error_to_original(

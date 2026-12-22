@@ -3,6 +3,18 @@ mod position_map;
 
 use position_map::{PositionMap, SeamKind};
 
+#[test]
+fn diagnostic_anchors_map_to_original_text_after_replacements() {
+    let mut mapping = PositionMap::new(100);
+    mapping.record_replace(10, 40, 5);
+    assert_eq!(mapping.original_anchor(12), 10);
+    assert_eq!(mapping.original_anchor(15), 40);
+    assert_eq!(mapping.original_anchor(35), 60);
+    mapping.record_replace(0, 3, 10);
+    assert_eq!(mapping.original_anchor(2), 0);
+    assert_eq!(mapping.original_anchor(42), 60);
+}
+
 /// Verbatim reference `ByteEdit` model from `crates/olem-edit/src/lib.rs`.
 #[derive(Debug, Clone, Copy)]
 struct ByteEdit {

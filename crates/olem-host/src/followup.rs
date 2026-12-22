@@ -1081,14 +1081,18 @@ pub(crate) fn apply_failure_slice_requests(
                 continue;
             }
             let mut focus = locations.remove(file).unwrap_or_default();
-            focus.lines.extend(
-                failed
-                    .ast_diagnostic
-                    .iter()
-                    .chain(resp.ast_diagnostics.iter().filter(|d| d.path == *file))
-                    .map(|d| d.line),
-            );
-            anchor_lines(root, file, &mut focus);
+            if let Some(diag) = failed
+                .ast_diagnostic
+                .as_ref()
+                .or_else(|| resp.ast_diagnostics.iter().find(|d| d.path == *file))
+            {
+                // The syntax error refers to the staged file. The follow-up reads from disk.
+                let line = diag.original_line.unwrap_or(diag.line);
+                focus.lines.retain(|l| l.abs_diff(line) <= 12);
+                focus.lines.push(line);
+            } else {
+                anchor_lines(root, file, &mut focus);
+            }
             let mut windows = merge_line_windows(&focus.lines, 12, 16, 10, 55, 2);
             if windows.is_empty() {
                 windows.push((1, 60));

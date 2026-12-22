@@ -1517,8 +1517,11 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         } else {
             (snippet.as_str(), "")
         };
+        let anchor = ad
+            .original_line
+            .map_or_else(String::new, |line| format!(" (on disk near L{line})"));
         format!(
-            "ast {}:{}:{} {} (+{} err)\n{text}{suffix}",
+            "ast {}:{}:{} {} (+{} err){anchor}\n{text}{suffix}",
             ad.path, ad.line, ad.column, ad.kind, ad.new_errors
         )
     };
@@ -8785,6 +8788,7 @@ export function outer(c:any){dynamic(c);}"#,
                     error: "syntax error rejected by AST gate".into(),
                     ast_diagnostic: Some(olem_proto::AstDiagnostic {
                         path: format!("crates/pkg_{i:02}/src/broken_handler_{i:02}.rs"),
+                        original_line: None,
                         grammar: olem_proto::GrammarId::Rust,
                         line: 42,
                         column: 5,

@@ -2229,8 +2229,23 @@ fn validate_file_edit_revisions(
                 ..
             } => {
                 let Some(rev_s) = rev.as_deref().map(str::trim).filter(|r| !r.is_empty()) else {
+                    let missing = file_edits
+                        .iter()
+                        .filter_map(|edit| match edit {
+                            FileEdit::ReplaceLines {
+                                start_line,
+                                end_line,
+                                rev,
+                                ..
+                            } if rev.as_deref().is_none_or(|rev| rev.trim().is_empty()) => {
+                                Some(format!("L{start_line}-{end_line}"))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
                     anyhow::bail!(
-                        "line-range edit needs \"rev\" from the \"=== Slice … rev=xxxxxx ===\" header of the read that showed these lines; re-read \"{rel_path}:{start_line}-{end_line}\" or use {{path,target,replacement}}"
+                        "line-range edit needs \"rev\" on every range. Missing on {}. Use the revision from the === Slice … rev=xxxxxx === header for each edit or re-read \"{rel_path}:{start_line}-{end_line}\". Alternatively use {{path,target,replacement}}",
+                        missing.join(", ")
                     );
                 };
                 rev_s
@@ -2532,6 +2547,7 @@ fn parser_error_diagnostic(file: &StagedFile, line: usize) -> AstDiagnostic {
         baseline_errors: 0,
         new_errors: 1,
         line: clamped_line,
+        original_line: None,
         column: 1,
         kind: "PARSER_ERROR".into(),
         context_snippet: numbered_context_snippet_indexed(
@@ -2644,6 +2660,17 @@ fn check_ast_regression(file: &mut StagedFile) -> Option<AstDiagnostic> {
         baseline_errors: baseline.len(),
         new_errors,
         line,
+        original_line: offending
+            .map(|site| {
+                let anchor = file.position_map.original_anchor(site.start_byte);
+                byte_offset_to_line_indexed(
+                    &file.original_line_offsets,
+                    file.decoded.text.len(),
+                    anchor,
+                )
+                .min(file.original_line_count())
+            })
+            .filter(|&original| original > 0 && original != line),
         column,
         kind,
         context_snippet: numbered_context_snippet_indexed(
@@ -3130,6 +3157,25 @@ mod tests {
         assert_ne!(resp.edit_status, EditStatus::Committed);
         let errors = format!("{resp:?}");
         assert!(errors.contains("not a regular file"), "{errors}");
+    }
+
+    #[test]
+    fn rejected_range_edits_list_missing_revisions() {
+        let range = |line, rev| FileEdit::ReplaceLines {
+            path: "test.rs".into(),
+            start_line: line,
+            end_line: line,
+            replacement: "".into(),
+            rev,
+        };
+        let edits = [
+            &range(1, None),
+            &range(2, Some("abcdef".into())),
+            &range(3, None),
+        ];
+        let err = validate_file_edit_revisions("test.rs", true, "abcdef", "a\nb\nc\n", &edits)
+            .unwrap_err();
+        assert!(err.to_string().contains("Missing on L1-1, L3-3"), "{err}");
     }
 
     #[test]

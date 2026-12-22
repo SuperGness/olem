@@ -792,6 +792,9 @@ pub struct AstDiagnostic {
     pub baseline_errors: usize,
     pub new_errors: usize,
     pub line: usize,
+    /// Nearby line in the unchanged file when staged edits shifted the error site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_line: Option<usize>,
     pub column: usize,
     pub kind: String,
     pub context_snippet: String,
