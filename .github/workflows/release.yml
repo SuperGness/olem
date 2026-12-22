@@ -15,6 +15,10 @@ on:
         required: false
         default: false
         type: boolean
+      macos_intel_runner:
+        description: "Build both macOS targets on Intel when hosted Apple Silicon runners are unavailable"
+        type: boolean
+        default: false
       npm_package_name:
         description: "npm main package name (e.g. @olemer/cli)"
         required: false
@@ -123,7 +127,7 @@ jobs:
     if: ${{ !inputs.notes_only }}
     permissions:
       contents: read
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.macos_intel_runner && matrix.os == 'macos-15' && 'macos-15-intel' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -186,7 +190,22 @@ jobs:
             echo "::error::Release tag $RELEASE_TAG does not match the olem-cli version $CARGO_VERSION in Cargo.toml."
             exit 1
           fi
+          if [[ "${{ matrix.target }}" == x86_64-pc-windows-msvc ]]; then
+            # Olem uses FTS5 trigram and shared in-memory databases. Keep both and
+            # leave unused FTS3/4, R*Tree and dbstat modules out of the bundled SQLite.
+            export LIBSQLITE3_FLAGS='-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB'
+            cargo test --locked -p olem-store --lib --tests
+            cargo test --locked -p olem-cli --bin olem gain::tests::agy_
+            # Optimize Rust dependencies for size on this target and retain panic unwinding.
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-Copt-level=z -Cllvm-args=-inline-threshold=-10'
+          fi
           cargo build --release --locked -p olem-cli --target "${{ matrix.target }}"
+
+      - name: Test the Windows x64 release binary with Magpie
+        if: matrix.target == 'x86_64-pc-windows-msvc' && hashFiles('npm/magpie/test/cli.test.mjs') != ''
+        env:
+          OLEM_TEST_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/${{ matrix.bin }}
+        run: node --test npm/magpie/test/cli.test.mjs
 
       - name: Verify binary size & package archive
         shell: bash
