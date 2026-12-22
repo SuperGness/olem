@@ -93,7 +93,7 @@ jobs:
   github:
     needs: [package, npm]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 16
     permissions:
       contents: write
     env:
@@ -103,6 +103,14 @@ jobs:
         with:
           name: magpie-${{ env.VERSION }}
           path: bundle
+      - name: Verify the publicly downloadable npm tarball
+        run: |
+          # npm may acknowledge the publish before the tarball is available.
+          curl --fail --show-error --silent --location --proto '=https' \
+            --connect-timeout 10 --max-time 30 --retry 40 --retry-all-errors \
+            --retry-delay 15 --retry-max-time 600 --output public.tgz \
+            "https://registry.npmjs.org/@olemer/magpie/-/magpie-$VERSION.tgz"
+          cmp public.tgz "bundle/olemer-magpie-$VERSION.tgz"
       - name: Create the plugin release without changing the latest CLI release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -126,7 +134,9 @@ jobs:
             jq -e '.status == "404" or .status == 404' release.json >/dev/null
             gh release create "$tag" bundle/* --latest=false --target "$GITHUB_SHA" \
               --title "Olem for Magpie v$VERSION" \
-              --notes '在 Magpie 中安装 `@olemer/magpie`，或校验 SHA256SUMS 后解压 ZIP 并添加本地目录。
+              --notes 'Olem 在本地帮助编程助手检索源码、分析调用关系并验证修改。访问 [Olem 官网](https://olemer.com/) 查看安装指南和交互式实测，或在 [GitHub 仓库](https://github.com/SuperGness/olem) 阅读源码、查看版本记录和反馈问题。
+
+          在 Magpie 中安装 `@olemer/magpie`，或校验 SHA256SUMS 后解压 ZIP 并添加本地目录。
 
           Install with `magpie plugin add @olemer/magpie` or extract the ZIP and add the folder. This release contains the plugin only.
 

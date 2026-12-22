@@ -30,7 +30,9 @@ async function openPage() {
     // 选项只保存页面标识，用来区分共用一个插件目录的不同安装。
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const pageId = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
-    await magpie.options.set({ ...options, pageId });
+    // 0.1.0 的长期配对密钥不再使用。升级时只移除该字段，保留用户配置。
+    const { pageKey, ...settings } = options;
+    await magpie.options.set({ ...settings, pageId });
     location.reload();
     return;
   }

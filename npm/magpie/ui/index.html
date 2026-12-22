@@ -9,6 +9,9 @@
 </head>
 <body>
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+    <symbol id="repo" viewBox="0 0 24 24"><path d="M5 19V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1 0-4h12M9 3v8l2.5-2 2.5 2V3"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
     <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 5v6h-6M4 19v-6h6M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1"/></symbol>
     <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></symbol>
     <symbol id="plug" viewBox="0 0 24 24"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></symbol>
@@ -22,7 +25,7 @@
   <main>
     <header>
       <img src="icon.svg" width="36" height="36" alt="">
-      <h1>Olem</h1><span id="version" class="tag"></span>
+      <h1>Olem</h1><span id="version" class="tag" title="Olem CLI 版本"></span>
       <div class="actions">
         <button id="upgrade" hidden><svg><use href="#update"/></svg>检查更新</button>
         <button id="reload" class="square" aria-label="刷新状态" title="刷新状态"><svg><use href="#refresh"/></svg></button>
@@ -39,6 +42,19 @@
     </nav>
     <div id="notice" role="status" hidden></div>
     <div id="view" aria-live="polite"><p class="empty">正在读取 Olem 配置…</p></div>
+    <section class="resources" aria-label="了解 Olem">
+      <a href="https://olemer.com/" target="_blank" rel="noopener noreferrer">
+        <svg aria-hidden="true"><use href="#globe"/></svg>
+        <span><b>Olem 官网</b> <small>olemer.com</small><span>查看安装指南、工具演示和交互式 A/B 实测。</span></span>
+        <svg aria-hidden="true"><use href="#external"/></svg>
+      </a>
+      <a href="https://github.com/SuperGness/olem" target="_blank" rel="noopener noreferrer">
+        <svg aria-hidden="true"><use href="#repo"/></svg>
+        <span><b>GitHub 仓库</b> <small>SuperGness/olem</small><span>阅读引擎和插件源码，查看版本更新或反馈问题。</span></span>
+        <svg aria-hidden="true"><use href="#external"/></svg>
+      </a>
+      <p role="status" id="link-help" hidden></p>
+    </section>
   </main>
   <dialog aria-labelledby="dialog-title">
     <header><h2 id="dialog-title"></h2><button class="square" id="dismiss" aria-label="关闭"><svg><use href="#close"/></svg></button></header>

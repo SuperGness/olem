@@ -390,6 +390,33 @@ sheet.addEventListener('keydown', event => {
     sheet.querySelector('[data-next]')?.click();
   }
 });
+// 服务页面由本地进程提供，不会自动加载入口的 bridge.js。让 Magpie 在用户点击时打开外链。
+const linkHelp = $('#link-help');
+let opening;
+function finishLink(opened) {
+  clearTimeout(opening.timer);
+  if (!opened) {
+    linkHelp.textContent = `未能自动打开，请复制网址到浏览器访问 ${opening.url}`;
+    linkHelp.hidden = false;
+  }
+  opening = undefined;
+}
+window.addEventListener('message', event => {
+  const reply = event.data;
+  if (!opening || event.source !== parent || reply?.magpie !== 1 || reply.id !== opening.id) return;
+  finishLink(reply.result?.ok === true);
+});
+$('.resources').addEventListener('click', event => {
+  const link = event.target.closest('a');
+  if (!link || parent === window) return;
+  event.preventDefault();
+  linkHelp.hidden = true;
+  if (opening) clearTimeout(opening.timer);
+  const url = link.href;
+  const id = `olem-link-${Date.now()}`;
+  opening = { id, url, timer: setTimeout(() => finishLink(false), 3500) };
+  parent.postMessage({ magpie: 1, method: 'url.open', id, params: { url } }, '*');
+});
 $('#project').onclick = projectPicker;
 $('#upgrade').onclick = async () => {
   openSheet('检查更新', '<p>正在从 GitHub 查询 Olem 发布版本…</p>', cancel);

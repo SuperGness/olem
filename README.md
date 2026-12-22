@@ -8,7 +8,7 @@
 
 *Cross-Host Local Code Intelligence & Deterministic Verification Engine*
 
-[![Version](https://img.shields.io/badge/Version-v0.1.6-3CCF7F)](Cargo.toml)
+[![Version](https://img.shields.io/github/v/release/SuperGness/olem?filter=v*&label=Version&color=3CCF7F)](https://github.com/SuperGness/olem/releases/latest)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition_(1.96%2B)-F74C00?logo=rust)](Cargo.toml)
 [![Hosts](https://img.shields.io/badge/Hosts-Claude_Code_%7C_Codex_CLI_%7C_Antigravity_%7C_DSH_%7C_Pi-3B82F6)](crates/olem-host/src/installer.rs)
 [![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)

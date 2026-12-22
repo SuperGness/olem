@@ -15,7 +15,7 @@ const launch = () => process.env.MAGPIE_TEST_BROWSER === 'webkit'
 
 const close = server => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
 
-async function open(t, { occupied = false, web = false } = {}) {
+async function open(t, { occupied = false, web = false, initial = {} } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'olem-page-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const browser = await launch();
@@ -63,11 +63,13 @@ async function open(t, { occupied = false, web = false } = {}) {
     t.after(() => close(service));
     return service.address().port;
   }
-  await page.exposeFunction('optionsGet', () => paired || {});
+  await page.exposeFunction('optionsGet', () => paired || initial);
   await page.exposeFunction('optionsSet', async options => {
     assert.equal(paired, undefined);
     assert.match(options.pageId, /^[\da-f]{32}$/);
     assert.equal(options.pageKey, undefined);
+    assert.equal(options.workspace, initial.workspace);
+    assert.equal(options.binary, initial.binary);
     if (occupied) {
       other = createServer((req, res) => { otherRequests++; res.end('unrelated service'); });
       await new Promise(resolve => other.listen(0, '127.0.0.1', resolve));
@@ -132,6 +134,32 @@ async function open(t, { occupied = false, web = false } = {}) {
   }
   return { page, frame, calls, errors };
 }
+
+test('an upgrade removes the old page key and external links use the Magpie window', async t => {
+  const { page, frame, errors } = await open(t, {
+    web: true, initial: { pageKey: 'a'.repeat(64), workspace: '/projects/cart', binary: '/usr/local/bin/olem' },
+  });
+  await page.evaluate(() => {
+    window.opened = [];
+    window.addEventListener('message', ({ source, data }) => {
+      if (data?.magpie !== 1 || data.method !== 'url.open') return;
+      window.opened.push(data.params);
+      const answer = window.opened.length === 1 ? { result: { ok: true } } : { error: 'denied' };
+      source.postMessage({ magpie: 1, id: data.id, ...answer }, '*');
+    });
+  });
+  await frame.getByRole('link', { name: /Olem 官网/ }).click();
+  await page.waitForFunction(() => window.opened.length === 1);
+  assert.equal(await frame.locator('#link-help').isVisible(), false);
+  await frame.getByRole('link', { name: /GitHub 仓库/ }).click();
+  await frame.locator('#link-help').waitFor();
+  assert.match(await frame.locator('#link-help').innerText(), /https:\/\/github.com\/SuperGness\/olem/);
+  assert.deepEqual(await page.evaluate(() => window.opened), [
+    { url: 'https://olemer.com/' }, { url: 'https://github.com/SuperGness/olem' },
+  ]);
+  assert.equal(await frame.locator('[data-host]').count(), 5);
+  assert.deepEqual(errors, []);
+});
 
 test('an occupied port keeps the frame on the trusted entry until Olem starts', async t => {
   const { calls } = await open(t, { occupied: true });
