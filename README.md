@@ -31,6 +31,8 @@ npx -y @olemer/cli setup
 npx -y @olemer/cli doctor
 ```
 
+使用 [Magpie](https://usemagpie.ai/) 时，也可以在本仓库根目录运行 `magpie plugin add "$PWD/npm/magpie"`。在侧栏打开 Olem，预览各宿主的配置变更、查看项目节省量和运行状态。插件保留宿主直连方式，无需再往资源库添加 Olem MCP。详见[安装与使用说明](npm/magpie/README.md)。
+
 可以先让助手做一次小修改。例如，购物车的 `total(100, 20)` 应返回 `80`，测试却得到了 `120`。让助手找出原因、检查调用方、修复后运行相关测试。下面是本地 Rust 示例中 MCP 返回的关键几行。
 
 ```text
@@ -361,7 +363,7 @@ olem gain --discover --json
 
 `--discover` 筛选最近 7 天内属于当前工作树的 Claude Code、Codex CLI 和 Pi 工具请求。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
 
-`direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。无法判断是否由 Hook 自动改写的测试命令列入 `possible_hook_rewrites`，不参与比例计算。没有可计算的样本时返回 `null`。
+`direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。当前源码也识别 Magpie 以 `olem` 为服务名转发的调用，包括 `olem__olem_explore` 和 `call_tool` 的内层参数。无法判断是否由 Hook 自动改写的测试命令列入 `possible_hook_rewrites`，不参与比例计算。没有可计算的样本时返回 `null`。
 
 `session_files` 只统计包含以上请求的会话文件，`cached_session_files` 是其中复用了统计结果的文件数。已有本地数据库时，Olem 会缓存各类别的计数，不保存工具参数或调用 ID。文件变化、统计时间范围内的请求发生变化或切换工作树后，会重新计算。此命令不会修改宿主配置。
 

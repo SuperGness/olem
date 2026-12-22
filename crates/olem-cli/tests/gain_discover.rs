@@ -89,11 +89,32 @@ async fn discovery_can_read_cached_sessions_without_changing_provider_totals_or_
         "gain-jsonl-v2:pi:{}",
         olem_proto::normalize_canon_path(&path).display()
     );
-    let watermark = store.load_log_watermark(key).await.unwrap().unwrap();
+    let mut watermark = store.load_log_watermark(key).await.unwrap().unwrap();
     assert!(
         !serde_json::to_string(&watermark)
             .unwrap()
             .contains("not_for_metrics")
     );
+    // 旧版本没有识别 Magpie 的工具名前缀。保留相同文件和时间戳，模拟旧的分类结果。
+    let mut cache: Value = serde_json::from_str(&watermark.state_json).unwrap();
+    let mut old = cache
+        .as_object_mut()
+        .unwrap()
+        .remove("discovery_v2")
+        .unwrap();
+    old["counts"]["direct_olem_calls"] = json!(0);
+    cache["discovery"] = old;
+    watermark.state_json = cache.to_string();
+    store.save_log_watermark(watermark).await.unwrap();
     store.shutdown().await;
+    let recovered: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+    let found = &recovered["discovery"]["hosts"]["pi"];
+    assert_eq!(found["direct_olem_calls"], 1);
+    assert_eq!(found["cached_session_files"], 1);
+    assert_eq!(recovered["measured"], changed["measured"]);
+    let reused: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+    assert_eq!(
+        reused["discovery"]["hosts"]["pi"]["cached_session_files"],
+        2
+    );
 }

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Olem</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 5v6h-6M4 19v-6h6M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></symbol>
+    <symbol id="plug" viewBox="0 0 24 24"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></symbol>
+    <symbol id="bars" viewBox="0 0 24 24"><path d="M5 20v-6m7 6V4m7 16V9"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="update" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  </svg>
+  <main>
+    <header>
+      <img src="icon.svg" width="36" height="36" alt="">
+      <h1>Olem</h1><span id="version" class="tag"></span>
+      <div class="actions">
+        <button id="upgrade" hidden><svg><use href="#update"/></svg>检查更新</button>
+        <button id="reload" class="square" aria-label="刷新状态" title="刷新状态"><svg><use href="#refresh"/></svg></button>
+      </div>
+    </header>
+    <button id="project" class="project">
+      <svg><use href="#folder"/></svg><span id="project-name">选择项目</span>
+      <span id="project-dir"></span><span id="project-label">选择文件夹</span><svg><use href="#chevron"/></svg>
+    </button>
+    <nav aria-label="Olem 功能">
+      <button data-tab="hosts" aria-current="page"><svg><use href="#plug"/></svg>宿主接入</button>
+      <button data-tab="usage"><svg><use href="#bars"/></svg>用量分析</button>
+      <button data-tab="health"><svg><use href="#pulse"/></svg>健康检查<span id="issues" hidden></span></button>
+    </nav>
+    <div id="notice" role="status" hidden></div>
+    <div id="view" aria-live="polite"><p class="empty">正在读取 Olem 配置…</p></div>
+  </main>
+  <dialog aria-labelledby="dialog-title">
+    <header><h2 id="dialog-title"></h2><button class="square" id="dismiss" aria-label="关闭"><svg><use href="#close"/></svg></button></header>
+    <form id="sheet">
+      <div id="details"></div>
+      <p class="warning" id="error" role="alert" hidden></p>
+      <footer id="controls"></footer>
+    </form>
+  </dialog>
+</body>
+</html>

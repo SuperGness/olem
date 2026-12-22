@@ -1,0 +1,31 @@
+{
+  "name": "@olemer/magpie",
+  "version": "0.1.0",
+  "description": "在 Magpie 中管理 Olem 的宿主直连、健康检查和项目用量。",
+  "type": "module",
+  "main": "./index.mjs",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SuperGness/olem.git",
+    "directory": "npm/magpie"
+  },
+  "keywords": ["magpie", "magpie-page", "magpie-plugin", "olem", "mcp"],
+  "files": ["index.mjs", "lib", "page/index.html", "page/boot.js", "page/icon.svg", "ui", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node --test test/browser.mjs",
+    "prepack": "node -e \"require('node:fs').copyFileSync('../../LICENSE','LICENSE')\""
+  },
+  "devDependencies": { "playwright-core": "1.66.1" },
+  "magpie": {
+    "page": {
+      "title": "Olem",
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": { "port": 17392, "option": "port" }
+    },
+    "permissions": [],
+    "options": { "port": 17392, "binary": "", "workspace": "" }
+  }
+}
