@@ -166,6 +166,70 @@ fn typescript(root: &std::path::Path) {
     );
 }
 
+fn paginated_callers() {
+    let file = "src/router.rs";
+    let width = 8_192;
+    let snapshot = SemanticIndexSnapshot {
+        worktree_id: "bench".into(),
+        lang: "rust".into(),
+        config_hash: String::new(),
+        tree_stamp: String::new(),
+        exports: vec![],
+        edges: (1..=width)
+            .map(|line| {
+                SemanticEdge::new(
+                    (file, format!("caller{line}"), line),
+                    (file, "target", 1),
+                    EdgeKind::Calls,
+                    EdgeSource::SyntaxInferred,
+                    "",
+                )
+            })
+            .collect(),
+    };
+    let graphs = [Arc::new(
+        SegmentedSemanticGraph::build_and_encode_snapshot(&snapshot).0,
+    )];
+    for limit in [64, 512] {
+        let mut req = ImpactRequest {
+            symbols: vec!["target".into()],
+            calls: Some(CallQuery {
+                limit,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut times = Vec::new();
+        let mut seen = 0;
+        loop {
+            let start = Instant::now();
+            let walk = analyze_calls(&graphs, &req).unwrap().traversal.unwrap();
+            let cursor = walk.next_cursor();
+            times.push(start.elapsed());
+            for step in walk.edges {
+                seen += 1;
+                assert_eq!(step.edge.from_line, seen);
+            }
+            if cursor.is_none() {
+                break;
+            }
+            req.calls.as_mut().unwrap().cursor = cursor;
+        }
+        assert_eq!(seen, width);
+        assert_eq!(times.len(), width.div_ceil(limit));
+        let first = times[0];
+        let total: std::time::Duration = times.iter().sum();
+        times[1..].sort_unstable();
+        println!(
+            "callers={seen} limit={limit} pages={} first_ms={:.3} next_median_us={:.3} total_ms={:.3}",
+            times.len(),
+            first.as_secs_f64() * 1000.0,
+            times[times.len() / 2].as_secs_f64() * 1e6,
+            total.as_secs_f64() * 1000.0
+        );
+    }
+}
+
 fn main() {
     if let Some(root) = std::env::args_os().nth(1) {
         return typescript(std::path::Path::new(&root));
@@ -175,4 +239,5 @@ fn main() {
     benchmark(128, 4096, false);
     benchmark(512, 0, false);
     benchmark(128, 0, true);
+    paginated_callers();
 }

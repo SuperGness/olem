@@ -307,8 +307,9 @@ impl LocalIndex {
     fn graph(&self) -> Arc<olem_proto::SegmentedSemanticGraph> {
         self.graph
             .get_or_init(|| {
-                let csr = olem_proto::CsrSemanticGraph::from_snapshots(&self.snapshots);
-                Arc::new(olem_proto::SegmentedSemanticGraph::from_legacy_csr(&csr))
+                Arc::new(olem_proto::SegmentedSemanticGraph::from_indexed_snapshots(
+                    &self.snapshots,
+                ))
             })
             .clone()
     }
@@ -669,7 +670,13 @@ impl SdkBridge {
         self.explore_req(req)
     }
 
-    fn callers_json(&self, method: &str, arg_json: &str, options: Option<&str>) -> Result<String> {
+    fn callers_json(
+        &self,
+        method: &str,
+        arg_json: &str,
+        options: Option<&str>,
+        render: impl FnOnce(&mut olem_proto::ImpactResponse, &olem_proto::CallQuery) -> Result<String>,
+    ) -> Result<String> {
         self.bump_call()?;
         let mut val: serde_json::Value = serde_json::from_str(arg_json)?;
         if let Some(symbol) = val.as_str() {
@@ -715,6 +722,9 @@ impl SdkBridge {
             "depth",
             "direction",
             "limit",
+            "cursor",
+            "includeTotal",
+            "include_total",
             "scope",
             "includeTests",
             "includeGenerated",
@@ -797,7 +807,7 @@ impl SdkBridge {
             match self.send_daemon(&DaemonRequest::Impact(req))? {
                 DaemonResponse::Impact(mut resp) => {
                     if let Some(q) = query {
-                        return resp.call_json(usize::MAX, &q);
+                        return render(&mut resp, &q);
                     }
                     if let Some((expand, limit)) = tests {
                         return olem_graph::related_tests(&resp, expand, limit);
@@ -818,7 +828,7 @@ impl SdkBridge {
                 &index.freshness,
                 olem_firewall::redact_secrets_keep_lines,
             )?;
-            return resp.call_json(usize::MAX, query);
+            return render(&mut resp, query);
         }
         let mut resp = analyze_impact(ImpactInput {
             worktree_root: &self.worktree_root,
@@ -1318,7 +1328,12 @@ fn execute_worker_envelope_at(
         eval_armed: AtomicBool::new(false),
         interrupted: AtomicBool::new(false),
     });
-    let (output, truncated, error) = match run_script(&bridge, &js_code, max_output_bytes) {
+    let (output, truncated, error) = match run_script(
+        &bridge,
+        &js_code,
+        max_output_bytes,
+        envelope.request.host_envelope_cap,
+    ) {
         Ok((output, truncated)) => (output, truncated, None),
         Err((error, truncated)) => (String::new(), truncated, Some(error)),
     };
@@ -1376,6 +1391,7 @@ fn run_script(
     bridge: &Arc<SdkBridge>,
     code: &str,
     limit: usize,
+    host_cap: Option<usize>,
 ) -> Result<(String, bool), (String, bool)> {
     let rt = Runtime::new_with_alloc(QuotaRustAllocator::new(Arc::clone(&bridge.counters)))
         .map_err(|e| (format!("failed to initialize QuickJS runtime: {e}"), false))?;
@@ -1391,7 +1407,7 @@ fn run_script(
     let ctx = JsContext::full(&rt)
         .map_err(|e| (format!("failed to initialize fresh JS context: {e}"), false))?;
     ctx.with(|ctx| {
-        let drain_logs = install_readonly_sdk(&ctx, bridge, limit)
+        let (drain_logs, direct_page) = install_readonly_sdk(&ctx, bridge, limit, host_cap)
             .map_err(|e| (format!("failed to install olem SDK: {e}"), false))?;
         if bridge.expired() {
             return Err(("interrupted before script eval".into(), false));
@@ -1409,6 +1425,14 @@ fn run_script(
                 ));
             }
             let value = if value.is_undefined() { drain_logs.call(())? } else { value };
+            if value.is_proxy()
+                && let Some(page) = direct_page.call::<_, Option<Object>>((&value,))?
+            {
+                if let Some(error) = page.get::<_, Option<String>>("error")? {
+                    return Err(throw_js_error(&ctx, error));
+                }
+                return Ok((page.get("json")?, false));
+            }
             serialize_bounded(&ctx, &serializer, value, limit, false)
         }).map_err(|err| {
             let caught = ctx.catch();
@@ -1507,11 +1531,78 @@ fn sdk_slice<'js>(
     sdk_result(ctx, bridge.slice_json(&path, line_or_start, None))
 }
 
+// Only oversized call pages need a continuation. Compile the tracker on first
+// use and wrap children on access, without scanning or copying the whole page.
+fn track_call_page<'js>(
+    ctx: &Ctx<'js>,
+    api: Object<'js>,
+    value: Value<'js>,
+    direct: Result<String>,
+) -> rquickjs::Result<Value<'js>> {
+    const FACTORY: &str = r#"((api, isProxy) => {
+        'use strict';
+        const { get, own, ProxyCtor, hasOwn, store } = api;
+        return function track(root, json, error) {
+            let clean = true;
+            function changed() {
+                clean = false;
+                delete handler.get;
+                delete handler.getOwnPropertyDescriptor;
+            }
+            // Until the first edit, only this tracker can introduce a proxy
+            // into parsed JSON. Store it in place so repeated reads agree.
+            function child(target, key, value) {
+                if (value !== null && typeof value === 'object' && !isProxy(value)) {
+                    value = new ProxyCtor(value, handler);
+                    target[key] = value;
+                }
+                return value;
+            }
+            const handler = {
+                __proto__: null,
+                get(target, key, receiver) {
+                    if (!hasOwn(target, key)) return get(target, key, receiver);
+                    const value = target[key];
+                    return typeof value === 'object' ? child(target, key, value) : value;
+                },
+                getOwnPropertyDescriptor(target, key) {
+                    const d = own(target, key);
+                    if (d) d.value = child(target, key, d.value);
+                    return d;
+                },
+                // Leave the traps undefined so QuickJS performs the original
+                // operation itself, including writes to Array.length.
+                get set() { changed(); },
+                get defineProperty() { changed(); },
+                get deleteProperty() { changed(); },
+                get setPrototypeOf() { changed(); },
+            };
+            const page = new ProxyCtor(root, handler);
+            store(page, { __proto__: null, json, error, clean: () => clean });
+            return page;
+        };
+    })"#;
+    let track: Function = if let Some(track) = api.get("track")? {
+        track
+    } else {
+        let is_proxy = Function::new(ctx.clone(), |v: Value<'js>| v.is_proxy())?;
+        let factory: Function = ctx.eval(FACTORY)?;
+        let track: Function = factory.call((api.clone(), is_proxy))?;
+        api.set("track", track.clone())?;
+        track
+    };
+    match direct {
+        Ok(json) => track.call((value, json)),
+        Err(error) => track.call((value, rquickjs::Null, error.to_string())),
+    }
+}
+
 fn install_readonly_sdk<'js>(
     ctx: &Ctx<'js>,
     bridge: &Arc<SdkBridge>,
     max_output_bytes: usize,
-) -> rquickjs::Result<Function<'js>> {
+    host_cap: Option<usize>,
+) -> rquickjs::Result<(Function<'js>, Function<'js>)> {
     let globals = ctx.globals();
     // Explicitly remove dynamic code execution entrypoints; no fs/net/process globals exist.
     let _ = globals.remove("eval");
@@ -1572,18 +1663,59 @@ fn install_readonly_sdk<'js>(
         }),
     )?;
 
+    // Capture intrinsics before user code, even when the tracker is loaded later.
+    let pages: Object = ctx.eval(
+        r#"(() => {
+            'use strict';
+            const pages = new WeakMap(), lookup = pages.get.bind(pages);
+            const object = Object.prototype, array = Array.prototype, proto = Object.getPrototypeOf;
+            const api = { __proto__: null, store: pages.set.bind(pages), get: Reflect.get,
+                own: Reflect.getOwnPropertyDescriptor, ProxyCtor: Proxy, hasOwn: Object.hasOwn };
+            function direct(page) {
+                const record = lookup(page);
+                // Inherited toJSON hooks also affect otherwise untouched pages.
+                if (record && record.clean() && proto(array) === object && !('toJSON' in array)) return record;
+            }
+            return { bind: fn => fn.bind(null, api), get: direct };
+        })()"#,
+    )?;
+    let bind: Function = pages.get("bind")?;
     for method in ["callers", "callees", "callChain", "callPath", "tests"] {
         let b = Arc::clone(bridge);
-        olem.set(
-            method,
-            Func::from(
-                move |ctx: Ctx<'js>, arg: Value<'js>, opts: Opt<Value<'js>>| {
-                    let raw = value_to_json_string(&ctx, arg)?;
-                    let opts = opts.0.map(|v| value_to_json_string(&ctx, v)).transpose()?;
-                    sdk_result(&ctx, b.callers_json(method, &raw, opts.as_deref()))
-                },
-            ),
+        let native = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, api: Object<'js>, arg: Value<'js>, opts: Opt<Value<'js>>| {
+                let raw = value_to_json_string(&ctx, arg)?;
+                let opts = opts.0.map(|v| value_to_json_string(&ctx, v)).transpose()?;
+                let mut direct = None;
+                let json = b
+                    .callers_json(method, &raw, opts.as_deref(), |resp, query| {
+                        let full = resp.call_json(usize::MAX, query)?;
+                        if resp.traversal.as_ref().unwrap().page.is_some() {
+                            // Reserve the fixed response fields, counters and current warnings.
+                            let mut cap = max_output_bytes;
+                            if let Some(host) = host_cap {
+                                let warnings =
+                                    olem_proto::json_frame::encoded_len(&*b.warnings.lock())?;
+                                cap = cap.min(host.saturating_sub(256 + warnings));
+                            }
+                            if full.len() > cap
+                                || olem_proto::json_frame::encoded_len(&full)? - 2 > cap
+                            {
+                                direct = Some(resp.call_json_for_script(cap, query, &full));
+                            }
+                        }
+                        Ok(full)
+                    })
+                    .map_err(|e| throw_js_error(&ctx, e))?;
+                let value = ctx.json_parse(json.as_bytes())?;
+                if let Some(direct) = direct {
+                    return track_call_page(&ctx, api, value, direct);
+                }
+                Ok::<_, JsError>(value)
+            },
         )?;
+        olem.set(method, bind.call::<_, Function>((native,))?)?;
     }
 
     let b = Arc::clone(bridge);
@@ -1694,7 +1826,10 @@ fn install_readonly_sdk<'js>(
             return function() {{ return buf.length > 0 ? buf.join('\n') : undefined; }};
         }})({log_limit})"#
     );
-    ctx.eval::<Function<'js>, _>(console_init.as_str())
+    Ok((
+        ctx.eval::<Function<'js>, _>(console_init.as_str())?,
+        pages.get("get")?,
+    ))
 }
 
 fn prepare_worker(reader: &mut impl BufRead) -> Result<WorkerEnvelope> {
@@ -2224,6 +2359,93 @@ mod tests {
         let r_undef = execute_worker_envelope(envelope("let x = 1;"), false, None);
         assert_eq!(r_undef.status, CodeModeStatus::Ok, "{r_undef:?}");
         assert_eq!(r_undef.output, "undefined");
+    }
+
+    #[test]
+    fn direct_call_pages_fit_the_wire_without_limiting_script_data() {
+        let dir = TempDirGuard::new("olem-call-pages").unwrap();
+        let mut source = String::from("export function pay() {}\n");
+        for n in 2..=41 {
+            source.push_str(&format!("export function f{n}() {{ pay(); }}\n"));
+        }
+        fs::write(dir.path().join("app.ts"), source).unwrap();
+        let run = |code: &str, limit| {
+            let mut req = worker_request(dir.path(), code);
+            req.request.max_output_bytes = Some(limit);
+            execute_worker_envelope(req, false, None)
+        };
+        let script = "return olem.callers('pay', {limit:40})";
+        let first = run(script, 1400);
+        assert_eq!(first.status, CodeModeStatus::Ok, "{first:?}");
+        assert!(!first.truncated);
+        assert!(olem_proto::json_frame::encoded_len(&first.output).unwrap() - 2 <= 1400);
+        let page: serde_json::Value = serde_json::from_str(&first.output).unwrap();
+        let rows = page["edges"].as_array().unwrap();
+        assert!(page["has_more"] == true && !rows.is_empty());
+        assert_eq!(page["returned"], rows.len());
+        let next = run(
+            &format!(
+                "return olem.callers('pay', {{cursor:{}}})",
+                page["next_cursor"]
+            ),
+            1400,
+        );
+        let next: serde_json::Value = serde_json::from_str(&next.output).unwrap();
+        assert_eq!(next["edges"][0]["from_line"], rows.len() + 2);
+        assert_eq!(run(&format!("{script}.edges.length"), 4).output, "40");
+        let inspected = run(
+            "globalThis.Proxy = null; Object.hasOwn = null; Reflect.get = null;
+             const other = olem.callers('pay', {limit:40});
+             const p = olem.callers('pay', {limit:40});
+             other.edges[39].hop = 9;
+             const row = Object.getOwnPropertyDescriptor(p.edges, '39').value;
+             if (row !== p.edges[39] || row.from_line !== 41) throw Error('row identity');
+             return p",
+            1400,
+        );
+        assert_eq!(inspected.output, first.output, "{inspected:?}");
+        let inherited = run(
+            "const p = olem.callers('pay', {limit:40});
+             Object.prototype.toJSON = () => 'custom'; return p",
+            1400,
+        );
+        assert_eq!(inherited.output, r#""custom""#);
+        let edited = run(
+            "const p = olem.callers('pay', {limit:40}); p.edges = []; return p",
+            1400,
+        );
+        let edited: serde_json::Value = serde_json::from_str(&edited.output).unwrap();
+        assert_eq!(edited["edges"], serde_json::json!([]));
+        // A write beyond the cutoff must invalidate the original continuation.
+        for edit in [
+            "p.has_more = false",
+            "delete p.next_cursor",
+            "p.edges.pop()",
+            "p.edges[34].from_line = 999",
+            "delete p.edges[34].from_file",
+            "p.edges[34] = p.edges[0]",
+            "Object.defineProperty(p.edges[34], 'hop', {value: 9})",
+            "Object.getOwnPropertyDescriptor(p.edges, '34').value.hop = 9",
+            "Object.setPrototypeOf(p.edges[34], {toJSON() {return 9}})",
+            "Object.defineProperty(p.edges, 'length', {value: 32})",
+            "Object.defineProperty(p.edges[34], 'hop', {get() {throw Error('past cutoff')}})",
+        ] {
+            let code = format!("const p = olem.callers('pay', {{limit:35}}); {edit}; return p");
+            let edited = run(&code, 1400);
+            assert_eq!(edited.status, CodeModeStatus::Ok, "{edit}: {edited:?}");
+            assert!(edited.truncated, "{edit}: {edited:?}");
+        }
+        let compact = run(
+            "const p = olem.callers('pay', {compact:true, limit:40});
+             const last = p.edges[39].from; last[2] = 999;
+             if (p.edges[39].from !== last) throw Error('lost row after write');
+             return p",
+            1400,
+        );
+        assert_eq!(compact.status, CodeModeStatus::Ok, "{compact:?}");
+        assert!(compact.truncated, "{compact:?}");
+        let too_small = run(script, 30);
+        assert!(too_small.error.unwrap().contains("output budget"));
     }
 
     #[test]

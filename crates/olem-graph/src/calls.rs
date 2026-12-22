@@ -14,6 +14,7 @@ use olem_proto::{
 
 use crate::impact::is_test_path;
 
+mod pages;
 mod paths;
 pub(crate) use paths::impact_paths;
 
@@ -510,6 +511,8 @@ type SiteKey = (String, String, usize, String, String, usize, EdgeKind, bool);
 struct Walk<'a> {
     graphs: &'a [Graph],
     query: &'a CallQuery,
+    limit: usize,
+    more: bool,
     scope: HashSet<&'a str>,
     overloads: HashMap<String, HashMap<String, Vec<usize>>>,
     analysis: CallAnalysis,
@@ -559,6 +562,7 @@ impl Walk<'_> {
     }
 
     fn truncate(&mut self, reason: &str) {
+        self.more |= reason != "visit_limit";
         self.analysis.truncated = true;
         self.analysis.incomplete(reason);
     }
@@ -637,6 +641,8 @@ impl Walk<'_> {
                 (
                     !e.source.is_exact(),
                     e.source == EdgeSource::DynamicCandidate,
+                    e.kind as u8,
+                    e.source as u8,
                 )
             };
             (
@@ -646,6 +652,8 @@ impl Walk<'_> {
                 a.to_line,
                 &a.to_symbol,
                 key(a),
+                &a.from_symbol,
+                &a.detail,
             )
                 .cmp(&(
                     &b.from_file,
@@ -654,6 +662,8 @@ impl Walk<'_> {
                     b.to_line,
                     &b.to_symbol,
                     key(b),
+                    &b.from_symbol,
+                    &b.detail,
                 ))
         });
         edges
@@ -694,7 +704,7 @@ impl Walk<'_> {
         } else if edge.kind != EdgeKind::Calls && !(contract && self.query.include_contracts) {
             if fresh {
                 self.analysis.references += 1;
-                if self.result.references.len() < self.query.limit {
+                if self.result.references.len() < self.limit {
                     self.result.references.push(CallStep {
                         hop,
                         edge,
@@ -727,7 +737,7 @@ impl Walk<'_> {
                     } else {
                         "dynamic_dispatch"
                     });
-                if self.result.candidates.len() < self.query.limit {
+                if self.result.candidates.len() < self.limit {
                     self.result.candidates.push(edge);
                 } else {
                     self.truncate("candidate_limit");
@@ -799,15 +809,15 @@ impl Walk<'_> {
                             }
                             self.result.edges.reverse();
                             self.result.path_found = Some(true);
-                            if self.result.edges.len() > self.query.limit {
-                                self.result.edges.truncate(self.query.limit);
+                            if self.result.edges.len() > self.limit {
+                                self.result.edges.truncate(self.limit);
                                 self.truncate("result_limit");
                             }
                             return;
                         }
                     } else {
                         if fresh {
-                            if self.result.edges.len() == self.query.limit {
+                            if self.result.edges.len() == self.limit {
                                 self.truncate("result_limit");
                                 return;
                             }
@@ -819,7 +829,10 @@ impl Walk<'_> {
                     }
                     next_level.push((next, incoming));
                 }
-                if self.remaining == 0 && (i + 1 < level.len() || !next_level.is_empty()) {
+                if self.remaining == 0
+                    && (i + 1 < level.len()
+                        || (depth + 1 < self.query.depth && !next_level.is_empty()))
+                {
                     self.truncate("visit_limit");
                     return;
                 }
@@ -837,17 +850,18 @@ impl Walk<'_> {
 
 /// Analyze snapshots alone, without worktree diagnostics.
 pub fn analyze_calls(graphs: &[Graph], request: &ImpactRequest) -> Result<ImpactResponse> {
-    analyze_indexed_calls(graphs, request, None)
+    analyze_indexed_calls(graphs, request, request.worktree_root.as_deref(), None)
 }
 
-fn analyze_indexed_calls(
-    graphs: &[Graph],
-    request: &ImpactRequest,
-    freshness: Option<&crate::IndexFreshness>,
-) -> Result<ImpactResponse> {
-    request.validate_calls()?;
+struct Scan {
+    analysis: CallAnalysis,
+    result: CallTraversal,
+    visited: Arc<[String]>,
+    more: bool,
+}
+
+fn scan(graphs: &[Graph], request: &ImpactRequest, limit: usize, track_files: bool) -> Scan {
     let query = request.calls.as_ref().expect("call query");
-    let started = Instant::now();
     let paths = normalized_targets(&request.paths);
     let scope = normalized_targets(&query.scope);
     let mut analysis = CallAnalysis {
@@ -889,6 +903,8 @@ fn analyze_indexed_calls(
     let mut walk = Walk {
         graphs,
         query,
+        limit,
+        more: false,
         scope: scope.iter().map(|s| s.trim_end_matches('/')).collect(),
         analysis,
         remaining: MAX_VISITS,
@@ -916,6 +932,33 @@ fn analyze_indexed_calls(
             }
         }
     }
+    Scan {
+        analysis: walk.analysis,
+        result: walk.result,
+        visited: if track_files {
+            walk.overloads.into_keys().collect()
+        } else {
+            Arc::default()
+        },
+        more: walk.more,
+    }
+}
+
+fn analyze_indexed_calls(
+    graphs: &[Graph],
+    request: &ImpactRequest,
+    root: Option<&std::path::Path>,
+    freshness: Option<&crate::IndexFreshness>,
+) -> Result<ImpactResponse> {
+    request.validate_calls()?;
+    let query = request.calls.as_ref().expect("call query");
+    let started = Instant::now();
+    let track_files = freshness.is_some_and(|f| !f.stale.is_empty());
+    let mut walk = if query.to.is_some() || query.to_id.is_some() {
+        scan(graphs, request, query.limit, track_files)
+    } else {
+        pages::query(graphs, request, root, track_files)?
+    };
     for step in &walk.result.edges {
         if step.edge.kind == EdgeKind::Calls {
             count(&mut walk.analysis, &step.edge);
@@ -930,9 +973,7 @@ fn analyze_indexed_calls(
         ..Default::default()
     };
     if let Some(freshness) = freshness {
-        // An unsuccessful path has no output edges. The overload cache already
-        // records every file whose nodes the traversal resolved along the way.
-        freshness.annotate_with_visits(request, &mut response, walk.overloads.keys());
+        freshness.annotate_with_visits(request, &mut response, walk.visited.iter());
     }
     Ok(response)
 }
@@ -952,7 +993,7 @@ pub fn query_calls(
         let csr = olem_proto::CsrSemanticGraph::from_snapshots([&snapshot]);
         graphs.push(Arc::new(SegmentedSemanticGraph::from_legacy_csr(&csr)));
     }
-    let mut response = analyze_indexed_calls(&graphs, request, Some(freshness))?;
+    let mut response = analyze_indexed_calls(&graphs, request, Some(root), Some(freshness))?;
     if query
         .include_source
         .unwrap_or(query.format == olem_proto::CallFormat::Detailed)

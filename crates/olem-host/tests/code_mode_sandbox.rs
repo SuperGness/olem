@@ -510,6 +510,173 @@ async fn index_warnings_follow_the_files_visited_by_the_query_in_both_backends()
 }
 
 #[tokio::test]
+async fn call_sdk_cursors_work_across_workers_and_daemon_requests() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(
+        root.join("flow.ts"),
+        "export function left() {}\nexport function right() {}\n\
+         export function middle() { left(); right(); }\n\
+         export function first() { middle(); }\nexport function second() { middle(); }\n",
+    );
+    let first = r#"
+        return ['callers','callees','callChain'].map(method => {
+            const p = olem[method]('middle', {limit:1, compact:true, includeTotal:true});
+            return [p.edges[0].from[0], p.edges[0].to[0], p.returned, p.total, p.has_more, p.next_cursor];
+        });
+    "#;
+    let second = r#"
+        return ['callers','callees','callChain'].map((method,i) => {
+            const p = olem[method]('middle', {cursor:previous[i][5]});
+            return [p.edges.map(e=>[e.from_symbol,e.to_symbol]), p.has_more, 'next_cursor' in p];
+        });
+    "#;
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let sock = root.join("pages.sock");
+    let task = start_daemon(engine.clone(), &sock, 30).await;
+    for socket in [None, Some(sock.as_path())] {
+        let run = async |code: String| {
+            let response = engine
+                .code_mode(
+                    CodeModeRequest {
+                        worktree_root: Some(root.clone()),
+                        code,
+                        ..deadlines(12_000, 13_000)
+                    },
+                    socket,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status, CodeModeStatus::Ok, "{response:?}");
+            serde_json::from_str::<serde_json::Value>(&response.output).unwrap()
+        };
+        let previous = run(first.into()).await;
+        for (i, (from, to, total)) in [
+            ("first", "middle", 2),
+            ("middle", "left", 2),
+            ("first", "middle", 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = previous[i].as_array().unwrap();
+            assert_eq!(
+                row[..5],
+                *serde_json::json!([from, to, 1, total, true])
+                    .as_array()
+                    .unwrap()
+            );
+            assert!(row[5].is_string());
+        }
+        let next = run(format!("const previous = {previous}; {second}")).await;
+        assert_eq!(
+            next,
+            serde_json::json!([
+                [[["second", "middle"]], false, false],
+                [[["middle", "right"]], false, false],
+                [
+                    [
+                        ["second", "middle"],
+                        ["middle", "left"],
+                        ["middle", "right"]
+                    ],
+                    false,
+                    false
+                ]
+            ])
+        );
+    }
+    stop_daemon(&sock, task).await;
+}
+
+#[tokio::test]
+async fn call_sdk_mcp_resumes_at_the_last_delivered_edge_and_rejects_stale_pages() {
+    use serde_json::{Value, json};
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("flow.ts");
+    let mut source = String::from("export function pay() {}\n");
+    for line in 2..=609 {
+        source.push_str(&format!("export function caller{line}() {{ pay(); }}\n"));
+    }
+    fs::write(&path, &source).unwrap();
+    let server = olem_host::OlemMcpServer::direct(OlemEngine::open(&root).unwrap());
+    let mut request = json!({"symbols":["pay"], "calls":{"limit":512, "include_total":true}});
+    let mut lines = Vec::new();
+    loop {
+        let raw = server
+            .invoke_tool_json("olem_impact", request.clone())
+            .await
+            .unwrap();
+        let page: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(page["total"], 608);
+        let edges = page["edges"].as_array().unwrap();
+        assert!(!edges.is_empty() && edges.len() < 512);
+        assert_eq!(page["returned"], edges.len());
+        lines.extend(edges.iter().map(|e| e["from_line"].as_u64().unwrap()));
+        assert!(lines.len() <= 608);
+        if page["has_more"] == false {
+            break;
+        }
+        request["calls"]["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(lines.into_iter().eq(2..=609));
+    fs::write(&path, source.replace("caller2()", "changedCaller()")).unwrap();
+    let err = server
+        .invoke_tool_json("olem_impact", request)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stale call cursor"), "{err}");
+}
+
+#[tokio::test]
+async fn call_sdk_direct_return_respects_the_host_envelope() {
+    use serde_json::{Value, json};
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let mut source = String::from("export function pay() {}\n");
+    for line in 2..=101 {
+        source.push_str(&format!("export function caller{line}() {{ pay(); }}\n"));
+    }
+    fs::write(root.join("pay.ts"), source).unwrap();
+    let server = olem_host::OlemMcpServer::direct_with_options(
+        OlemEngine::open(&root).unwrap(),
+        olem_proto::OlemMode::Full,
+        olem_proto::HostKind::Dsh,
+    );
+    let mut cursor = Value::Null;
+    let mut expected = 2;
+    loop {
+        let code =
+            format!("return olem.callers('pay', {{limit:100,compact:true,cursor:{cursor}}})");
+        let raw = server
+            .invoke_tool_json(
+                "olem_code_mode",
+                json!({"code":code,"max_output_bytes":30000}),
+            )
+            .await
+            .unwrap();
+        assert!(raw.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+        let response: CodeModeResponse = serde_json::from_str(&raw).unwrap();
+        assert!(!response.truncated, "{response:?}");
+        let page: Value = serde_json::from_str(&response.output).unwrap();
+        let rows = page["edges"].as_array().unwrap();
+        assert_eq!(page["returned"], rows.len());
+        assert!(!rows.is_empty() && rows.len() < 100);
+        for item in rows {
+            assert_eq!(item["from"][2], expected);
+            expected += 1;
+        }
+        if page["has_more"] == false {
+            break;
+        }
+        cursor = page["next_cursor"].clone();
+        assert!(cursor.is_string());
+    }
+    assert_eq!(expected, 102);
+}
+
+#[tokio::test]
 async fn call_sdk_resolves_directed_paths_and_disambiguates_identical_method_names() {
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

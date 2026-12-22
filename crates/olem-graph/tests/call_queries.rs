@@ -883,3 +883,6 @@ fn traversal_filters_and_output_budget_are_explicit() {
     );
     assert_eq!(limited.traversal.unwrap().edges.len(), 1);
 }
+
+#[path = "call_queries/pagination.rs"]
+mod pagination;

@@ -1643,6 +1643,9 @@ pub struct CodeModeRequest {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<usize>,
+    /// Supplied by the host for direct call pages that need a continuation cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_envelope_cap: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coop_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

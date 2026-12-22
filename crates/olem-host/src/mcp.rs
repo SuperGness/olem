@@ -4916,6 +4916,7 @@ impl OlemMcpServer {
                     .map(|entry| entry.view.clone())
                     .collect();
                 let user_max_bytes = req.max_output_bytes;
+                req.host_envelope_cap = host_cap;
                 if user_max_bytes.is_none_or(|u| u <= olem_sandbox::worker::MAX_OUTPUT_BYTES) {
                     let base_gen = user_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
                     req.max_output_bytes = Some(match host_cap {

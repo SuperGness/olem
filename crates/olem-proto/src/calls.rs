@@ -1,6 +1,7 @@
 use crate::{ImpactRequest, ImpactResponse, SemanticEdge};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,6 +29,10 @@ pub struct CallQuery {
     pub direction: CallDirection,
     pub depth: usize,
     pub limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(alias = "includeTotal", skip_serializing_if = "std::ops::Not::not")]
+    pub include_total: bool,
     pub scope: Vec<String>,
     pub format: CallFormat,
     pub compact: bool,
@@ -63,6 +68,8 @@ impl Default for CallQuery {
             direction: CallDirection::Callers,
             depth: 1,
             limit: 64,
+            cursor: None,
+            include_total: false,
             format: CallFormat::Normal,
             compact: false,
             max_tokens: None,
@@ -106,6 +113,10 @@ impl ImpactRequest {
             "compact conflicts with detailed format"
         );
         ensure!(q.max_tokens != Some(0), "max_tokens must be positive");
+        ensure!(
+            (q.cursor.is_none() && !q.include_total) || (q.to.is_none() && q.to_id.is_none()),
+            "cursor and include_total are not supported for call paths"
+        );
         ensure!(
             q.to.is_some()
                 || q.to_id.is_some()
@@ -224,8 +235,52 @@ pub struct CallStep {
     pub edge: SemanticEdge,
 }
 
+/// Internal page state travels with the daemon response. Only the renderer knows
+/// how many items will fit after source previews and the host's output budget.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CallPage {
+    key: [u8; 32],
+    pub start: [usize; 3],
+    pub has_more: bool,
+    pub total: Option<usize>,
+}
+
+impl CallPage {
+    pub fn new(key: [u8; 32], cursor: Option<&str>) -> Result<Self> {
+        let mut page = Self {
+            key,
+            start: [0; 3],
+            has_more: false,
+            total: None,
+        };
+        if let Some(cursor) = cursor {
+            let mut parts = cursor.split('.');
+            for offset in &mut page.start {
+                *offset = parts
+                    .next()
+                    .and_then(|part| part.parse::<u16>().ok())
+                    .ok_or_else(|| anyhow::anyhow!("invalid call cursor"))?
+                    as usize;
+            }
+            ensure!(
+                page.start != [0; 3] && page.encode(page.start) == cursor,
+                "invalid or stale call cursor: query or index changed, restart from the first page"
+            );
+        }
+        Ok(page)
+    }
+
+    fn encode(&self, [edges, references, candidates]: [usize; 3]) -> String {
+        let positions = format!("{edges}.{references}.{candidates}");
+        let tag = blake3::keyed_hash(&self.key, positions.as_bytes()).to_hex();
+        format!("{positions}.{}", &tag[..24])
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CallTraversal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<CallPage>,
     pub edges: Vec<CallStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<CallStep>,
@@ -236,6 +291,42 @@ pub struct CallTraversal {
 }
 
 impl CallTraversal {
+    pub fn next_cursor(&self) -> Option<String> {
+        let page = self.page.as_ref().filter(|p| p.has_more)?;
+        let [edges, references, candidates] = page.start;
+        Some(page.encode([
+            edges + self.edges.len(),
+            references + self.references.len(),
+            candidates + self.candidates.len(),
+        ]))
+    }
+
+    /// Keep a nonempty prefix of the last remaining list. An empty page would
+    /// give the caller its input cursor again and could never make progress.
+    fn trim_items(&mut self, allowed: usize, size: usize) -> Result<()> {
+        let count = self.edges.len() + self.references.len() + self.candidates.len();
+        if let Some(page) = &mut self.page {
+            ensure!(
+                count > 1,
+                "one call result exceeds the output budget, raise the budget or use compact output"
+            );
+            page.has_more = true;
+        }
+        let minimum = |len| usize::from(self.page.is_some() && len == count);
+        if !self.references.is_empty() {
+            let n = self.references.len();
+            self.references.truncate((n / 2).max(minimum(n)));
+        } else if !self.candidates.is_empty() {
+            let n = self.candidates.len();
+            self.candidates.truncate((n / 2).max(minimum(n)));
+        } else {
+            let n = self.edges.len();
+            let fit = (n as u128 * allowed as u128 / size as u128) as usize;
+            self.edges.truncate(fit.max(minimum(n)));
+        }
+        Ok(())
+    }
+
     /// A resolved path has up to 16 ordered steps and one candidate per end.
     /// Charge only the JSON we remove, then recheck the complete response.
     /// A token-only overflow removes one item before recounting.
@@ -305,12 +396,27 @@ impl ImpactResponse {
     /// MCP and Code Mode expose the same ordered walk. Keep JSON valid even
     /// when a host's inline budget cannot fit all the call sites.
     pub fn call_json(&mut self, cap: usize, query: &CallQuery) -> Result<String> {
-        #[derive(Serialize)]
-        struct Output<'a> {
-            analysis: &'a CallAnalysis,
-            #[serde(flatten)]
-            traversal: &'a CallTraversal,
-        }
+        self.render_call_page(cap, query, None)
+    }
+
+    /// Reuse the page already rendered for JavaScript when fitting its escaped
+    /// JSON into the tool response. Only shorter continuations need rendering.
+    pub fn call_json_for_script(
+        &mut self,
+        cap: usize,
+        query: &CallQuery,
+        full: &str,
+    ) -> Result<String> {
+        self.render_call_page(cap, query, Some(full))
+    }
+
+    fn render_call_page(
+        &mut self,
+        cap: usize,
+        query: &CallQuery,
+        mut script_page: Option<&str>,
+    ) -> Result<String> {
+        let escaped = script_page.is_some();
         let cap = query
             .max_tokens
             .map_or(cap, |tokens| cap.min(tokens.saturating_mul(4)));
@@ -321,18 +427,20 @@ impl ImpactResponse {
             "call query metadata exceeds the output budget, narrow the selector";
         let found_path = traversal.path_found == Some(true);
         loop {
-            let json = if compact {
-                compact_json(analysis, traversal)?
-            } else {
-                serde_json::to_string(&Output {
-                    analysis,
-                    traversal,
-                })?
+            let json = match script_page.take() {
+                Some(full) => Cow::Borrowed(full),
+                None => Cow::Owned(render_calls(analysis, traversal, compact)?),
             };
             // Keep the existing transport ceiling. Only initialize the offline
             // vocabulary when a token limit could actually be exceeded.
             let mut allowed = cap;
-            if json.len() <= cap
+            if json.len() <= cap && escaped {
+                let size = crate::json_frame::encoded_len(&json)? - 2;
+                if size > cap {
+                    allowed = json.len() * cap / size;
+                }
+            }
+            if json.len() <= allowed
                 && let Some(limit) = query.max_tokens.filter(|&n| n < json.len())
             {
                 static ENCODER: std::sync::LazyLock<tiktoken::CoreBpe> =
@@ -343,7 +451,7 @@ impl ImpactResponse {
                 }
             }
             if json.len() <= allowed {
-                return Ok(json);
+                return Ok(json.into_owned());
             }
             analysis.truncated = true;
             analysis.incomplete("output_budget");
@@ -354,23 +462,15 @@ impl ImpactResponse {
             {
                 // The count still identifies a stale result if examples do not fit.
                 status.scip_stale_files.pop();
-            } else if !traversal.references.is_empty() {
-                traversal
-                    .references
-                    .truncate(traversal.references.len() / 2);
-            } else if !traversal.candidates.is_empty() {
-                traversal
-                    .candidates
-                    .truncate(traversal.candidates.len() / 2);
+            } else if !traversal.references.is_empty()
+                || !traversal.candidates.is_empty()
+                || (!found_path && !traversal.edges.is_empty())
+            {
+                traversal.trim_items(allowed, json.len())?;
             } else if found_path {
                 ensure!(
                     traversal.trim_path(analysis, compact, json.len().saturating_sub(cap))?,
                     TOO_SMALL
-                );
-            } else if !traversal.edges.is_empty() {
-                traversal.edges.truncate(
-                    ((traversal.edges.len() as u128 * allowed as u128) / json.len() as u128)
-                        as usize,
                 );
             } else if let Some(t) = analysis
                 .targets
@@ -521,24 +621,51 @@ impl<'a> From<&'a CallStep> for CompactSite<'a> {
     }
 }
 
-fn compact_json(analysis: &CallAnalysis, walk: &CallTraversal) -> Result<String> {
+fn render_calls(analysis: &CallAnalysis, walk: &CallTraversal, compact: bool) -> Result<String> {
     #[derive(Serialize)]
-    struct Compact<'a> {
+    struct PageInfo {
+        returned: usize,
+        has_more: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
+    }
+    #[derive(Serialize)]
+    struct Output<'a> {
         analysis: &'a CallAnalysis,
-        edges: Vec<CompactSite<'a>>,
+        edges: Edges<'a>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         references: &'a Vec<CallStep>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         candidates: &'a Vec<SemanticEdge>,
         #[serde(skip_serializing_if = "Option::is_none")]
         path_found: Option<bool>,
+        #[serde(flatten)]
+        page: Option<PageInfo>,
     }
-    let edges = walk.edges.iter().map(CompactSite::from).collect();
-    Ok(serde_json::to_string(&Compact {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Edges<'a> {
+        Normal(&'a [CallStep]),
+        Compact(Vec<CompactSite<'a>>),
+    }
+    let edges = if compact {
+        Edges::Compact(walk.edges.iter().map(CompactSite::from).collect())
+    } else {
+        Edges::Normal(&walk.edges)
+    };
+    Ok(serde_json::to_string(&Output {
         analysis,
         edges,
         references: &walk.references,
         candidates: &walk.candidates,
         path_found: walk.path_found,
+        page: walk.page.as_ref().map(|page| PageInfo {
+            returned: walk.edges.len(),
+            has_more: page.has_more,
+            next_cursor: walk.next_cursor(),
+            total: page.total,
+        }),
     })?)
 }

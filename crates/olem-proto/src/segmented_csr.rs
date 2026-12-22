@@ -11,7 +11,7 @@ use crate::{
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 type SegEdgeKey = u64;
 type ReversePostingMap = ChunkedVec<Arc<[SegEdgeKey]>>;
@@ -212,6 +212,7 @@ impl LoadedSegment {
 /// Supports `O(dirty_files)` incremental updates and `O(1)` reverse caller lookups.
 #[derive(Debug, Clone)]
 pub struct SegmentedSemanticGraph {
+    revision: OnceLock<[u8; 32]>,
     interner: Arc<RwLock<ArenaBuilder>>,
     seg_by_seq: ChunkedVec<Option<Arc<LoadedSegment>>>,
     file_to_seq: ChunkedVec<Option<u32>>,
@@ -623,6 +624,7 @@ impl SegmentedGraphBuilder {
         let (rev_tail, rev_file, implementation_count) =
             build_reverse_indices(&self.interner.arena, &seg_by_seq);
         SegmentedSemanticGraph {
+            revision: OnceLock::new(),
             interner: Arc::new(RwLock::new(self.interner)),
             seg_by_seq,
             file_to_seq: ChunkedVec::from_vec(self.file_to_seq_vec),
@@ -662,6 +664,24 @@ impl SegmentedSemanticGraph {
     #[inline]
     pub fn next_db_seq(&self) -> i64 {
         self.next_db_seq
+    }
+
+    /// Bind resumable queries to this immutable graph, including segment order.
+    /// A legacy CSR has no stored per-file digest. Compute those only on demand.
+    pub fn revision(&self) -> &[u8; 32] {
+        self.revision.get_or_init(|| {
+            let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+            let mut hash = blake3::Hasher::new();
+            for seg in self.seg_by_seq.iter().flatten() {
+                if seg.segment_hash.is_empty() {
+                    let encoded = seg.encode(&g.arena).expect("nonempty legacy segment");
+                    hash.update(encoded.segment_hash.as_bytes());
+                } else {
+                    hash.update(seg.segment_hash.as_bytes());
+                }
+            }
+            *hash.finalize().as_bytes()
+        })
     }
 
     pub fn build_and_encode_snapshot(
@@ -711,6 +731,21 @@ impl SegmentedSemanticGraph {
             builder.push_segment(&file_path, db_seq, &stored_hash, &blob)?;
         }
         Ok(builder.finish())
+    }
+
+    /// The standalone worker already has the input stamps of each complete
+    /// language index. Reuse them instead of re-encoding every file for a cursor.
+    pub fn from_indexed_snapshots(snapshots: &[SemanticIndexSnapshot]) -> Self {
+        let csr = CsrSemanticGraph::from_snapshots(snapshots);
+        let mut graph = Self::from_legacy_csr(&csr);
+        let mut hash = blake3::Hasher::new();
+        for snapshot in snapshots {
+            for field in [&snapshot.lang, &snapshot.config_hash, &snapshot.tree_stamp] {
+                hash.update(field.as_bytes()).update(&[0]);
+            }
+        }
+        graph.revision = OnceLock::from(*hash.finalize().as_bytes());
+        graph
     }
 
     pub fn from_legacy_csr(csr: &CsrSemanticGraph) -> Self {
@@ -810,6 +845,7 @@ impl SegmentedSemanticGraph {
         }));
 
         let mut next_graph = self.clone();
+        next_graph.revision = OnceLock::new();
         let mut upserts = Vec::new();
         let mut deletes = Vec::new();
         let mut reused_segments = 0;
@@ -1742,6 +1778,7 @@ mod tests {
             .collect();
         let reloaded =
             SegmentedSemanticGraph::from_stored_segments(rows, seg.next_db_seq()).unwrap();
+        assert_eq!(seg.revision(), reloaded.revision());
 
         let queries: Vec<(Vec<String>, Vec<String>, Vec<String>)> = vec![
             (vec!["A.run.".into()], vec![], vec![]),
@@ -1800,6 +1837,7 @@ mod tests {
         };
 
         let (prev_exports, next_seg, plan) = reloaded.apply_delta(&delta, false);
+        assert_ne!(reloaded.revision(), next_seg.revision());
         assert_eq!(prev_exports, vec![mk_export("mid.rs", "B::mid", 1)]);
         assert_eq!(plan.upserts.len(), 2);
         assert_eq!(plan.deletes, vec!["alt.rs".to_string()]);

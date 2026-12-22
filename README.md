@@ -192,7 +192,7 @@ MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出�
 ```
 
 - `file` 或 `paths` 限定起点定义，`toFile` 限定终点。用 `scope: ["src", "lib"]` 限制整条链的范围。可将 `includeTests`、`includeGenerated`、`includeDependencies` 设为 `false`，按路径排除测试、生成代码或依赖目录。
-- `callers` 和 `callees` 分别向上、向下查询。`both` 从同一起点分别向两个方向查找。深度范围为 1 到 16，单向查询默认 1 层，`callChain` 默认 3 层，`callPath` 默认 8 层。`limit` 限制返回数量，默认 64，最大 512。
+- `callers` 和 `callees` 分别向上、向下查询。`both` 从同一起点分别向两个方向查找。深度范围为 1 到 16，单向查询默认 1 层，`callChain` 默认 3 层，`callPath` 默认 8 层。`limit` 默认 64，最大 512。列表查询按页应用这个上限，`callPath` 仍只返回一条路径。
 - `analysis.targets` 记录符号定位状态。出现 `ambiguous` 时，可将候选项中 `id=` 后的完整值直接传回 `olem_impact` 的 `symbols`，也可用 `symbols: ["src/payments.ts#PaymentService.pay"]` 限定文件。完整 ID 还会核对定义行号和签名，定义移动或签名改变后需要重新查询。
 - 在 Code Mode 中可用 `olem.callees({ symbolId: id })` 或 `signature` 选择定义。路径查询也可用 `fromId` 和 `toId`。
 - `analysis.index_status` 只在有提示时出现。`scip_stale_count` 统计本次涉及的过期或缺失文件，`scip_stale_files` 最多列出 3 个示例，`scip_stale_elsewhere` 只统计其他文件。出现 `stale_scip` 时，重新生成外部 SCIP 索引可刷新精确调用关系。`watcher` 说明文件监听被关闭、无法启动或已停止，Olem 仍会按需校验文件。
@@ -204,6 +204,25 @@ MCP 的 `olem_impact` 接受同样的查询。下面的请求从一个定义出�
 TypeScript 支持类继承、泛型成员返回值、JSDoc 参数和返回类型，以及定时器、Promise 和事件注册中的具名回调。容器传入类或泛型参数时可定位候选类型。PHP 可从 `app(Service::class)` 和 `$container->get(Service::class)` 推断类型。Java 可识别 `getBean(Service.class)` 等调用。参数数量相同的重载只有在实参类型与签名唯一匹配时才会选中，无法确认的调用保留为候选。
 
 Rust 分析器会识别 `assert_eq!`、`debug_assert!`、`matches!`、`vec!` 和 `println!` 等常见宏参数中的调用，保留原始行号。它不会展开任意自定义宏。`olem_impact` 会结合 `Cargo.toml`、目标入口和 `mod` 声明推荐测试。例如，库通过 `mod runtime_tests;` 引入 `src/runtime_tests.rs` 时，可用 `cargo test --lib runtime_tests::` 运行该模块。只有确认存在对应的集成测试目标时才会推荐 `--test`。
+
+#### 分页查询调用关系
+
+`callers`、`callees` 和 `callChain` 支持游标分页。下面的 Code Mode 示例逐页统计调用位置，不需要把所有结果放进模型上下文。
+
+```ts
+const options = { depth: 1, limit: 100, compact: true, includeTests: false }
+let page = olem.callers("PaymentService.pay", options)
+let count = page.returned
+while (page.has_more) {
+  page = olem.callers("PaymentService.pay", { ...options, cursor: page.next_cursor })
+  count += page.returned
+}
+return { count, analysis: page.analysis }
+```
+
+- 只查看一页时可直接 `return olem.callers("PaymentService.pay", { limit: 100 })`。下次把 `next_cursor` 原样传给 `cursor`。使用 `olem_impact` 时把 `cursor` 放在 `calls` 中。保持工作树、符号、方向、深度和筛选条件一致，可以调整页大小、输出格式和预算。索引或查询条件改变后，旧游标会报错，请从首页重新查询。
+- `returned` 是本页实际返回的 `edges` 数量。`edges`、`references` 和 `candidates` 各自最多返回 `limit` 条，游标分别记录三组进度。某一页可能只有引用或动态候选，始终用 `has_more` 判断是否继续。直接返回一页时，游标也会考虑 `maxTokens` 和 Code Mode 的输出预算。自行拼装多页结果时仍需控制脚本总输出大小。
+- 需要全部 `edges` 的数量时，可传 `includeTotal: true`，MCP 也支持 `include_total`。这会额外遍历剩余调用关系，默认省略 `total`。查询最多访问 16,384 条索引记录。出现 `visit_limit` 时，`total` 会省略，翻到最后一页也只覆盖已访问的记录。可用 `scope` 缩小范围后重查。
 
 ### 控制输出和查看测试依据
 
