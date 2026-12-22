@@ -1234,6 +1234,23 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
             "verify FAILED: {cmds} exit={} ({secs:.1}s)",
             v.exit_code
         ));
+        if v.output.contains("RequireJavaVersion failed") && v.output.contains("Detected JDK") {
+            lines.push("Maven rejected the active JDK. Set JAVA_HOME for this command to a JDK in the reported range, then rerun the same goal.".into());
+        }
+        if v.output.contains("code_mode worker capacity exhausted") && cmds.contains("cargo test") {
+            lines.push(
+                "Run the worker tests serially with cargo test … -- --test-threads=1.".into(),
+            );
+        }
+        if v.snapshot_isolated && v.output.contains("sandbox_init: Operation not permitted") {
+            lines.push("macOS denied nested sandbox initialization. Run the sandbox integration test separately in its own worktree.".into());
+        }
+        if v.snapshot_isolated
+            && (v.output.contains("fatal: not a git repository")
+                || v.output.contains("warning: Not a git repository"))
+        {
+            lines.push("The verification snapshot has no Git metadata. Use olem_explore with kind=git for working-tree checks such as diff --check.".into());
+        }
         let cleaned = strip_zero_test_cargo_blocks(strip_verify_internal_banners(&v.output));
         let focused = if !cleaned.trim().is_empty() {
             let f = olem_firewall::focus_failure_windows(
@@ -7229,6 +7246,26 @@ export function outer(c:any){dynamic(c);}"#,
             err4.contains("[E_WRONG_TOOL_FOR_QUERIES]") && err4.contains("olem_explore"),
             "{err4}"
         );
+    }
+
+    #[test]
+    fn verification_failures_suggest_scoped_environment_fixes() {
+        let mut v: VerifyResponse = serde_json::from_value(json!({
+            "passed": false, "exit_code": 129, "scope": "affected", "toolchain": "generic",
+            "executed_targets": ["git diff --check"], "selection_rationale": "explicit",
+            "raw_bytes": 64, "folded_bytes": 64, "output": "warning: Not a git repository. Use --no-index",
+            "snapshot_isolated": true, "write_fenced": true, "duration_ms": 1
+        })).unwrap();
+        assert!(render_verify_mcp_text(&v).contains("kind=git"));
+        v.output = "fatal: not a git repository (or any of the parent directories): .git".into();
+        assert!(render_verify_mcp_text(&v).contains("kind=git"));
+        v.snapshot_isolated = false;
+        assert!(!render_verify_mcp_text(&v).contains("kind=git"));
+        v.output = "RequireJavaVersion failed with message:\nDetected JDK 23 not in the allowed range [21,22).".into();
+        assert!(render_verify_mcp_text(&v).contains("JAVA_HOME"));
+        v.executed_targets = vec!["cargo test --locked".into()];
+        v.output = "code_mode worker capacity exhausted".into();
+        assert!(render_verify_mcp_text(&v).contains("--test-threads=1"));
     }
 
     #[test]

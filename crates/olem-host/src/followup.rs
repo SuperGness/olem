@@ -1,7 +1,8 @@
 use olem_graph::map::is_test_like_rel_path;
+use olem_graph::outline::Tree;
 use olem_proto::{
-    ApplyRequest, ApplyResponse, ExploreResponse, ExploreResultItem, FileSliceResult,
-    ImpactRequest, ImpactResponse, SliceRequest, VerifyResponse,
+    ApplyRequest, ApplyResponse, ExploreResponse, ExploreResultItem, FileOutline, FileSliceResult,
+    GrammarId, ImpactRequest, ImpactResponse, SliceRequest, VerifyResponse,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -499,17 +500,34 @@ fn extract_output_file_line_sites(root: &Path, output: &str) -> Vec<(String, usi
     sites
 }
 
+fn diagnostic_outline(rel: &str, text: &str) -> Option<(FileOutline, Option<Tree>)> {
+    let grammar = GrammarId::from_path(Path::new(rel));
+    if grammar == GrammarId::PlainText || text.len() > 256 * 1024 {
+        return None;
+    }
+    let tree = olem_graph::parse_tree(grammar, text);
+    let outline = olem_graph::outline::extract_outline_with_tree(rel, grammar, text, tree.as_ref());
+    Some((outline, tree))
+}
+
+// A call-shaped token in a test string or comment is data, not a dependency.
+fn is_literal_or_comment(tree: &Tree, at: usize, len: usize) -> bool {
+    tree.root_node()
+        .named_descendant_for_byte_range(at, at + len)
+        .is_some_and(|node| {
+            let kind = node.kind();
+            kind.contains("string")
+                || kind.contains("comment")
+                || matches!(kind, "regex" | "regex_pattern")
+        })
+}
+
 fn align_file_windows_to_symbols(
-    rel: &str,
-    text: Option<&str>,
+    source: Option<(&str, &FileOutline)>,
     lines: &[usize],
     max_windows: usize,
 ) -> Vec<(usize, usize)> {
-    let grammar = olem_proto::GrammarId::from_path(Path::new(rel));
-    if grammar != olem_proto::GrammarId::PlainText
-        && let Some(text) = text.filter(|t| t.len() <= 256 * 1024)
-    {
-        let outline = olem_graph::outline::extract_outline(rel, grammar, text);
+    if let Some((text, outline)) = source {
         let all_lines: Vec<&str> = text.lines().collect();
         let mut aligned: Vec<(usize, usize)> = Vec::new();
         for &line in lines {
@@ -631,6 +649,18 @@ pub(crate) fn identifier_contexts(text: &str) -> impl Iterator<Item = (&str, &st
     })
 }
 
+// Only infer calls between files that can share source-level names.
+fn diagnostic_language(grammar: GrammarId) -> GrammarId {
+    match grammar {
+        GrammarId::Tsx | GrammarId::TypeScript | GrammarId::Svelte | GrammarId::Vue => {
+            GrammarId::JavaScript
+        }
+        GrammarId::Cpp => GrammarId::C,
+        GrammarId::Kotlin => GrammarId::Java,
+        other => other,
+    }
+}
+
 #[derive(Default)]
 struct CallHints {
     names: HashSet<String>,
@@ -638,7 +668,15 @@ struct CallHints {
 }
 
 impl CallHints {
-    fn collect(&mut self, text: &str, ranges: &[(usize, usize)], excluded: &HashSet<String>) {
+    fn collect(
+        &mut self,
+        text: &str,
+        ranges: &[(usize, usize)],
+        excluded: &HashSet<String>,
+        outline: Option<&FileOutline>,
+        tree: Option<&Tree>,
+    ) -> Vec<(usize, usize)> {
+        let mut local = Vec::new();
         for &(start, end) in ranges {
             let mut lines = text.split_inclusive('\n');
             let from: usize = lines
@@ -656,9 +694,29 @@ impl CallHints {
                 if !before.ends_with('.')
                     && (after.starts_with('(') || after.starts_with("::<"))
                     && !is_ignorable_test_callee(name)
+                    && !tree.is_some_and(|tree| {
+                        is_literal_or_comment(tree, from + before.len(), name.len())
+                    })
                     && seen.insert(name)
                 {
-                    if !excluded.contains(name) {
+                    if let Some(def) = outline.and_then(|outline| {
+                        outline.symbols.iter().find(|s| {
+                            s.name == name
+                                && !matches!(s.kind.as_str(), "mod" | "impl" | "import" | "imports")
+                        })
+                    }) {
+                        // A helper defined by the test itself shadows repository-wide homonyms.
+                        if local.len() < 2
+                            && !ranges
+                                .iter()
+                                .any(|&(lo, hi)| (lo..=hi).contains(&def.start_line))
+                        {
+                            let range = (def.start_line, def.end_line.min(def.start_line + 39));
+                            if !local.contains(&range) {
+                                local.push(range);
+                            }
+                        }
+                    } else if !excluded.contains(name) {
                         self.names.insert(name.to_string());
                     }
                     if seen.len() == 16 {
@@ -687,6 +745,7 @@ impl CallHints {
                 }
             }
         }
+        local
     }
 }
 
@@ -803,6 +862,7 @@ fn candidate_failure_hint_hits(stem: &str, sym_name: &str, hint_tokens: &[String
 fn suspect_production_slices(
     root: &Path,
     mut hints: CallHints,
+    language: GrammarId,
     known: &[&str],
     failure_tokens: &[String],
 ) -> Vec<SliceRequest> {
@@ -813,7 +873,7 @@ fn suspect_production_slices(
     let mut files = Vec::new();
     for (_, path) in olem_graph::map::walk_repo_files(root, root, Some(5), true) {
         let grammar = olem_proto::GrammarId::from_path(&path);
-        if grammar == olem_proto::GrammarId::PlainText || olem_proto::is_sensitive_path(&path) {
+        if diagnostic_language(grammar) != language || olem_proto::is_sensitive_path(&path) {
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
@@ -886,7 +946,7 @@ fn suspect_production_slices(
                 request.start_line = Some(start);
                 request.end_line = Some(sym.end_line.min(start.saturating_add(59)));
             }
-            matches.push(((Reverse(hits), unhinted, bytes, span, path), request));
+            matches.push(((unhinted, Reverse(hits), bytes, span, path), request));
         }
         matches.sort_unstable_by_key(|(rank, _)| *rank);
         let mut next = CallHints::default();
@@ -898,7 +958,8 @@ fn suspect_production_slices(
                     request.start_line.unwrap_or(1),
                     request.end_line.unwrap_or(usize::MAX),
                 );
-                next.collect(text, &[range], &hints.names);
+                let tree = olem_graph::parse_tree(GrammarId::from_path(Path::new(path)), text);
+                next.collect(text, &[range], &hints.names, None, tree.as_ref());
             }
             requests.push(request);
         }
@@ -952,7 +1013,12 @@ pub(crate) fn verify_failure_slice_requests(
             let text = is_small_file_candidate_meta(root, path, 256 * 1024)
                 .then(|| read_text_regular_file(&root.join(path)))
                 .flatten();
-            align_file_windows_to_symbols(path, text.as_deref(), lines, 2)
+            let outline = text.as_deref().and_then(|s| diagnostic_outline(path, s));
+            align_file_windows_to_symbols(
+                text.as_deref().zip(outline.as_ref().map(|(o, _)| o)),
+                lines,
+                2,
+            )
         };
         push_slices(&mut requests, root, path, VERIFY_LIMIT, ranges, None, false);
     }
@@ -960,16 +1026,27 @@ pub(crate) fn verify_failure_slice_requests(
         return requests;
     }
 
-    let mut hints = CallHints::default();
     let mut test_slices = Vec::new();
+    let mut suspects = Vec::new();
+    let mut by_language: Vec<(GrammarId, CallHints)> = Vec::new();
     for &path in tests.iter().take(2) {
         let text = read_text_regular_file(&root.join(path));
+        let syntax = text.as_deref().and_then(|s| diagnostic_outline(path, s));
+        let outline = syntax.as_ref().map(|(outline, _)| outline);
         let mut windows =
-            align_file_windows_to_symbols(path, text.as_deref(), &sites.lines[path], 3);
-        if let Some(text) = text {
-            hints.collect(&text, &windows, &HashSet::new());
+            align_file_windows_to_symbols(text.as_deref().zip(outline), &sites.lines[path], 2);
+        let language = diagnostic_language(GrammarId::from_path(Path::new(path)));
+        if language.is_primary_code()
+            && let Some(text) = text.as_deref()
+        {
+            let hints = match by_language.iter_mut().find(|(lang, _)| *lang == language) {
+                Some((_, hints)) => hints,
+                None => &mut by_language.push_mut((language, CallHints::default())).1,
+            };
+            let tree = syntax.as_ref().and_then(|(_, tree)| tree.as_ref());
+            let local = hints.collect(text, &windows, &HashSet::new(), outline, tree);
+            windows.extend(local);
         }
-        windows.truncate(2);
         push_slices(
             &mut test_slices,
             root,
@@ -980,12 +1057,21 @@ pub(crate) fn verify_failure_slice_requests(
             false,
         );
     }
-    requests.extend(suspect_production_slices(
-        root,
-        hints,
-        &production,
-        &failure_hint_tokens(resp),
-    ));
+    // Reserve room for the reported site before spending the budget on inferred callees.
+    let remaining = 4usize.saturating_sub(requests.len() + test_slices.len());
+    if remaining > 0 {
+        let tokens = failure_hint_tokens(resp);
+        for (language, hints) in by_language {
+            suspects.extend(suspect_production_slices(
+                root,
+                hints,
+                language,
+                &production,
+                &tokens,
+            ));
+        }
+        requests.extend(suspects.into_iter().take(remaining));
+    }
     requests.extend(test_slices);
     requests.truncate(4);
     requests
@@ -1280,6 +1366,60 @@ mod tests {
         let result = failed_verify("thread 'checks_total' panicked at tests/t.rs:3:7:\n".into());
         let requests = verify_failure_slice_requests(root, &result);
         assert_eq!(requests.first().unwrap().path, format!("src/{module}.rs"));
+    }
+
+    #[test]
+    fn failure_prefers_local_helpers_and_excludes_unrelated_languages() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("tests/impact_paths.rs"),
+            &format!(
+                "fn fixture() {{}}\n{}#[test]\nfn check_routes() {{ fixture(); submit(); }}\n",
+                "// pad\n".repeat(500)
+            ),
+        );
+        write_file(root.join("src/other.rs"), "pub fn fixture() {}\n");
+        write_file(
+            root.join("scripts/bench.mjs"),
+            "function fixture() {}\nfunction submit() {}\n",
+        );
+        write_file(root.join("app/test/server.mjs"), "function submit() {}\n");
+        write_file(root.join("lib/server.test.mjs"), "function submit() {}\n");
+        let report = failed_verify(
+            "thread 'check_routes' panicked at tests/impact_paths.rs:503:9:\n".into(),
+        );
+        let requests = verify_failure_slice_requests(root, &report);
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests.iter().all(|s| s.path == "tests/impact_paths.rs"));
+        assert_eq!(requests[0].end_line, Some(503));
+        assert_eq!(requests[1].start_line, Some(1));
+        assert!(is_test_like_rel_path("app/test/server.mjs"));
+        assert!(is_test_like_rel_path("lib/server.test.mjs"));
+    }
+
+    #[test]
+    fn failure_does_not_resolve_examples_inside_literals_and_comments_as_calls() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        write_file(
+            root.join("tests/t.rs"),
+            "#[test]\nfn checks() { let s = \"charge()\"; /* debit() */ run_flow(); }\n",
+        );
+        write_file(
+            root.join("src/budget.rs"),
+            "fn charge() {}\nfn debit() {}\nfn submit() {}\n",
+        );
+        write_file(
+            root.join("src/flow.rs"),
+            "pub fn run_flow() { let s = \"submit()\"; }\n",
+        );
+        let result = failed_verify("thread 'checks' panicked at tests/t.rs:2:5:\n".into());
+        let requests = verify_failure_slice_requests(root, &result);
+        assert_eq!(
+            requests.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(),
+            ["src/flow.rs", "tests/t.rs"]
+        );
     }
 
     #[test]
