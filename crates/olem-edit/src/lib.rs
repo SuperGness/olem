@@ -1034,18 +1034,9 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             ast_diag = None;
         }
         if let Some(diag) = ast_diag {
-            let hint = if file_edits.iter().any(|ed| matches!(ed, FileEdit::ReplaceSymbolBody { symbol, replacement, .. } if symbol != "imports" && symbol != "__imports__" && !looks_like_declaration_start(replacement))) {
-                "\nHint: 'symbol' replacement replaces the entire declaration including its signature (e.g. 'pub fn ... { ... }'). For a partial snippet edit inside a function, use {\"path\": \"...\", \"target\": \"<old lines>\", \"replacement\": \"<new lines>\"} instead."
-            } else if file_edits.iter().any(|ed| matches!(ed, FileEdit::ReplaceLines { .. })) {
-                "\nHint: verify inclusive start_line..=end_line bounds against surrounding closing braces in the snippet above, or use {\"path\": \"...\", \"target\": \"<old lines>\", \"replacement\": \"<new lines>\"}."
-            } else { "" };
-            let msg = format!(
-                "AST syntax gate rejected '{}' at L{}:{} ({}): newly introduced syntax error{hint}",
-                diag.path, diag.line, diag.column, diag.kind
-            );
             failed_files.push(FailedFileEdit {
                 path: rel_path.clone(),
-                error: msg,
+                error: ast_failure_message(&diag, &file_edits),
                 ast_diagnostic: Some(diag),
             });
             continue;
@@ -1111,8 +1102,9 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         }
         return Ok(make_aborted(
             EditStatus::AbortedAst,
-            "AST syntax gate rejected edit: newly introduced ERROR or MISSING syntax node(s); 0 files modified on disk.".into(),
-            all_ast_diagnostics, failed_files,
+            "AST syntax gate rejected edit; 0 files modified on disk.".into(),
+            all_ast_diagnostics,
+            failed_files,
         ));
     }
     Ok(PreparedApply {
@@ -2446,6 +2438,47 @@ fn find_whitespace_tolerant_matches<'a>(
     })
 }
 
+fn ast_failure_message(diag: &AstDiagnostic, edits: &[&FileEdit]) -> String {
+    let location = format!(
+        "AST syntax gate rejected '{}' at staged L{}:{} ({})",
+        diag.path, diag.line, diag.column, diag.kind
+    );
+    match diag.kind.as_str() {
+        "PARSER_ERROR" => {
+            return format!("{location}: the parser could not complete the syntax check.");
+        }
+        "DELIMITER_IMBALANCE" => {
+            return format!("{location}: check paired delimiters across the edited region.");
+        }
+        _ => {}
+    }
+    let hint = if let Some(token) = diag
+        .kind
+        .strip_prefix("MISSING(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        format!("The parser expected `{token}` here. Check the preceding code and the replacement.")
+    } else {
+        match edits {
+            [FileEdit::ReplaceSymbolBody {
+                symbol, replacement, ..
+            }] if symbol != "imports"
+                && symbol != "__imports__"
+                && !looks_like_declaration_start(replacement) =>
+            {
+                "A symbol edit replaces the entire declaration including its signature. Use target/replacement for a partial edit.".into()
+            }
+            [FileEdit::ReplaceLines {
+                start_line, end_line, ..
+            }] => format!(
+                "Compare the replacement with on-disk L{start_line}-L{end_line} (inclusive) and adjacent lines. Use target/replacement for a smaller edit."
+            ),
+            _ => "Check the staged code at and before the marked position against the intended edit.".into(),
+        }
+    };
+    format!("{location}: newly introduced syntax error\nHint: {hint}")
+}
+
 fn syntax_errors(tree: &Tree, text: &str) -> Vec<SyntaxErrorSite> {
     let mut out = Vec::new();
     walk_preorder(tree.root_node(), |node, _| {
@@ -3445,6 +3478,36 @@ mod tests {
     }
 
     #[test]
+    fn ast_hints_distinguish_staged_python_errors_from_missing_tokens() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("query.py");
+        let original = "name = 'test'\nresult = 1\n";
+        fs::write(&file, original).unwrap();
+        let rev = short_rev(&blake3::hash(original.as_bytes()).to_hex());
+        let resp = run_edits(
+            dir.path(),
+            vec![lines("query.py", 2, 2, "count = 1\nresult = @ 3", &rev)],
+        );
+        assert_eq!(resp.edit_status, EditStatus::AbortedAst, "{resp:?}");
+        let diag = &resp.ast_diagnostics[0];
+        assert_eq!(diag.kind, "ERROR");
+        assert_eq!((diag.line, diag.original_line), (3, Some(2)));
+        let error = &resp.failed_files[0].error;
+        assert!(
+            error.contains("staged L3:") && error.contains("on-disk L2-L2"),
+            "{error}"
+        );
+        assert!(!error.contains("closing braces"));
+        assert_eq!(fs::read_to_string(file).unwrap(), original);
+
+        let mut diag = diag.clone();
+        diag.kind = "MISSING())".into();
+        assert!(ast_failure_message(&diag, &[]).contains("expected `)`"));
+        diag.kind = "DELIMITER_IMBALANCE".into();
+        assert!(ast_failure_message(&diag, &[]).contains("paired delimiters"));
+    }
+
+    #[test]
     fn test_ast_gate_rejects_error_coalescing_and_delimiter_imbalance() {
         let dir = tempdir().unwrap();
         let rs_file = dir.path().join("broken_base.rs");
@@ -4033,6 +4096,9 @@ mod tests {
         let diag = check_ast_regression(&mut missing_current)
             .expect("must fail closed when current tree is None");
         assert_eq!(diag.kind, "PARSER_ERROR");
+        let message = ast_failure_message(&diag, &[]);
+        assert!(message.contains("could not complete"));
+        assert!(!message.contains("newly introduced"));
 
         // 2. Supported grammar with baseline == None must also fail closed with PARSER_ERROR
         let mut missing_baseline = staged();

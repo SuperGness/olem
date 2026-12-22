@@ -1415,8 +1415,56 @@ pub fn render_apply_mcp_text(resp: &ApplyResponse) -> String {
     render_apply_mcp_text_bounded(resp, None)
 }
 
-fn truncate_utf8_bytes_clean(s: &str, max_bytes: usize) -> &str {
-    &s[..s.floor_char_boundary(max_bytes)]
+fn bounded_ast_context(diag: &olem_proto::AstDiagnostic, budget: usize) -> Cow<'_, str> {
+    // Limit surrounding context, but let the marked line use the remaining host budget.
+    let snippet = diag.context_snippet.as_str();
+    let context_limit = budget.min(420);
+    if snippet.len() <= context_limit {
+        return Cow::Borrowed(snippet);
+    }
+    let lines: Vec<_> = snippet.lines().collect();
+    let prefix = format!(">{}|", diag.line);
+    let Some(center) = lines.iter().position(|line| line.starts_with(&prefix)) else {
+        // A missing token at EOF can point just past the last numbered line.
+        let start = snippet.ceil_char_boundary(snippet.len() - context_limit);
+        return Cow::Borrowed(&snippet[start..]);
+    };
+    let marked = lines[center];
+    if marked.len() > budget {
+        // Columns count characters in the source, excluding the numbered prefix.
+        let source = &marked[prefix.len()..];
+        let focus = source
+            .char_indices()
+            .nth(diag.column - 1)
+            .map_or(source.len(), |(offset, _)| offset);
+        let width = budget - prefix.len() - 2 * '…'.len_utf8();
+        let start = source.ceil_char_boundary(
+            focus
+                .saturating_sub(width / 2)
+                .min(source.len().saturating_sub(width)),
+        );
+        let end = source.floor_char_boundary((start + width).min(source.len()));
+        let before = if start > 0 { "…" } else { "" };
+        let after = if end < source.len() { "…" } else { "" };
+        return Cow::Owned(format!("{prefix}{before}{}{after}", &source[start..end]));
+    }
+    let (mut first, mut last) = (center, center);
+    let mut remaining = context_limit.saturating_sub(marked.len());
+    loop {
+        let previous = remaining;
+        if first > 0 && lines[first - 1].len() < remaining {
+            first -= 1;
+            remaining -= lines[first].len() + 1;
+        }
+        if last + 1 < lines.len() && lines[last + 1].len() < remaining {
+            last += 1;
+            remaining -= lines[last].len() + 1;
+        }
+        if remaining == previous {
+            break;
+        }
+    }
+    Cow::Owned(lines[first..=last].join("\n"))
 }
 
 pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usize>) -> String {
@@ -1457,11 +1505,11 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         );
     } else if !resp.wrote_files() {
         lines.push(
-            "disk_state: 0 files modified on disk; fix the rejected edit(s) and re-apply".into(),
+            "disk_state: 0 files modified on disk; fix the rejected edits and re-apply the full batch".into(),
         );
     } else if resp.edit_status == EditStatus::PartiallyCommitted {
         lines.push(
-            "disk_state: committed files are saved on disk; only re-apply failed_files".into(),
+            "disk_state: committed files are saved on disk; only re-apply failed_files with a new op_id or omit op_id".into(),
         );
     }
 
@@ -1504,13 +1552,11 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         }
     };
 
-    let details_line = had_failure
-        .then(|| {
-            resp.op_id
-                .as_deref()
-                .map(|id| format!("details: olem status --op {id}"))
-        })
-        .flatten();
+    // Aborted requests have IDs for correlation, but only writes produce receipts.
+    let receipt_id = resp.op_id.as_deref().filter(|_| resp.wrote_files());
+    let details_line = receipt_id
+        .filter(|_| had_failure)
+        .map(|id| format!("details: olem status --op {id}"));
 
     if let Some(cap) = max_bytes {
         let base_so_far: usize = lines.iter().map(|l| l.len() + 1).sum();
@@ -1527,19 +1573,17 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         lines.push(det);
     }
 
-    let format_ast = |ad: &olem_proto::AstDiagnostic| {
-        let snippet = &ad.context_snippet;
-        let (text, suffix) = if max_bytes.is_some() && snippet.len() > 420 {
-            (truncate_utf8_bytes_clean(snippet, 420), "…")
-        } else {
-            (snippet.as_str(), "")
-        };
+    let ast_header = |ad: &olem_proto::AstDiagnostic| {
         let anchor = ad
             .original_line
-            .map_or_else(String::new, |line| format!(" (on disk near L{line})"));
+            .map_or_else(String::new, |line| format!(", on disk near L{line}"));
+        let counts = match ad.kind.as_str() {
+            "PARSER_ERROR" | "DELIMITER_IMBALANCE" => String::new(),
+            _ => format!(" [errors: {} -> {}]", ad.baseline_errors, ad.new_errors),
+        };
         format!(
-            "ast {}:{}:{} {} (+{} err){anchor}\n{text}{suffix}",
-            ad.path, ad.line, ad.column, ad.kind, ad.new_errors
+            "ast {}:{}:{} {} (staged{anchor}){counts}\n",
+            ad.path, ad.line, ad.column, ad.kind
         )
     };
     let mut failed_entries = Vec::new();
@@ -1548,24 +1592,24 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         let mut entry = format!("FAILED {}: {}", ff.path, ff.error);
         if let Some(ad) = &ff.ast_diagnostic {
             entry.push_str("\n  ");
-            entry.push_str(&format_ast(ad));
+            entry.push_str(&ast_header(ad));
             shown.insert((&ad.path, ad.line, ad.column));
         }
-        failed_entries.push(entry);
+        failed_entries.push((entry, ff.ast_diagnostic.as_ref()));
     }
     for ad in &resp.ast_diagnostics {
         if !shown.contains(&(&ad.path, ad.line, ad.column)) {
-            failed_entries.push(format_ast(ad));
+            failed_entries.push((ast_header(ad), Some(ad)));
         }
     }
     if let Some(ref err) = resp.error
         && !resp.failed_files.iter().any(|ff| &ff.error == err)
     {
-        failed_entries.push(format!("error: {err}"));
+        failed_entries.push((format!("error: {err}"), None));
     }
 
     // Format committed file entries, budgeting within remaining `max_bytes` when set.
-    let mut file_entries: Vec<String> = Vec::with_capacity(resp.files.len());
+    let mut file_entries = Vec::with_capacity(resp.files.len());
     for f in &resp.files {
         let rev = if f.new_hash.len() >= 6 {
             format!(" (rev={})", &f.new_hash[..6])
@@ -1596,16 +1640,12 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
         for note in &f.notes {
             entry.push_str(&format!("\n    note: {note}"));
         }
-        file_entries.push(entry);
+        file_entries.push((entry, None));
     }
 
-    let Some(cap) = max_bytes else {
-        lines.extend(failed_entries);
-        lines.extend(file_entries);
-        return lines.join("\n");
-    };
+    let cap = max_bytes.unwrap_or(usize::MAX);
     let mut out = lines.join("\n");
-    let op_hint = resp.op_id.as_deref().map_or_else(String::new, |id| {
+    let op_hint = receipt_id.map_or_else(String::new, |id| {
         format!("; run `olem status --op {id}` for full receipt")
     });
 
@@ -1616,22 +1656,40 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
             format!("\n  ... (+{count} more {kind} omitted to fit {cap} B budget{op_hint})")
         }
     };
-    let mut append = |entries: &[String], kind: &str, limit: usize| {
-        let total: usize = entries.iter().map(|e| 1 + e.len()).sum();
+    let mut append = |entries: &[(String, Option<&olem_proto::AstDiagnostic>)],
+                      kind: &str,
+                      limit: usize| {
+        let total: usize = entries
+            .iter()
+            .map(|(entry, diag)| 1 + entry.len() + diag.map_or(0, |ad| ad.context_snippet.len()))
+            .sum();
         let needs_footer = out.len() + total > limit;
-        for (i, entry) in entries.iter().enumerate() {
-            if needs_footer {
-                let left = entries.len() - i;
-                if out.len() + 1 + entry.len() + footer(left - 1, kind).len() > limit {
-                    let note = footer(left, kind);
-                    if out.len() + note.len() <= cap {
-                        out.push_str(&note);
-                    }
-                    break;
+        for (i, (entry, diag)) in entries.iter().enumerate() {
+            let left = entries.len() - i;
+            let reserve = if needs_footer {
+                footer(left - 1, kind).len()
+            } else {
+                0
+            };
+            let used = out.len() + 1 + entry.len() + reserve;
+            // Do not emit a diagnostic header without room for its marker and source.
+            let minimum = diag.map_or(0, |ad| ad.context_snippet.len().min(64));
+            if used + minimum > limit {
+                let note = footer(left, kind);
+                if out.len() + note.len() <= cap {
+                    out.push_str(&note);
                 }
+                break;
             }
             out.push('\n');
             out.push_str(entry);
+            if let Some(ad) = diag {
+                if max_bytes.is_some() {
+                    out.push_str(&bounded_ast_context(ad, limit - used));
+                } else {
+                    out.push_str(&ad.context_snippet);
+                }
+            }
         }
     };
     let committed = "committed file(s)";
@@ -1999,11 +2057,14 @@ fn append_slices_within_cap(
     text: &mut String,
     slices: &[FileSliceResult],
     cap: usize,
+    mut heading: &str,
 ) -> Vec<(String, usize, usize)> {
     let mut delivered = Vec::new();
     for s in slices {
         let extra = redact_secrets_keep_lines(&render_slice_section(s)).0;
-        if text.len() + 2 + extra.len() <= cap {
+        if text.len() + heading.len() + 2 + extra.len() <= cap {
+            text.push_str(heading);
+            heading = "";
             text.push_str("\n\n");
             text.push_str(&extra);
             delivered.push((s.path.clone(), s.start_line, s.end_line));
@@ -4804,11 +4865,17 @@ impl OlemMcpServer {
                 }
                 let requests = apply_failure_slice_requests(effective_root, locations, &resp);
                 if !requests.is_empty() {
-                    let rem = cap.saturating_sub(text.len() + 4);
+                    let heading = if resp.failed_files.is_empty() {
+                        ""
+                    } else {
+                        "\n\nOn-disk source for rejected edits"
+                    };
+                    let rem = cap.saturating_sub(text.len() + heading.len() + 4);
                     let slices = self
                         .read_followup_slice_requests(effective_root, requests, rem, context.reads)
                         .await;
-                    let delivered = append_slices_within_cap(&mut text, &slices.slices, cap);
+                    let delivered =
+                        append_slices_within_cap(&mut text, &slices.slices, cap, heading);
                     slices.confirm(&delivered).await;
                 }
                 Ok((text, !resp.succeeded()))
@@ -4858,7 +4925,7 @@ impl OlemMcpServer {
                         text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
                         fit_verify_text(&mut text, Some(&resp), cap);
                     }
-                    let delivered = append_slices_within_cap(&mut text, &slices.slices, cap);
+                    let delivered = append_slices_within_cap(&mut text, &slices.slices, cap, "");
                     slices.confirm(&delivered).await;
                 }
                 Ok((text, !resp.passed))
@@ -8010,6 +8077,7 @@ export function outer(c:any){dynamic(c);}"#,
             "aborted_conflict 0 file(s) [disk=not_written, verify=skipped_edit_aborted]"
         ));
         assert!(aborted_txt.contains("disk_state: 0 files modified on disk"));
+        assert!(!aborted_txt.contains("status --op"), "{aborted_txt}");
     }
 
     #[tokio::test]
@@ -8971,6 +9039,110 @@ export function outer(c:any){dynamic(c);}"#,
         check(render_impact_u_shaped_capped(&impact, cap));
     }
 
+    #[tokio::test]
+    async fn apply_ast_failure_shows_staged_line_and_disk_revision_for_retry() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("query.py");
+        let original = format!("# {}\nresult = 1\n", "前文".repeat(100));
+        std::fs::write(&file, &original).unwrap();
+        let rev = blake3::hash(original.as_bytes()).to_hex()[..6].to_owned();
+        let srv = OlemMcpServer::direct_with_options(
+            OlemEngine::open(dir.path()).unwrap(),
+            OlemMode::Full,
+            HostKind::Dsh,
+        );
+        let failed = srv
+            .expect_tool_error(
+                "olem_apply",
+                json!({
+                    "op_id": "query-edit",
+                    "edits": [{ "path": "query.py", "rev": rev, "start_line": 2, "end_line": 2,
+                                "replacement": "count = 1\nresult = @ 3" }],
+                    "verify": "affected"
+                }),
+            )
+            .await;
+        assert!(
+            failed.starts_with(
+                "aborted_ast 0 file(s) [disk=not_written, verify=skipped_edit_aborted]"
+            ),
+            "{failed}"
+        );
+        assert!(failed.contains("(staged, on disk near L2)"), "{failed}");
+        assert_eq!(failed.matches(">3|result = @ 3").count(), 1, "{failed}");
+        assert!(failed.contains(" 2|count = 1"), "{failed}");
+        let (staged, disk) = failed
+            .split_once("On-disk source for rejected edits")
+            .unwrap();
+        assert!(staged.contains(">3|result = @ 3"));
+        assert!(
+            disk.contains(&format!("rev={rev}")) && disk.contains("2|result = 1"),
+            "{failed}"
+        );
+        assert!(!failed.contains("status --op") && !failed.contains("closing braces"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+        let fixed = srv
+            .expect_ok(
+                "olem_apply",
+                json!({
+                    "op_id": "query-edit",
+                    "edits": [{ "path": "query.py", "target": "result = 1", "replacement": "result = 3", "rev": rev }]
+                }),
+            )
+            .await;
+        assert!(
+            fixed.starts_with("committed 1 file(s) [disk=saved"),
+            "{fixed}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            original.replace("result = 1", "result = 3")
+        );
+    }
+
+    #[test]
+    fn apply_ast_context_keeps_long_lines_or_centers_on_the_character_column() {
+        let mut resp = ApplyResponse::aborted(
+            Some("op-no-receipt".into()),
+            false,
+            EditStatus::AbortedAst,
+            "rejected".into(),
+        );
+        let marked = format!(">69|{}@bad{}", "前".repeat(200), "后".repeat(200));
+        resp.ast_diagnostics.push(olem_proto::AstDiagnostic {
+            path: "query.py".into(),
+            grammar: olem_proto::GrammarId::Python,
+            baseline_errors: 0,
+            new_errors: 1,
+            line: 69,
+            original_line: None,
+            column: 201,
+            kind: "ERROR".into(),
+            context_snippet: format!(" 68|{}\n{marked}\n 70|after", "long".repeat(300)),
+        });
+        let cap = olem_proto::DSH_TOTAL_INLINE_CAP_BYTES;
+        let text = render_apply_mcp_text_bounded(&resp, Some(cap));
+        assert!(text.contains(&marked), "{text}");
+        assert!(!text.contains("status --op"));
+        let diag = &mut resp.ast_diagnostics[0];
+        diag.column = 4501;
+        diag.context_snippet = format!(">69|{}@bad{}", "前".repeat(4500), "后".repeat(4500));
+        let mut second = diag.clone();
+        second.path = "other.py".into();
+        resp.ast_diagnostics.push(second);
+        let full = render_apply_mcp_text(&resp);
+        assert!(full.contains(&resp.ast_diagnostics[0].context_snippet));
+        assert!(!full.contains("status --op"));
+        let text = render_apply_mcp_text_bounded(&resp, Some(cap));
+        assert!(text.len() <= cap);
+        let line = text.lines().find(|line| line.starts_with(">69|")).unwrap();
+        assert!(line.starts_with(">69|…") && line.ends_with('…'));
+        assert!(line.contains("前@bad后"));
+        assert!(text.contains("more failure diagnostic(s) omitted"));
+        assert!(!text.contains("status --op"));
+    }
+
     #[test]
     fn apply_receipt_budgets_failed_files_and_preserves_details_across_host_caps() {
         let resp = ApplyResponse {
@@ -9025,7 +9197,9 @@ export function outer(c:any){dynamic(c);}"#,
                 text.len()
             );
             assert!(
-                text.contains("details: olem status --op op-partial-budget-99"),
+                text.contains("details: olem status --op op-partial-budget-99")
+                    && text.contains("only re-apply failed_files")
+                    && text.contains("new op_id or omit op_id"),
                 "details recovery command must never be truncated at cap={cap}:\n{text}"
             );
             assert!(
