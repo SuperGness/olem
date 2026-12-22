@@ -432,6 +432,31 @@ impl ExploreResponse {
         });
     }
 
+    /// Report failed subqueries even when the caller uses only the successful results.
+    pub fn for_each_problem(&self, mut report: impl FnMut(Option<usize>, &str)) {
+        for item in &self.results {
+            match item {
+                ExploreResultItem::Error {
+                    query_index,
+                    message,
+                } => report(Some(*query_index), message),
+                ExploreResultItem::Slices { slices } => {
+                    for slice in slices {
+                        if let Some(message) = slice.content.strip_prefix("[Error] ") {
+                            report(None, message);
+                        }
+                    }
+                }
+                ExploreResultItem::Note { text }
+                    if self.unavailable_outlines > 0 && text.starts_with("[outline:") =>
+                {
+                    report(None, text)
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn all_failed(&self) -> bool {
         !self.results.is_empty()
             && self.results.iter().all(|item| match item {
@@ -1608,6 +1633,9 @@ pub struct CodeModeResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<crate::ChangeSnapshot>,
     pub status: CodeModeStatus,
+    /// SDK diagnostics are independent of the value selected by the script.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub output: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,

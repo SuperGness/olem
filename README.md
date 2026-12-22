@@ -202,6 +202,16 @@ Rust 分析器会识别 `assert_eq!`、`debug_assert!`、`matches!`、`vec!` 和
 
 ### 控制输出和查看测试依据
 
+`lexical` 按字面搜索。需要匹配多个备选词或任意字符时用 `regex`。如果字面搜索没有结果，Olem 会对疑似正则的查询给出同一范围内的匹配提示。用 Code Mode 写正则时，建议用 `String.raw` 保留反斜杠。
+
+```ts
+return olem.explore({queries: [
+  {kind: 'regex', pattern: String.raw`login\(|VITE_\w+`, path: 'src'}
+]}).results
+```
+
+脚本执行成功后，也要查看外层的 `warnings`。即使脚本仅返回部分字段，Olem 也会提示子查询报错和常见的正则转义问题。普通读取会识别文件变化，只有需要重新显示已读内容时才加 `?fresh`。检查工作树中的空白错误可用 `kind: 'git', args: 'diff --check'`，与 `git_ref` 分开请求。
+
 `olem_impact` 输出较长时会优先缩短关联测试和建议命令列表，保留总数和示例，给调用关系、动态候选和 Git 共变记录留出空间。如果调用列表本身超出预算，会优先展示测试目录和测试文件以外的调用。Python 测试按 pytest 默认文件名 `test_*.py` 和 `*_test.py` 筛选。`tests/` 里的辅助模块仍参与调用分析。
 
 ```ts

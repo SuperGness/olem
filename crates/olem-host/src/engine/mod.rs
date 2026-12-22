@@ -602,6 +602,7 @@ struct SessionReadPlan {
     shard: SessionShard,
     observed_clear_epoch: u64,
     single_request: Option<(usize, usize, bool)>,
+    repeated_fresh: bool,
     deferred_sources: HashMap<usize, DeferredSource>,
     unranged_whole_file_indices: HashSet<usize>,
 }

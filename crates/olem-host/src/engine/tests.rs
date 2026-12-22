@@ -825,6 +825,112 @@ async fn retry_with_unreadable_receipt_does_not_repeat_edit() {
 }
 
 #[tokio::test]
+async fn fresh_overlaps_share_one_copy_and_repeat_hints_never_hide_source() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path().join("file.txt"), &"example line\n".repeat(250));
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let read = |specs: &[&str]| {
+        engine.explore_with_session(
+            ExploreRequest {
+                read_files: specs.iter().map(|s| s.to_string()).collect(),
+                economic_budget: true,
+                ..Default::default()
+            },
+            Some("fresh-batch"),
+        )
+    };
+    let first = read(&["file.txt:1-190?fresh", "file.txt:100-250?fresh"])
+        .await
+        .unwrap();
+    let text = crate::mcp::render_explore_mcp_text(&first);
+    assert_eq!(text.matches("|example line").count(), 250);
+    assert!(!text.contains("?fresh repeated"));
+    let again = read(&["file.txt:100-150?fresh"]).await.unwrap();
+    let text = crate::mcp::render_explore_mcp_text(&again);
+    assert_eq!(text.matches("|example line").count(), 51);
+    assert!(text.contains("?fresh repeated"));
+    let reuse = read(&["file.txt:100-150"]).await.unwrap();
+    assert!(crate::mcp::render_explore_mcp_text(&reuse).contains("[Cache Hit]"));
+}
+
+#[tokio::test]
+async fn partial_reads_flag_whitespace_without_rewriting_valid_paths() {
+    let dir = tempdir().unwrap();
+    write_file(dir.path().join("rules.md"), "first\n");
+    write_file(dir.path().join(" intentional.md"), "second\n");
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let r = engine
+        .explore(ExploreRequest {
+            read_files: vec![" rules.md".into(), " intentional.md".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let text = crate::mcp::render_explore_mcp_text(&r);
+    assert!(text.starts_with("[Partial results: 1 failed."), "{text}");
+    assert!(
+        text.contains("whitespace") && text.contains("1|second"),
+        "{text}"
+    );
+    assert!(!text.contains("1|first"));
+}
+
+#[tokio::test]
+async fn regex_hint_is_scoped_and_never_replaces_literal_matches() {
+    let dir = tempdir().unwrap();
+    write_file(
+        dir.path().join("src/watch.rs"),
+        "fn watch_seq() {}\nfn pending() {}\n// alpha|beta\n",
+    );
+    write_file(dir.path().join("other.rs"), "fn watch_seq() {}\n");
+    let engine = OlemEngine::open(dir.path()).unwrap();
+    let queries = [
+        "watch_seq|pending",
+        "fn .*seq",
+        "alpha|beta",
+        "x || y",
+        "nonexistent|absent",
+    ]
+    .map(|pattern| ExploreQuery::Lexical {
+        pattern: pattern.into(),
+        path: Some("src".into()),
+        glob: None,
+        case_sensitive: None,
+        word: None,
+        output_mode: None,
+        max_results: None,
+    });
+    let r = engine
+        .explore(ExploreRequest {
+            queries: queries.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let notes: Vec<_> = r
+        .results
+        .iter()
+        .filter_map(|r| match r {
+            ExploreResultItem::Note { text } if text.contains("kind=regex") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes.len(), 3, "{r:?}");
+    assert!(notes[2].ends_with("total=0)]"));
+    assert!(notes[0].contains("total=2") && notes[0].contains("src/watch.rs"));
+    assert!(notes[1].contains("total=1"));
+    let counts: Vec<_> = r
+        .results
+        .iter()
+        .filter_map(|r| match r {
+            ExploreResultItem::Matches { total_matches, .. } => Some(*total_matches),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts, [0, 0, 1, 0, 0]);
+}
+
+#[tokio::test]
 async fn p0_explore_files_and_multiword_token_fallback_work() {
     let dir = tempdir().unwrap();
     let root = dir.path();

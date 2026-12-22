@@ -352,7 +352,45 @@ fn scope_eligible(item: &ExploreResultItem) -> bool {
             <= SCOPE_MAX_FILES
 }
 
-pub(super) fn widen_query(mut query: ExploreQuery) -> Option<(ExploreQuery, String)> {
+pub(super) enum MissHint {
+    Wider(String),
+    Regex,
+}
+
+// Probe a likely regex only after a literal miss. Never replace a literal result.
+pub(super) fn regex_probe(query: &ExploreQuery) -> Option<ExploreQuery> {
+    let ExploreQuery::Lexical {
+        pattern,
+        path,
+        glob,
+        case_sensitive,
+        word,
+        ..
+    } = query
+    else {
+        return None;
+    };
+    let alternative = pattern.split_once('|').is_some_and(|(left, right)| {
+        !left.ends_with('\\')
+            && !right.starts_with('|')
+            && !left.trim().is_empty()
+            && !right.trim().is_empty()
+    });
+    if !(alternative || pattern.contains(".*") && pattern.len() > 2) {
+        return None;
+    }
+    Some(ExploreQuery::Regex {
+        pattern: pattern.clone(),
+        path: path.clone(),
+        glob: glob.clone(),
+        case_sensitive: *case_sensitive,
+        word: *word,
+        output_mode: None,
+        max_results: Some(3),
+    })
+}
+
+pub(super) fn widen_query(mut query: ExploreQuery) -> Option<(ExploreQuery, MissHint)> {
     let (path, glob, max_results) = match &mut query {
         ExploreQuery::Lexical {
             path,
@@ -385,7 +423,7 @@ pub(super) fn widen_query(mut query: ExploreQuery) -> Option<(ExploreQuery, Stri
         parts.push(format!("glob=\"{g}\""));
     }
     *max_results = Some(WIDEN_MAX_RESULTS);
-    (!parts.is_empty()).then(|| (query, parts.join(" ")))
+    (!parts.is_empty()).then(|| (query, MissHint::Wider(parts.join(" "))))
 }
 
 fn small_definition_source(lines: &[&str]) -> Option<String> {
@@ -611,7 +649,11 @@ pub(super) fn collect_decisive_match_slice_specs(
     specs
 }
 
-fn append_referenced_symbols(s: &mut FileSliceResult, doc: &ExploreDocument) {
+fn append_referenced_symbols(
+    s: &mut FileSliceResult,
+    doc: &ExploreDocument,
+    requested: &[(usize, usize)],
+) {
     let content_idents = collect_ident_tokens(&s.content, 4);
     let called_idents = collect_any_call_tokens(&s.content, 4);
     let (mut spans, mut larger_ptrs, mut larger_bytes, mut seen) =
@@ -636,6 +678,9 @@ fn append_referenced_symbols(s: &mut FileSliceResult, doc: &ExploreDocument) {
         if is_declaration_kind(&sym.kind)
             || is_container_only_kind(&sym.kind)
             || !(sym.end_line < s.start_line || sym.start_line > s.end_line)
+            || requested
+                .iter()
+                .any(|&(start, end)| start <= sym.start_line && end >= sym.end_line)
             || !seen.insert(short)
             || !(if requires_call { called } else { identifier })
         {
@@ -911,6 +956,15 @@ impl OlemEngine {
             }
         }
         let sources = self.scope_documents(paths, documents).await?;
+        let mut requested = HashMap::<String, Vec<(usize, usize)>>::new();
+        if include_micro_defs && slices.len() > 1 {
+            for s in slices.iter().filter(|s| is_real_slice(s)) {
+                requested
+                    .entry(s.path.clone())
+                    .or_default()
+                    .push((s.start_line, s.end_line));
+            }
+        }
         for s in slices {
             let Some(doc) = sources.get(&s.path) else {
                 continue;
@@ -924,16 +978,17 @@ impl OlemEngine {
                 });
             }
             if micro_ok(s) {
-                append_referenced_symbols(s, doc);
+                let ranges = requested.get(&s.path).map_or(&[][..], Vec::as_slice);
+                append_referenced_symbols(s, doc, ranges);
             }
         }
         Ok(())
     }
 }
 
-pub(super) fn widen_note(
+pub(super) fn miss_note(
     item: ExploreResultItem,
-    labels: &HashMap<usize, String>,
+    labels: &HashMap<usize, MissHint>,
 ) -> Option<(usize, ExploreResultItem)> {
     let ExploreResultItem::Matches {
         query_index,
@@ -945,19 +1000,30 @@ pub(super) fn widen_note(
     else {
         return None;
     };
-    if total_matches == 0
-        || total_matches > WIDEN_MAX_TOTAL
-        || count_truncated
-        || matches.is_empty()
-    {
+    let label = labels.get(&query_index)?;
+    if matches!(label, MissHint::Wider(_)) && (total_matches == 0 || matches.is_empty()) {
         return None;
     }
-    let label = labels.get(&query_index)?;
     let listed: Vec<String> = matches
         .iter()
         .take(WIDEN_LISTED_MATCHES)
         .map(|m| format!("{}:{}", m.path, m.line))
         .collect();
+    let MissHint::Wider(label) = label else {
+        let count = if count_truncated { "at least " } else { "" };
+        let mut text = format!(
+            "[q#{query_index}: no literal match. For | or .* use kind=regex (same scope, total={count}{total_matches}"
+        );
+        if !listed.is_empty() {
+            text.push_str(", e.g. ");
+            text.push_str(&listed.join(", "));
+        }
+        text.push_str(")]");
+        return Some((query_index, ExploreResultItem::Note { text }));
+    };
+    if total_matches > WIDEN_MAX_TOTAL || count_truncated {
+        return None;
+    }
     let more = total_matches.saturating_sub(listed.len());
     let mut text = format!(
         "[q#{query_index}: 0 matches under {label}; elsewhere: {}",

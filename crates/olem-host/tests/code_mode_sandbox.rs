@@ -59,6 +59,62 @@ async fn search(socket: &Path, root: &Path, pattern: &str) -> DaemonResponse {
 }
 
 #[tokio::test]
+async fn standalone_worker_can_read_git_status_and_check_diffs() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
+    write_file(root.join("source.ts"), "export const value = 1;\n");
+    let r = local_worker(
+        &root,
+        r#"return olem.explore({queries:[
+        {kind:'git', args:'status --short -- source.ts'}, {kind:'git', args:'diff --check'}
+    ]}).results.map(r => r.output);"#,
+        CodeModeRequest::default(),
+    )
+    .await;
+    assert_eq!(r.status, CodeModeStatus::Ok, "{r:?}");
+    assert!(r.warnings.is_empty(), "{r:?}");
+    let output: Vec<String> = serde_json::from_str(&r.output).unwrap();
+    assert!(output[0].contains("source.ts"), "{r:?}");
+    assert_eq!(output[1].trim(), "");
+}
+
+#[tokio::test]
+async fn code_mode_keeps_query_errors_even_when_scripts_project_them_away() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    write_file(root.join("auth.ts"), "login(user);\n");
+    let engine = OlemEngine::open_with_db(&root, root.join("index.sqlite")).unwrap();
+    let socket = root.join("warnings.sock");
+    let task = start_daemon(engine.clone(), &socket, 30).await;
+    let code = r#"const r = olem.explore({queries:[{kind:'regex',pattern:'login\('}, {kind:'regex',pattern:String.raw`login\(`}], read_files:['absent.ts']});
+        return r.results.map(x=>x.total_matches);"#;
+    for backend in [None, Some(socket.as_path())] {
+        let r = engine
+            .code_mode(
+                CodeModeRequest {
+                    code: code.into(),
+                    ..Default::default()
+                },
+                backend,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, CodeModeStatus::Ok, "{r:?}");
+        assert_eq!(r.output, "[null,1,null]", "{r:?}");
+        assert!(r.warnings.iter().any(|w| w.contains("String.raw")), "{r:?}");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("q#0") && w.contains("unclosed")),
+            "{r:?}"
+        );
+        assert!(r.warnings.iter().any(|w| w.contains("absent.ts")), "{r:?}");
+    }
+    stop_daemon(&socket, task).await;
+}
+
+#[tokio::test]
 async fn code_mode_reads_always_return_source_after_truncation() {
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

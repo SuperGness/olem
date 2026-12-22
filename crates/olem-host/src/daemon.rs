@@ -2953,6 +2953,7 @@ mod tests {
         let ok = DaemonResponse::CodeMode {
             result: CodeModeResponse {
                 revisions: Vec::new(),
+                warnings: Vec::new(),
                 status: CodeModeStatus::Ok,
                 output: "1".into(),
                 truncated: false,
@@ -2970,6 +2971,7 @@ mod tests {
         let timed_out = DaemonResponse::CodeMode {
             result: CodeModeResponse {
                 revisions: Vec::new(),
+                warnings: Vec::new(),
                 status: CodeModeStatus::TimedOutKilled,
                 output: String::new(),
                 truncated: false,

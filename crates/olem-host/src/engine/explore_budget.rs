@@ -192,7 +192,9 @@ fn response_overhead(resp: &ExploreResponse, root: Option<&Path>) -> usize {
         .git_commit
         .as_deref()
         .map_or(0, |id| crate::mcp::snapshot_header(id).len());
-    header + crate::mcp::redacted_section(resp, root).map_or(0, |text| text.len() + JOIN_BYTES)
+    header
+        + crate::mcp::explore_problem_header(resp).map_or(0, |text| text.len())
+        + crate::mcp::redacted_section(resp, root).map_or(0, |text| text.len() + JOIN_BYTES)
 }
 
 // Every discovery result normally retains at least one match or heading. A large
@@ -1292,6 +1294,21 @@ impl OlemEngine {
         }
         let sizes = discovery_sizes(&resp.results, false);
         let discovery = sizes.iter().sum::<usize>();
+        // Sacrifice optional definition previews before paginating requested lines.
+        if fixed + discovery + source_bytes > budget {
+            for state in states.iter_mut().filter(|s| s.keep_source()) {
+                if let Some(end) = state.slice.content.find("\n[same-file ") {
+                    source_bytes -= state.slice.content.len() - end;
+                    state.slice.content.truncate(end);
+                    if fixed + discovery + source_bytes <= budget {
+                        break;
+                    }
+                }
+            }
+            if let Some(p) = pending.as_mut() {
+                p.single_request = None;
+            }
+        }
         let slice_budget = budget
             .saturating_sub(fixed + discovery)
             .min(DEFAULT_SLICE_INLINE_CAP_BYTES);

@@ -11,8 +11,12 @@ const SYNC_AWAIT_ERROR: &str =
 /// Supports BOTH expression-completion scripts (`const x: number = 1; x + 2`) and
 /// top-level `return` scripts (`const x: number = 1; return x + 2;`).
 pub fn transpile_typescript(source: &str) -> Result<String> {
+    Ok(transpile_with_diagnostics(source)?.0)
+}
+
+pub(crate) fn transpile_with_diagnostics(source: &str) -> Result<(String, Vec<String>)> {
     if source.trim().is_empty() {
-        return Ok("undefined;".to_string());
+        return Ok(("undefined;".to_string(), Vec::new()));
     }
     let Some(tree) = olem_graph::parse_tree(GrammarId::TypeScript, source) else {
         bail!("TypeScript parse error: parser unavailable");
@@ -29,6 +33,7 @@ pub fn transpile_typescript(source: &str) -> Result<String> {
     let mut s = Stripper {
         src: source,
         edits: Vec::new(),
+        warnings: Vec::new(),
         top_level_return: false,
         sync_await: false,
     };
@@ -37,11 +42,12 @@ pub fn transpile_typescript(source: &str) -> Result<String> {
         bail!(SYNC_AWAIT_ERROR);
     }
     let js = s.apply();
-    Ok(if s.top_level_return {
+    let js = if s.top_level_return {
         format!("(function() {{\n{js}\n}})();")
     } else {
         js
-    })
+    };
+    Ok((js, s.warnings))
 }
 
 fn first_error(node: Node) -> Option<Node> {
@@ -74,6 +80,7 @@ fn child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
 struct Stripper<'s> {
     src: &'s str,
     edits: Vec<(usize, usize, String)>,
+    warnings: Vec<String>,
     top_level_return: bool,
     sync_await: bool,
 }
@@ -139,7 +146,46 @@ impl<'s> Stripper<'s> {
         }
     }
 
+    fn check_regex_literal(&mut self, object: Node) {
+        let mut pattern = None;
+        let mut regex = false;
+        let mut cursor = object.walk();
+        for pair in object.named_children(&mut cursor) {
+            let (Some(key), Some(value)) = (
+                pair.child_by_field_name("key"),
+                pair.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            match self.text(key).trim_matches(['\'', '"']) {
+                "kind" => regex = self.text(value).trim_matches(['\'', '"']) == "regex",
+                "pattern" if matches!(value.kind(), "string" | "template_string") => {
+                    pattern = Some(value)
+                }
+                _ => {}
+            }
+        }
+        if regex && let Some(literal) = pattern {
+            let mut cursor = literal.walk();
+            // Tree-sitter separates escaped backslashes from JS identity escapes.
+            for escape in literal
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() == "escape_sequence")
+            {
+                let raw = self.text(escape);
+                if raw.len() == 2 && "wWdDsSbB()[]{}.+*?$^|".contains(raw.as_bytes()[1] as char) {
+                    let pos = escape.start_position();
+                    self.warnings.push(format!("regex at {}:{}: JS interprets {raw} in this string. Use String.raw`...` or double the backslash.", pos.row + 1, pos.column + 1));
+                    break;
+                }
+            }
+        }
+    }
+
     fn visit(&mut self, n: Node, in_fn: bool, in_async: bool) {
+        if n.kind() == "object" && self.warnings.len() < 3 {
+            self.check_regex_literal(n);
+        }
         match n.kind() {
             "interface_declaration"
             | "type_alias_declaration"
@@ -445,6 +491,20 @@ mod tests {
 
     fn squash(s: &str) -> String {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn warns_only_for_js_escapes_in_regex_patterns() {
+        let code = r#"return [{kind:'regex',pattern:'(login\(|other)'},{pattern:'VITE_\S+',kind:'regex'},
+            {kind:'regex',pattern:String.raw`login\(`},{kind:'regex',pattern:'VITE_\\w+'},
+            {kind:'lexical',pattern:'x\w'}, {kind:'regex',pattern:`\d+`}];"#;
+        let (js, warnings) = transpile_with_diagnostics(code).unwrap();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.contains("String.raw")));
+        assert!(
+            js.contains(code),
+            "keep the JavaScript string semantics intact"
+        );
     }
 
     #[test]

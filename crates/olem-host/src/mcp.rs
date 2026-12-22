@@ -2143,8 +2143,14 @@ pub(crate) fn serialize_code_mode_bounded(
         resp.error = Some(redact_secrets(&err).0);
     }
 
+    for warning in &mut resp.warnings {
+        *warning = redact_secrets(warning).0;
+    }
     let content = user_output_max_bytes.unwrap_or(olem_sandbox::DEFAULT_MAX_OUTPUT_BYTES);
     resp.truncated |= olem_proto::json_frame::trim_code_output(&mut resp.output, content);
+    if resp.truncated && !is_err {
+        resp.warnings.push("Partial output. Return fewer rows or narrower line ranges, or increase max_output_bytes.".into());
+    }
     let Some(limit) = host_envelope_cap else {
         return Ok((serde_json::to_string(&resp)?, is_err));
     };
@@ -2153,9 +2159,16 @@ pub(crate) fn serialize_code_mode_bounded(
     if serialized.len() > cap {
         // Keep the error before output. Empty strings retain exactly the
         // fields and punctuation that will be present on the wire.
+        if !resp.truncated && !is_err {
+            resp.warnings.push("Partial output. The host message limit was reached. Return fewer rows or split the request.".into());
+        }
         resp.truncated = true;
         let mut output = std::mem::take(&mut resp.output);
         let mut error = resp.error.as_mut().map(std::mem::take);
+        // A tiny host cap must still leave room for an error and a valid result.
+        while !resp.warnings.is_empty() && olem_proto::json_frame::encoded_len(&resp)? + 64 > cap {
+            resp.warnings.pop();
+        }
         let mut remaining = cap.saturating_sub(olem_proto::json_frame::encoded_len(&resp)?);
         if let Some(message) = &mut error {
             olem_proto::json_frame::trim_string(message, &mut remaining);
@@ -2509,6 +2522,13 @@ pub(crate) fn snapshot_header(commit: &str) -> String {
     format!("[Git snapshot, read-only, git_ref={commit}]\n\n")
 }
 
+pub(crate) fn explore_problem_header(resp: &ExploreResponse) -> Option<String> {
+    let mut count = 0;
+    resp.for_each_problem(|_, _| count += 1);
+    (count > 0 && !resp.all_failed())
+        .then(|| format!("[Partial results: {count} failed. See errors below.]\n"))
+}
+
 fn write_explore_response(
     out: &mut impl fmt::Write,
     resp: &ExploreResponse,
@@ -2516,6 +2536,9 @@ fn write_explore_response(
 ) -> fmt::Result {
     if let Some(commit) = &resp.git_commit {
         out.write_str(&snapshot_header(commit))?;
+    }
+    if let Some(header) = explore_problem_header(resp) {
+        out.write_str(&header)?;
     }
     let mut shown = resp.summary.is_some() || resp.spill_id.is_some();
     if let Some(sid) = &resp.spill_id {
@@ -4356,9 +4379,19 @@ impl OlemMcpServer {
             ExecutionBackend::Fixed(_) => {
                 let root = self.bound_root();
                 if let Some(path) = explicit {
-                    let actual = olem_proto::try_normalize_canon_path(&path);
+                    let actual = olem_proto::try_normalize_canon_path(&path)?;
+                    let bound = olem_proto::normalize_canon_path(root);
+                    if actual != bound
+                        && let Ok(subdir) = actual.strip_prefix(&bound)
+                    {
+                        anyhow::bail!(
+                            "This server is bound to '{}'. Use that cwd and prefix relative paths with '{}/'.",
+                            root.display(),
+                            subdir.display()
+                        );
+                    }
                     anyhow::ensure!(
-                        actual.is_ok_and(|arg| arg == olem_proto::normalize_canon_path(root)),
+                        actual == bound,
                         "worktree_root '{}' is outside bound workspace '{}'",
                         path.display(),
                         root.display()
@@ -4840,10 +4873,10 @@ impl OlemMcpServer {
     pub fn base_instructions(&self) -> &'static str {
         match self.mode {
             OlemMode::Lite => {
-                "Olem (lite): olem_explore, olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back)."
+                "Olem (lite): olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back). Use explore git for diff --check, separate from git_ref."
             }
             OlemMode::Full | OlemMode::Ultra => {
-                "Olem: olem_explore, olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back), olem_impact, olem_code_mode (sync TS, olem.read, callers/callees, callChain/callPath, tests/changes)."
+                "Olem: olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back), olem_impact, olem_code_mode (sync TS, String.raw for regex, olem.read, callers/callees, callChain/callPath, tests/changes). Use explore git for diff --check, separate from git_ref."
             }
         }
     }
@@ -7272,6 +7305,7 @@ export function outer(c:any){dynamic(c);}"#,
     fn code_mode_post_serialization_enforces_host_and_user_budgets_with_valid_json() {
         let mk_resp = |output: String, error: Option<String>| olem_proto::CodeModeResponse {
             revisions: Vec::new(),
+            warnings: Vec::new(),
             status: if error.is_some() {
                 CodeModeStatus::RuntimeError
             } else {
@@ -7320,6 +7354,7 @@ export function outer(c:any){dynamic(c);}"#,
         );
         let p1: olem_proto::CodeModeResponse = serde_json::from_str(&s1).unwrap();
         assert!(p1.truncated && !p1.output.is_empty());
+        assert!(p1.warnings.iter().any(|w| w.contains("host message limit")));
 
         // 2. 10,000 double quotes '"' (2x JSON escape inflation) with default 6,144 B content cap on DSH -> output <= 6,144 escaped B & packet <= 7,700 B
         let (s2, _) = serialize_code_mode_bounded(

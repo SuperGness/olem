@@ -29,7 +29,7 @@ use crate::allocator::{
     DEFAULT_JS_QUOTA_BYTES, DEFAULT_MANAGED_QUOTA_BYTES, JsQuotaCounters, QuotaRustAllocator,
     current_process_rss_bytes,
 };
-use crate::transpile::transpile_typescript;
+use crate::transpile::transpile_with_diagnostics;
 
 pub const DEFAULT_COOP_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const DEFAULT_KILL_GRACE_MS: u64 = 500;
@@ -40,6 +40,8 @@ pub const MAX_ENVELOPE_BYTES: usize =
     6 * MAX_CODE_BYTES + 16 * 1024 + olem_proto::REVISION_FRAME_BYTES;
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_ERROR_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_WARNINGS: usize = 5;
+pub(crate) const MAX_WARNING_BYTES: usize = 240;
 pub(crate) const MAX_TIMEOUT_MS: u64 = 30_000;
 
 pub(crate) fn resolve_timeout_ms(req: &CodeModeRequest) -> (u64, u64) {
@@ -203,6 +205,10 @@ fn normalize_sandbox_impact_value(val: &mut serde_json::Value) {
 }
 
 pub(crate) fn limit_response(resp: &mut CodeModeResponse, max_output: usize) {
+    resp.warnings.truncate(MAX_WARNINGS);
+    for warning in &mut resp.warnings {
+        truncate_utf8_in_place(warning, MAX_WARNING_BYTES);
+    }
     resp.truncated |= truncate_utf8_in_place(&mut resp.output, max_output.min(MAX_OUTPUT_BYTES));
     if let Some(error) = &mut resp.error {
         resp.truncated |= truncate_utf8_in_place(error, MAX_ERROR_BYTES);
@@ -218,6 +224,7 @@ pub(crate) fn failure_response(
     CodeModeResponse {
         revisions: Vec::new(),
         status,
+        warnings: Vec::new(),
         output: String::new(),
         truncated: end < message.len(),
         js_heap_peak_bytes: 0,
@@ -300,6 +307,7 @@ struct SdkBridge {
     deadline: Instant,
     cancel_flag: Arc<AtomicBool>,
     sdk_calls: AtomicUsize,
+    warnings: Mutex<Vec<String>>,
     retained_native: Mutex<Vec<Vec<u8>>>,
     eval_armed: AtomicBool,
     interrupted: AtomicBool,
@@ -426,6 +434,29 @@ impl SdkBridge {
         self.explore_req(req)
     }
 
+    fn explore_result(&self, resp: &olem_proto::ExploreResponse) -> Result<String> {
+        let call = self.sdk_calls.load(Ordering::Relaxed);
+        let mut warnings = self.warnings.lock();
+        resp.for_each_problem(|index, message| {
+            if warnings.len() == MAX_WARNINGS {
+                return;
+            }
+            let location = index.map_or_else(|| "read".to_owned(), |i| format!("q#{i}"));
+            let safe = olem_firewall::redact_secrets(message).0;
+            let mut warning = format!("SDK #{call} {location}: {safe}");
+            if warning.len() > MAX_WARNING_BYTES {
+                let split = MAX_WARNING_BYTES / 2 - 2;
+                warning.replace_range(
+                    warning.floor_char_boundary(split)
+                        ..warning.ceil_char_boundary(warning.len() - split),
+                    "…",
+                );
+            }
+            warnings.push(warning);
+        });
+        Ok(serde_json::to_string(resp)?)
+    }
+
     fn explore_req(&self, mut req: ExploreRequest) -> Result<String> {
         self.bump_call()?;
         req.worktree_root = Some(self.worktree_root.clone());
@@ -454,7 +485,7 @@ impl SdkBridge {
             req.read_files.clear();
             req.read_slices = slices;
             match self.send_daemon(&DaemonRequest::Explore(req))? {
-                DaemonResponse::Explore(resp) => return Ok(serde_json::to_string(&resp)?),
+                DaemonResponse::Explore(resp) => return self.explore_result(&resp),
                 DaemonResponse::Error { message } => anyhow::bail!("{message}"),
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
@@ -577,7 +608,7 @@ impl SdkBridge {
                 Ok(())
             })?;
         }
-        Ok(serde_json::to_string(&resp)?)
+        self.explore_result(&resp)
     }
 
     fn ast_search_json(
@@ -1244,7 +1275,7 @@ fn execute_worker_envelope_at(
     // The tree-sitter transpiler uses infallible allocations: bound its source BEFORE invoking it rather than
     // arming a null-returning global allocator around it. The parent's absolute kill
     // deadline and OS RSS sampling also cover this native, non-interruptible phase.
-    let transpiled = transpile_typescript(&req.code);
+    let transpiled = transpile_with_diagnostics(&req.code);
     if expired() {
         return failure_response(
             started,
@@ -1252,7 +1283,7 @@ fn execute_worker_envelope_at(
             "interrupted during transpilation",
         );
     }
-    let js_code = match transpiled {
+    let (js_code, warnings) = match transpiled {
         Ok(js) => js,
         Err(e) => return failure_response(started, CodeModeStatus::TranspileError, &e.to_string()),
     };
@@ -1270,6 +1301,7 @@ fn execute_worker_envelope_at(
         cancel_flag,
         counters,
         sdk_calls: AtomicUsize::new(0),
+        warnings: Mutex::new(warnings),
         retained_native: Mutex::new(Vec::new()),
         eval_armed: AtomicBool::new(false),
         interrupted: AtomicBool::new(false),
@@ -1294,6 +1326,7 @@ fn execute_worker_envelope_at(
     // Measure RSS before dropping the retained native allocations.
     let mut response = CodeModeResponse {
         revisions: std::mem::take(&mut *bridge.pending_revisions.lock()),
+        warnings: std::mem::take(&mut *bridge.warnings.lock()),
         status,
         output,
         truncated,

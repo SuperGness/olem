@@ -1,6 +1,6 @@
 mod snapshot;
 
-use super::explore_hints::{widen_note, widen_query};
+use super::explore_hints::{MissHint, miss_note, regex_probe, widen_query};
 use super::*;
 use olem_graph::outline::{
     SymbolSpan, Tree, build_bounded_line_offsets, collect_symbol_spans_with_tree,
@@ -359,7 +359,7 @@ impl ExploreDocuments {
         &self,
         query: ExploreQuery,
         item: &mut ExploreResultItem,
-    ) -> Result<Option<(ExploreQuery, String)>> {
+    ) -> Result<Option<(ExploreQuery, MissHint)>> {
         let ExploreResultItem::Matches {
             query_index,
             total_matches,
@@ -373,6 +373,9 @@ impl ExploreDocuments {
         };
         if *total_matches != 0 || !matches.is_empty() || !files.is_empty() {
             return Ok(None);
+        }
+        if let Some(probe) = regex_probe(&query) {
+            return Ok(Some((probe, MissHint::Regex)));
         }
         if let ExploreQuery::Lexical {
             pattern,
@@ -656,10 +659,10 @@ fn coalesce_same_call_slices(slices: Vec<SliceRequest>) -> Vec<SliceRequest> {
                 {
                     let touches = lo <= p_hi.saturating_add(COALESCE_MAX_GAP_LINES)
                         && p_lo <= hi.saturating_add(COALESCE_MAX_GAP_LINES);
-                    let contained = (lo >= p_lo && hi <= p_hi) || (p_lo >= lo && p_hi <= hi);
+                    let overlapping = lo <= p_hi && p_lo <= hi;
                     let (new_lo, new_hi) = (p_lo.min(lo), p_hi.max(hi));
                     if touches
-                        && (contained
+                        && (overlapping
                             || new_hi.saturating_sub(new_lo) < COALESCE_MAX_MERGED_SPAN_LINES)
                     {
                         prev.start_line = Some(new_lo);
@@ -1058,7 +1061,13 @@ fn stage_slices<'a>(
             Ok(canon) => canon,
             Err(e) => {
                 let reason = if e.kind() == std::io::ErrorKind::NotFound {
-                    format!("File '{path}' not found")
+                    if path.trim() != path {
+                        format!(
+                            "File '{path}' not found. Check the leading or trailing whitespace in the path."
+                        )
+                    } else {
+                        format!("File '{path}' not found")
+                    }
                 } else {
                     format!("stage=slice_resolve path={path} {e}")
                 };
@@ -1649,7 +1658,7 @@ impl OlemEngine {
                 ordered.extend(
                     hints
                         .into_iter()
-                        .filter_map(|item| widen_note(item, &labels)),
+                        .filter_map(|item| miss_note(item, &labels)),
                 );
             }
             // Stable sorting places each hint immediately after its original result.
@@ -1760,6 +1769,11 @@ impl OlemEngine {
                 .await?;
             session_slice_guard = Some(guard);
             resp.results.push(ExploreResultItem::Slices { slices });
+            if pending.repeated_fresh {
+                resp.results.push(ExploreResultItem::Note {
+                    text: "[?fresh repeated previously shown lines. Omit it to reuse unchanged ranges. Edits are detected automatically.]".into(),
+                });
+            }
             resp.redacted_paths.append(&mut slice_redacted);
             pending_dedup = Some(pending);
         }
@@ -2170,7 +2184,11 @@ impl OlemEngine {
         let requested: HashSet<_> = staged
             .iter()
             .filter_map(|item| match item {
-                StagedSlice::Loaded { req, canon, .. } if !req.fresh => Some(canon),
+                StagedSlice::Loaded { req, canon, .. }
+                    if !req.fresh || (options.include_micro_defs && !options.peek) =>
+                {
+                    Some(canon)
+                }
                 _ => None,
             })
             .chain(
@@ -2226,6 +2244,7 @@ impl OlemEngine {
         let mut plan = SessionReadPlan {
             shard,
             observed_clear_epoch,
+            repeated_fresh: false,
             single_request: match staged.as_slice() {
                 [StagedSlice::Loaded { range, doc, .. }] => {
                     let (start, end) = range.unwrap_or((1, doc.line_count()));
@@ -2286,8 +2305,17 @@ impl OlemEngine {
             let rev = key.git_commit.is_none().then_some(&key.hash[..6]);
             let mut source = source_slice(req_path, rev, total_lines, start_l, end_l);
             let mut cross_revision = false;
-            if !req.fresh {
-                let spans = working_entries.get(&key).map_or(&[][..], Vec::as_slice);
+            let spans = working_entries.get(&key).map_or(&[][..], Vec::as_slice);
+            if req.fresh {
+                // Always return requested source. A repeat is a chance to explain
+                // how to avoid forcing the same source into the next response.
+                plan.repeated_fresh |= options.include_micro_defs
+                    && !options.peek
+                    && end_l.saturating_sub(start_l) >= MIN_PARTIAL_HIT_LINES - 1
+                    && spans
+                        .iter()
+                        .any(|s| s.start_line <= start_l && s.end_line >= end_l);
+            } else {
                 let denied = last_hits.get(&key).map_or(&[][..], Vec::as_slice);
                 // The same single range has identical annotations and
                 // redaction at this hash. Reuse its measured size, not

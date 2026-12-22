@@ -25,9 +25,13 @@ const MAX_CONCURRENT_WORKERS: usize = 4;
 // Fail-fast admission bounds both active workers and queued request memory.
 static WORKER_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_WORKERS);
 const RSS_BACKSTOP_BYTES: u64 = 256 * 1024 * 1024;
-// Worst-case JSON escaping for both bounded text fields, plus fixed protocol metadata.
-const MAX_STDOUT_BYTES: usize =
-    6 * (MAX_OUTPUT_BYTES + MAX_ERROR_BYTES) + 2048 + olem_proto::REVISION_FRAME_BYTES;
+// Worst-case JSON escaping of the bounded output, errors and SDK diagnostics.
+const MAX_STDOUT_BYTES: usize = 6
+    * (MAX_OUTPUT_BYTES
+        + MAX_ERROR_BYTES
+        + crate::worker::MAX_WARNINGS * crate::worker::MAX_WARNING_BYTES)
+    + 2048
+    + olem_proto::REVISION_FRAME_BYTES;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy)]
@@ -506,6 +510,13 @@ pub async fn run_code_mode(
     let mut cmd = Command::new(&olem_bin);
     cmd.arg("__code-mode-worker")
         .current_dir(&worktree_root)
+        // Standalone SDK Git queries run inside the worker. They cannot read
+        // user config outside the workspace under Seatbelt or Landlock.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env_remove("SSH_AUTH_SOCK")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
