@@ -15,6 +15,8 @@
 
 [Release](https://github.com/SuperGness/olem/actions/workflows/release.yml) 在 Linux x64 上使用本次编译的 Olem 验证插件，按标签里的源码打包一次，将通用 ZIP、TGZ 和各自的 SHA-256 校验文件加入原有 GitHub Release。两个包都计入 `SHA256SUMS`。这条流程不发布插件 npm 包。仅重新生成发布说明时跳过，早于插件的历史标签也不需要插件文件。
 
+插件首次接入宿主时会从 npm 安装 `@olemer/cli@latest`。CLI 发布流程会等各平台的安装包都能从公开 npm 地址下载，再发布主包并检查其下载地址。每个包最多等待 15 分钟。若超时，检查日志里的地址，恢复后用原标签重跑发布流程，已经上传的版本会跳过上传并重新检查。
+
 ## 本地验证
 
 在仓库根目录执行以下命令，需要 Node.js、npm、Python 3.10 或更新版本、Rust 和 Chrome。GitHub 发版使用 Node.js 24。

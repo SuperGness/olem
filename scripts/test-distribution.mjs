@@ -5,6 +5,33 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import test from "node:test";
 import installBinary from "../npm/olem/scripts/install-binary.cjs";
+import { waitForNpmTarball } from "./npm-availability.mjs";
+
+test("npm metadata can precede a downloadable platform package", async (t) => {
+  const pending = [404, 429, 503, 200];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "https://registry.npmjs.org/@olemer/cli-darwin-arm64/-/cli-darwin-arm64-0.1.16.tgz");
+    assert.equal(options.method, "HEAD");
+    return new Response(null, { status: pending.shift() });
+  });
+  await waitForNpmTarball("@olemer/cli-darwin-arm64", "0.1.16", { intervalMs: 1 });
+  assert.equal(pending.length, 0);
+});
+
+test("a missing or forbidden npm tarball stops publication with its URL", async (t) => {
+  let status = 403;
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status }));
+  await assert.rejects(waitForNpmTarball("@olemer/cli", "0.1.16"), /403.*cli-0\.1\.16\.tgz/);
+  status = 404;
+  await assert.rejects(waitForNpmTarball("@olemer/cli", "0.1.16", { timeoutMs: 0 }), /404.*cli-0\.1\.16\.tgz/);
+});
+
+test("a registry connection error identifies the affected npm package", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("connection reset");
+  });
+  await assert.rejects(waitForNpmTarball("@olemer/cli", "0.1.16"), /cli-0\.1\.16\.tgz.*connection reset/);
+});
 
 function workspace(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), "olem-pack-"));

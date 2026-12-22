@@ -21,6 +21,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { text } from "node:stream/consumers";
 import { REPO_ROOT, releaseOptions } from "./release-options.mjs";
+import { waitForNpmTarball } from "./npm-availability.mjs";
 import platform from "../npm/olem/scripts/platform.cjs";
 import installBinary from "../npm/olem/scripts/install-binary.cjs";
 
@@ -299,15 +300,18 @@ async function main() {
   console.log(`[stage-npm] Staged main package ${opts.name}@${version} -> ${mainDir}`);
 
   if (opts.publish || opts["dry-run"]) {
-    const results = await Promise.allSettled(
-      stagedPlatforms.map((sp) => runPublish(sp.pkgDir, opts))
-    );
+    const checkDownloads = !opts["dry-run"] && npmRegistryBaseUrl() === "https://registry.npmjs.org";
+    const results = await Promise.allSettled(stagedPlatforms.map(async ({ pkgDir, pkgName }) => {
+      await runPublish(pkgDir, opts);
+      if (checkDownloads) await waitForNpmTarball(pkgName, version);
+    }));
     const failures = results.filter((r) => r.status === "rejected");
     if (failures.length > 0) {
       const reasons = failures.map((f) => f.reason?.message || String(f.reason)).join("; ");
       throw new Error(`Failed to publish ${failures.length} platform package(s): ${reasons}`);
     }
     await runPublish(mainDir, opts);
+    if (checkDownloads) await waitForNpmTarball(opts.name, version);
   }
 }
 
