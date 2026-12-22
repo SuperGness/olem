@@ -2919,7 +2919,8 @@ fn execute_query_group_single_pass(
     } else {
         None
     };
-    let mut candidates = if let Some(mut hits) = indexed {
+    let mut candidates = if let Some(indexed) = indexed {
+        let mut hits = indexed.hits;
         if let Some(ids) = &scope.selected {
             crate::trigram::intersect_sorted(&mut hits, ids, |&(i, _)| i);
         }
@@ -3605,7 +3606,8 @@ fn fallback_multiword_lexical_search_with_stats(
         tokens.sort_by_key(|t| t.len() < 3);
         let n = tokens.partition_point(|t| t.len() >= 3);
         let terms = tokens[..n].iter().map(String::as_str);
-        crate::trigram::query_literal_files(&canon_root, walked, terms, cancel).map(|hits| {
+        crate::trigram::query_literal_files(&canon_root, walked, terms, cancel).map(|indexed| {
+            let hits = indexed.hits;
             if n == tokens.len() {
                 return hits;
             }

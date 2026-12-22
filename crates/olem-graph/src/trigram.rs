@@ -206,6 +206,7 @@ struct PostingBuilder {
 #[derive(Clone)]
 enum DirtyFileSpec {
     Oversize,
+    Unsearchable,
     Trigrams(Arc<Vec<u32>>),
 }
 
@@ -218,9 +219,17 @@ struct TrigramSyncState {
     verified_epoch: u64,
 }
 
+/// Files without postings either need a direct text scan or could not be
+/// searched at all. Keep both sets sparse and in base file order.
+#[derive(Default)]
+struct UnindexedFiles {
+    scan: Vec<u32>,
+    skipped: Vec<u32>,
+}
+
 pub struct RootTrigramIndex {
     base_files: Arc<Vec<WalkedFileEntry>>,
-    oversize_base_fids: Vec<u32>,
+    unindexed: UnindexedFiles,
     /// Compact sorted `tri -> (byte_offset, byte_len)` into `arena`, or `(UNIVERSAL_STOP_OFFSET, df)` for stop-trigrams.
     dict: FlatTrigramDict,
     arena: TrigramArenaBacking,
@@ -383,7 +392,7 @@ impl RootTrigramIndex {
         let mut dict_entries = 0usize;
         let stop_df = ((n_files / 2) as u32).max(64);
         let mut stamps: Vec<Option<FileStamp>> = Vec::with_capacity(n_files);
-        let mut oversize_fids: Vec<u32> = Vec::new();
+        let mut unindexed = UnindexedFiles::default();
         let mut shard_maps: Vec<FxHashMap32<u32, PostingBuilder>> = (0..TRIGRAM_BUILD_SHARDS)
             .map(|_| FxHashMap32::default())
             .collect();
@@ -419,15 +428,17 @@ impl RootTrigramIndex {
                         stamps.push(stamp);
                         trigrams
                     }
-                    FileExtractOutcome::Oversize { stamp } => {
+                    FileExtractOutcome::Oversize { stamp }
+                    | FileExtractOutcome::BinaryOrMissing { stamp } => {
                         stamps.push(stamp);
-                        let old_cap = oversize_fids.capacity();
-                        oversize_fids.push(fid);
-                        build_bytes += (oversize_fids.capacity() - old_cap) * 4;
-                        continue;
-                    }
-                    FileExtractOutcome::BinaryOrMissing { stamp } => {
-                        stamps.push(stamp);
+                        let ids = if matches!(item, FileExtractOutcome::Oversize { .. }) {
+                            &mut unindexed.scan
+                        } else {
+                            &mut unindexed.skipped
+                        };
+                        let old_cap = ids.capacity();
+                        ids.push(fid);
+                        build_bytes += (ids.capacity() - old_cap) * 4;
                         continue;
                     }
                 };
@@ -511,7 +522,7 @@ impl RootTrigramIndex {
         let dict = FlatTrigramDict::new(dict_entries_vec);
         let arena = TrigramArenaBacking::Owned(arena);
 
-        let index = Self::from_parts(files, stamps, oversize_fids, dict, arena, watch_seq, epoch);
+        let index = Self::from_parts(files, stamps, unindexed, dict, arena, watch_seq, epoch);
         if index.approx_bytes > budget {
             return Err(TrigramBuildError::OverBudget);
         }
@@ -521,7 +532,7 @@ impl RootTrigramIndex {
     fn from_parts(
         files: Arc<Vec<WalkedFileEntry>>,
         stamps: Vec<Option<FileStamp>>,
-        oversize: Vec<u32>,
+        unindexed: UnindexedFiles,
         dict: FlatTrigramDict,
         arena: TrigramArenaBacking,
         watch_seq: u64,
@@ -531,14 +542,16 @@ impl RootTrigramIndex {
             + dict.len() * FINISHED_DICT_ENTRY_BYTES
             + std::mem::size_of::<[u32; 257]>()
             + stamps.capacity() * std::mem::size_of::<Option<FileStamp>>()
-            + oversize.capacity() * std::mem::size_of::<u32>();
-        let dirty = oversize
+            + (unindexed.scan.capacity() + unindexed.skipped.capacity())
+                * std::mem::size_of::<u32>();
+        let dirty = unindexed
+            .scan
             .iter()
             .map(|&id| (id as usize, DirtyFileSpec::Oversize))
             .collect();
         Arc::new(Self {
             base_files: Arc::clone(&files),
-            oversize_base_fids: oversize,
+            unindexed,
             dict,
             arena,
             approx_bytes,
@@ -635,9 +648,7 @@ fn classify_dirty_file(abs_path: &Path) -> (Option<FileStamp>, DirtyFileSpec) {
             (stamp, DirtyFileSpec::Trigrams(Arc::new(trigrams)))
         }
         FileExtractOutcome::Oversize { stamp } => (stamp, DirtyFileSpec::Oversize),
-        FileExtractOutcome::BinaryOrMissing { stamp } => {
-            (stamp, DirtyFileSpec::Trigrams(Arc::new(Vec::new())))
-        }
+        FileExtractOutcome::BinaryOrMissing { stamp } => (stamp, DirtyFileSpec::Unsearchable),
     }
 }
 
@@ -696,7 +707,7 @@ fn try_reconcile_existing(
             .iter()
             .filter(|i| !state.dirty_map.contains_key(i))
             .count();
-        if state.dirty_map.len() + added > TRIGRAM_MAX_DIRTY_FILES + idx.oversize_base_fids.len() {
+        if state.dirty_map.len() + added > TRIGRAM_MAX_DIRTY_FILES + idx.unindexed.scan.len() {
             return None;
         }
         let io_bucket = olem_proto::current_disk_io_bucket();
@@ -885,7 +896,9 @@ static TRIGRAM_PENDING_SAVES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 const PERSIST_MAGIC: &[u8; 8] = b"OLEMTRI1";
-const PERSIST_FORMAT_VERSION: u32 = 2;
+// Version 3 also records files excluded from search. Older cache entries
+// cannot distinguish them from searchable files with no matching trigrams.
+const PERSIST_FORMAT_VERSION: u32 = 3;
 const PERSIST_RACY_WINDOW_SECS: i64 = 2;
 const PERSIST_HEADER_LEN: usize = 8 + 4 + 1 + 8 + 32;
 
@@ -957,9 +970,11 @@ fn encode_persisted_index(
             None => out.push(0),
         }
     }
-    put_u32(&mut out, idx.oversize_base_fids.len() as u32);
-    for &f in &idx.oversize_base_fids {
-        put_u32(&mut out, f);
+    for ids in [&idx.unindexed.scan, &idx.unindexed.skipped] {
+        put_u32(&mut out, ids.len() as u32);
+        for &f in ids {
+            put_u32(&mut out, f);
+        }
     }
     put_u32(&mut out, idx.dict.len() as u32);
     for &(tri, off, len) in idx.dict.iter() {
@@ -1018,14 +1033,17 @@ fn decode_persisted_index(
             _ => return None,
         });
     }
-    let n_oversize = r.count(4)?;
-    let mut oversize_fids = Vec::with_capacity(n_oversize);
-    for _ in 0..n_oversize {
-        let f = r.u32()?;
-        if f as usize >= n_files {
-            return None;
+    let mut unindexed = UnindexedFiles::default();
+    for ids in [&mut unindexed.scan, &mut unindexed.skipped] {
+        let count = r.count(4)?;
+        ids.reserve_exact(count);
+        for _ in 0..count {
+            let f = r.u32()?;
+            if f as usize >= n_files || ids.last().is_some_and(|&prev| prev >= f) {
+                return None;
+            }
+            ids.push(f);
         }
-        oversize_fids.push(f);
     }
     let n_dict = r.count(12)?;
     let mut dict_vec = Vec::with_capacity(n_dict);
@@ -1054,7 +1072,7 @@ fn decode_persisted_index(
     Some(RootTrigramIndex::from_parts(
         Arc::new(files),
         stamps,
-        oversize_fids,
+        unindexed,
         FlatTrigramDict::new(dict_vec),
         arena,
         0,
@@ -1121,6 +1139,31 @@ fn spawn_persist_index(
     }
 }
 
+pub(crate) struct CandidateFiles {
+    pub(crate) hits: Vec<(usize, u64)>,
+    index: ReconciledIndex,
+}
+
+impl CandidateFiles {
+    /// Use the same revision as the hits. Deleted and edited files no longer
+    /// inherit their base classification after remapping the worktree.
+    pub(crate) fn skipped_root_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        let rec = &self.index;
+        let base = rec.index.unindexed.skipped.iter().filter_map(|&old| {
+            let id = rec
+                .base_to_synced
+                .as_ref()
+                .map_or(old, |map| map[old as usize]);
+            (id != u32::MAX && !rec.dirty.contains_key(&(id as usize))).then_some(id as usize)
+        });
+        let changed = rec
+            .dirty
+            .iter()
+            .filter_map(|(&id, spec)| matches!(spec, DirtyFileSpec::Unsearchable).then_some(id));
+        base.chain(changed)
+    }
+}
+
 /// Resolves candidate files `(target_file_idx, active_query_bitmask)` for a query batch over
 /// `target_files` (`len >= TRIGRAM_MIN_FILES`). Returns `None` if any query lacks selective
 /// trigrams (e.g. only universal stop-trigrams or `<3`-byte pattern), signaling a full scan fallback.
@@ -1130,7 +1173,7 @@ pub(crate) fn query_candidate_files(
     is_root_walk: bool,
     per_query_trigrams: &[Vec<u32>],
     cancel: Option<&AtomicBool>,
-) -> Option<Vec<(usize, u64)>> {
+) -> Option<CandidateFiles> {
     if target_files.len() < TRIGRAM_MIN_FILES
         || per_query_trigrams.is_empty()
         || per_query_trigrams.iter().any(Vec::is_empty)
@@ -1160,6 +1203,7 @@ pub(crate) fn query_candidate_files(
     // The dirty map is shared by concurrent readers. Only final candidates need sorting.
     for (&dirty_ri, spec) in rec.dirty.iter() {
         match spec {
+            DirtyFileSpec::Unsearchable => continue,
             DirtyFileSpec::Oversize => {
                 root_mask_map.insert(dirty_ri, all_q_mask);
             }
@@ -1220,20 +1264,18 @@ pub(crate) fn query_candidate_files(
     if Arc::ptr_eq(target_files, &root_files) {
         let mut hits: Vec<_> = root_mask_map.into_iter().collect();
         hits.sort_unstable_by_key(|&(i, _)| i);
-        return Some(hits);
+        return Some(CandidateFiles { hits, index: rec });
     }
 
     // Explicit subpaths can include files normally excluded from the root walk.
-    Some(
-        previous_ids(&root_files, target_files)
-            .enumerate()
-            .filter_map(|(i, root_id)| {
-                let mask =
-                    root_id.map_or(Some(all_q_mask), |ri| root_mask_map.get(&ri).copied())?;
-                Some((i, mask))
-            })
-            .collect(),
-    )
+    let hits = previous_ids(&root_files, target_files)
+        .enumerate()
+        .filter_map(|(i, root_id)| {
+            let mask = root_id.map_or(Some(all_q_mask), |ri| root_mask_map.get(&ri).copied())?;
+            Some((i, mask))
+        })
+        .collect();
+    Some(CandidateFiles { hits, index: rec })
 }
 
 pub(crate) fn query_literal_files<'a>(
@@ -1241,7 +1283,7 @@ pub(crate) fn query_literal_files<'a>(
     files: &Arc<Vec<WalkedFileEntry>>,
     terms: impl Iterator<Item = &'a str>,
     cancel: Option<&AtomicBool>,
-) -> Option<Vec<(usize, u64)>> {
+) -> Option<CandidateFiles> {
     if files.len() < TRIGRAM_MIN_FILES {
         return None;
     }

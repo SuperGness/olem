@@ -135,6 +135,47 @@ fn persisted_index_round_trips_and_reloads_without_full_build() {
     assert_eq!(builds1, builds0);
 }
 
+#[test]
+fn test_discovery_preserves_skipped_files_after_disk_reload_and_path_remapping() {
+    let _g = lock();
+    let (_dir, root) = make_fixture(640);
+    write_old(&root.join("billing.py"), "def charge(): pass\n");
+    let blob = root.join("test_binary.py");
+    write_old(&blob, "\0\u{1}\0");
+    let large = root.join("test_large.py");
+    fs::File::create(&large)
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    make_old(&large);
+    build_and_save(&root);
+    let inspect = || {
+        let response = olem_graph::analyze_impact_shared(
+            &root,
+            &[],
+            &[],
+            &[],
+            &["billing.py".into()],
+            None,
+            None,
+        )
+        .unwrap();
+        response.test_search.unwrap().incomplete_files
+    };
+    assert_eq!(inspect(), 2);
+    clear_trigram_memory_cache_for_tests();
+    let (builds, loads) = trigram_index_counters();
+    write_old(&root.join("a_new.txt"), "file added before both tests\n");
+    assert_eq!(inspect(), 2);
+    assert_eq!(trigram_index_counters(), (builds, loads + 1));
+    fs::remove_file(blob).unwrap();
+    olem_graph::invalidate_walk_cache_for_root(&root);
+    assert_eq!(inspect(), 1);
+    write_old(&large, "def test_ready(): pass\n");
+    olem_graph::invalidate_walk_cache_for_root(&root);
+    assert_eq!(inspect(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn search_paths_still_identify_the_matched_file_after_reload() {
