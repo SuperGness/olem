@@ -667,7 +667,13 @@ pub fn execute_explore_cancellable(
         return execute_explore_with_snapshot(root, request, &snapshot, cancel, deadline);
     }
     let all_outline_paths: Vec<_> = request.checked_outline_paths()?.collect();
-    let mut resp = run_queries(root, request.queries.iter().enumerate(), cancel, None)?;
+    let mut resp = run_queries(
+        root,
+        request.queries.iter().enumerate(),
+        cancel,
+        None,
+        deadline,
+    )?;
 
     if !all_outline_paths.is_empty() {
         let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -800,6 +806,7 @@ pub fn execute_explore_indexed_cancellable(
         indexed_queries.iter().map(|(i, q)| (*i, q)),
         cancel,
         None,
+        None,
     )
 }
 
@@ -814,6 +821,7 @@ fn run_queries<'q>(
     queries: impl ExactSizeIterator<Item = (usize, &'q ExploreQuery)>,
     cancel: Option<&AtomicBool>,
     snapshot: Option<&GitSnapshot>,
+    worker_deadline: Option<std::time::Instant>,
 ) -> Result<ExploreResponse> {
     check_scan(cancel)?;
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -950,9 +958,21 @@ fn run_queries<'q>(
             message,
         },
     };
-    if groups.is_empty() && git_queries.len() == 1 {
-        results.push(run_git(git_queries[0]));
-    } else {
+    // A standalone Code Mode worker shares four Windows Job slots with its
+    // children. Git for Windows can use both a launcher and the Git process.
+    // Keep daemon batches parallel and check the worker budget between commands.
+    let limited_worker = cfg!(windows) && worker_deadline.is_some();
+    if limited_worker || (groups.is_empty() && git_queries.len() == 1) {
+        for job in git_queries.drain(..) {
+            check_scan(cancel)?;
+            anyhow::ensure!(
+                worker_deadline.is_none_or(|end| std::time::Instant::now() < end),
+                "explore scan cancelled"
+            );
+            results.push(run_git(job));
+        }
+    }
+    if !git_queries.is_empty() || !groups.is_empty() {
         std::thread::scope(|scope| -> Result<()> {
             let workers: Vec<_> = git_queries
                 .into_iter()

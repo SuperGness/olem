@@ -27,6 +27,7 @@ pub fn execute_explore_with_snapshot(
         request.queries.iter().enumerate(),
         cancel,
         Some(snapshot),
+        deadline,
     )?;
     let mut outlines = Vec::new();
     let mut problems = Vec::new();
@@ -155,6 +156,7 @@ pub fn execute_explore_snapshot_indexed(
         queries.iter().map(|(i, q)| (*i, q)),
         cancel,
         Some(snapshot),
+        None,
     )
 }
 

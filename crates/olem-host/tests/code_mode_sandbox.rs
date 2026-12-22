@@ -80,6 +80,43 @@ async fn standalone_worker_can_read_git_status_and_check_diffs() {
 }
 
 #[tokio::test]
+async fn standalone_worker_preserves_git_batches_larger_than_the_windows_job_limit() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    assert!(git(&root, &["init", "-q"]).success());
+    // Keep Git from consulting the user's ignore file outside the worker's read scope.
+    assert!(git(&root, &["config", "core.excludesFile", ".git/info/exclude"]).success());
+    for i in 0..6 {
+        write_file(
+            root.join(format!("item-{i}.ts")),
+            "export const value = 1;\n",
+        );
+    }
+    let response = local_worker(
+        &root,
+        r#"const queries = Array.from({length: 6}, (_, i) => ({
+            kind: 'git', args: `status --short -- item-${i}.ts`
+        }));
+        queries.splice(2, 0, {kind: 'files', pattern: 'item-3.ts'});
+        return olem.explore({queries}).results.map(r => r.output ?? r.total_matches);"#,
+        CodeModeRequest::default(),
+    )
+    .await;
+    assert_eq!(response.status, CodeModeStatus::Ok, "{response:?}");
+    assert!(response.warnings.is_empty(), "{response:?}");
+    let output: Vec<serde_json::Value> = serde_json::from_str(&response.output).unwrap();
+    assert_eq!(output.len(), 7);
+    assert_eq!(output[2], 1);
+    for i in 0..6 {
+        let position = i + usize::from(i >= 2);
+        assert_eq!(
+            output[position].as_str().unwrap().trim(),
+            format!("?? item-{i}.ts")
+        );
+    }
+}
+
+#[tokio::test]
 async fn code_mode_keeps_query_errors_even_when_scripts_project_them_away() {
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
