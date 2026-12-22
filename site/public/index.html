@@ -302,7 +302,7 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
           <article class="tool" data-reveal data-step="3">
             <div class="tool-head"><span class="tool-verb">验</span><span class="tool-idx">04</span></div>
             <h3>olem_verify</h3>
-            <p>在写时复制的快照里跑测试，系统级写保护保证原工作区不被改动。失败日志只留下关键位置。</p>
+            <p>在隔离快照中运行测试，结果不写回工作区。常规测试通过后，Olem 会根据改动决定是否追加<a class="mutation-link" href="#mutation">变异测试</a>。</p>
             <pre class="mini"><span class="k">olem_verify</span>({ scope: <span class="s">"full"</span> })
 <span class="m">snapshot  APFS clonefile</span>
 <span class="m">fence     Seatbelt</span>
@@ -436,54 +436,55 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
         <div class="host-grid" id="host-grid">
           <article class="host" data-reveal data-host="claude">
             <h3>Claude Code</h3>
-            <p class="host-files"><code>.mcp.json</code> · Hook · 规则文件</p>
-            <p><code>SessionStart</code> 时注入项目概览，<code>PreToolUse</code> 改写简单的搜索命令。MCP 条目带 <code>alwaysLoad</code>，省掉一次 <code>ToolSearch</code>。</p>
+            <p class="host-files"><code>.mcp.json</code> · Hook · <code>olem-install.json</code></p>
+            <p><code>SessionStart</code> 提供项目概览。<code>alwaysLoad</code> 请求预加载工具。若只列出了工具名，Claude Code 可用 <code>ToolSearch</code> 加载参数定义。</p>
             <pre class="host-file">"olem": {
   "command": "olem",
-  "args": ["mcp"],
+  "args": ["mcp",
+    "--host",
+    "claude"],
   <b>"alwaysLoad": true</b>
 }</pre>
             <p class="host-stat" data-stat></p>
           </article>
           <article class="host" data-reveal data-host="codex">
             <h3>Codex CLI</h3>
-            <p class="host-files"><code>.codex/config.toml</code> · <code>SKILL.md</code></p>
-            <p>除了 MCP 工具，还提供 <code>olem exec</code>（压缩日志）和 <code>olem exec-slice</code>（逆向切片）两个命令行入口作为备用。</p>
+            <p class="host-files"><code>.codex/config.toml</code> · <code>hooks.json</code></p>
+            <p><code>SessionStart</code> 提供项目地图和工作流指引。默认的 <code>prefer</code> 提示 Codex 优先用 Olem 查找、读取、编辑和验证代码。</p>
             <pre class="host-file">[mcp_servers.olem]
 command = "olem"
-args = ["mcp"]
-<b># 另有 olem exec / exec-slice</b></pre>
+args = ["mcp",
+  "--global",
+  <b>"--host", "codex"</b>,
+  "--mode", "full"]</pre>
             <p class="host-stat" data-stat></p>
           </article>
           <article class="host" data-reveal data-host="agy">
             <h3>Antigravity</h3>
-            <p class="host-files">MCP 配置 · <code>PreInvocation</code> Hook · 规则文件</p>
-            <p>识别到 <code>/compact</code> 后重置已读记录，并补充上下文摘要。检测到程序更新时，空闲进程会自动退出。</p>
-            <pre class="host-file">on /compact:
-  reset read-dedup
-  inject continuity ledger
-<b>on binary update: idle exit</b></pre>
+            <p class="host-files"><code>mcp_config.json</code> · Hook · 规则文件</p>
+            <p>插件将检索、编辑和验证工具设为直接可用。Full 模式再加上影响分析。脚本查询通过 <code>call_mcp_tool</code> 按需调用。</p>
+            <pre class="host-file">"olem_code_mode": {
+  <b>"eager": false</b>
+}</pre>
             <p class="host-stat" data-stat></p>
           </article>
           <article class="host" data-reveal data-host="dsh">
             <h3>DeepSeek Harness</h3>
-            <p class="host-files"><code>.dsh/olem.patch.yml</code> · <code>AGENTS.md</code></p>
-            <p>通过 MCP 的 <code>initialize.instructions</code> 注入项目概览。<code>--dsh-profile</code> 写入 Profile 时保留原有的 <code>!!js</code> 标签和注释。</p>
-            <pre class="host-file">mcp:
-  olem:
-    command: olem
-<b>    instructions: L0 map</b></pre>
+            <p class="host-files"><code>.dsh/olem.patch.yml</code> · <code>olem-install.json</code></p>
+            <p>从子目录启动也优先使用仓库根目录的规则。客户端需要支持 MCP 初始化响应的 <code>instructions</code> 字段，才能把地图和指引传给模型。</p>
+            <pre class="host-file">initialize
+  ↳ result
+    ↳ <b>instructions</b>
+      项目地图和指引</pre>
             <p class="host-stat" data-stat></p>
           </article>
           <article class="host" data-reveal data-host="pi">
             <h3>Pi Coding Agent</h3>
-            <p class="host-files"><code>.pi/mcp.json</code> · <code>.pi/APPEND_SYSTEM.md</code> · 扩展</p>
-            <p>直接暴露 Olem MCP 工具；Pi 扩展在会话启动、压缩和分支切换时维护项目地图与会话状态，也可改写测试命令。仓库级配置需在 Pi 中授予 Project Trust。</p>
-            <pre class="host-file">"olem": {
-  "command": "olem",
-  "args": ["mcp"],
-  <b>"exposure": "direct"</b>
-}</pre>
+            <p class="host-files"><code>.pi/extensions/olem.ts</code> · <code>olem-install.json</code></p>
+            <p>扩展在每次会话开始时注册工具，默认可直接调用。工具延迟加载时可用 <code>tool_search</code>。仓库级扩展需要在 Pi 中信任该项目。</p>
+            <pre class="host-file">session_start
+  ↳ registerMcpServer
+    <b>exposure: direct</b></pre>
             <p class="host-stat"><span>已支持安装与卸载 · 暂未纳入 A/B 实测</span></p>
           </article>
         </div>
@@ -547,11 +548,45 @@ args = ["mcp"]
             <span>装好后也能用 <code>olem update --mode</code> 切换</span>
           </div>
           <div class="modes" id="install-modes" role="radiogroup" aria-labelledby="modes-label">
-            <button type="button" role="radio" class="mode" data-mode="lite"><b>lite</b><span>explore、apply、verify</span><em>上下文占用最小</em></button>
-            <button type="button" role="radio" class="mode" data-mode="full"><b>full <i>默认</i></b><span>全部 5 个工具</span><em>日常开发</em></button>
-            <button type="button" role="radio" class="mode" data-mode="ultra"><b>ultra</b><span>5 个工具，外加变异测试</span><em>改动核心模块时</em></button>
+            <button type="button" role="radio" class="mode" data-mode="lite"><b>Lite</b><span>3 个工具 · 检索、编辑和验证</span><em>按核心目录配置运行变异测试</em></button>
+            <button type="button" role="radio" class="mode" data-mode="full"><b>Full <i>默认</i></b><span>5 个工具 · 另含影响分析和代码编排</span><em>还会按函数调用范围自动运行变异测试</em></button>
           </div>
         </div>
+
+        <section class="install-grid mutation" id="mutation" aria-labelledby="mutation-title">
+          <div>
+            <h3 id="mutation-title">什么时候运行变异测试？</h3>
+            <p>常规测试通过后，Olem 会根据改动决定是否追加变异测试。例如，在隔离快照中把 <code>amount &gt;= 100</code> 改为 <code>amount &gt; 100</code>，再跑测试，看看能否发现刚好等于 100 时的错误。</p>
+            <dl>
+              <dt>Lite 和 Full</dt>
+              <dd>修改了 <code>core_dirs</code> 指定目录内的源码。</dd>
+              <dt>仅 Full</dt>
+              <dd>至少有 <strong>3 个</strong>其他源码文件直接调用了改动的函数。测试文件不计入，同一文件只算一次。</dd>
+            </dl>
+          </div>
+          <div class="mutation-faq">
+            <details open>
+              <summary>转发和动态调用怎么算？</summary>
+              <p>只导入或转发函数的文件不计数。模块既转发又调用该函数时，计一次。TypeScript 模块同时导出类型和函数时，Olem 会单独追踪函数。</p>
+              <p>在 Python、JavaScript 和 TypeScript 中，Full 能识别通过字符串拼接、解构赋值和只读映射表发起的调用。按条件选择函数时，所有分支都指向同一函数才计数。无法确认目标的调用会跳过。</p>
+            </details>
+            <details>
+              <summary>没有调用图，或转发链太长怎么办？</summary>
+              <p>Full 会用快照中的标识符筛选文件，再解析源码确认调用。每次最多补查 64 个候选调用文件，所有语言和改动文件共用 2 MiB 读取预算。</p>
+              <p>超过预算时，Olem 会保存已确认的调用、转发关系和进度。用相同快照和目标文件再次验证时，会继续查找，并在转发链补齐后复查之前未能确认的调用。</p>
+            </details>
+            <details>
+              <summary>超大函数如何定位改动？</summary>
+              <p>对于超过 2 MiB 的 Python、JavaScript 和 TypeScript 文件，Full 可按 Git 改动行提取函数片段，每个文件最多 256 KiB。确认嵌套函数结束后，会继续检查外层函数。</p>
+              <p>如果片段不足，Full 会尝试复用已缓存的源码和函数范围，要求文件内容和语言与当前快照一致。生成变异前还会在完整快照中复核，跳过无法确认归属的改动。</p>
+            </details>
+            <details>
+              <summary>如何手动控制变异测试？</summary>
+              <p>在 <code>olem_verify</code> 中，<code>mutate: false</code> 关闭本次变异测试，<code>mutate: true</code> 在常规测试通过后主动运行。省略 <code>mutate</code> 时自动判断，最多采样 16 个源码文件、生成 4 个变异样本。<code>scope</code> 只控制常规测试的范围。</p>
+              <p>可在 <code>.olem/config.toml</code> 的 <code>[verify.mutation]</code> 下配置 <code>core_dirs</code>。如果已有运行时调用记录，可用 <code>runtime_calls</code> 指定报告路径。Full 仅在静态信息不足时按需读取，不会主动插桩。</p>
+            </details>
+          </div>
+        </section>
       </div>
     </section>
 

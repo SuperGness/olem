@@ -363,6 +363,7 @@ const SECTION_CMDS = [
   ["#hosts", "支持的宿主", "Claude Code · Codex CLI · Antigravity · DSH · Pi", "hosts suzhu"],
   ["#arch", "代码结构", "九个 crate", "arch crate jiegou"],
   ["#install", "安装", "npm · curl · PowerShell · Homebrew · Cargo", "install anzhuang"],
+  ["#mutation", "变异测试", "Lite 和 Full 的触发条件与配置", "mutation mutate verify bianyi 动态调用 核心目录"],
   ["#method", "测试方法", "被测对象与测试矩阵", "method fangfa"],
 ];
 function initCmdk() {
@@ -1138,17 +1139,21 @@ const FLOW = [
   { from: 1, to: 0, label: "写入 MCP 配置和 Hook", title: "olem setup 接入宿主",
     text: "检测本机装了哪些宿主，把 MCP 条目、Hook 和规则文件写进各自的配置。只改 Olem 自己的条目，重复执行结果不变。",
     per: {
-      claude: { code: "$ olem setup\n  .mcp.json   olem · alwaysLoad\n  hooks       SessionStart · PreToolUse\n              PostToolUse · PreCompact\n  [OK] Claude Code" },
-      codex: { code: "$ olem setup\n  .codex/config.toml   [mcp_servers.olem]\n  AGENTS.md              OLEM_MANAGED block\n  [OK] Codex CLI" },
-      agy: { code: "$ olem setup\n  MCP 配置   olem mcp\n  hooks      PreInvocation\n  规则文件   managed rules\n  [OK] Google Antigravity" },
-      dsh: { code: "$ olem setup\n  .dsh/olem.patch.yml\n  AGENTS.md · .dsh/skills/olem/SKILL.md\n  [OK] DeepSeek Harness" },
+      claude: { code: "$ olem setup --host claude\n  ~/.claude.json   olem · alwaysLoad\n  hooks           SessionStart · PreCompact\n                  SessionEnd (clear)\n  [OK] Claude Code" },
+      codex: { code: "$ olem setup --host codex\n  ~/.codex/config.toml   [mcp_servers.olem]\n  ~/.codex/hooks.json    SessionStart\n  ~/.codex/olem-install.json\n  [OK] Codex CLI" },
+      agy: { code: "$ olem setup --host agy\n  mcp_config.json   olem mcp\n  hooks.json        SessionStart · PreInvocation\n  rules/AGENTS.md\n  [OK] Google Antigravity" },
+      dsh: { code: "$ olem setup --host dsh\n  ~/.dsh/profiles/<profile>/cordis.patch.yml\n  ~/.dsh/olem-install.json\n  [OK] DeepSeek Harness" },
     } },
   { phase: "会话开始" },
   { from: 0, to: 1, label: "启动 olem mcp，握手", title: "以 stdio 子进程启动",
-    text: "宿主打开会话时启动 olem mcp。initialize 返回按运行模式裁剪后的工具定义，5 个工具的 Schema 合计不到 1.8 KB。",
-    metric: "Schema 1,789 B（full 模式）",
-    code: "→ initialize\n← tools  explore · impact · apply\n         verify · code_mode\n← schema 1,789 B",
-    per: { claude: { text: "Claude Code 打开会话时启动 olem mcp。MCP 条目带 alwaysLoad，工具随会话直接加载，省掉一次 ToolSearch。5 个工具的 Schema 合计不到 1.8 KB。" } } },
+    text: "宿主启动 olem mcp，握手后通过 tools/list 获取工具定义。Lite 提供检索、编辑和验证，默认的 Full 还提供影响分析和代码编排。",
+    metric: "Lite 提供 3 个工具，Full 提供 5 个工具",
+    code: "→ initialize\n→ tools/list\n← olem_explore · olem_apply · olem_verify\n  olem_impact · olem_code_mode（仅 Full）",
+    per: {
+      claude: { text: "Claude Code 打开会话时启动 olem mcp。alwaysLoad 请求预加载工具。已加载的工具可以直接调用，延迟加载的工具需要先通过 ToolSearch 获取参数定义。" },
+      codex: { text: "SessionStart 提供项目地图和工作流指引。默认的 prefer 提示 Codex 优先用 olem_explore 查找和读取代码、用 olem_apply 编辑、用 olem_verify 验证。" },
+      agy: { text: "Antigravity 插件将查找、编辑和验证工具设为直接可用。Full 模式还提供影响分析，并通过 call_mcp_tool 按需调用 olem_code_mode。" },
+    } },
   { from: 1, to: 2, label: "连接仓库守护进程", title: "一个仓库，一个守护进程",
     text: "按 Git common-dir 找到这个仓库的守护进程，通过 Unix Domain Socket（Windows 上是 Named Pipe）通信。没有就自动拉起，同一仓库的多个工作树共用一份索引。",
     code: "transport  Unix Domain Socket\nelection   flock · git common-dir\nworktrees  shared index" },
@@ -1158,12 +1163,12 @@ const FLOW = [
     code: "[L0] src/\n  batch.rs     settle_batch · apply_fee\n  handlers.rs  route\n  +N meta/asset files",
     per: {
       claude: { label: "SessionStart 注入 L0 地图", text: "SessionStart Hook 把一份一两 KB 的项目地图放进上下文：主要目录、业务符号、入口文件。模型不必先在仓库里到处 ls。" },
-      dsh: { label: "instructions 注入 L0 地图", text: "DSH 通过 MCP initialize.instructions 拿到一份一两 KB 的项目地图：主要目录、业务符号、入口文件。模型不必先在仓库里到处 ls。" },
+      dsh: { label: "初始化响应提供 L0 地图", text: "Olem 在 MCP 初始化响应的 instructions 字段里提供项目地图和工作流指引。支持该字段的 DSH 客户端会把它们传给模型。若工具按需加载且列出了 mcp__olem__load_tools，可用它加载所需工具。" },
     } },
   { phase: "查与析", note: "每轮对话按需重复" },
-  { from: 0, to: 1, label: "PreToolUse 改写简单搜索", title: "原生搜索也会被接住", hosts: ["claude"],
-    text: "模型有时还是会用 Bash 跑 grep、rg 这类简单搜索。PreToolUse Hook 会把它们改写成 Olem 查询，结果同样经过过滤和去重。",
-    code: "Bash(rg -n \"settle_batch\" src)\n→ PreToolUse 改写为 Olem 查询" },
+  { from: 0, to: 1, label: "按需加载 Olem 工具", title: "从代码搜索开始", hosts: ["claude"],
+    text: "查找函数或读取文件时，Claude Code 可以直接调用 olem_explore。如果只看得到工具名，就先用 ToolSearch 加载这个工具。Bash 中的 rg 和 grep 不会自动改写为 Olem 查询。",
+    code: "ToolSearch(select:mcp__olem__olem_explore)\n→ mcp__olem__olem_explore" },
   { from: 0, to: 1, label: "olem exec 压缩命令输出", title: "命令行入口作为补充", hosts: ["codex"],
     text: "Codex 跑测试或构建时可以通过 olem exec 执行，长日志压缩到失败位置附近；olem exec-slice 从报错行做逆向切片。",
     metric: "cargo test 日志 39,371 B → 1,746 B",
@@ -1197,7 +1202,7 @@ const FLOW = [
     text: "检查通过后写 Prepared 日志，临时文件 fsync，复核磁盘版本，再原子 rename。中途崩溃，重启时按哈希只回滚这次事务写入的内容，不覆盖别人的并发修改。",
     code: "prepare → fsync → check → rename\ncommitted 4 file(s)" },
   { from: 2, to: 3, label: "在隔离副本里跑测试", title: "测试不碰原仓库",
-    text: "olem_verify（或 apply 里的 verify 参数）用写时复制做快照：macOS 用 APFS clonefile，Linux 用 reflink。Seatbelt / Landlock 禁止写回 $HOME 和原仓库，只跑受影响的测试。",
+    text: "olem_verify 和 olem_apply 的内联验证都在隔离快照里运行。常规测试可选受影响的范围或全量。通过后，两种模式都会按核心目录配置决定是否追加变异测试，Full 还会检查函数的调用范围。",
     metric: "920.8 ms，越界写入全部拦截",
     code: "snapshot  APFS clonefile\nfence     Seatbelt · deny $HOME, repo\nrun       cargo test (affected)" },
   { from: 2, to: 0, label: "返回精简的测试结论", title: "长日志只留关键几行",
@@ -1208,10 +1213,10 @@ const FLOW = [
   { from: 0, to: 2, label: "压缩后同步会话状态", title: "压缩之后不丢进度", hosts: ["claude", "agy"],
     text: "上下文被压缩后，之前读过的内容已经不在模型眼前。",
     per: {
-      claude: { label: "PreCompact 重置会话状态", text: "PostToolUse 和 PreCompact Hook 维护会话状态。上下文压缩后已读记录随之重置，不会把模型已经看不到的内容当成「读过」而省略。",
-        code: "PostToolUse  记录本会话读取范围\nPreCompact   重置读取去重状态" },
-      agy: { label: "识别 /compact，补上进度", text: "PreInvocation Hook 识别到 /compact 后，重置已读记录，并注入一份连续性账本，模型压缩后可以接着之前的进度干活。",
-        code: "PreInvocation  检测到 /compact\n→ reset read-dedup\n→ inject continuity ledger" },
+      claude: { label: "PreCompact 重置会话状态", text: "Olem 记录本会话已读的代码范围。Claude Code 压缩上下文前，PreCompact 会使已读记录失效，后续读取会重新返回代码正文。",
+        code: "PreCompact   重置已读记录\nSessionStart 恢复会话进度" },
+      agy: { label: "识别 /compact，补上进度", text: "PreInvocation 识别到 /compact 后重置已读记录。同一会话下次收到非空输入时，Olem 会补充之前的工作进度。",
+        code: "PreInvocation  检测到 /compact\n→ 重置已读记录\n→ 下次非空输入时补充进度" },
     } },
 ];
 
@@ -1739,12 +1744,23 @@ function initGraph() {
 async function main() {
   initChrome();
   reveal();
+  // Reposition a deep link after the tables load, unless the visitor has
+  // already started navigating elsewhere.
+  const entryHash = location.hash;
+  const pending = entryHash && new AbortController();
+  if (pending) {
+    const cancel = () => pending.abort();
+    for (const event of ["wheel", "pointerdown", "keydown"]) {
+      addEventListener(event, cancel, { signal: pending.signal, passive: true });
+    }
+  }
   let data;
   try {
     const res = await fetch("/data/bench.json", { cache: "no-cache" });
     if (!res.ok) throw new Error(res.status);
     data = await res.json();
   } catch (e) {
+    if (pending) pending.abort();
     $("#race-caption").textContent = "数据没有加载成功，请刷新页面重试。";
     console.error(e);
     return;
@@ -1762,5 +1778,11 @@ async function main() {
   reveal();
   spotify();
   counters();
+  if (pending && !pending.signal.aborted) {
+    pending.abort();
+    if (location.hash === entryHash) {
+      document.getElementById(entryHash.slice(1))?.scrollIntoView({ behavior: "instant" });
+    }
+  }
 }
 main();

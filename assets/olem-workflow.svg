@@ -155,7 +155,7 @@
   <text x="820" y="448" fill="#B3B7B0" font-size="12">• 构建 APFS <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">clonefile</tspan> / Linux <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">reflink</tspan> 隔离副本</text>
   <text x="820" y="469" fill="#B3B7B0" font-size="12">• 启用 Seatbelt / Landlock 写围栏与默认禁网策略</text>
   <text x="820" y="490" fill="#B3B7B0" font-size="12">• 折叠构建与通过噪音（−96.9%），附加 DAP 栈帧</text>
-  <text x="820" y="511" fill="#B3B7B0" font-size="12">• <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">ultra</tspan> 模式并行运行变异测试，检出伪通过断言</text>
+  <text x="820" y="511" fill="#B3B7B0" font-size="12">• <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">Full</tspan> 自动对核心目录或影响范围广的源码改动做变异测试</text>
 
   <rect x="820" y="525" width="320" height="19" rx="4" fill="#08100C"/>
   <text x="828" y="538.5" fill="#3CCF7F" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">原工作区零构建污染 · 并发改动自动标记 tainted</text>

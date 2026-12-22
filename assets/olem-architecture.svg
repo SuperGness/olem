@@ -100,7 +100,7 @@
   <rect x="736" y="248" width="400" height="32" rx="6" fill="#0B1E15" stroke="#1E6B43" stroke-width="1.1"/>
   <text x="936" y="268" fill="#7FDCA5" font-size="11.5" font-weight="600" text-anchor="middle">敏感路径阻断 · 凭据脱敏 · 日志蒸馏 · &gt;8 KB FTS5 溢出 · U 型重排</text>
 
-  <text x="64" y="298" fill="#787F78" font-size="11">绿色工具在全部模式（lite / full / ultra）启用，蓝色工具在 full / ultra 启用；响应按宿主预算（DSH 7.7 KB · AGY 9.5 KB · Codex 30 KB · Claude 46 KB）无损收敛。</text>
+  <text x="64" y="298" fill="#787F78" font-size="11">Lite 提供 3 个绿色工具，Full 增加 2 个蓝色工具。响应大小按宿主预算调整（DSH 7.7 KB · AGY 9.5 KB · Codex 30 KB · Claude 46 KB）。</text>
 
   <!-- Arrow Layer 2 -> Layer 3 -->
   <line x1="600" y1="312" x2="600" y2="340" stroke="#3CCF7F" stroke-width="2" marker-end="url(#archArrGreen)"/>
@@ -148,7 +148,7 @@
   <text x="626" y="517" fill="#B3B7B0" font-size="11.5">• macOS Seatbelt / Linux Landlock 围栏</text>
   <text x="626" y="537" fill="#B3B7B0" font-size="11.5">• 默认禁网策略与受影响测试集筛选</text>
   <text x="626" y="557" fill="#B3B7B0" font-size="11.5">• 失败用例附加 ≤1.5 KB DAP 栈帧快照</text>
-  <text x="626" y="577" fill="#B3B7B0" font-size="11.5">• ultra 模式核心模块变异测试</text>
+  <text x="626" y="577" fill="#B3B7B0" font-size="11.5">• Full 根据源码改动自动运行变异测试</text>
   <text x="626" y="603" fill="#787F78" font-size="10.5">原仓零污染 · 并发修改自动标记 tainted</text>
 
   <!-- Col 4: olem-sandbox -->
