@@ -42,7 +42,7 @@ Parameters:
   -Version <vX.Y.Z|latest>   Release version to install (default: latest)
   -Repo <owner/repo>         GitHub repository (default: SuperGness/olem)
   -InstallDir <dir>          Target directory for olem.exe
-  -Mode <lite|full|ultra>    Mode passed to ``olem setup`` (default: saved mode or full)
+  -Mode <lite|full>          Mode passed to ``olem setup`` (default: saved mode or full)
   -Hosts <list>              Comma-separated hosts without prompting
                              (agy,claude,codex,dsh,pi, all, or none)
   -Yes                       Non-interactive mode: auto-configure detected hosts
@@ -59,8 +59,8 @@ Environment Variables:
 
 $IsYes = $Yes.IsPresent -or ($env:OLEM_YES -in @('1', 'true', 'yes'))
 $IsNoSetup = $NoSetup.IsPresent -or ($env:OLEM_NO_SETUP -in @('1', 'true', 'yes'))
-if ($Mode -and $Mode -cnotin @('lite', 'full', 'ultra')) {
-    throw "Unknown mode '$Mode'. Expected lite, full, or ultra."
+if ($Mode -and $Mode -cnotin @('lite', 'full')) {
+    throw "Unknown mode '$Mode'. Expected lite or full."
 }
 
 function Write-OlemLog([string]$Message) {
@@ -144,7 +144,7 @@ function Get-OlemDetectedHosts {
     Get-OlemHostItem agy 'Google Antigravity' $agy 'config\plugins\olem\rules\AGENTS.md' $active
 
     $claude = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
-    $json = Join-Path $HOME '.claude.json'
+    $json = if ($env:CLAUDE_CONFIG_DIR) { Join-Path $claude '.claude.json' } else { Join-Path $HOME '.claude.json' }
     Get-OlemHostItem claude 'Claude Code' $claude 'CLAUDE.md' (Test-OlemMcpEntry $json) $json
 
     $codex = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
@@ -167,7 +167,10 @@ function Get-OlemDetectedHosts {
     Get-OlemHostItem dsh 'DeepSeek Harness (dsh)' $dsh 'AGENTS.md' $active
 
     $pi = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
-    Get-OlemHostItem pi 'Pi Coding Agent' $pi 'AGENTS.md' (Test-OlemMcpEntry (Join-Path $pi 'mcp.json'))
+    $extension = Join-Path $pi 'extensions\olem.ts'
+    $active = (Test-OlemMcpEntry (Join-Path $pi 'mcp.json')) -or
+        ([IO.File]::Exists($extension) -and [IO.File]::ReadAllText($extension).StartsWith('// OLEM_MANAGED_EXTENSION'))
+    Get-OlemHostItem pi 'Pi Coding Agent' $pi 'AGENTS.md' $active
 }
 
 function Resolve-OlemExplicitHosts([string]$RawHosts) {

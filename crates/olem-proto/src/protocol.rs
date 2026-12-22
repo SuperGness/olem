@@ -29,8 +29,8 @@ pub const DEFAULT_SLICE_INLINE_CAP_BYTES: usize = 48 * 1024;
 pub enum OlemMode {
     Lite,
     #[default]
+    #[serde(alias = "ultra")] // Saved installations and requests from older hosts.
     Full,
-    Ultra,
 }
 
 impl OlemMode {
@@ -38,7 +38,6 @@ impl OlemMode {
         match self {
             Self::Lite => "lite",
             Self::Full => "full",
-            Self::Ultra => "ultra",
         }
     }
 }
@@ -929,11 +928,10 @@ pub struct VerifyRequest {
     /// verified against the frozen snapshot to detect concurrent external edits (`tainted_by_concurrent_edit`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub expected_post_apply_hashes: BTreeMap<String, String>,
-    /// Omit for automatic selection. Explicit true or false overrides both
-    /// Ultra mode and the configured core directories, including across IPC.
+    /// Explicit true or false overrides automatic mutation selection, including across IPC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mutate: Option<bool>,
-    /// Ultra automatically samples changed source files after a passing baseline.
+    /// Full can also detect widely called functions in the frozen sources.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<OlemMode>,
     /// Optional core directory prefixes that auto-trigger mutation testing when modified.
@@ -1163,6 +1161,26 @@ pub enum VerifyRuleStatus {
     Skipped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyFileState {
+    Present,
+    Missing,
+    NotFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingRequiredFile {
+    /// Workspace-relative path. Only file metadata is checked.
+    pub path: String,
+    pub workspace: VerifyFileState,
+    /// Local runs have no snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<VerifyFileState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_ignored: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyRuleResult {
     pub name: String,
@@ -1170,6 +1188,10 @@ pub struct VerifyRuleResult {
     pub status: VerifyRuleStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_files: Vec<MissingRequiredFile>,
     /// Commands after template expansion that were actually launched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub executed_commands: Vec<String>,
@@ -1242,6 +1264,18 @@ pub struct VerifyResponse {
 }
 
 impl VerifyResponse {
+    /// Prerequisites are checked only after the primary plan succeeds. A separate
+    /// rule failure still needs its normal diagnostics and source locations.
+    pub fn blocked_by_requirements(&self) -> bool {
+        self.rule_results
+            .iter()
+            .any(|rule| !rule.missing_env.is_empty() || !rule.missing_files.is_empty())
+            && !self
+                .rule_results
+                .iter()
+                .any(|rule| rule.status == VerifyRuleStatus::Failed)
+    }
+
     pub fn status(&self) -> VerifyStatus {
         if self.tainted_by_concurrent_edit {
             VerifyStatus::TaintedByConcurrentEdit

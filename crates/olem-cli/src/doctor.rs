@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use olem_host::{
     ConflictSeverity, DaemonClient, DetectedConflict, GlobalHostPaths, detect_host_statuses,
     extract_managed_block_version, find_olem_in_path, installer, scan_host_conflicts,
@@ -25,6 +25,10 @@ pub struct HostHealth {
     pub host: String,
     pub detected: bool,
     pub global_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_policy: Option<olem_host::InstallPolicy>,
     pub workspace_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_version: Option<String>,
@@ -137,6 +141,41 @@ fn shared_rules_version(ws: &Path, global: &Path, host: &str) -> Option<String> 
     })
 }
 
+// 各宿主实际读取规则的位置不同，安装版本一致也可能缺少运行时文件。
+fn check_workflow_files(
+    id: &str,
+    dir: &Path,
+    configured: bool,
+    saved: Option<&installer::Installation>,
+) -> Result<()> {
+    match (id, configured, saved) {
+        ("claude" | "codex" | "dsh", true, None) => {
+            anyhow::bail!(
+                "Missing workflow settings at {}",
+                dir.join("olem-install.json").display()
+            );
+        }
+        ("agy", true, Some(state)) if state.policy.rules != olem_host::RulePolicy::Off => {
+            let path = dir.join("rules/AGENTS.md");
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("Cannot read {}", path.display()))?;
+            anyhow::ensure!(
+                installer::managed_version_for_host(&text, id).is_some(),
+                "Missing Antigravity workflow in {}",
+                path.display()
+            );
+        }
+        ("pi", false, Some(_)) => {
+            anyhow::bail!(
+                "No Pi MCP server or managed extension at {}",
+                dir.join("extensions/olem.ts").display()
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<DoctorReport> {
     let cur_ver = env!("CARGO_PKG_VERSION").to_string();
     let current_exe = std::env::current_exe().ok();
@@ -175,7 +214,6 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             host_conflicts
         };
 
-    let mut settings_healthy = true;
     let mut hooks_healthy = true;
     let mut hosts = Vec::new();
     let mut recommendations = Vec::new();
@@ -254,52 +292,66 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         let detected = info.detected || ws_cfg;
         let mut advisories = Vec::new();
         let mut policy = None;
-        for (local, dir, repair) in [(true, &ws_dir, "install"), (false, &global_dir, "setup")] {
-            match installer::installation(dir) {
-                Ok(Some(saved)) if local == ws_cfg => {
-                    version = Some(saved.version);
-                    policy = Some(saved.policy);
+        let mut global_policy = None;
+        let mut files_healthy = true;
+        for (local, configured, scope, dir, repair) in [
+            (true, ws_cfg, "workspace", &ws_dir, "install"),
+            (false, global_cfg, "global", &global_dir, "setup"),
+        ] {
+            let (selected, files) = match installer::installation(dir) {
+                Ok(state) => {
+                    let files = check_workflow_files(id, dir, configured, state.as_ref());
+                    (state, files)
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    settings_healthy = false;
-                    advisories.push(format!(
-                        "Cannot read {id} preferences: {err:#}. Review your options and run `olem {repair} --host {id}`."
-                    ));
+                Err(err) => (
+                    None,
+                    Err(err.context(format!("Cannot read {id} preferences"))),
+                ),
+            };
+            if let Err(err) = files {
+                files_healthy = false;
+                advisories.push(format!(
+                    "{label} {scope} configuration: {err:#}. Review your options and run `olem {repair} --host {id}`."
+                ));
+            }
+            if let Some(state) = &selected {
+                if !local && global_cfg {
+                    global_policy = Some(state.policy);
+                }
+                if local == ws_cfg {
+                    version = Some(state.version.clone());
+                    policy = Some(state.policy);
                 }
             }
-        }
-        for (configured, scope, dir, repair) in [
-            (global_cfg, "global", &global_dir, "setup"),
-            (ws_cfg, "workspace", &ws_dir, "install"),
-        ] {
             if !configured {
                 continue;
             }
             let issue = match id {
                 "claude" => {
-                    let (mcp, settings) = if scope == "global" {
-                        (gp.claude_json_path.clone(), dir.join("settings.json"))
-                    } else {
+                    let (mcp, settings) = if local {
                         (ws.join(".mcp.json"), dir.join("settings.local.json"))
+                    } else {
+                        (gp.claude_json_path.clone(), dir.join("settings.json"))
                     };
-                    match installer::has_claude_clear_hook(&mcp, &settings) {
-                        Ok(true) => continue,
-                        Ok(false) => format!(
-                            "Claude {scope} is missing the Olem SessionEnd hook for /clear in '{}'. Run `olem {repair} --host claude` and restart Claude Code to avoid stale cache hits.",
+                    let rewrite = selected.is_some_and(|s| s.policy.rewrite);
+                    match installer::missing_claude_hooks(&mcp, &settings, rewrite) {
+                        Ok(missing) if missing.is_empty() => continue,
+                        Ok(missing) => format!(
+                            "Claude {scope} Olem hooks are missing or restricted ({}) in '{}'. Check matchers or run `olem {repair} --host claude` and restart Claude Code.",
+                            missing.join(", "),
                             settings.display()
                         ),
-                        Err(err) => format!("Cannot check Claude {scope} hooks: {err:#}"),
+                        Err(err) => format!("Claude {scope} hooks: {err:#}"),
                     }
                 }
                 "codex" => match installer::missing_codex_hooks(dir) {
                     Ok(missing) if missing.is_empty() => continue,
                     Ok(missing) => format!(
-                        "Codex {scope} is missing Olem hooks ({}) in '{}'. Run `olem {repair} --host codex` and review them in /hooks.",
+                        "Codex {scope} Olem hooks are missing or restricted ({}) in '{}'. Review matchers in /hooks. Restore missing hooks with `olem {repair} --host codex`.",
                         missing.join(", "),
                         dir.display()
                     ),
-                    Err(err) => format!("Cannot check Codex {scope} hooks: {err:#}"),
+                    Err(err) => format!("Codex {scope} hooks: {err:#}"),
                 },
                 _ => continue,
             };
@@ -308,13 +360,9 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         }
         let up_to_date = version.as_deref().is_none_or(|v| v == cur_ver);
         if !up_to_date {
-            let repair = if id == "pi" {
-                "olem setup --host pi"
-            } else {
-                "olem setup"
-            };
+            let repair = if ws_cfg { "install" } else { "setup" };
             advisories.push(format!(
-                "Managed {label} rules version ({}) differs from binary v{cur_ver}; run `{repair}` to refresh.",
+                "Managed {label} rules version ({}) differs from binary v{cur_ver}. Run `olem {repair} --host {id}` to refresh.",
                 version.as_deref().unwrap_or("legacy")
             ));
         }
@@ -370,10 +418,12 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             host: id.into(),
             detected,
             global_configured: global_cfg,
+            global_mode: info.configured_mode,
+            global_policy,
             workspace_configured: ws_cfg,
             policy,
             rules_version: version,
-            rules_up_to_date: up_to_date,
+            rules_up_to_date: up_to_date && files_healthy,
             conflicts,
             advisories,
         });
@@ -442,7 +492,6 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
 
     let healthy = schema.passed
-        && settings_healthy
         && hosts.iter().all(|h| h.rules_up_to_date)
         && hooks_healthy
         && daemon_up_to_date;
@@ -587,6 +636,15 @@ mod tests {
         let before = run_doctor(&ws, Some(gp.clone())).await.unwrap();
         let claude = before.hosts.iter().find(|h| h.host == "claude").unwrap();
         assert!(claude.advisories.is_empty(), "{:?}", claude.advisories);
+        for event in ["SessionStart", "PreCompact"] {
+            let mut broken = contents.clone();
+            broken["hooks"].as_object_mut().unwrap().remove(event);
+            fs::write(&settings, broken.to_string()).unwrap();
+            let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
+            let claude = report.hosts.iter().find(|h| h.host == "claude").unwrap();
+            assert!(!report.healthy, "missing {event}");
+            assert!(claude.advisories.iter().any(|a| a.contains(event)));
+        }
         contents["hooks"]
             .as_object_mut()
             .unwrap()
@@ -613,6 +671,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn doctor_checks_claude_bash_only_for_rewrite_and_respects_disabled_hooks() {
+        let dir = tempdir().unwrap();
+        let gp = GlobalHostPaths::under_home(&dir.path().join("home"));
+        let ws = dir.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let opts = InstallOptions {
+            target_dir: ws.clone(),
+            olem_binary: ws.join("olem"),
+            repo_root: ws.clone(),
+            mode: OlemMode::Lite,
+            policy: olem_host::InstallPolicy {
+                rules: olem_host::RulePolicy::Off,
+                rewrite: true,
+            },
+            dry_run: false,
+        };
+        install_claude(&opts).unwrap();
+        let path = ws.join(".claude/settings.local.json");
+        let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for (field, expected) in [
+            ("PreToolUse", "PreToolUse"),
+            ("SessionStart", "SessionStart"),
+            ("disabled", "disableAllHooks"),
+        ] {
+            let mut value = original.clone();
+            if field == "disabled" {
+                value["disableAllHooks"] = Value::Bool(true);
+            } else {
+                value["hooks"][field][0]["matcher"] = Value::from("unrelated");
+            }
+            fs::write(&path, value.to_string()).unwrap();
+            let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
+            let claude = report.hosts.iter().find(|h| h.host == "claude").unwrap();
+            assert!(!report.healthy);
+            assert!(
+                claude.advisories.iter().any(|a| a.contains(expected)),
+                "{:?}",
+                claude.advisories
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), value.to_string());
+        }
+    }
+
+    #[tokio::test]
     async fn doctor_reports_missing_codex_hooks_per_scope_and_accepts_mixed_sources() {
         let dir = tempdir().unwrap();
         let gp = GlobalHostPaths::under_home(&dir.path().join("home"));
@@ -623,6 +725,16 @@ mod tests {
             fs::create_dir_all(codex).unwrap();
             fs::write(codex.join("config.toml"), mcp).unwrap();
         }
+        for (dir, mode, rules) in [
+            (&gp.codex_dir, "lite", "prefer"),
+            (&local, "ultra", "strict"),
+        ] {
+            fs::write(
+                dir.join("olem-install.json"),
+                serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "mode": mode, "rules": rules, "rewrite": false}).to_string(),
+            )
+            .unwrap();
+        }
         let session = r#"[[hooks.SessionStart]]
 [[hooks.SessionStart.hooks]]
 type = "command"
@@ -632,6 +744,9 @@ command = "olem hook session-start --host codex"
         let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
         let codex = report.hosts.iter().find(|h| h.host == "codex").unwrap();
         assert!(codex.global_configured && codex.workspace_configured);
+        assert_eq!(codex.global_mode.as_deref(), Some("lite"));
+        assert_eq!(codex.global_policy.unwrap().rules.as_str(), "prefer");
+        assert_eq!(codex.policy.unwrap().rules.as_str(), "strict");
         assert!(!report.healthy);
         assert!(
             codex
@@ -662,6 +777,14 @@ command = "olem hook session-start --host codex"
         let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
         let codex = report.hosts.iter().find(|h| h.host == "codex").unwrap();
         assert!(codex.advisories.is_empty(), "{:?}", codex.advisories);
+        let config = local.join("config.toml");
+        let disabled = format!("[features]\nhooks = false\n{mcp}{session}");
+        fs::write(&config, &disabled).unwrap();
+        let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
+        assert!(!report.healthy);
+        assert!(render_doctor_terminal(&report).contains("features.hooks=false"));
+        assert_eq!(fs::read_to_string(&config).unwrap(), disabled);
+        fs::write(&config, format!("{mcp}{session}")).unwrap();
         fs::write(hooks, "{invalid").unwrap();
         let report = run_doctor(&ws, Some(gp)).await.unwrap();
         assert!(!report.healthy);

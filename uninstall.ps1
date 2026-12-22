@@ -126,6 +126,7 @@ $script:BinKind = 'none'
 $script:BinPath = ''
 $script:CacheDir = Get-OlemCacheDir
 $script:ConfigDir = Join-Path $HOME '.config\olem'
+$script:ClaudeJson = if ($env:CLAUDE_CONFIG_DIR) { Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json' } else { Join-Path $HOME '.claude.json' }
 
 $script:Roots = [ordered]@{
     agy = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $HOME '.gemini' }
@@ -172,7 +173,7 @@ function Get-OlemUninstallItems {
             'claude' {
                 $name = 'Claude Code'
                 $rules = Join-Path $dir 'CLAUDE.md'
-                $found = $found -or (Test-OlemMcpEntry (Join-Path $HOME '.claude.json')) -or
+                $found = $found -or (Test-OlemMcpEntry $script:ClaudeJson) -or
                     (Test-OlemFile (Join-Path $dir 'settings.json') 'mcp__olem__|hook (session-start|session-end|pre-compact|pre-tool-use|post-tool-use)')
             }
             'codex' {
@@ -608,7 +609,7 @@ function Invoke-OlemHostUninstall([string]$HostId) {
             Remove-OlemEmptyDir (Join-Path $dir 'assets')
         }
         'claude' {
-            Remove-OlemJsonEntries claude (Join-Path $HOME '.claude.json') (Join-Path $dir 'settings.json')
+            Remove-OlemJsonEntries claude $script:ClaudeJson (Join-Path $dir 'settings.json')
             Remove-OlemManagedBlock (Join-Path $dir 'CLAUDE.md')
         }
         'codex' {

@@ -1551,6 +1551,42 @@ pub fn git_command(root: &Path) -> std::process::Command {
     cmd
 }
 
+/// Query status for literal paths in one bounded Git invocation. `check-ignore` uses
+/// NUL-delimited stdin and returns 1 when no paths match.
+pub fn git_path_status(
+    root: &Path,
+    command: &str,
+    flags: &[&str],
+    paths: &[&str],
+) -> Result<String> {
+    let ignore = command == "check-ignore";
+    let mut cmd = git_command(root);
+    cmd.arg(command)
+        .args(flags)
+        .env("GIT_LITERAL_PATHSPECS", if ignore { "0" } else { "1" });
+    let input = if ignore {
+        cmd.args(["--no-index", "-z", "--stdin"]);
+        Some((paths.join("\0") + "\0").into_bytes())
+    } else {
+        cmd.arg("--").args(paths);
+        None
+    };
+    let output =
+        crate::proc_exec::run_bounded(&mut cmd, Duration::from_secs(3), 1024 * 1024, input)
+            .map_err(|e| anyhow::anyhow!("stage=git_{command} {e}"))?;
+    anyhow::ensure!(
+        !output.timed_out
+            && output.truncated_bytes == 0
+            && (output.success || (ignore && output.exit_code == 1)),
+        "stage=git_{command} exit={} timeout={} truncated_bytes={}",
+        output.exit_code,
+        output.timed_out,
+        output.truncated_bytes
+    );
+    String::from_utf8(output.stdout)
+        .map_err(|_| anyhow::anyhow!("stage=git_{command} invalid path encoding"))
+}
+
 /// Runs a read-only `git` plumbing command in `workdir` and returns its stdout on success.
 /// Mirrors an isolated repository open: user/system gitconfig is ignored (OS sandboxes such as
 /// Seatbelt / Landlock that deny `$HOME` never hit `EPERM`), pathspecs are literal, no optional

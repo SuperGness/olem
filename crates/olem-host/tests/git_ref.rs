@@ -218,7 +218,7 @@ async fn identical_blobs_in_one_batch_are_read_once_and_evict_in_lru_order() {
 async fn git_ref_selects_one_source_for_every_mode_and_all_attachments() {
     let tmp = repo();
     let engine = OlemEngine::open(tmp.path()).unwrap();
-    for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+    for mode in [OlemMode::Lite, OlemMode::Full] {
         let server = OlemMcpServer::direct_with_options(engine.clone(), mode, HostKind::Codex);
         let result = server
             .invoke_tool_json(

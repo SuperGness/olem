@@ -233,6 +233,7 @@ detect_installed_components() {
   agy="${GEMINI_HOME:-$HOME/.gemini}"
   plugin="$agy/config/plugins/olem"
   claude="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  claude_json="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
   codex="${CODEX_HOME:-$HOME/.codex}"
   dsh="${DSH_HOME:-$HOME/.dsh}"
   pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -246,7 +247,7 @@ detect_installed_components() {
   fi
   claude_info=""
   claude_ver=""
-  if [ -f "$claude/olem-install.json" ] || has_mcp_entry "$HOME/.claude.json" || contains "$claude/CLAUDE.md" "$marker" \
+  if [ -f "$claude/olem-install.json" ] || has_mcp_entry "$claude_json" || contains "$claude/CLAUDE.md" "$marker" \
     || contains "$claude/settings.json" 'mcp__olem__|hook (session-start|session-end|pre-compact|pre-tool-use|post-tool-use)'; then
     claude_info="$(format_home_path "$claude")"
     claude_ver="$(extract_managed_version "$claude/CLAUDE.md")"
@@ -818,7 +819,7 @@ uninstall_host() {
       ;;
     claude)
       root="$claude"
-      clean_json claude "$HOME/.claude.json" "$root/settings.json"
+      clean_json claude "$claude_json" "$root/settings.json"
       remove_section "$root/CLAUDE.md"
       ;;
     codex)

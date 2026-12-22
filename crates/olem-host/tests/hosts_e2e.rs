@@ -239,6 +239,127 @@ fn session_start_includes_only_the_short_query_hint() {
     }
 }
 
+#[test]
+fn codex_prefer_maps_native_operations_to_enabled_tools_at_session_start() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let start = |config: &str, mode: &str, rules: &str| {
+        let config = root.join(config);
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("olem-install.json"),
+            json!({
+                "version":env!("CARGO_PKG_VERSION"),"mode":mode,"rules":rules,"rewrite":false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (response, _) = hook(root, "codex", "session-start", json!({"source":"startup"}));
+        response["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (config, global) in [(".test-home/.codex", true), (".codex", false)] {
+        for mode in ["lite", "full"] {
+            let text = start(config, mode, "prefer");
+            for (native, tool, arg) in [
+                ("`rg`", "olem_explore", "queries"),
+                ("`cat`", "olem_explore", "read_files"),
+                ("git diff", "olem_explore", r#"kind:"git""#),
+                ("apply_patch", "olem_apply", "edits"),
+                ("cargo test", "olem_verify", "commands"),
+            ] {
+                assert!(
+                    text.lines().any(|line| {
+                        line.contains(native) && line.contains(tool) && line.contains(arg)
+                    }),
+                    "{native} -> {tool} missing in {text}"
+                );
+            }
+            assert_eq!(text.contains("olem_impact"), mode == "full");
+            assert_eq!(text.contains("olem_code_mode"), mode == "full");
+            assert_eq!(text.contains("`cwd`"), global);
+            assert!(text.contains("Prefer Olem") && text.contains("independent checks"));
+            assert!(text.contains("directly") && text.contains("tool search"));
+            assert!(
+                text.contains("Do not repeat rule commands in `commands`"),
+                "{text}"
+            );
+        }
+    }
+    let off = start(".codex", "full", "off");
+    assert!(off.contains("[olem L0 map]"));
+    assert!(!off.contains("Prefer Olem") && !off.contains("olem_apply"));
+}
+
+#[test]
+fn claude_session_start_guides_reads_edits_and_deferred_tool_loading() {
+    use olem_host::{InstallPolicy, RulePolicy};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    for mode in [OlemMode::Full, OlemMode::Lite] {
+        for rules in [RulePolicy::Prefer, RulePolicy::Strict, RulePolicy::Off] {
+            install_claude(&InstallOptions {
+                target_dir: root.to_owned(),
+                repo_root: root.to_owned(),
+                olem_binary: resolve_olem_bin(),
+                mode,
+                policy: InstallPolicy {
+                    rules,
+                    rewrite: false,
+                },
+                dry_run: false,
+            })
+            .unwrap();
+            let (response, _) = hook(root, "claude", "session-start", json!({"source":"startup"}));
+            let text = response["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            if rules == RulePolicy::Off {
+                assert!(!text.contains("ToolSearch") && !text.contains("mcp__olem__"));
+                continue;
+            }
+            assert!(text.contains("directly when their schemas are available"));
+            assert!(
+                text.contains("deferred") && text.contains("ToolSearch"),
+                "{text}"
+            );
+            assert!(text.contains("select:mcp__olem__olem_explore"), "{text}");
+            assert!(!text.contains("preloaded") && !text.contains("never `ToolSearch`"));
+            for (native, tool) in [
+                ("Read", "olem_explore"),
+                ("Grep", "olem_explore"),
+                ("git diff", "olem_explore"),
+                ("Edit", "olem_apply"),
+                ("Write", "olem_apply"),
+                ("Bash", "olem_verify"),
+            ] {
+                let name = format!("mcp__olem__{tool}");
+                assert!(
+                    text.lines()
+                        .any(|line| line.contains(native) && line.contains(&name)),
+                    "{native} -> {name} missing in {text}"
+                );
+            }
+            for tool in ["mcp__olem__olem_impact", "mcp__olem__olem_code_mode"] {
+                assert_eq!(text.contains(tool), mode == OlemMode::Full, "{text}");
+            }
+            assert_eq!(
+                text.contains("independent checks"),
+                rules == RulePolicy::Prefer
+            );
+            assert!(
+                text.contains("Do not repeat rule commands in `commands`"),
+                "{text}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn pi_reads_follow_only_the_bound_session_in_direct_and_global_modes() {
     let dir = tempdir().unwrap();

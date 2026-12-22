@@ -33,7 +33,7 @@ Options:
   --version <vX.Y.Z|latest>   Release version to install (default: latest)
   --repo <owner/repo>         GitHub repository (default: SuperGness/olem)
   --install-dir <dir>         Target directory for `olem` binary (default: ~/.local/bin)
-  --mode <lite|full|ultra>    Mode passed to `olem setup` (default: saved mode or full)
+  --mode <lite|full>          Mode passed to `olem setup` (default: saved mode or full)
   --host, --hosts <list>      Comma-separated hosts to configure without prompting
                               (agy,claude,codex,dsh,pi, all, or none)
   -y, --yes                   Non-interactive mode: auto-configure detected hosts
@@ -93,8 +93,8 @@ if [ -n "$FROM_SHA256" ] && [ -z "$FROM_ARCHIVE" ]; then
   err "--sha256-file requires --from-archive."
 fi
 case "$MODE" in
-  ""|lite|full|ultra) ;;
-  *) err "Unknown mode '$MODE'. Expected lite, full, or ultra." ;;
+  ""|lite|full) ;;
+  *) err "Unknown mode '$MODE'. Expected lite or full." ;;
 esac
 
 enabled() {
@@ -258,6 +258,7 @@ has_mcp_entry() {
 detect_dev_tools() {
   agy="${GEMINI_HOME:-$HOME/.gemini}"
   claude="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  claude_json="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
   codex="${CODEX_HOME:-$HOME/.codex}"
   dsh="${DSH_HOME:-$HOME/.dsh}"
   pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -268,7 +269,7 @@ detect_dev_tools() {
       agy_signal="Antigravity.app"
     fi
   fi
-  claude_signal="$(host_signal claude "$claude" "$HOME/.claude.json")"
+  claude_signal="$(host_signal claude "$claude" "$claude_json")"
   codex_signal="$(host_signal codex "$codex")"
   dsh_signal="$(host_signal dsh "$dsh")"
   pi_signal="$(host_signal pi "$pi")"
@@ -279,7 +280,7 @@ detect_dev_tools() {
     agy_config="$(configured_version "$plugin/rules/AGENTS.md")"
   fi
   claude_config=""
-  if has_mcp_entry "$HOME/.claude.json"; then
+  if has_mcp_entry "$claude_json"; then
     claude_config="$(configured_version "$claude/CLAUDE.md")"
   fi
   codex_config=""
@@ -294,7 +295,7 @@ detect_dev_tools() {
     fi
   done
   pi_config=""
-  if has_mcp_entry "$pi/mcp.json"; then
+  if has_mcp_entry "$pi/mcp.json" || grep -q '^// OLEM_MANAGED_EXTENSION' "$pi/extensions/olem.ts" 2>/dev/null; then
     pi_config="$(configured_version "$pi/AGENTS.md")"
   fi
   defaults=""

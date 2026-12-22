@@ -45,7 +45,7 @@ test("inconsistent release checksums cannot replace the last usable Homebrew for
   }
 });
 
-function uninstall(home, unix, windows) {
+function uninstall(home, unix, windows, extraEnv = {}) {
   const win = process.platform === "win32";
   const shell = win
     ? process.env.PATH.split(delimiter).map(dir => join(dir, "pwsh.exe")).find(fs.existsSync)
@@ -67,6 +67,7 @@ function uninstall(home, unix, windows) {
       OLEM_CACHE_DIR: home,
       OLEM_INSTALL_DIR: home,
       OLEM_NON_INTERACTIVE: "1",
+      ...extraEnv,
     },
   });
   assert.ifError(result.error);
@@ -82,6 +83,22 @@ test("the uninstaller rejects empty host lists and a cache path covering persona
   };
   assert.match(run(["--host", ""], ["-Hosts", ""]), /host/i);
   assert.match(run(["--host", "none", "--purge"], ["-Hosts", "none", "-Purge"]), /OLEM_CACHE_DIR/);
+});
+
+test("offline Claude cleanup changes only the selected profile", (t) => {
+  const home = workspace(t);
+  const custom = join(home, "Claude profile");
+  fs.mkdirSync(custom);
+  const defaultFile = join(home, ".claude.json");
+  const customFile = join(custom, ".claude.json");
+  const original = JSON.stringify({ mcpServers: { olem: { command: "olem" }, other: { command: "keep" } } });
+  for (const file of [defaultFile, customFile]) fs.writeFileSync(file, original);
+  for (const [file, env] of [[customFile, { CLAUDE_CONFIG_DIR: custom }], [defaultFile, {}]]) {
+    const result = uninstall(home, ["--host", "claude"], ["-Hosts", "claude"], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).mcpServers, { other: { command: "keep" } });
+    if (file === customFile) assert.equal(fs.readFileSync(defaultFile, "utf8"), original);
+  }
 });
 
 test("offline cleanup never truncates the text after an unclosed managed block", (t) => {

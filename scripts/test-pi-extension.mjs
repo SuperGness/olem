@@ -341,11 +341,19 @@ test('migration and upgrades preserve scope-specific choices and user files', as
   s.install('pi', '--no-rules', '--no-rewrite');
   assert(!existsSync(rules));
   const setup = (...args) => s.command(binary, ['setup', '--host', 'pi', '--binary', binary, ...args]);
-  setup('--rules', 'strict', '--mode', 'ultra', '--rewrite');
+  setup('--rules', 'strict', '--mode', 'full', '--rewrite');
+  const prefs = join(s.agent, 'olem-install.json');
+  writeFileSync(prefs, JSON.stringify({ version: '0.1.15', mode: 'ultra', rules: 'strict', rewrite: true }));
+  const doctor = JSON.parse(s.command(binary, ['doctor', '--root', s.root, '--json']));
+  assert.equal(doctor.hosts.find((h) => h.host === 'pi').global_mode, 'full');
+  // The v0.1.15 updater passes the previous name to the newly installed binary.
+  const refresh = JSON.parse(setup('--mode', 'ultra', '--json'));
+  assert.equal(refresh.reports[0].mode, 'full');
+  assert.equal(JSON.parse(readFileSync(prefs, 'utf8')).mode, 'full');
   setup();
-  const global = JSON.parse(readFileSync(join(s.agent, 'olem-install.json'), 'utf8'));
+  const global = JSON.parse(readFileSync(prefs, 'utf8'));
   assert.equal(global.rules, 'strict');
-  assert.equal(global.mode, 'ultra');
+  assert.equal(global.mode, 'full');
   assert.equal(global.rewrite, true);
   s.install('pi');
   const workspace = JSON.parse(readFileSync(join(local, 'olem-install.json'), 'utf8'));
@@ -367,13 +375,13 @@ test('migration and upgrades preserve scope-specific choices and user files', as
 });
 
 test('legacy Pi upgrades distinguish generated MCP entries from an edited command', async (t) => {
-  for (const customized of [true, false]) {
+  for (const [mode, customized] of [['lite', true], ['lite', false], ['ultra', false]]) {
     const s = sandbox(t);
     const dir = join(s.root, '.pi');
     mkdirSync(join(dir, 'extensions'), { recursive: true });
     const old = {
       command: customized ? 'patched-olem' : 'olem',
-      args: ['mcp', '--root', '.', '--host', 'pi', '--mode', 'lite'],
+      args: ['mcp', '--root', '.', '--host', 'pi', '--mode', mode],
       description:
         'Olem AST/lexical code exploration, impact analysis, syntax-gated edits, and isolated verification',
       enabled: true,
@@ -390,7 +398,7 @@ test('legacy Pi upgrades distinguish generated MCP entries from an edited comman
     assert.deepEqual(config.mcpServers.other, { command: 'keep' });
     assert.deepEqual(config.mcpServers.olem, customized ? old : undefined);
     const prefs = JSON.parse(readFileSync(join(dir, 'olem-install.json'), 'utf8'));
-    assert.equal(prefs.mode, 'lite');
+    assert.equal(prefs.mode, mode === 'ultra' ? 'full' : mode);
     assert.equal(prefs.rules, 'strict');
     assert.equal(prefs.rewrite, true);
     s.command(binary, ['uninstall', '--host', 'pi', '--target-dir', s.root]);
@@ -398,11 +406,99 @@ test('legacy Pi upgrades distinguish generated MCP entries from an edited comman
   }
 });
 
+function checkPiAndDshWorkflow(text) {
+  for (const [operation, tool, field] of [
+    ['`read`', 'explore', 'read_files'],
+    ['git diff', 'explore', 'kind:"git"'],
+    ['`edit`', 'apply', 'edits'],
+    ['`write`', 'apply', '{path,create}'],
+    ['`bash`', 'verify', 'pytest'],
+  ]) {
+    assert.ok(text.split('\n').some(line =>
+      line.includes(operation) && line.includes(`mcp__olem__olem_${tool}`) && line.includes(field)), text);
+  }
+  assert.match(text, /Do not repeat rule commands/);
+}
+
+test('Pi maps native operations to the tools registered for this session', async (t) => {
+  const s = sandbox(t);
+  for (const mode of ['lite', 'full']) {
+    for (const rules of ['prefer', 'strict', 'off']) {
+      s.install('pi', '--mode', mode, '--rules', rules);
+      const client = runtime(await s.extension(), s.root, 'pi-tools');
+      await client.emit('session_start', { reason: 'startup' });
+      await client.next();
+      assert.equal(client.server.exposure, 'direct');
+      assert.equal(client.server.args.at(-1), mode);
+      const text = client.sections.olem;
+      if (rules === 'off') {
+        assert.equal(text, undefined);
+      } else {
+        assert.match(text, /tool_search/);
+        assert.doesNotMatch(text, /ToolSearch|mcp__olem__load_tools/);
+        assert.equal(text.includes('Prefer Olem'), rules === 'prefer');
+        assert.equal(text.includes('mcp__olem__olem_impact'), mode === 'full');
+        assert.equal(text.includes('mcp__olem__olem_code_mode'), mode === 'full');
+        checkPiAndDshWorkflow(text);
+      }
+      await client.emit('session_shutdown');
+    }
+  }
+});
+
+test('DSH initialization uses the worktree policy and the connected server tool set', (t) => {
+  const s = sandbox(t);
+  const cwd = join(s.root, 'src');
+  mkdirSync(cwd);
+  writeFileSync(join(cwd, 'demo.rs'), 'fn demo() {}\n');
+  const input = [
+    {
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'dsh', version: 'test' } },
+    },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/list', params: {} },
+  ].map(r => JSON.stringify({ jsonrpc: '2.0', ...r }) + '\n').join('');
+  function start(global, mode) {
+    const scope = global ? ['--global'] : ['--root', s.root];
+    const output = s.command(binary, ['mcp', '--direct', '--host', 'dsh', '--mode', mode, ...scope], { cwd, input });
+    const [init, list] = output.trim().split('\n').map(line => JSON.parse(line).result);
+    assert.match(init.instructions, /olem L0 map/);
+    assert.equal(list.tools.length, mode === 'lite' ? 3 : 5);
+    for (const tool of list.tools) assert.equal('cwd' in tool.inputSchema.properties, global);
+    return init.instructions;
+  }
+  s.command(binary, ['install', '--global', '--host', 'dsh', '--mode', 'lite', '--rules', 'strict', '--binary', binary]);
+  const strict = start(true, 'lite');
+  assert.match(strict, /Olem Workflow/);
+  const skill = readFileSync(join(s.env.DSH_HOME, 'skills/olem/SKILL.md'), 'utf8');
+  assert.match(skill, /mcp__olem__load_tools/);
+  assert.doesNotMatch(skill, /AGENTS\.md|olem_impact|olem_code_mode/);
+  s.install('dsh', '--mode', 'full', '--rules', 'off');
+  assert.doesNotMatch(start(true, 'lite'), /Olem Workflow|Prefer Olem|mcp__olem__/);
+  s.install('dsh', '--mode', 'full', '--rules', 'prefer');
+  const routed = start(true, 'lite');
+  assert.match(routed, /Prefer Olem/);
+  assert.match(routed, /cwd/);
+  assert.doesNotMatch(routed, /olem_impact|olem_code_mode/);
+  const fixed = start(false, 'full');
+  assert.doesNotMatch(fixed, /`cwd`/);
+  assert.match(fixed, /mcp__olem__olem_impact/);
+  assert.match(fixed, /mcp__olem__olem_code_mode/);
+  for (const text of [strict, routed, fixed]) {
+    checkPiAndDshWorkflow(text);
+    assert.match(text, /mcp__olem__load_tools/);
+    assert.match(text, /tools.*\["olem_explore"\]/);
+    assert.doesNotMatch(text, /ToolSearch|tool_search/);
+  }
+});
+
 test('overlapping host rules, Claude switches and legacy modes remain independent', (t) => {
   const s = sandbox(t);
   const agents = join(s.root, 'AGENTS.md');
   const body =
-    'User header.\r\n\r\n<!-- OLEM_MANAGED_START -->\r\n## Olem (Codex, mode=full, v0.1.12)\r\nlegacy\r\n<!-- OLEM_MANAGED_END -->\r\n';
+    'User header.\r\n\r\n<!-- OLEM_MANAGED_START -->\r\n## Olem (Codex, mode=lite, v0.1.12)\r\nlegacy\r\n<!-- OLEM_MANAGED_END -->\r\n';
   writeFileSync(agents, body);
   s.install('dsh', '--no-rules');
   assert.equal(readFileSync(agents, 'utf8'), body);
@@ -415,7 +511,8 @@ test('overlapping host rules, Claude switches and legacy modes remain independen
   );
   s.install('codex', '--rules', 'prefer');
   assert.equal(readFileSync(agents, 'utf8'), 'User header.\r\n');
-  assert.equal(JSON.parse(readFileSync(join(s.root, '.codex/olem-install.json'), 'utf8')).mode, 'ultra');
+  assert.equal(JSON.parse(readFileSync(join(s.root, '.codex/olem-install.json'), 'utf8')).mode, 'full');
+  assert.doesNotMatch(readFileSync(join(s.root, '.codex/config.toml'), 'utf8'), /ultra/);
   const start = (host) =>
     JSON.parse(
       s.command(binary, ['hook', 'session-start', '--host', host], {
@@ -430,6 +527,39 @@ test('overlapping host rules, Claude switches and legacy modes remain independen
   assert.doesNotMatch(readFileSync(settings, 'utf8'), /hook pre-tool-use/);
   assert.doesNotMatch(start('claude'), /Olem Workflow|Prefer Olem/);
   assert.match(start('codex'), /Prefer Olem/);
+});
+
+test('doctor distinguishes missing workflow files from intentionally disabled rules', (t) => {
+  const s = sandbox(t);
+  s.env.GEMINI_HOME = join(s.env.HOME, '.gemini');
+  const files = {
+    claude: '.claude/olem-install.json',
+    codex: '.codex/olem-install.json',
+    dsh: '.dsh/olem-install.json',
+    agy: '.agents/plugins/olem/rules/AGENTS.md',
+    pi: '.pi/extensions/olem.ts',
+  };
+  const doctor = () => JSON.parse(s.command(binary, ['doctor', '--root', s.root, '--json']));
+  for (const host of Object.keys(files)) s.install(host, '--rules', 'off');
+  const off = doctor();
+  for (const host of Object.keys(files)) {
+    const entry = off.hosts.find(h => h.host === host);
+    assert.equal(entry.policy.rules, 'off');
+    assert.equal(entry.rules_up_to_date, true, host);
+    if (host === 'pi') assert.match(entry.advisories.join(' '), /Project Trust/);
+    else assert.equal(entry.advisories, undefined, host);
+    s.install(host, '--rules', 'prefer');
+    rmSync(join(s.root, files[host]));
+  }
+  const broken = doctor();
+  assert.equal(broken.healthy, false);
+  for (const [host, path] of Object.entries(files)) {
+    const entry = broken.hosts.find(h => h.host === host);
+    assert.equal(entry.rules_up_to_date, false, host);
+    assert.ok(entry.advisories.some(a => a.includes(path.split('/').at(-1)) && a.includes(`olem install --host ${host}`)), host);
+    s.install(host, '--rules', 'prefer');
+  }
+  assert.equal(doctor().healthy, true);
 });
 
 test('Antigravity rule changes preserve user instructions and plugin siblings', (t) => {
@@ -449,6 +579,40 @@ test('Antigravity rule changes preserve user instructions and plugin siblings', 
   assert.equal(readFileSync(rules, 'utf8'), custom);
   assert.equal(readFileSync(join(dir, 'note.txt'), 'utf8'), 'keep');
   assert(!existsSync(join(dir, 'plugin.json')));
+});
+
+test('Claude keeps a standalone MCP registration distinct from a legacy Bash hook', (t) => {
+  const s = sandbox(t);
+  const custom = join(s.env.HOME, 'Claude profile');
+  s.env.CLAUDE_CONFIG_DIR = custom;
+  mkdirSync(custom);
+  const globalFile = join(custom, '.claude.json');
+  const original = JSON.stringify({ mcpServers: { olem: { command: 'other-olem' } } });
+  const defaultFile = join(s.env.HOME, '.claude.json');
+  writeFileSync(defaultFile, original);
+  const server = { command: 'olem', args: ['mcp', '--global', '--host', 'claude', '--mode', 'lite'] };
+  writeFileSync(globalFile, JSON.stringify({ mcpServers: { olem: server } }));
+  s.command(binary, ['setup', '--host', 'claude', '--binary', binary]);
+  const global = JSON.parse(readFileSync(join(custom, 'olem-install.json'), 'utf8'));
+  assert.equal(global.rules, 'prefer');
+  assert.equal(global.rewrite, false);
+  assert.equal(global.mode, 'lite');
+  assert.equal(JSON.parse(readFileSync(globalFile, 'utf8')).mcpServers.olem.alwaysLoad, true);
+  assert.doesNotMatch(readFileSync(join(custom, 'settings.json'), 'utf8'), /hook pre-tool-use/);
+  assert.equal(readFileSync(defaultFile, 'utf8'), original);
+
+  const project = join(s.root, '.claude');
+  mkdirSync(project);
+  const local = join(project, 'settings.local.json');
+  writeFileSync(join(s.root, '.mcp.json'), JSON.stringify({ mcpServers: { olem: server } }));
+  const hook = { type: 'command', command: 'olem hook pre-tool-use --host claude' };
+  writeFileSync(local, JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [hook] }] } }));
+  s.install('claude');
+  const migrated = JSON.parse(readFileSync(join(project, 'olem-install.json'), 'utf8'));
+  assert.equal(migrated.rules, 'strict');
+  assert.equal(migrated.rewrite, true);
+  s.install('claude', '--no-rewrite');
+  assert.doesNotMatch(readFileSync(local, 'utf8'), /hook pre-tool-use/);
 });
 
 test('standalone Pi MCP does not opt users into Bash rewriting', async (t) => {

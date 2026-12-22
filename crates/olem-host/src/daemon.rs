@@ -3,7 +3,7 @@ use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeStatus, DAEMON_PROTOCOL_VERSION, DaemonDiagnostics,
     DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, DiskIoBucket, EditStatus, ExploreRequest,
     FlightEntry, IpcListener, IpcStream, LeaderLock, Lock, MAX_IPC_REQUEST_BYTES,
-    MAX_IPC_RESPONSE_BYTES, TxLock, VerifyRequest, VerifyStatus, cleanup_endpoint_file,
+    MAX_IPC_RESPONSE_BYTES, OlemMode, TxLock, VerifyRequest, VerifyStatus, cleanup_endpoint_file,
     current_disk_io_bucket, endpoint_exists, init_flight_log_file, log_daemon_event, next_req_id,
     now_epoch_ms, read_ipc_frame_async, recent_flights, record_flight, snapshot_disk_io,
     sweep_stale_ipc_endpoints, with_request_disk_io, write_ipc_frame_async,
@@ -902,7 +902,7 @@ impl Connection<'_> {
                 })
             } else {
                 engine
-                    .apply_cancellable(request, Some(flag))
+                    .apply_cancellable(request, Some(flag), OlemMode::default())
                     .await
                     .map(DaemonResponse::Apply)
             }
@@ -1411,6 +1411,7 @@ fn classify_flight_outcome(
 async fn execute_apply_two_phase<F, Fut>(
     effective_root: PathBuf,
     mut req: ApplyRequest,
+    mode: OlemMode,
     mut send_fn: F,
 ) -> Result<ApplyResponse>
 where
@@ -1434,8 +1435,14 @@ where
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         };
 
-    if let Some(mut request) =
-        verification_after_commit(&effective_root, verify_scope, &response, post_apply_hashes).await
+    if let Some(mut request) = verification_after_commit(
+        &effective_root,
+        verify_scope,
+        mode,
+        &response,
+        post_apply_hashes,
+    )
+    .await
     {
         request.op_id = Some(op_id.clone());
         request.client_env = olem_proto::capture_client_toolchain_env();
@@ -1571,7 +1578,7 @@ impl DaemonClient {
         req: ApplyRequest,
     ) -> Result<ApplyResponse> {
         let sock = socket_path.to_path_buf();
-        execute_apply_two_phase(root.to_path_buf(), req, move |r| {
+        execute_apply_two_phase(root.to_path_buf(), req, OlemMode::default(), move |r| {
             let sock = sock.clone();
             async move { Self::send(&sock, &r).await }
         })
@@ -2397,13 +2404,17 @@ impl DaemonSessionClient {
         }
     }
 
-    pub async fn apply_two_phase(&self, mut req: ApplyRequest) -> Result<ApplyResponse> {
+    pub async fn apply_two_phase(
+        &self,
+        mut req: ApplyRequest,
+        mode: OlemMode,
+    ) -> Result<ApplyResponse> {
         req.worktree_root = Some(self.root.clone());
         if req.op_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
             req.op_id = Some(next_client_op_id());
         }
         let client = self.clone();
-        execute_apply_two_phase(self.root.clone(), req, move |r| {
+        execute_apply_two_phase(self.root.clone(), req, mode, move |r| {
             let client = client.clone();
             async move { client.send(&r).await }
         })

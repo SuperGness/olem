@@ -1162,6 +1162,101 @@ fn single_pass_bounded_line_offsets_matches_std_lines_and_enforces_cap() {
     );
 }
 
+#[path = "../../../test-support/git.rs"]
+mod test_git;
+
+#[tokio::test]
+async fn full_verify_reuses_only_an_exact_cached_outline_for_opaque_large_bodies() {
+    // A multiline string intentionally rules out the sparse snapshot parser.
+    let pad = "value\n".repeat(360_000);
+    for (ext, source, caller, edits, line) in [
+        (
+            "py",
+            format!("def shared(x):\n    data = \"\"\"{pad}\"\"\"\n    return x + 1\n"),
+            "from calc import shared\nshared(2)\n",
+            ["x + 1", "x + 2", "x + 3"],
+            360_003,
+        ),
+        (
+            "ts",
+            format!(
+                "export function shared(\n    x: number,\n): number {{\n    const note = `{pad}`;\n    if (x > 0) {{\n        return x;\n    }}\n    return 0;\n}}\n"
+            ),
+            "import {shared} from './calc'; shared(2);\n",
+            ["x > 0", "x >= 0", "x >= 1"],
+            360_005,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let path = format!("calc.{ext}");
+        let file = root.join(&path);
+        fs::write(&file, &source).unwrap();
+        for i in 0..3 {
+            fs::write(root.join(format!("u{i}.{ext}")), caller).unwrap();
+        }
+        for args in [
+            ["init", "-q"].as_slice(),
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        ] {
+            assert!(test_git::run(root, args).success());
+        }
+        let engine = OlemEngine::open(root).unwrap();
+        fs::write(&file, source.replace(edits[0], edits[1])).unwrap();
+        let request = VerifyRequest {
+            mode: Some(OlemMode::Full),
+            changed_files: vec![path.clone()],
+            commands: vec!["echo baseline".into()],
+            ..Default::default()
+        };
+        assert!(
+            engine
+                .verify(request.clone())
+                .await
+                .unwrap()
+                .mutation_report
+                .is_none()
+        );
+        engine
+            .explore_with_session(
+                ExploreRequest {
+                    outline_paths: vec![path],
+                    ..Default::default()
+                },
+                Some("large-verify"),
+            )
+            .await
+            .unwrap();
+        let before = engine.explore_io_parse_stats();
+        assert_eq!(before.span_cache_entries, 1);
+        let result = engine.verify(request.clone()).await.unwrap();
+        let report = result.mutation_report.unwrap();
+        assert_eq!(report.total_mutants, 1);
+        assert_eq!(report.results[0].line, line);
+        let after = engine.explore_io_parse_stats();
+        assert_eq!(after.files_read, before.files_read);
+        assert_eq!(after.tree_parses, before.tree_parses);
+        fs::write(&file, source.replace(edits[0], edits[2])).unwrap();
+        assert!(
+            engine
+                .verify(request)
+                .await
+                .unwrap()
+                .mutation_report
+                .is_none()
+        );
+    }
+}
+
 #[tokio::test]
 async fn span_parse_cache_reuses_content_hash_and_deferred_followup_slices_read_once() {
     let dir = tempdir().unwrap();

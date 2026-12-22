@@ -4,6 +4,39 @@ use olem_proto::file_meta::{FileMetaIdentity, extract_file_meta_identity};
 use olem_proto::impact_query::first_hop_callers;
 use std::sync::LazyLock;
 
+impl olem_verify::mutation::CachedOutlines for ExploreRuntimeMetrics {
+    fn visit(
+        &self,
+        path: &Path,
+        hash: &str,
+        grammar: GrammarId,
+        on_hit: &mut dyn FnMut(olem_verify::mutation::CachedOutline<'_>),
+    ) {
+        // Take short-lived references only. Never wait for an ongoing explore,
+        // load a document or populate the outline cache during verification.
+        let Some(spans) = self
+            .span_cache
+            .try_lock()
+            .and_then(|mut cache| cache.get_if(&(hash.into(), grammar), |_| true))
+        else {
+            return;
+        };
+        let digest = blake3::Hash::from_hex(hash).expect("snapshot content hash");
+        let Some(doc) = self
+            .doc_cache
+            .try_lock()
+            .and_then(|mut cache| cache.get_doc(path, *digest.as_bytes()))
+        else {
+            return;
+        };
+        on_hit(olem_verify::mutation::CachedOutline {
+            text: &doc.text,
+            offsets: &doc.line_offsets,
+            spans: &spans,
+        });
+    }
+}
+
 const SEMANTIC_FULL_LOAD_MAX_ITEMS: usize = 200_000;
 // Below this size the store also builds a compact recovery copy. Avoid
 // scheduling a second blocking task for such small snapshots.
@@ -337,7 +370,13 @@ impl OlemEngine {
         req: &VerifyRequest,
     ) -> Result<(PathBuf, VerifyResponse)> {
         let root = self.resolve_root(req.worktree_root.as_ref())?;
-        let vresp = olem_verify::run_verify(&root, req, Some(&self.store)).await?;
+        let vresp = olem_verify::run_verify_with_outlines(
+            &root,
+            req,
+            &self.store,
+            self.explore_metrics.clone(),
+        )
+        .await?;
         Ok((root, vresp))
     }
 
@@ -347,7 +386,10 @@ impl OlemEngine {
         changed_files: &[String],
         vresp: &VerifyResponse,
     ) {
-        if vresp.tainted_by_concurrent_edit || vresp.zero_tests_executed {
+        if vresp.tainted_by_concurrent_edit
+            || vresp.zero_tests_executed
+            || vresp.blocked_by_requirements()
+        {
             return;
         }
         let wt = discover_repo(root);

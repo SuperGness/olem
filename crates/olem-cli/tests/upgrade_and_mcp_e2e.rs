@@ -154,7 +154,7 @@ async fn check_global_mcp_upgrade(protocol: u32) {
         "--host",
         if protocol == 3 { "codex" } else { "claude" },
         "--mode",
-        "full",
+        if protocol == 3 { "ultra" } else { "full" },
     ]);
     #[cfg(unix)]
     if protocol == 3 {
@@ -179,6 +179,7 @@ async fn check_global_mcp_upgrade(protocol: u32) {
     .await;
     let list_resp = mcp.receive(15).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
     assert!(tools.iter().any(|t| t["name"] == "olem_explore"));
 
     // 2c. The first call must complete the upgrade and read the repository.

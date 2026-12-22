@@ -1,9 +1,21 @@
+mod callers;
+mod names;
+pub use callers::cached::{CachedOutline, CachedOutlines};
+mod origins;
+mod runtime;
+pub(crate) use names::NameFilter;
+use origins::{Impact, Origin};
+
 use anyhow::{Context, Result};
 use olem_firewall::redact_secrets;
 use olem_graph::{is_sensitive_path, parse_tree};
 use olem_proto::encoding::truncate_chars;
-use olem_proto::{GrammarId, MutantOutcome, MutantResult, MutationReport, OlemMode, VerifyRequest};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use olem_proto::{
+    EdgeSource, GrammarId, HIGH_IMPACT_CALLERS, MutantOutcome, MutantResult, MutationReport,
+    VerifyRequest,
+};
+use olem_store::CachedCallGraph;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,41 +88,69 @@ struct FileRestoreGuard<'a> {
     root: &'a Path,
     path: PathBuf,
     permissions: fs::Permissions,
+    python_mtime: Option<std::time::SystemTime>,
     original: Option<&'a str>,
 }
 
 impl<'a> FileRestoreGuard<'a> {
-    fn patch(root: &'a Path, rel: &str, original: &'a str, changed: &str) -> Result<Self> {
+    fn patch(
+        root: &'a Path,
+        rel: &str,
+        original: &'a str,
+        changed: &str,
+        index: usize,
+    ) -> Result<Self> {
         let path = root.join(rel);
         let meta = fs::symlink_metadata(&path)?;
         anyhow::ensure!(
             meta.is_file() && fs::read(&path)? == original.as_bytes(),
             "stage=mutation_patch source changed since selection path={path:?}"
         );
+        // CPython normally validates bytecode by file size and whole seconds.
+        // Same-length edits need distinct timestamps even within one test run.
+        let python_mtime = (GrammarId::from_path(&path) == GrammarId::Python)
+            .then(|| meta.modified())
+            .transpose()?;
+        let modified = python_mtime
+            .map(|mtime| {
+                mtime
+                    .checked_add(Duration::from_secs(2 * (index as u64 + 1)))
+                    .context("stage=mutation_patch Python timestamp out of range")
+            })
+            .transpose()?;
         let guard = Self {
             root,
             path,
             permissions: meta.permissions(),
+            python_mtime,
             original: Some(original),
         };
-        guard.replace(changed)?;
+        guard.replace(changed, modified)?;
         Ok(guard)
     }
 
-    fn replace(&self, source: &str) -> Result<()> {
+    fn replace(&self, source: &str, modified: Option<std::time::SystemTime>) -> Result<()> {
         let dir = self.path.parent().context("missing mutation parent")?;
         anyhow::ensure!(
             crate::is_snapshot_dir(self.root, dir),
             "stage=mutation_write snapshot directory was replaced path={dir:?}"
         );
         olem_proto::write_bytes_atomic(&self.path, source.as_bytes())?;
-        fs::set_permissions(&self.path, self.permissions.clone())?;
+        if let Some(mtime) = modified {
+            crate::set_file_modified_preserving_readonly(
+                &self.path,
+                mtime,
+                self.permissions.clone(),
+            )?;
+        } else {
+            fs::set_permissions(&self.path, self.permissions.clone())?;
+        }
         Ok(())
     }
 
     fn restore(&mut self) -> Result<()> {
         if let Some(original) = self.original.take() {
-            self.replace(original)
+            self.replace(original, self.python_mtime)
                 .with_context(|| format!("stage=mutation_restore path={:?}", self.path))?;
         }
         Ok(())
@@ -135,67 +175,406 @@ fn normalize_dir_prefix(raw: &str) -> String {
     }
 }
 
-fn load_core_dirs_from_olem_config(canon_root: &Path) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(canon_root.join(".olem/config.toml")) else {
-        return Vec::new();
-    };
-    olem_proto::toml_fields::settings(&raw)
-        .filter(|&(section, key, _)| {
-            key == "mutation_core_dirs"
-                || (key == "core_dirs" && matches!(section, "mutation" | "verify.mutation"))
-        })
-        .flat_map(|(_, _, value)| olem_proto::toml_fields::array_items(value))
-        .map(|s| olem_proto::toml_fields::string(s).unwrap_or_else(|| s.to_string()))
+#[derive(Default)]
+struct Config {
+    dirs: Vec<String>,
+    reports: runtime::Reports,
+}
+
+impl Config {
+    fn add_dir(&mut self, prefix: &str, raw: &str) {
+        let normalized = normalize_dir_prefix(raw);
+        if !normalized.is_empty() {
+            let full = format!("{prefix}{normalized}");
+            if !self.dirs.contains(&full) {
+                self.dirs.push(full);
+            }
+        }
+    }
+
+    fn load(&mut self, root: &Path, prefix: &str, request: &VerifyRequest) {
+        use olem_proto::toml_fields::{array_items, settings, string};
+        for raw in &request.mutation_core_dirs {
+            self.add_dir(prefix, raw);
+        }
+        let Ok(raw) = fs::read_to_string(root.join(".olem/config.toml")) else {
+            return;
+        };
+        for (section, key, value) in settings(&raw) {
+            let mutation = matches!(section, "mutation" | "verify.mutation");
+            if key == "mutation_core_dirs" || mutation && key == "core_dirs" {
+                for item in array_items(value) {
+                    self.add_dir(prefix, &string(item).unwrap_or_else(|| item.to_owned()));
+                }
+            } else if section == "verify.mutation"
+                && key == "runtime_calls"
+                && request.mode == Some(olem_proto::OlemMode::Full)
+            {
+                for path in array_items(value).filter_map(string) {
+                    self.reports.add(prefix, &path);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Trigger {
+    Core(String),
+    HighImpact(Impact),
+}
+
+// A queried path with no Git patch (e.g. an untracked file) has no line
+// restriction. A missing key still needs a diff if selected after baseline.
+type CheckedLines = HashMap<String, Option<Vec<(usize, usize)>>>;
+
+#[derive(Debug)]
+pub(super) struct Selection {
+    pub files: Vec<String>,
+    // Explicit requests use the caller's full scope. Automatic requests keep
+    // a separate reason for each file, including mixed core and shared code.
+    automatic: Option<HashMap<String, Trigger>>,
+    checked_lines: CheckedLines,
+    runtime: Option<Box<runtime::Pending>>,
+}
+
+impl Selection {
+    fn explicit(files: Vec<String>) -> Self {
+        Self {
+            files,
+            automatic: None,
+            checked_lines: CheckedLines::new(),
+            runtime: None,
+        }
+    }
+
+    fn label(&self) -> String {
+        let Some(reasons) = &self.automatic else {
+            return "explicit_request".into();
+        };
+        let mut core = None;
+        let mut shared = false;
+        for file in &self.files {
+            match &reasons[file] {
+                Trigger::Core(dir) => {
+                    core.get_or_insert(dir);
+                }
+                Trigger::HighImpact(_) => shared = true,
+            }
+        }
+        match core {
+            Some(dir) if shared => format!("core_dir:{dir}+high_impact"),
+            Some(dir) => format!("core_dir:{dir}"),
+            None => "high_impact".into(),
+        }
+    }
+
+    pub fn for_project(mut self, subdir: Option<&Path>, toolchain: &str) -> Option<Self> {
+        let dir = subdir.map(olem_proto::git::slash_path);
+        if let Some(reasons) = &mut self.automatic {
+            let mut scoped = HashMap::new();
+            let mut lines = CheckedLines::new();
+            self.files = self
+                .files
+                .into_iter()
+                .filter_map(|file| {
+                    let rel = match &dir {
+                        Some(dir) => crate::strip_subproject(&file, dir)?,
+                        None => &file,
+                    };
+                    if !crate::mutation_toolchain_matches(toolchain, rel) {
+                        return None;
+                    }
+                    if let Some(checked) = self.checked_lines.remove(&file) {
+                        lines.insert(rel.to_owned(), checked);
+                    }
+                    scoped.insert(rel.to_owned(), reasons.remove(&file).unwrap());
+                    Some(rel.to_owned())
+                })
+                .take(MAX_SAMPLED_FILES)
+                .collect();
+            *reasons = scoped;
+            self.checked_lines = lines;
+        } else if let Some(dir) = dir
+            && !self.files.is_empty()
+        {
+            self.files = crate::subproject_files(&self.files, &dir);
+        } else {
+            return Some(self);
+        }
+        // Never expand a nonempty request to an unrelated project-wide scan.
+        (!self.files.is_empty()).then_some(self)
+    }
+}
+
+fn mutation_config(root: &Path, request: &VerifyRequest, plan: &crate::VerifyPlan) -> Config {
+    let mut config = Config::default();
+    config.load(root, "", request);
+    let mut seen = HashSet::new();
+    for sub in plan
+        .subplans
+        .iter()
+        .filter_map(|p| p.work_subdir.as_deref())
+    {
+        if seen.insert(sub) {
+            config.load(
+                &root.join(sub),
+                &format!("{}/", olem_proto::git::slash_path(sub)),
+                request,
+            );
+        }
+    }
+    config
+}
+
+// Treat edits in the same millisecond as the index write as potentially newer.
+fn predates_index(file: &crate::FileHash, updated_at_ms: i64) -> bool {
+    let saved = (updated_at_ms / 1000, (updated_at_ms % 1000) * 1_000_000);
+    crate::identity_times(&file.identity)
+        .into_iter()
+        .all(|time| time < saved)
+}
+
+fn current_caller(path: &str, hashes: &crate::FileHashes, updated_at_ms: i64) -> bool {
+    hashes
+        .get(path)
+        .is_some_and(|file| predates_index(file, updated_at_ms))
+        && is_automatic_source(path)
+}
+
+type SymbolCallers = HashMap<String, HashSet<String>>;
+
+// Keep partial results as well. Two unchanged indexed callers can be combined
+// with a third one found in the current snapshot, even across a byte limit.
+fn indexed_callers(
+    file: &str,
+    graphs: &[CachedCallGraph],
+    hashes: &crate::FileHashes,
+) -> SymbolCallers {
+    let mut callers = SymbolCallers::new();
+    for cached in graphs {
+        cached.graph.visit_file_callers(file, |arena, edge| {
+            let from = arena.file_str(edge.from_file);
+            let name = arena.sym_str(edge.to_sym);
+            if edge.from_file != edge.to_file
+                && !name.is_empty()
+                && !matches!(
+                    edge.source(),
+                    EdgeSource::DynamicCandidate | EdgeSource::GitCoChange
+                )
+                && callers
+                    .get(name)
+                    .is_none_or(|paths| paths.len() < HIGH_IMPACT_CALLERS && !paths.contains(from))
+                && current_caller(from, hashes, cached.updated_at_ms)
+            {
+                callers
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(from.to_owned());
+            }
+            true
+        });
+    }
+    callers
+}
+
+fn high_impact_symbols(callers: &SymbolCallers) -> HashSet<String> {
+    callers
+        .iter()
+        .filter(|(_, paths)| paths.len() >= HIGH_IMPACT_CALLERS)
+        .map(|(name, _)| name.replace('.', "::"))
         .collect()
 }
 
-pub fn resolve_mutation_trigger(
-    canon_root: &Path,
-    request: &VerifyRequest,
-) -> Option<(String, Vec<String>)> {
-    trigger_for_files(canon_root, request, &request.changed_files)
+#[derive(Default)]
+pub(super) struct CallerCaches {
+    pub disk: Option<CallerCache>,
+    pub outlines: Option<Arc<dyn CachedOutlines>>,
 }
 
-pub(super) fn trigger_for_files(
-    canon_root: &Path,
+pub(super) struct CallerCache {
+    pub dir: PathBuf,
+    pub snapshot: String,
+}
+
+type SelectionResult = Result<Option<Selection>, String>;
+
+pub(super) enum SelectionPlan {
+    Ready(SelectionResult),
+    Detect(tokio::task::JoinHandle<SelectionResult>),
+}
+
+pub(super) fn plan_selection(
+    project: crate::ProjectFiles<'_>,
+    plan: &crate::VerifyPlan,
     request: &VerifyRequest,
-    changed_files: &[String],
-) -> Option<(String, Vec<String>)> {
+    graphs: &[CachedCallGraph],
+    store: Option<(olem_store::StoreHandle, String)>,
+    cache: CallerCaches,
+    snapshot: &Path,
+) -> SelectionPlan {
+    use SelectionPlan::Ready;
     if let Some(enabled) = request.mutate {
-        return enabled.then(|| ("explicit_request".into(), Vec::new()));
+        return Ready(Ok(
+            enabled.then(|| Selection::explicit(request.changed_files.clone()))
+        ));
     }
-    if request.mode == Some(OlemMode::Ultra) {
-        return Some(("ultra_mode".into(), Vec::new()));
+    let Config { dirs, reports } = mutation_config(project.root, request, plan);
+    // A definition and three external source files are the minimum possible match.
+    let probe = request.mode == Some(olem_proto::OlemMode::Full)
+        && project
+            .hashes
+            .keys()
+            .filter(|path| is_automatic_source(path))
+            .nth(HIGH_IMPACT_CALLERS)
+            .is_some();
+    let graphs = if probe
+        || graphs.iter().map(|g| g.graph.edge_count()).sum::<usize>() >= HIGH_IMPACT_CALLERS
+    {
+        graphs
+    } else {
+        &[]
+    };
+    if dirs.is_empty() && graphs.is_empty() && !probe {
+        return Ready(Ok(None));
     }
-    let mut core_dirs: Vec<String> = request
-        .mutation_core_dirs
-        .iter()
-        .map(|d| normalize_dir_prefix(d))
-        .filter(|d| !d.is_empty())
-        .collect();
-    for from_cfg in load_core_dirs_from_olem_config(canon_root) {
-        let norm = normalize_dir_prefix(&from_cfg);
-        if !norm.is_empty() && !core_dirs.contains(&norm) {
-            core_dirs.push(norm);
+    let mut detected = Vec::new();
+    let mut missing = Vec::new();
+    if request.changed_files.is_empty() {
+        let scopes = plan
+            .subplans
+            .iter()
+            .map(|sub| {
+                crate::git_scope(
+                    project.root,
+                    sub.work_subdir.as_deref().unwrap_or(Path::new("")),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let cached = project.git_changes.borrow();
+        for scope in scopes {
+            match cached.get(scope) {
+                Some(Ok(paths)) => detected.push(Arc::clone(paths)),
+                Some(Err(e)) => return Ready(Err(format!("cannot identify changed files: {e}"))),
+                None => missing.push(scope.to_owned()),
+            }
         }
     }
-    let matched = if changed_files.is_empty() {
-        core_dirs
+    if missing.is_empty() {
+        let paths = request
+            .changed_files
             .iter()
-            .find(|p| canon_root.join(p.trim_end_matches('/')).exists())
+            .chain(detected.iter().flat_map(|paths| paths.iter()));
+        let mut work = select_automatic(project.hashes, &dirs, graphs, paths, probe);
+        if work.unresolved.is_empty() {
+            return Ready(Ok(work.finish()));
+        }
+        work.runtime = reports.before_baseline(snapshot);
+        return callers::resolve(project, store, cache, std::future::ready(Ok(work)));
+    }
+    // Only the mutation check needs this Git status. Run it alongside the baseline.
+    let root = project.root.to_owned();
+    let hashes = Arc::clone(project.hashes);
+    let graphs = graphs.to_vec();
+    let runtime = if probe {
+        reports.before_baseline(snapshot)
     } else {
-        changed_files.iter().find_map(|file| {
-            let normalized = crate::request_path(canon_root, file);
-            let path = normalized.trim_start_matches("./");
-            core_dirs.iter().find(|prefix| {
-                path.starts_with(prefix.as_str()) || path == prefix.trim_end_matches('/')
-            })
+        None
+    };
+    let work = olem_proto::spawn_blocking_with_disk_io(move || {
+        for scope in missing {
+            detected.push(
+                crate::git_changes_in_scope(&root, &scope)
+                    .map_err(|e| format!("cannot identify changed files: {e}"))?,
+            );
+        }
+        let paths = detected.iter().flat_map(|paths| paths.iter());
+        let mut work = select_automatic(&hashes, &dirs, &graphs, paths, probe);
+        work.runtime = runtime;
+        Ok(work)
+    });
+    callers::resolve(project, store, cache, async move {
+        work.await
+            .map_err(|e| format!("mutation change detection failed: {e}"))?
+    })
+}
+
+#[derive(Default)]
+struct Automatic {
+    files: Vec<String>,
+    reasons: HashMap<String, Trigger>,
+    unresolved: Vec<String>,
+    partial: HashMap<String, SymbolCallers>,
+    checked_lines: CheckedLines,
+    runtime: Option<Box<runtime::Pending>>,
+}
+
+impl Automatic {
+    fn finish(mut self) -> Option<Selection> {
+        self.runtime
+            .take_if(|pending| pending.targets.is_empty() || pending.bytes == 0);
+        self.files.retain(|file| {
+            self.reasons.contains_key(file)
+                || self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|p| p.targets.contains(file))
+        });
+        (!self.files.is_empty()).then_some(Selection {
+            files: self.files,
+            automatic: Some(self.reasons),
+            checked_lines: self.checked_lines,
+            runtime: self.runtime,
         })
-    }?;
-    Some((
-        format!("core_dir:{}", matched.trim_end_matches('/')),
-        core_dirs,
-    ))
+    }
+}
+
+fn select_automatic<'a>(
+    hashes: &crate::FileHashes,
+    dirs: &[String],
+    graphs: &[CachedCallGraph],
+    paths: impl Iterator<Item = &'a String>,
+    probe: bool,
+) -> Automatic {
+    let mut work = Automatic::default();
+    let mut seen = HashSet::new();
+    for file in paths {
+        let core = dirs.iter().find(|dir| file.starts_with(dir.as_str()));
+        if (core.is_none() && graphs.is_empty() && !probe)
+            || !hashes.contains_key(file)
+            || !is_automatic_source(file)
+            || !seen.insert(file)
+        {
+            continue;
+        }
+        if let Some(dir) = core {
+            work.reasons.insert(
+                file.clone(),
+                Trigger::Core(dir.trim_end_matches('/').to_owned()),
+            );
+        } else {
+            let callers = indexed_callers(file, graphs, hashes);
+            let names = high_impact_symbols(&callers);
+            if probe
+                && (names.is_empty()
+                    || graphs
+                        .iter()
+                        .any(|g| !predates_index(&hashes[file], g.updated_at_ms)))
+            {
+                work.unresolved.push(file.clone());
+                if !callers.is_empty() {
+                    work.partial.insert(file.clone(), callers);
+                }
+            } else if names.is_empty() {
+                continue;
+            }
+            if !names.is_empty() {
+                work.reasons.insert(file.clone(), Trigger::shared(names));
+            }
+        }
+        work.files.push(file.clone());
+    }
+    work
 }
 
 pub(super) fn empty_report(triggered_by: String, skipped_reason: Option<String>) -> MutationReport {
@@ -220,7 +599,7 @@ pub(super) fn empty_report(triggered_by: String, skipped_reason: Option<String>)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_mutation_testing(
+pub(super) async fn run_mutation_testing(
     canon_root: &Path,
     common_dir: &Path,
     snap_path: &Path,
@@ -228,12 +607,10 @@ pub async fn run_mutation_testing(
     cow_backend: &str,
     toolchain: &str,
     executed_targets: &[String],
-    changed_files: &[String],
-    core_dir_filters: &[String],
-    triggered_by: String,
+    selection: Selection,
     baseline_exec_ms: u64,
     client_env: &BTreeMap<String, String>,
-) -> Result<MutationReport> {
+) -> Result<Option<MutationReport>> {
     let allow_schemata = toolchain == "cargo"
         && !std::env::var("OLEM_DISABLE_MUTANT_SCHEMATA")
             .ok()
@@ -248,9 +625,7 @@ pub async fn run_mutation_testing(
         cow_backend,
         toolchain,
         executed_targets,
-        changed_files,
-        core_dir_filters,
-        triggered_by,
+        selection,
         baseline_exec_ms,
         client_env,
         allow_schemata,
@@ -259,7 +634,7 @@ pub async fn run_mutation_testing(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_mutation_testing_inner(
+async fn run_mutation_testing_inner(
     canon_root: &Path,
     common_dir: &Path,
     snap_path: &Path,
@@ -267,28 +642,28 @@ pub(crate) async fn run_mutation_testing_inner(
     cow_backend: &str,
     toolchain: &str,
     executed_targets: &[String],
-    changed_files: &[String],
-    core_dir_filters: &[String],
-    triggered_by: String,
+    selection: Selection,
     baseline_exec_ms: u64,
     client_env: &BTreeMap<String, String>,
     allow_schemata: bool,
-) -> Result<MutationReport> {
+) -> Result<Option<MutationReport>> {
     let started = Instant::now();
     let test_timeout = compute_mutant_test_timeout(baseline_exec_ms);
     let _permit = crate::execution_semaphore().clone().acquire_owned().await?;
 
-    let candidates = olem_proto::spawn_blocking_with_disk_io({
-        let (sp, cr, cf, cd) = (
-            snap_path.to_path_buf(),
-            canon_root.to_path_buf(),
-            changed_files.to_vec(),
-            core_dir_filters.to_vec(),
-        );
+    let triggered_by = selection.label();
+    let tentative = selection.automatic.as_ref().is_some_and(|reasons| {
+        reasons.values().all(
+            |reason| matches!(reason, Trigger::HighImpact(impact) if impact.exports.is_empty()),
+        )
+    });
+    let (candidates, skipped) = olem_proto::spawn_blocking_with_disk_io({
+        let sp = snap_path.to_path_buf();
+        let cr = canon_root.to_path_buf();
         move || -> Result<_> {
             let paths = crate::snapshot_paths(
                 &olem_proto::normalize_canon_path(&cr),
-                cf.iter(),
+                selection.files.iter(),
                 "changed_files",
             )?;
             let paths = crate::snapshot_paths(
@@ -296,25 +671,50 @@ pub(crate) async fn run_mutation_testing_inner(
                 paths.iter(),
                 "changed_files",
             )?;
-            let files = collect_mutation_target_files(&sp, &paths, &cd)?;
-            let prio = collect_changed_line_ranges(&cr, &files);
-            generate_mutants(&sp, &files, &prio)
+            // Baseline commands can replace a selected file with a symlink.
+            // Its target is outside the scope of the original automatic decision.
+            if selection.automatic.is_some()
+                && let Some((file, _)) = selection.files.iter().zip(&paths).find(|(a, b)| a != b)
+            {
+                let reason = format!("selected source path changed during verification: {file}");
+                return Ok((Vec::new(), Some(reason)));
+            }
+            let files = collect_mutation_target_files(&sp, &paths)?;
+            let missing: Vec<_> = files
+                .iter()
+                .filter(|f| !selection.checked_lines.contains_key(*f))
+                .cloned()
+                .collect();
+            let mut prio = collect_changed_line_ranges(&cr, &missing);
+            prio.extend(
+                selection
+                    .checked_lines
+                    .into_iter()
+                    .filter_map(|(file, lines)| Some((file, lines?))),
+            );
+            let edits = generate_mutants(&sp, &files, &prio, selection.automatic.as_ref())?;
+            Ok((edits, None))
         }
     })
     .await
     .context("mutation candidate worker panicked")??;
 
+    if tentative && candidates.is_empty() && skipped.is_none() {
+        return Ok(None);
+    }
     let mutant_cmds = select_mutant_commands(toolchain, executed_targets);
     let mut report = empty_report(triggered_by, None);
     report.timeout_budget_ms = test_timeout.as_millis() as u64;
     if candidates.is_empty() || mutant_cmds.is_empty() {
         report.duration_ms = started.elapsed().as_millis() as u64;
-        report.skipped_reason = Some(if candidates.is_empty() {
-            "no eligible mutation sites in the selected files".into()
-        } else {
-            "no test commands to replay".into()
+        report.skipped_reason = Some(match skipped {
+            Some(reason) => reason,
+            None if candidates.is_empty() => {
+                "no eligible mutation sites in the selected files".into()
+            }
+            None => "no test commands to replay".into(),
         });
-        return Ok(report);
+        return Ok(Some(report));
     }
     report.results.reserve(candidates.len());
 
@@ -352,7 +752,7 @@ pub(crate) async fn run_mutation_testing_inner(
             Some(r) => r,
             None => {
                 let m_start = Instant::now();
-                let (outcome, evidence) = trials.run_single(&cand).await;
+                let (outcome, evidence) = trials.run_single(&cand, idx).await;
                 (outcome, evidence, m_start.elapsed().as_millis() as u64)
             }
         };
@@ -385,7 +785,7 @@ pub(crate) async fn run_mutation_testing_inner(
     }
     report.isolated_replicas_used = 1;
     report.duration_ms = started.elapsed().as_millis() as u64;
-    Ok(report)
+    Ok(Some(report))
 }
 
 struct MutantTrials<'a> {
@@ -457,12 +857,13 @@ impl MutantTrials<'_> {
         )
     }
 
-    async fn run_single(&self, cand: &CandidateEdit) -> (MutantOutcome, String) {
+    async fn run_single(&self, cand: &CandidateEdit, index: usize) -> (MutantOutcome, String) {
         let mut guard = match FileRestoreGuard::patch(
             self.snapshot,
             &cand.rel_path,
             &cand.source,
             &cand.mutated(0..cand.source.len()),
+            index,
         ) {
             Ok(guard) => guard,
             Err(err) => {
@@ -504,7 +905,8 @@ impl MutantTrials<'_> {
             {
                 continue;
             }
-            if let Ok(guard) = FileRestoreGuard::patch(self.snapshot, rel, source, &instrumented) {
+            if let Ok(guard) = FileRestoreGuard::patch(self.snapshot, rel, source, &instrumented, 0)
+            {
                 guards.push(guard);
                 active.extend(picks.iter().map(|(id, _)| *id));
             }
@@ -652,10 +1054,23 @@ fn extract_kill_evidence(combined: &str, exit_code: i32) -> String {
     format!("killed by baseline test suite (exit={exit_code})")
 }
 
-pub(super) fn is_source_file(path: &str) -> bool {
+pub(super) fn is_automatic_source(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap();
+    !name.contains(".config.")
+        && !name.ends_with(".d.ts")
+        && !name.ends_with(".pyi")
+        && !matches!(
+            name,
+            "setup.py" | "build.gradle.kts" | "settings.gradle.kts"
+        )
+        && is_source_file(path)
+}
+
+fn is_source_file(path: &str) -> bool {
     let source = Path::new(path);
     let grammar = GrammarId::from_path(source);
-    grammar != GrammarId::Bash
+    grammar.is_primary_code()
+        && grammar != GrammarId::Bash
         && !is_test_source_path(path)
         && !is_sensitive_path(source)
         && olem_graph::ts_language(grammar).is_some()
@@ -664,7 +1079,6 @@ pub(super) fn is_source_file(path: &str) -> bool {
 fn collect_mutation_target_files(
     snap_path: &Path,
     changed_files: &[String],
-    core_dir_filters: &[String],
 ) -> Result<Vec<String>> {
     // A caller-supplied scope must never expand to unrelated source files
     // when it contains only tests, deletions or unsupported languages.
@@ -702,13 +1116,6 @@ fn collect_mutation_target_files(
                 if !is_source_file(&norm) {
                     continue;
                 }
-                if !core_dir_filters.is_empty()
-                    && !core_dir_filters
-                        .iter()
-                        .any(|p| norm.starts_with(p) || norm == p.trim_end_matches('/'))
-                {
-                    continue;
-                }
                 files.push(norm);
                 if files.len() >= MAX_SAMPLED_FILES {
                     return Ok(files);
@@ -719,22 +1126,17 @@ fn collect_mutation_target_files(
     Ok(files)
 }
 
-fn is_test_source_path(norm: &str) -> bool {
-    let low = norm.to_ascii_lowercase();
-    let base = Path::new(norm)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(norm);
-    base.ends_with("Test.java")
-        || ["tests/", "src/test/", "test_"]
-            .iter()
-            .any(|p| low.starts_with(p))
-        || ["/tests/", "/src/test/", ".test.", ".spec.", "/test_"]
-            .iter()
-            .any(|p| low.contains(p))
-        || ["_test.rs", "_test.go", "_test.py", "_test.cpp", "_test.gd"]
-            .iter()
-            .any(|p| low.ends_with(p))
+fn is_test_source_path(path: &str) -> bool {
+    olem_graph::impact::is_test_path(path)
+        || crate::is_js_ts_test_rel_path(path)
+        || crate::is_php_test_rel_path(path)
+        || path.contains("/test_")
+        || path.contains(".test.")
+        || path.contains(".spec.")
+        || matches!(
+            path.rsplit('/').next(),
+            Some("tests.rs" | "tests.py" | "conftest.py")
+        )
 }
 
 fn collect_changed_line_ranges(
@@ -800,26 +1202,68 @@ fn collect_changed_line_ranges(
                 Some((start, start.checked_add(count.checked_sub(1)?)?))
             })
             .collect();
-        if !lines.is_empty() {
-            ranges.insert(path.to_owned(), lines);
-        }
+        ranges.insert(path.to_owned(), lines);
     }
     ranges
+}
+
+fn in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
+    let i = ranges.partition_point(|&(_, end)| end < line);
+    ranges.get(i).is_some_and(|&(start, _)| start <= line)
 }
 
 fn generate_mutants(
     snap_path: &Path,
     target_files: &[String],
     priority_lines: &HashMap<String, Vec<(usize, usize)>>,
+    automatic: Option<&HashMap<String, Trigger>>,
 ) -> Result<Vec<CandidateEdit>> {
+    let changed = |edit: &CandidateEdit| {
+        priority_lines
+            .get(edit.rel_path.as_ref())
+            .map(|ranges| in_ranges(edit.line, ranges))
+    };
     let mut edits = Vec::new();
     for rel in target_files {
         let full = snap_path.join(rel);
         let source = fs::read_to_string(&full)
             .with_context(|| format!("stage=mutation_read path={rel:?}"))?;
         let grammar = GrammarId::from_path(&full);
-        if let Some(tree) = parse_tree(grammar, &source) {
-            collect_ast_candidates(tree.root_node(), rel, grammar, &source, &mut edits);
+        if let Some(tree) = olem_graph::parse_candidate_tree(grammar, &source) {
+            let mut candidates = Vec::new();
+            // Avoid constructing unrelated edits in large generated bodies.
+            // Rust schemata still need the complete traversal for let chains.
+            let lines = if automatic.is_some() && grammar != GrammarId::Rust {
+                priority_lines.get(rel).map(Vec::as_slice)
+            } else {
+                None
+            };
+            collect_ast_candidates(
+                tree.root_node(),
+                rel,
+                grammar,
+                &source,
+                lines,
+                &mut candidates,
+            );
+            if automatic.is_some() {
+                // For tracked files, avoid replaying the suite on unrelated logic
+                // when only comments or tests changed. New files have no Git hunk.
+                candidates.retain(|edit| changed(edit) != Some(false));
+            }
+            if let Some(Trigger::HighImpact(impact)) = automatic.map(|reasons| &reasons[rel])
+                && !candidates.is_empty()
+            {
+                let spans =
+                    olem_graph::outline::collect_symbol_spans_with_tree(grammar, &source, &tree);
+                let aliases = if olem_graph::candidate_call_family(rel) == GrammarId::TypeScript {
+                    olem_graph::semantic_ts::local_export_aliases(tree.root_node(), &source)
+                } else {
+                    HashMap::new()
+                };
+                impact.retain_edits(&mut candidates, tree.root_node(), &source, &spans, &aliases);
+            }
+            edits.extend(candidates);
         }
     }
     edits.sort_by(|a, b| {
@@ -830,15 +1274,9 @@ fn generate_mutants(
         buckets[line[0].category as usize].push_back(line);
     }
     for bucket in &mut buckets {
-        bucket.make_contiguous().sort_by_key(|line| {
-            let edit = &line[0];
-            !priority_lines
-                .get(edit.rel_path.as_ref())
-                .is_some_and(|ranges| {
-                    let i = ranges.partition_point(|&(_, end)| end < edit.line);
-                    ranges.get(i).is_some_and(|&(start, _)| start <= edit.line)
-                })
-        });
+        bucket
+            .make_contiguous()
+            .sort_by_key(|line| changed(&line[0]) != Some(true));
     }
     let (mut selected, mut cursor, order) = (Vec::with_capacity(MAX_MUTANTS), 0usize, [1, 2, 0]);
     while selected.len() < MAX_MUTANTS {
@@ -852,7 +1290,7 @@ fn generate_mutants(
         let line = buckets[order[i]].pop_front().unwrap();
         let (edit, rest) = line.split_first().unwrap();
         let grammar = GrammarId::from_path(Path::new(edit.rel_path.as_ref()));
-        if parse_tree(grammar, &edit.mutated(0..edit.source.len()))
+        if olem_graph::parse_candidate_tree(grammar, &edit.mutated(0..edit.source.len()))
             .is_some_and(|t| !t.root_node().has_error())
         {
             selected.push(edit.clone());
@@ -868,6 +1306,7 @@ fn collect_ast_candidates(
     rel_path: &str,
     grammar: GrammarId,
     source: &str,
+    probe_lines: Option<&[(usize, usize)]>,
     out: &mut Vec<CandidateEdit>,
 ) {
     let source = Arc::<str>::from(source);
@@ -877,6 +1316,18 @@ fn collect_ast_candidates(
     let mut blocked_until = 0;
     let mut since_let = out.len();
     olem_graph::outline::walk_preorder(root, |node, depth| {
+        // During caller discovery we only need the positions of eligible edits.
+        // Actual mutation planning still checks the full tree for Rust let chains.
+        if let Some(lines) = probe_lines {
+            let start = node.start_position().row + 1;
+            let i = lines.partition_point(|&(_, end)| end < start);
+            if lines
+                .get(i)
+                .is_none_or(|&(first, _)| first > node.end_position().row + 1)
+            {
+                return false;
+            }
+        }
         let start = node.start_byte();
         let kind = node.kind();
         if rust {
@@ -1105,12 +1556,73 @@ pub fn format_mutation_summary_line(report: &MutationReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::GitChanges;
+    use crate::{FileHash, FileHashes, ProjectFiles, VerifyPlan, VerifySubPlan};
+    use olem_proto::OlemMode;
     use tempfile::tempdir;
+
+    fn test_plan() -> VerifyPlan {
+        VerifyPlan::from_subplans(
+            vec![VerifySubPlan::simple(
+                "custom-shell",
+                vec!["echo baseline".into()],
+                "test",
+            )],
+            vec![],
+        )
+        .unwrap()
+    }
+
+    fn select_without_query(
+        project: ProjectFiles<'_>,
+        plan: &VerifyPlan,
+        request: &VerifyRequest,
+        graphs: &[CachedCallGraph],
+    ) -> SelectionResult {
+        let SelectionPlan::Ready(result) = plan_selection(
+            project,
+            plan,
+            request,
+            graphs,
+            None,
+            CallerCaches::default(),
+            project.root,
+        ) else {
+            panic!("this selection must not start another Git status");
+        };
+        result
+    }
+
+    fn inputs(paths: &[&str]) -> Arc<FileHashes> {
+        Arc::new(
+            paths
+                .iter()
+                .map(|&path| {
+                    (
+                        path.to_owned(),
+                        FileHash {
+                            hash: String::new(),
+                            identity: Default::default(),
+                            names: NameFilter::default(),
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
 
     #[test]
     fn explicit_mutation_choice_survives_ipc_and_overrides_auto_triggers() {
         let root = tempdir().unwrap();
-        for mode in [OlemMode::Ultra, OlemMode::Full] {
+        let changes = GitChanges::default();
+        let hashes = inputs(&["src/calc.py"]);
+        let project = ProjectFiles {
+            hashes: &hashes,
+            prefix: "",
+            root: root.path(),
+            git_changes: &changes,
+        };
+        for mode in [OlemMode::Lite, OlemMode::Full] {
             for choice in [None, Some(false), Some(true)] {
                 let request = VerifyRequest {
                     mode: Some(mode),
@@ -1122,16 +1634,342 @@ mod tests {
                 let json = serde_json::to_value(&request).unwrap();
                 assert_eq!(json.get("mutate").and_then(|v| v.as_bool()), choice);
                 let decoded: VerifyRequest = serde_json::from_value(json).unwrap();
-                let trigger = resolve_mutation_trigger(root.path(), &decoded);
+                let trigger = select_without_query(project, &test_plan(), &decoded, &[])
+                    .unwrap()
+                    .map(|s| s.label());
                 let expected = match choice {
                     Some(false) => None,
                     Some(true) => Some("explicit_request"),
-                    None if mode == OlemMode::Ultra => Some("ultra_mode"),
                     None => Some("core_dir:src"),
                 };
-                assert_eq!(trigger.as_ref().map(|t| t.0.as_str()), expected);
+                assert_eq!(trigger.as_deref(), expected);
             }
         }
+        assert!(
+            changes.borrow().is_empty(),
+            "explicit file scope must not run git status"
+        );
+    }
+
+    #[test]
+    fn ordinary_verification_does_not_ask_git_or_scan_unrelated_sources() {
+        let root = tempdir().unwrap();
+        let hashes = inputs(&[
+            "core/eligible.rs",
+            "core/README.md",
+            "core/project.json",
+            "core/vite.config.ts",
+            "core/__tests__/unit.ts",
+            "core/tests.rs",
+            "core/OrderTest.php",
+            "core2/other.rs",
+        ]);
+        let changes = GitChanges::default();
+        let project = ProjectFiles {
+            hashes: &hashes,
+            prefix: "",
+            root: root.path(),
+            git_changes: &changes,
+        };
+        let plan = test_plan();
+        let mut req = VerifyRequest {
+            mode: Some(OlemMode::Full),
+            ..Default::default()
+        };
+        assert!(
+            select_without_query(project, &plan, &req, &[])
+                .unwrap()
+                .is_none()
+        );
+        req.mutation_core_dirs.push("core".into());
+        req.mutate = Some(false);
+        assert!(
+            select_without_query(project, &plan, &req, &[])
+                .unwrap()
+                .is_none()
+        );
+        req.mutate = Some(true);
+        let manual = select_without_query(project, &plan, &req, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(manual.label(), "explicit_request");
+        assert!(manual.files.is_empty());
+        req.mutate = None;
+        req.changed_files = hashes
+            .keys()
+            .filter(|p| *p != "core/eligible.rs")
+            .cloned()
+            .collect();
+        req.changed_files.push("core/deleted.rs".into());
+        assert!(
+            select_without_query(project, &plan, &req, &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(changes.borrow().is_empty());
+        // Reuse a planner's unfiltered set even when it also contains deleted or non-source files.
+        req.changed_files.clear();
+        changes.borrow_mut().insert(
+            PathBuf::new(),
+            Ok(Arc::new(vec![
+                "core/README.md".into(),
+                "core/deleted.rs".into(),
+                "core/eligible.rs".into(),
+            ])),
+        );
+        let auto = select_without_query(project, &plan, &req, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(auto.files, ["core/eligible.rs"]);
+        assert_eq!(project.changes(Path::new("")).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn automatic_selection_queries_only_worktrees_missing_from_the_baseline() {
+        let root = tempdir().unwrap();
+        let mut steps = Vec::new();
+        for (dir, tc, name) in [("a", "cargo", "cost.rs"), ("b", "pytest", "fee.py")] {
+            let path = root.path().join(dir);
+            fs::create_dir_all(path.join("core")).unwrap();
+            assert!(crate::test_git::run(&path, &["init", "-q"]).success());
+            fs::write(path.join("core").join(name), "").unwrap();
+            let mut step = VerifySubPlan::simple(tc, vec![tc.into()], "test");
+            step.work_subdir = Some(dir.into());
+            steps.push(step);
+        }
+        let plan = VerifyPlan::from_subplans(steps, vec![]).unwrap();
+        let hashes = inputs(&["a/core/cost.rs", "b/core/fee.py"]);
+        let project = ProjectFiles {
+            root: root.path(),
+            prefix: "",
+            hashes: &hashes,
+            git_changes: &GitChanges::default(),
+        };
+        let request = VerifyRequest {
+            mutation_core_dirs: vec!["core".into()],
+            ..Default::default()
+        };
+        project.changes(Path::new("a")).unwrap();
+        // A second Git status would lose the file already captured by Cargo.
+        fs::remove_file(root.path().join("a/core/cost.rs")).unwrap();
+        let SelectionPlan::Detect(task) = plan_selection(
+            project,
+            &plan,
+            &request,
+            &[],
+            None,
+            CallerCaches::default(),
+            project.root,
+        ) else {
+            panic!("the other worktree still needs a Git status");
+        };
+        let selection = task.await.unwrap().unwrap().unwrap();
+        assert_eq!(selection.files, ["a/core/cost.rs", "b/core/fee.py"]);
+    }
+
+    #[test]
+    fn high_impact_needs_distinct_live_callers_of_one_symbol_and_a_changed_mutation_site() {
+        use olem_proto::{EdgeKind, SemanticEdge, SemanticIndexSnapshot};
+        let root = tempdir().unwrap();
+        let target = "calc.py";
+        let paths = [
+            target,
+            "a.py",
+            "b.py",
+            "c.py",
+            "test_cart.py",
+            "core/fee.py",
+        ];
+        let hashes = inputs(&paths);
+        let caller = |file: &str, line, name: &str| {
+            SemanticEdge::new(
+                (file, "run", line),
+                (target, name, 2),
+                EdgeKind::Calls,
+                EdgeSource::SyntaxInferred,
+                "",
+            )
+        };
+        let mut edges = ["a.py", "b.py", target, "test_cart.py", "deleted.py"]
+            .map(|f| caller(f, 1, "Cart::total"))
+            .to_vec();
+        edges.push(caller("a.py", 2, "Cart::total"));
+        edges.push(caller("c.py", 1, "Other::total"));
+        edges.push(SemanticEdge {
+            kind: EdgeKind::References,
+            ..caller("c.py", 2, "Cart::total")
+        });
+        edges.push(SemanticEdge {
+            source: EdgeSource::DynamicCandidate,
+            ..caller("c.py", 3, "Cart::total")
+        });
+        let graph = |edges| CachedCallGraph {
+            updated_at_ms: 1,
+            graph: Arc::new(
+                olem_proto::SegmentedSemanticGraph::build_and_encode_snapshot(
+                    &SemanticIndexSnapshot {
+                        worktree_id: "unit".into(),
+                        lang: "python".into(),
+                        config_hash: "cfg".into(),
+                        tree_stamp: "tree".into(),
+                        edges,
+                        exports: vec![],
+                    },
+                )
+                .0,
+            ),
+        };
+        let old = graph(edges);
+        let partial = indexed_callers(target, &[old.clone(), old.clone()], &hashes);
+        assert!(high_impact_symbols(&partial).is_empty());
+        assert_eq!(partial["Cart::total"].len(), 2);
+        let graphs = [old, graph(vec![caller("c.py", 4, "Cart::total")])];
+        let project = ProjectFiles {
+            hashes: &hashes,
+            prefix: "",
+            root: root.path(),
+            git_changes: &GitChanges::default(),
+        };
+        let request = VerifyRequest {
+            changed_files: vec![target.into(), "core/fee.py".into(), "a.py".into()],
+            mutation_core_dirs: vec!["core".into()],
+            ..Default::default()
+        };
+        let selected = select_without_query(project, &test_plan(), &request, &graphs)
+            .unwrap()
+            .unwrap()
+            .for_project(None, "pytest")
+            .unwrap();
+        assert_eq!(selected.label(), "core_dir:core+high_impact");
+        assert_eq!(selected.files, [target, "core/fee.py"]);
+        fs::write(root.path().join(target), "class Cart:\n    def total(self, a): return a + 1\nclass Other:\n    def total(self, a): return a - 1\n").unwrap();
+        fs::create_dir(root.path().join("core")).unwrap();
+        fs::write(
+            root.path().join("core/fee.py"),
+            "def fee(a): return a + 1\n# docs\n",
+        )
+        .unwrap();
+        let candidates = |start| {
+            let lines = HashMap::from([
+                (target.into(), vec![(start, 4)]),
+                ("core/fee.py".into(), vec![(2, 2)]),
+            ]);
+            generate_mutants(
+                root.path(),
+                &selected.files,
+                &lines,
+                selected.automatic.as_ref(),
+            )
+            .unwrap()
+        };
+        assert!(candidates(4).is_empty());
+        let eligible = candidates(2);
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(
+            (eligible[0].rel_path.as_ref(), eligible[0].line),
+            (target, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn untracked_targets_keep_the_completed_diff_lookup_after_project_selection() {
+        let root = tempdir().unwrap();
+        let sub = root.path().join("pkg");
+        fs::create_dir(&sub).unwrap();
+        assert!(crate::test_git::run(&sub, &["init", "-q"]).success());
+        let source = format!("def fee(x): return x + 1\n# {}\n", "notes ".repeat(500));
+        let caller = "from pkg.calc import fee\nfee(42)\n";
+        let mut hashes = FileHashes::new();
+        for (rel, text) in [
+            ("pkg/calc.py", source.as_str()),
+            ("pkg/a.py", caller),
+            ("pkg/b.py", caller),
+            ("pkg/c.py", caller),
+        ] {
+            let path = root.path().join(rel);
+            fs::write(&path, text).unwrap();
+            hashes.insert(
+                rel.into(),
+                FileHash {
+                    hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
+                    identity: crate::file_stamp_from_meta(&path, &fs::metadata(&path).unwrap()),
+                    names: NameFilter::default(),
+                },
+            );
+        }
+        let project = ProjectFiles {
+            root: root.path(),
+            hashes: &Arc::new(hashes),
+            git_changes: &GitChanges::default(),
+            prefix: "",
+        };
+        let request = VerifyRequest {
+            mode: Some(OlemMode::Full),
+            changed_files: vec!["pkg/calc.py".into()],
+            ..Default::default()
+        };
+        let mut plan = test_plan();
+        plan.set_work_subdir("pkg".into());
+        let SelectionPlan::Detect(task) = plan_selection(
+            project,
+            &plan,
+            &request,
+            &[],
+            None,
+            CallerCaches::default(),
+            project.root,
+        ) else {
+            panic!("expected a cold caller lookup");
+        };
+        let selected = task
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .for_project(Some(Path::new("pkg")), "pytest")
+            .unwrap();
+        assert_eq!(selected.files, ["calc.py"]);
+        assert_eq!(selected.checked_lines.get("calc.py"), Some(&None));
+    }
+
+    #[test]
+    fn automatic_selection_respects_the_executed_subproject_language_and_sample_limit() {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("b/.olem")).unwrap();
+        fs::write(
+            root.path().join("b/.olem/config.toml"),
+            "[mutation]\ncore_dirs = ['lib']\n",
+        )
+        .unwrap();
+        let mut plan = test_plan();
+        plan.set_work_subdir("b".into());
+        let mut names = vec!["a/other.py".to_owned(), "b/lib/other.rs".into()];
+        names.extend((0..20).map(|i| format!("b/lib/{i}.py")));
+        let hashes = inputs(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let project = ProjectFiles {
+            root: root.path(),
+            hashes: &hashes,
+            git_changes: &GitChanges::default(),
+            prefix: "",
+        };
+        let req = VerifyRequest {
+            changed_files: names,
+            mutation_core_dirs: vec!["a".into()],
+            ..Default::default()
+        };
+        let auto = select_without_query(project, &plan, &req, &[])
+            .unwrap()
+            .unwrap()
+            .for_project(Some(Path::new("b")), "pytest")
+            .unwrap();
+        assert_eq!(auto.files.len(), MAX_SAMPLED_FILES);
+        assert_eq!(auto.files[0], "lib/0.py");
+        assert_eq!(auto.label(), "core_dir:b/lib");
+        let manual = Selection::explicit(req.changed_files)
+            .for_project(Some(Path::new("b")), "pytest")
+            .unwrap();
+        assert_eq!(manual.files.len(), 21);
+        assert!(manual.for_project(Some(Path::new("c")), "pytest").is_none());
     }
 
     #[test]
@@ -1148,12 +1986,12 @@ mod tests {
             "project.json".into(),
         ];
         assert!(
-            collect_mutation_target_files(snap.path(), &paths, &[])
+            collect_mutation_target_files(snap.path(), &paths)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            collect_mutation_target_files(snap.path(), &[], &[]).unwrap(),
+            collect_mutation_target_files(snap.path(), &[]).unwrap(),
             ["other.py"]
         );
     }
@@ -1169,13 +2007,23 @@ mod tests {
             changed_files: vec!["src/order#2/a.rs".into()],
             ..Default::default()
         };
+        let plan = test_plan();
         assert_eq!(
-            resolve_mutation_trigger(project.path(), &request),
-            Some((
-                "core_dir:src/order#2".into(),
-                vec!["src/part,one/".into(), "src/order#2/".into()]
-            ))
+            mutation_config(project.path(), &request, &plan).dirs,
+            ["src/part,one/", "src/order#2/"]
         );
+        let hashes = inputs(&["src/order#2/a.rs"]);
+        let files = ProjectFiles {
+            hashes: &hashes,
+            prefix: "",
+            root: project.path(),
+            git_changes: &GitChanges::default(),
+        };
+        let selected = select_without_query(files, &plan, &request, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.label(), "core_dir:src/order#2");
+        assert_eq!(selected.files, request.changed_files);
     }
 
     #[cfg(unix)]
@@ -1185,7 +2033,7 @@ mod tests {
         let other = tempdir().unwrap();
         fs::write(other.path().join("lib.rs"), "fn f() -> i32 { 1 + 1 }").unwrap();
         std::os::unix::fs::symlink(other.path(), snap.path().join("src")).unwrap();
-        let files = collect_mutation_target_files(snap.path(), &[], &[]).unwrap();
+        let files = collect_mutation_target_files(snap.path(), &[]).unwrap();
         assert!(files.is_empty(), "unexpected mutation targets: {files:?}");
     }
 
@@ -1203,9 +2051,7 @@ mod tests {
             "none",
             "cargo",
             &[],
-            &["../lib.rs".into()],
-            &[],
-            "test".into(),
+            Selection::explicit(vec!["../lib.rs".into()]),
             500,
             &BTreeMap::new(),
         )
@@ -1221,7 +2067,7 @@ mod tests {
         let other = snap.path().join("b.rs");
         fs::write(&source, "a").unwrap();
         fs::write(&other, "b").unwrap();
-        let guard = FileRestoreGuard::patch(snap.path(), "a.rs", "a", "patch").unwrap();
+        let guard = FileRestoreGuard::patch(snap.path(), "a.rs", "a", "patch", 0).unwrap();
         fs::remove_file(&source).unwrap();
         std::os::unix::fs::symlink(&other, &source).unwrap();
         drop(guard);
@@ -1277,7 +2123,7 @@ mod tests {
         )
         .unwrap();
         let prio = HashMap::from([("lib.rs".to_string(), vec![(2, 2)])]);
-        let cands = generate_mutants(dir.path(), &["lib.rs".into()], &prio).unwrap();
+        let cands = generate_mutants(dir.path(), &["lib.rs".into()], &prio, None).unwrap();
         assert!(
             !cands.is_empty() && cands.len() <= MAX_MUTANTS && cands.iter().all(|c| c.line == 2)
         );
@@ -1289,6 +2135,7 @@ mod tests {
             "lib.rs",
             GrammarId::Rust,
             source,
+            None,
             &mut edits,
         );
         let steps: Vec<_> = edits
@@ -1307,6 +2154,7 @@ mod tests {
             "lib.rs",
             GrammarId::Rust,
             source,
+            None,
             &mut edits,
         );
         edits
@@ -1426,14 +2274,13 @@ fn production(x: i32) -> i32 { x + 3 }
             "none",
             "cargo",
             &["cargo test".to_string()],
-            &["src/lib.rs".to_string()],
-            &[],
-            "test".into(),
+            Selection::explicit(vec!["src/lib.rs".to_string()]),
             5_000,
             &BTreeMap::new(),
             allow_schemata,
         )
         .await
+        .unwrap()
         .unwrap();
         let after = fs::read_to_string(root.join("src/lib.rs")).unwrap();
         (report, schemata_mutants_run() - before, after)
@@ -1506,14 +2353,13 @@ fn production(x: i32) -> i32 { x + 3 }
             "none",
             "cargo",
             &["cargo test".to_string()],
-            &["src/lib.rs".to_string()],
-            &[],
-            "test".into(),
+            Selection::explicit(vec!["src/lib.rs".to_string()]),
             5_000,
             &BTreeMap::new(),
             false,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(no_manifest.total_mutants > 0, "{no_manifest:#?}");
         assert_eq!(
@@ -1532,14 +2378,13 @@ fn production(x: i32) -> i32 { x + 3 }
             "none",
             "cargo",
             &["definitely_missing_olem_runner_xyz_999".to_string()],
-            &["src/lib.rs".to_string()],
-            &[],
-            "test".into(),
+            Selection::explicit(vec!["src/lib.rs".to_string()]),
             5_000,
             &BTreeMap::new(),
             false,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(missing_bin.total_mutants > 0, "{missing_bin:#?}");
         assert_eq!(
@@ -1572,6 +2417,7 @@ function countMatching(array $xs, int $target): int {
             "src/calc.php",
             GrammarId::Php,
             source,
+            None,
             &mut cands,
         );
         assert!(

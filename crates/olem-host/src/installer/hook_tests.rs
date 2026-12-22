@@ -110,6 +110,57 @@ hooks = [{ type = "command", command = "other hook pre-compact --host codex" }]
 }
 
 #[test]
+fn codex_keeps_complementary_session_matchers_on_reinstall() {
+    let root = tempdir().unwrap();
+    let opts = options(root.path());
+    let dir = root.path().join(".codex");
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("config.toml");
+    let file = dir.join("hooks.json");
+    let command = "olem hook session-start --host codex";
+    let entry = |matcher| json!({"matcher":matcher,"hooks":[{"type":"command","command":command}]});
+    let groups = json!([entry("startup"), entry("^(resume|compact|clear|fork)$")]);
+    fs::write(&file, json!({"hooks":{"SessionStart":groups}}).to_string()).unwrap();
+    for _ in 0..2 {
+        install_codex(&opts).unwrap();
+        assert_eq!(read_json(&file)["hooks"]["SessionStart"], groups);
+        assert!(missing_codex_hooks(&dir).unwrap().is_empty());
+    }
+
+    // 用户把启动钩子放在 TOML，恢复会话的钩子仍在 JSON。
+    fs::write(
+        &config,
+        format!("[[hooks.SessionStart]]\nmatcher = 'startup'\nhooks = [{{type = 'command', command = '{command}'}}]\n"),
+    )
+    .unwrap();
+    install_codex(&opts).unwrap();
+    let mut json = read_json(&file);
+    assert_eq!(json["hooks"]["SessionStart"], json!([groups[1]]));
+    assert!(missing_codex_hooks(&dir).unwrap().is_empty());
+    json["hooks"]["SessionStart"][0]["matcher"] = json!("clear|compact");
+    fs::write(&file, json.to_string()).unwrap();
+    assert_eq!(missing_codex_hooks(&dir).unwrap(), ["SessionStart"]);
+
+    // 用户的命令仍匹配所有来源，Olem 只处理 TOML 未覆盖的来源。
+    let other = json!({"type":"command","command":"echo keep"});
+    let mut shared = entry("*");
+    shared["hooks"][0]["timeout"] = json!(9);
+    shared["hooks"].as_array_mut().unwrap().push(other.clone());
+    json["hooks"]["SessionStart"] = json!([shared]);
+    fs::write(&file, json.to_string()).unwrap();
+    for _ in 0..2 {
+        install_codex(&opts).unwrap();
+        let updated = read_json(&file);
+        let starts = updated["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0], json!({"matcher":"*","hooks":[other]}));
+        assert_eq!(starts[1]["matcher"], "resume|clear|compact|fork");
+        assert_eq!(starts[1]["hooks"][0]["timeout"], 9);
+        assert!(missing_codex_hooks(&dir).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn codex_complete_inline_hooks_need_no_json_file() {
     let dir = tempdir().unwrap();
     let codex = dir.path().join(".codex");

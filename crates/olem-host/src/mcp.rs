@@ -1165,6 +1165,11 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
         lines.push(format!(
             "[E_ZERO_TESTS_MATCHED] At least one target ran zero tests (tests={total}, uncovered={uncov}). Check the filters and skipped tests in {cmds}."
         ));
+    } else if v.blocked_by_requirements() {
+        lines.push(format!(
+            "verify FAILED [E_MISSING_PREREQUISITES] exit={} ({secs:.1}s). No local retry.",
+            v.exit_code
+        ));
     } else if v.passed {
         let is_explicit = v.verified_scope == olem_proto::VerifiedCoverage::ExplicitCommands;
         let cnt = match v.executed_test_count {
@@ -2368,36 +2373,8 @@ fn git_dotenv_statuses_in_worktree<'a>(
     entries: &[(&'a str, String)],
 ) -> Result<HashMap<&'a str, String>> {
     let paths: Vec<_> = entries.iter().map(|(_, path)| path.as_str()).collect();
-    let run = |command: &str, flags: &[&str]| -> Result<String> {
-        let ignore = command == "check-ignore";
-        let mut cmd = olem_proto::git::git_command(root);
-        cmd.arg(command)
-            .args(flags)
-            .env("GIT_LITERAL_PATHSPECS", if ignore { "0" } else { "1" });
-        let input = if ignore {
-            Some((paths.join("\0") + "\0").into_bytes())
-        } else {
-            cmd.arg("--").args(&paths);
-            None
-        };
-        let output = olem_proto::proc_exec::run_bounded(
-            &mut cmd,
-            Duration::from_secs(3),
-            1024 * 1024,
-            input,
-        )
-        .map_err(|e| anyhow::anyhow!("stage=git_{command} {e}"))?;
-        anyhow::ensure!(
-            !output.timed_out
-                && output.truncated_bytes == 0
-                && (output.success || (ignore && output.exit_code == 1)),
-            "stage=git_{command} exit={} timeout={} truncated_bytes={}",
-            output.exit_code,
-            output.timed_out,
-            output.truncated_bytes
-        );
-        String::from_utf8(output.stdout)
-            .map_err(|_| anyhow::anyhow!("stage=git_{command} invalid path encoding"))
+    let run = |command: &str, flags: &[&str]| {
+        olem_proto::git::git_path_status(root, command, flags, &paths)
     };
     let (index, staged, ignored) = std::thread::scope(|s| {
         let index = s.spawn(|| run("ls-files", &["--cached", "-z"]));
@@ -2414,7 +2391,7 @@ fn git_dotenv_statuses_in_worktree<'a>(
                 ],
             )
         });
-        let ignored = run("check-ignore", &["--no-index", "-z", "--stdin"]);
+        let ignored = run("check-ignore", &[]);
         (index.join().unwrap(), staged.join().unwrap(), ignored)
     });
     let (index, staged, ignored) = (index?, staged?, ignored?);
@@ -3725,7 +3702,10 @@ impl DynamicDaemonClient {
     pub async fn apply_two_phase(&self, request: ApplyRequest) -> Result<ApplyResponse> {
         self.router
             .execute(self.root.clone(), move |backend| async move {
-                backend.client()?.apply_two_phase(request).await
+                backend
+                    .client()?
+                    .apply_two_phase(request, OlemMode::default())
+                    .await
             })
             .await
     }
@@ -4290,14 +4270,11 @@ impl ExecutionBackend {
 
     async fn request(&self, root: PathBuf, request: DaemonRequest) -> Result<DaemonResponse> {
         self.execute(root, move |backend| async move {
-            match (backend, request) {
-                (WorkspaceBackend::Direct(engine), req) => {
-                    engine.run_worktree_request(req, None).await
+            match backend {
+                WorkspaceBackend::Direct(engine) => {
+                    engine.run_worktree_request(request, None).await
                 }
-                (WorkspaceBackend::Managed(client), DaemonRequest::Apply(req)) => {
-                    client.apply_two_phase(req).await.map(DaemonResponse::Apply)
-                }
-                (backend, req) => backend.send(req).await?.into_result(),
+                WorkspaceBackend::Managed(_) => backend.send(request).await?.into_result(),
             }
         })
         .await
@@ -4839,14 +4816,20 @@ impl OlemMcpServer {
                 let mut req: ApplyRequest = serde_json::from_value(args_val).map_err(invalid)?;
                 req.worktree_root = Some(effective_root.to_owned());
                 let locations = edit_locations(&req);
-                let resp = match self
+                let mode = self.mode;
+                let resp = self
                     .backend
-                    .request(effective_root.to_owned(), DaemonRequest::Apply(req))
-                    .await?
-                {
-                    DaemonResponse::Apply(response) => response,
-                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
-                };
+                    .execute(effective_root.to_owned(), move |backend| async move {
+                        match backend {
+                            WorkspaceBackend::Direct(engine) => {
+                                Box::pin(engine.apply_cancellable(req, None, mode)).await
+                            }
+                            WorkspaceBackend::Managed(client) => {
+                                client.apply_two_phase(req, mode).await
+                            }
+                        }
+                    })
+                    .await?;
                 if resp.wrote_files()
                     && let Some(target) = context.progress
                     && let Err(e) = target.record_apply(&resp).await
@@ -4904,7 +4887,7 @@ impl OlemMcpServer {
                 let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
                 let mut text = redact_secrets_keep_lines(&render_verify_mcp_text(&resp)).0;
                 fit_verify_text(&mut text, Some(&resp), cap);
-                if !resp.passed {
+                if !resp.passed && !resp.blocked_by_requirements() {
                     let rem = cap.saturating_sub(text.len() + 4);
                     let slices = self
                         .read_followup_slice_requests(
@@ -5031,10 +5014,10 @@ impl OlemMcpServer {
     pub fn base_instructions(&self) -> &'static str {
         match self.mode {
             OlemMode::Lite => {
-                "Olem (lite): olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back). Use explore git for diff --check, separate from git_ref."
+                "Olem (lite): olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back or local fallback, rules:true runs trusted olem.verify.json checks including requires_files). Use explore git for diff --check, separate from git_ref."
             }
-            OlemMode::Full | OlemMode::Ultra => {
-                "Olem: olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back), olem_impact, olem_code_mode (sync TS, String.raw for regex, olem.read, callers/callees, callChain/callPath, tests/changes). Use explore git for diff --check, separate from git_ref."
+            OlemMode::Full => {
+                "Olem: olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back or local fallback, rules:true runs trusted olem.verify.json checks including requires_files), olem_impact, olem_code_mode (sync TS, String.raw for regex, olem.read, callers/callees, callChain/callPath, tests/changes). Use explore git for diff --check, separate from git_ref."
             }
         }
     }
@@ -5042,20 +5025,20 @@ impl OlemMcpServer {
     pub fn build_instructions(&self) -> String {
         let mut instructions = format!("{}\n{EXPLORE_QUERY_HINT}", self.base_instructions());
         if self.host == HostKind::Dsh {
-            match crate::installer::effective_installation(self.bound_root(), "dsh") {
-                Ok(Some((state, global))) if state.policy.rules != crate::RulePolicy::Off => {
+            let repo = olem_proto::discover_repo_fast(self.bound_root());
+            match crate::installer::effective_installation(&repo.worktree_root, "dsh") {
+                Ok(Some((state, _))) if state.policy.rules != crate::RulePolicy::Off => {
                     instructions.push('\n');
                     instructions.push_str(&crate::installer::workflow(
                         "dsh",
                         self.mode,
                         state.policy.rules,
-                        global,
+                        self.is_dynamic(),
                     ));
                 }
                 Err(e) => eprintln!("[olem] cannot read DSH policy: {e:#}"),
                 _ => {}
             }
-            let repo = olem_proto::discover_repo_fast(self.bound_root());
             let allow_l0 = !self.is_dynamic()
                 || repo.is_git_repo
                 || olem_proto::has_any_vcs_marker(&repo.worktree_root)
@@ -5149,7 +5132,7 @@ impl OlemMcpServer {
         let _guard = self.acquire_in_flight();
         if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
             return McpCallOutcome::InvalidParams(format!(
-                "tool '{name}' is disabled in lite mode; enable full or ultra mode"
+                "tool '{name}' is disabled in lite mode; enable full mode"
             ));
         }
         if !self.tools.iter().any(|tool| tool.name == name) {
@@ -5499,7 +5482,7 @@ mod tests {
         ] {
             assert_eq!(fields[key]["type"], ty);
         }
-        for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+        for mode in [OlemMode::Lite, OlemMode::Full] {
             for (sidecar, global) in [(false, false), (true, false), (false, true), (true, true)] {
                 let mut tools = tool_definitions_with_options(mode, sidecar, global);
                 assert!(serde_json::to_vec(&tools).unwrap().len() <= 2700);
@@ -6217,11 +6200,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ultra_verify_honors_opt_out_and_samples_only_changed_sources() {
+    async fn full_verify_honors_opt_out_and_samples_only_changed_core_sources() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("repo");
-        write_file(root.join("calc.py"), "def calc(a): return a + 1\n");
+        write_file(root.join("core/calc.py"), "def calc(a): return a + 1\n");
+        write_file(
+            root.join("core/untouched.py"),
+            "def same(a): return a + 1\n",
+        );
         write_file(root.join("other.py"), "def other(b): return b - 1\n");
+        write_file(
+            root.join(".olem/config.toml"),
+            "[verify.mutation]\ncore_dirs = ['core']\n",
+        );
         git_ok(&root, &["init", "-q"]);
         git_ok(&root, &["add", "."]);
         git_ok(
@@ -6240,19 +6231,28 @@ mod tests {
         );
         let server = OlemMcpServer::direct_with_options(
             OlemEngine::open_with_db(&root, dir.path().join("index.sqlite")).unwrap(),
-            OlemMode::Ultra,
+            OlemMode::Full,
             HostKind::Auto,
         );
         let args = json!({"commands":["echo baseline"]});
         let clean = server.expect_ok("olem_verify", args.clone()).await;
         assert!(
-            clean.contains("verify PASSED")
-                && clean.contains("skipped: no eligible changed source files"),
+            clean.contains("verify PASSED") && !clean.contains("[Mutation"),
             "{clean}"
         );
-        assert!(!clean.contains("mutation_score="), "{clean}");
 
-        write_file(root.join("calc.py"), "def calc(a): return a + 2\n");
+        write_file(root.join("other.py"), "def other(b): return b - 2\n");
+        write_file(
+            root.join("core/test_calc.py"),
+            "def test_calc(): assert 1 + 1 == 2\n",
+        );
+        let ordinary = server.expect_ok("olem_verify", args.clone()).await;
+        assert!(
+            ordinary.contains("verify PASSED") && !ordinary.contains("[Mutation"),
+            "{ordinary}"
+        );
+
+        write_file(root.join("core/calc.py"), "def calc(a): return a + 2\n");
         let mut disabled = args.clone();
         disabled["mutate"] = false.into();
         let text = server.expect_ok("olem_verify", disabled).await;
@@ -6262,7 +6262,7 @@ mod tests {
         );
         let changed = server.expect_ok("olem_verify", args).await;
         assert!(
-            changed.contains("trigger=ultra_mode | total=1") && changed.contains("survived=1"),
+            changed.contains("trigger=core_dir:core | total=1") && changed.contains("survived=1"),
             "{changed}"
         );
         assert!(
@@ -6270,8 +6270,122 @@ mod tests {
             "{changed}"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("calc.py")).unwrap(),
+            std::fs::read_to_string(root.join("core/calc.py")).unwrap(),
             "def calc(a): return a + 2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_verify_reuses_impact_callers_and_leaves_lite_and_explicit_choices_alone() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("repo");
+        write_file(
+            root.join("calc.py"),
+            "def shared(a): return a + 1\ndef local(a): return a - 1\n",
+        );
+        for i in 0..3 {
+            write_file(
+                root.join(format!("caller{i}.py")),
+                "from calc import shared\ndef use(a): return shared(a)\n",
+            );
+        }
+        let engine = OlemEngine::open_with_db(&root, dir.path().join("index.sqlite")).unwrap();
+        let store = engine.store.clone();
+        let full =
+            OlemMcpServer::direct_with_options(engine.clone(), OlemMode::Full, HostKind::Auto);
+        let lite = OlemMcpServer::direct_with_options(engine, OlemMode::Lite, HostKind::Auto);
+        let args = json!({"commands":["echo baseline"], "changed_files":["calc.py"]});
+        store.reset_performance_snapshot();
+        let cold = full.expect_ok("olem_verify", args.clone()).await;
+        assert!(cold.contains("trigger=high_impact | total=1"), "{cold}");
+        let stats = store.performance_snapshot();
+        assert_eq!(
+            (
+                stats.csr_cache_misses,
+                stats.csr_bytes_written,
+                stats.csr_decode_us
+            ),
+            (0, 0, 0)
+        );
+        let impact = full
+            .expect_ok("olem_impact", json!({"paths":["calc.py"]}))
+            .await;
+        store.reset_performance_snapshot();
+        let changed = full.expect_ok("olem_verify", args.clone()).await;
+        let stats = store.performance_snapshot();
+        assert_eq!(
+            (
+                stats.csr_cache_misses,
+                stats.csr_bytes_written,
+                stats.csr_decode_us
+            ),
+            (0, 0, 0)
+        );
+        assert!(
+            changed.contains("trigger=high_impact | total=1"),
+            "{impact}\n{changed}"
+        );
+        let minimal = lite.expect_ok("olem_verify", args.clone()).await;
+        assert!(!minimal.contains("[Mutation"), "{minimal}");
+        let mut explicit = args;
+        explicit["mutate"] = false.into();
+        let disabled = full.expect_ok("olem_verify", explicit.clone()).await;
+        assert!(!disabled.contains("[Mutation"), "{disabled}");
+        explicit["mutate"] = true.into();
+        let forced = full.expect_ok("olem_verify", explicit).await;
+        assert!(
+            forced.contains("trigger=explicit_request | total=2"),
+            "{forced}"
+        );
+
+        let failed = full
+            .expect_tool_error(
+                "olem_verify",
+                json!({
+                    "commands":["exit 1"], "changed_files":["calc.py"], "mutate":true
+                }),
+            )
+            .await;
+        assert!(
+            failed.contains("verify FAILED") && !failed.contains("[Mutation"),
+            "{failed}"
+        );
+
+        write_file(
+            root.join("test_calc.py"),
+            "import unittest\nfrom calc import shared\nclass TestCalc(unittest.TestCase):\n    def test_increase(self): self.assertGreater(shared(10), 10)\n",
+        );
+        let edit = |from: &str, to: &str| {
+            json!({
+                "edits":[{"path":"calc.py","target":from,"replacement":to}], "verify":"affected"
+            })
+        };
+        let applied = full.expect_ok("olem_apply", edit("a + 1", "a + 2")).await;
+        assert!(
+            applied.contains("trigger=high_impact | total=1") && applied.contains("killed=1"),
+            "{applied}"
+        );
+        let mut retry = edit("a + 2", "a + 3");
+        retry["op_id"] = json!("replay-mode");
+        let minimal = lite.expect_ok("olem_apply", retry.clone()).await;
+        assert!(
+            minimal.contains("verify PASSED") && !minimal.contains("[Mutation"),
+            "{minimal}"
+        );
+        let upgraded = full.expect_ok("olem_apply", retry.clone()).await;
+        assert!(
+            upgraded.contains("trigger=high_impact | total=1"),
+            "{upgraded}"
+        );
+        full.expect_ok("olem_apply", retry.clone()).await;
+        let receipt = store.kv_get("op:replay-mode").await.unwrap().unwrap();
+        let operation: Value = serde_json::from_str(&receipt).unwrap();
+        // One Lite run and one Full run. The same-mode retry reused the report.
+        assert_eq!(operation["verify_attempt"], 2);
+        let minimal = lite.expect_ok("olem_apply", retry).await;
+        assert!(
+            minimal.contains("verify PASSED") && !minimal.contains("[Mutation"),
+            "{minimal}"
         );
     }
 
@@ -6659,6 +6773,40 @@ export function outer(c:any){dynamic(c);}"#,
         for key in ["added", "removed", "changed"] {
             assert_eq!(same[key], json!([]));
         }
+    }
+
+    #[tokio::test]
+    async fn requires_files_explains_snapshot_gap_and_mcp_rejects_local_execution() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("backend/.env"), "TEST_VALUE_MUST_STAY_PRIVATE");
+        write_file(root.join(".gitignore"), "/backend/.env\n");
+        write_file(root.join("backend/test.php"), "<?php echo 1;");
+        write_file(
+            root.join("olem.verify.json"),
+            r#"{"rules":[{"name":"db","kind":"integration","requires_files":["backend/.env"],"commands":["echo ran > ran.txt"]}]}"#,
+        );
+        let srv = OlemMcpServer::direct(OlemEngine::open(root).unwrap());
+        let text = srv
+            .expect_tool_error("olem_verify", json!({"rules":true}))
+            .await;
+        for hint in [
+            "E_MISSING_PREREQUISITES",
+            "rule db (integration) skipped",
+            "backend/.env",
+            "workspace: present",
+            "snapshot: missing",
+            "explicit user approval",
+            "olem verify --local",
+        ] {
+            assert!(text.contains(hint), "missing {hint} in {text}");
+        }
+        assert!(!text.contains("TEST_VALUE_MUST_STAY_PRIVATE"));
+        assert!(!text.contains("=== Slice"));
+        let mut args = call_args(json!({"rules":true,"local":true}));
+        let error = validate_and_prepare_mcp_args("olem_verify", &mut args).unwrap_err();
+        assert!(error.to_string().contains("local"));
+        assert!(!root.join("ran.txt").exists());
     }
 
     #[tokio::test]
@@ -8229,7 +8377,7 @@ export function outer(c:any){dynamic(c);}"#,
             .status()
             .is_ok_and(|s| s.success());
 
-        for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+        for mode in [OlemMode::Lite, OlemMode::Full] {
             for is_global in [false, true] {
                 let dir = tempdir().unwrap();
                 let policy = crate::InstallPolicy {
@@ -8267,8 +8415,8 @@ export function outer(c:any){dynamic(c);}"#,
                 let byte_cap = match (mode, is_global) {
                     (OlemMode::Lite, false) => 1_020,
                     (OlemMode::Lite, true) => 1_130,
-                    (OlemMode::Full | OlemMode::Ultra, false) => 1_320,
-                    (OlemMode::Full | OlemMode::Ultra, true) => 1_470,
+                    (OlemMode::Full, false) => 1_320,
+                    (OlemMode::Full, true) => 1_470,
                 };
                 assert!(
                     md.len() <= byte_cap,
@@ -9023,6 +9171,8 @@ export function outer(c:any){dynamic(c);}"#,
             kind: "checks".into(),
             status: olem_proto::VerifyRuleStatus::Skipped,
             reason: Some("长说明".repeat(1500)),
+            missing_env: vec![],
+            missing_files: vec![],
             executed_commands: vec![],
             tests: vec![],
             exit_code: None,

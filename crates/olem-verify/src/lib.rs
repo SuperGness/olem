@@ -146,6 +146,25 @@ pub async fn run_verify(
     run_verify_with_hook(root, request, store, None).await
 }
 
+/// The host can lend existing outlines to automatic mutation selection. No
+/// cache implementation or new wire fields are required by standalone users.
+pub async fn run_verify_with_outlines(
+    root: &Path,
+    request: &VerifyRequest,
+    store: &StoreHandle,
+    outlines: Arc<dyn mutation::CachedOutlines>,
+) -> Result<VerifyResponse> {
+    Box::pin(run_verify_with_hook_inner(
+        root,
+        request,
+        Some(store),
+        None,
+        false,
+        Some(outlines),
+    ))
+    .await
+}
+
 struct SuiteResult {
     exit: i32,
     tests: Option<usize>,
@@ -273,6 +292,7 @@ struct RuleExecutionSummary {
 
 async fn execute_configured_rules<'a>(
     run: &mut VerifyRun<'_>,
+    workspace: &Path,
     files: impl Iterator<Item = &'a str> + Clone,
     configured: &[rules::ConfiguredRule],
     request: &VerifyRequest,
@@ -280,7 +300,6 @@ async fn execute_configured_rules<'a>(
     shell_checks: &mut Vec<ShellCheckResult>,
 ) -> Result<RuleExecutionSummary> {
     let snapshot = run.snapshot;
-    let full = request.scope == VerifyScope::Full;
     let mut results = Vec::with_capacity(configured.len());
     let mut uncovered_scope = Vec::new();
     let mut any_executed = false;
@@ -289,12 +308,14 @@ async fn execute_configured_rules<'a>(
 
     'rules: for rule in configured {
         let definition = &rule.definition;
-        let path_matches = full || rule.path_matches(snapshot, &request.changed_files);
+        let path_matches = rule.selected(snapshot, request);
         let tests = if path_matches {
             rule.matched_tests(snapshot, files.clone())
         } else {
             Vec::new()
         };
+        let mut missing_env = Vec::new();
+        let mut missing_files = Vec::new();
         let skip_reason = if !path_matches {
             Some("no changed file matched this rule's paths".to_string())
         } else if rule.has_test_mapping() && tests.is_empty() {
@@ -302,18 +323,29 @@ async fn execute_configured_rules<'a>(
             Some("rule paths matched, but no configured test path exists in the snapshot".into())
         } else if !baseline_passed {
             Some("skipped because the primary verification plan failed".into())
-        } else if let Some(key) = definition.requires_env.iter().find(|key| {
-            let name = key.as_str();
-            (name == "SSH_AUTH_SOCK" && run.sandbox.network_isolated)
-                || (!run.sandbox.client_env.contains_key(name) && std::env::var_os(name).is_none())
-        }) {
-            blocking_skip = true;
-            Some(format!("missing required environment variable {key}"))
         } else if Instant::now() >= run.deadline {
             blocking_skip = true;
             Some("skipped because the verification deadline expired".into())
         } else {
-            None
+            for name in &definition.requires_env {
+                if (name == "SSH_AUTH_SOCK" && run.sandbox.network_isolated)
+                    || (!run.sandbox.client_env.contains_key(name)
+                        && std::env::var_os(name).is_none())
+                {
+                    missing_env.push(name.clone());
+                }
+            }
+            missing_files = rule.missing_files(workspace, snapshot)?;
+            if missing_env.is_empty() && missing_files.is_empty() {
+                None
+            } else {
+                blocking_skip = true;
+                Some(rules::diagnose_missing_requirements(
+                    workspace,
+                    &missing_env,
+                    &mut missing_files,
+                ))
+            }
         };
 
         if let Some(reason) = skip_reason {
@@ -323,6 +355,8 @@ async fn execute_configured_rules<'a>(
                 kind: definition.kind.clone(),
                 status: VerifyRuleStatus::Skipped,
                 reason: Some(reason.clone()),
+                missing_env,
+                missing_files,
                 executed_commands: Vec::new(),
                 tests,
                 exit_code: None,
@@ -361,6 +395,8 @@ async fn execute_configured_rules<'a>(
                     kind: definition.kind.clone(),
                     status: VerifyRuleStatus::Failed,
                     reason: Some(reason.clone()),
+                    missing_env: vec![],
+                    missing_files: vec![],
                     executed_commands: Vec::new(),
                     tests,
                     exit_code: Some(2),
@@ -415,6 +451,8 @@ async fn execute_configured_rules<'a>(
             kind: definition.kind.clone(),
             status,
             reason,
+            missing_env: vec![],
+            missing_files: vec![],
             executed_commands,
             tests,
             exit_code: Some(outcome.exit),
@@ -453,6 +491,7 @@ pub async fn run_verify_with_hook(
         store,
         freeze_hook,
         false,
+        None,
     ))
     .await
 }
@@ -463,7 +502,10 @@ pub async fn run_local_verify(root: &Path, request: &VerifyRequest) -> Result<Ve
         request.expected_post_apply_hashes.is_empty() && request.op_id.is_none(),
         "post-apply verification requires an isolated snapshot"
     );
-    Box::pin(run_verify_with_hook_inner(root, request, None, None, true)).await
+    Box::pin(run_verify_with_hook_inner(
+        root, request, None, None, true, None,
+    ))
+    .await
 }
 
 async fn run_verify_with_hook_inner(
@@ -472,6 +514,7 @@ async fn run_verify_with_hook_inner(
     store: Option<&StoreHandle>,
     freeze_hook: FreezeWindowHook<'_>,
     local: bool,
+    outlines: Option<Arc<dyn mutation::CachedOutlines>>,
 ) -> Result<VerifyResponse> {
     let started = Instant::now();
     for (path, hash) in &request.expected_post_apply_hashes {
@@ -624,6 +667,13 @@ async fn run_verify_with_hook_inner(
         let queue_wait_ms = queue_started.elapsed().as_millis() as u64;
 
         let node_roots = pre_deps.roots().to_vec();
+        let collect_names = request.mode == Some(olem_proto::OlemMode::Full)
+            && request.mutate.is_none()
+            && (request.changed_files.is_empty()
+                || request
+                    .changed_files
+                    .iter()
+                    .any(|p| mutation::is_automatic_source(p)));
         let (frozen, drift, dependencies_changed, php_vendor_changed) = {
             let (r, rp, keys) = (canon_root.clone(), repo.clone(), expected_keys.clone());
             olem_proto::spawn_blocking_with_disk_io(move || -> Result<_> {
@@ -634,6 +684,7 @@ async fn run_verify_with_hook_inner(
                     true,
                     &pre_deps,
                     &dependency_files,
+                    collect_names,
                 )?;
                 let dep_start = Instant::now();
                 let dependencies_changed =
@@ -776,26 +827,72 @@ async fn run_verify_with_hook_inner(
     )?;
     sandbox_spec.client_env = request.client_env.clone();
 
-    let automatic_ultra =
-        request.mutate.is_none() && request.mode == Some(olem_proto::OlemMode::Ultra);
-    let (frozen, _verify_permit, plan_opt, auto_changes) = {
-        let (r, s, req) = (canon_root.clone(), snap_path.clone(), request.clone());
+    let explicit_cmds = !request.commands.is_empty();
+    let (frozen, _verify_permit, plan_opt, mutation_selection) = {
+        let (r, s, mut req) = (canon_root.clone(), snap_path.clone(), request.clone());
+        if explicit_cmds && let Some(configured) = &configured_rules {
+            // 显式命令从工作区根目录执行。相同命令交给已选中的同目录规则检查前置条件。
+            let managed: HashSet<_> = configured
+                .iter()
+                .filter(|rule| rule.cwd == s && rule.selected(&s, request))
+                .flat_map(|rule| &rule.definition.commands)
+                .collect();
+            req.commands.retain(|cmd| !managed.contains(cmd));
+        }
+        let probe_callers = frozen.is_some()
+            && req.mutate.is_none()
+            && req.mode == Some(olem_proto::OlemMode::Full);
+        let caller_cache =
+            frozen
+                .as_ref()
+                .filter(|_| probe_callers)
+                .and_then(|f| match &f.temp_dir.backing {
+                    SnapshotBacking::Persistent(slot) => Some(mutation::CallerCache {
+                        dir: slot.meta_dir.clone(),
+                        snapshot: f.input_snapshot_id.clone(),
+                    }),
+                    SnapshotBacking::Ephemeral(_) => None,
+                });
+        let caller_store = store
+            .filter(|_| probe_callers)
+            .map(|db| (db.clone(), repo.worktree_id.clone()));
         olem_proto::spawn_blocking_with_disk_io(move || {
-            // Capture changes before tests run. Share the same Git result with
-            // Cargo without narrowing the baseline chosen by other planners.
-            let mut changes = (frozen.is_some() && automatic_ultra && req.changed_files.is_empty())
-                .then(|| detect_git_changed_files(&r));
+            // Share Git status between Cargo and mutation selection, without
+            // narrowing the baseline or querying independent worktrees twice.
+            let changes = GitChanges::default();
             let files = frozen.as_ref().map(|f| ProjectFiles {
                 hashes: &f.file_hashes,
                 prefix: "",
-                git_changes: changes.as_ref(),
+                root: &r,
+                git_changes: &changes,
             });
-            let plan =
-                resolve_verify_plan_with_hashes(&r, &s, &req, effective_allow_network, files)?;
-            if let (Some(Ok(paths)), Some(frozen)) = (&mut changes, &frozen) {
-                paths.retain(|p| frozen.file_hashes.contains_key(p) && mutation::is_source_file(p));
-            }
-            anyhow::Ok((frozen, _verify_permit, plan, changes))
+            let plan = if explicit_cmds && req.commands.is_empty() {
+                // 显式命令全部由规则负责时，不能额外启动自动测试。
+                None
+            } else {
+                resolve_verify_plan_with_hashes(&r, &s, &req, effective_allow_network, files)?
+            };
+            let selection = match (files, &plan) {
+                (Some(files), Some(plan)) => {
+                    let graphs = caller_store
+                        .as_ref()
+                        .map_or_else(Vec::new, |(db, worktree)| db.cached_call_graphs(worktree));
+                    mutation::plan_selection(
+                        files,
+                        plan,
+                        &req,
+                        &graphs,
+                        caller_store,
+                        mutation::CallerCaches {
+                            disk: caller_cache,
+                            outlines,
+                        },
+                        &s,
+                    )
+                }
+                _ => mutation::SelectionPlan::Ready(Ok(None)),
+            };
+            anyhow::Ok((frozen, _verify_permit, plan, selection))
         })
         .await
         .context("verify planner panicked")??
@@ -814,7 +911,11 @@ async fn run_verify_with_hook_inner(
                 Vec::new(),
                 "no automatic verification plan; executing configured rules",
             )],
-            vec!["no automatic verification plan was available".into()],
+            if explicit_cmds {
+                Vec::new()
+            } else {
+                vec!["no automatic verification plan was available".into()]
+            },
         ),
         None => None,
     };
@@ -837,9 +938,8 @@ async fn run_verify_with_hook_inner(
             )
         });
     };
-    let plan_id = hash_verify_plan_id(request.scope, &plan);
+    let plan_id = hash_verify_plan_id(request, &plan);
     let _python_runner = python::prepare(&plan, &canon_root, &canon_target_dir, &mut sandbox_spec)?;
-    let explicit_cmds = !request.commands.is_empty();
     if !explicit_cmds {
         shell_checks.extend(plan.commands().map(check_shell_syntax));
     }
@@ -933,6 +1033,7 @@ async fn run_verify_with_hook_inner(
         Some(
             execute_configured_rules(
                 &mut run,
+                &canon_root,
                 frozen
                     .iter()
                     .flat_map(|f| f.file_hashes.keys().map(String::as_str))
@@ -978,75 +1079,57 @@ async fn run_verify_with_hook_inner(
         None
     };
 
-    let mutation_report =
-        if all_passed
-            && baseline_had_commands
-            && request.mutate != Some(false)
-            && let Some(frozen) = &frozen
-        {
-            let (files, skip) = match &auto_changes {
-                Some(Ok(files)) => (files, None),
-                Some(Err(e)) => (
-                    &request.changed_files,
-                    Some(format!("cannot identify changed files: {e:#}")),
-                ),
-                None => (&request.changed_files, None),
-            };
-            let (toolchain, targets, subdir) =
-                select_mutation_subplan(&plan, &actual_executed_targets, &executed_ranges, files);
-            let project = subdir.map_or_else(|| canon_root.clone(), |dir| canon_root.join(dir));
-            let sub = subdir.map(slash_path);
-            let changed = sub.as_ref().map(|dir| subproject_files(files, dir));
-            let changed = changed.as_deref().unwrap_or(files);
-            let trigger = mutation::trigger_for_files(&project, request, changed).or_else(|| {
-                let dir = sub.as_ref()?;
-                let (reason, filters) = mutation::resolve_mutation_trigger(&canon_root, request)?;
-                Some((reason, subproject_files(&filters, dir)))
-            });
-            match trigger {
-                None => None,
-                Some((reason, _)) if automatic_ultra && changed.is_empty() => {
-                    Some(mutation::empty_report(
-                        reason,
-                        Some(skip.unwrap_or_else(|| {
-                            "no eligible changed source files identified".into()
-                        })),
-                    ))
-                }
-                Some((reason, filters)) => {
-                    // Bound automatic AST parsing and the Git diff command after picking
-                    // the affected project. Explicit file lists retain their full scope.
-                    let changed = if auto_changes.is_some() {
-                        &changed[..changed.len().min(mutation::MAX_SAMPLED_FILES)]
-                    } else {
-                        changed
-                    };
+    let mutation_selection = match mutation_selection {
+        mutation::SelectionPlan::Ready(result) => result,
+        mutation::SelectionPlan::Detect(task) => task.await.context("mutation planner panicked")?,
+    };
+    let mutation_report = if all_passed
+        && baseline_had_commands
+        && let Some(frozen) = &frozen
+    {
+        let mutation_selection = match mutation_selection {
+            Ok(Some(selection)) => Ok(selection
+                .with_runtime(&canon_root, &snap_path, frozen, &plan_id)
+                .await?),
+            other => other,
+        };
+        match mutation_selection {
+            Ok(None) => None,
+            Err(reason) => Some(mutation::empty_report("automatic".into(), Some(reason))),
+            Ok(Some(selection)) => {
+                let (toolchain, targets, subdir) = select_mutation_subplan(
+                    &plan,
+                    &actual_executed_targets,
+                    &executed_ranges,
+                    &selection.files,
+                );
+                if let Some(selection) = selection.for_project(subdir, toolchain) {
+                    let project = subdir.map(|dir| canon_root.join(dir));
                     let snapshot = subdir.map(|dir| snap_path.join(dir));
-                    Some(
-                        mutation::run_mutation_testing(
-                            &project,
-                            &repo.common_dir,
-                            snapshot.as_deref().unwrap_or(&snap_path),
-                            &canon_target_dir,
-                            &frozen.cow_backend,
-                            toolchain,
-                            &targets,
-                            changed,
-                            &filters,
-                            reason,
-                            baseline_exec_ms,
-                            &sandbox_spec.client_env,
-                        )
-                        .await
-                        .with_context(|| {
-                            format!("stage=mutation snapshot={}", frozen.input_snapshot_id)
-                        })?,
+                    mutation::run_mutation_testing(
+                        project.as_deref().unwrap_or(&canon_root),
+                        &repo.common_dir,
+                        snapshot.as_deref().unwrap_or(&snap_path),
+                        &canon_target_dir,
+                        &frozen.cow_backend,
+                        toolchain,
+                        &targets,
+                        selection,
+                        baseline_exec_ms,
+                        &sandbox_spec.client_env,
                     )
+                    .await
+                    .with_context(|| {
+                        format!("stage=mutation snapshot={}", frozen.input_snapshot_id)
+                    })?
+                } else {
+                    None
                 }
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
 
     if !all_passed
         && snapshot_isolated
@@ -1297,7 +1380,7 @@ struct FrozenSnapshot {
     temp_dir: SnapshotTempDir,
     shared_dependencies: Option<&'static str>,
     input_snapshot_id: String,
-    file_hashes: FileHashes,
+    file_hashes: Arc<FileHashes>,
     cow_backend: String,
     timings: VerifyPhaseTimings,
     /// Files captured outside the regular snapshot walk (git-tracked or explicitly expected paths
@@ -1385,9 +1468,12 @@ fn select_mutation_subplan<'a>(
             continue;
         };
         let dir = slash_path(dir);
+        // A nested project can run several toolchains. Count only files
+        // that this particular baseline can verify.
         let hits = changed_files
             .iter()
-            .filter(|file| strip_subproject(file, &dir).is_some())
+            .filter_map(|file| strip_subproject(file, &dir))
+            .filter(|file| mutation_toolchain_matches(&sub.toolchain, file))
             .count();
         if hits > best {
             best = hits;
@@ -1439,46 +1525,47 @@ fn toolchain_language_family(tc: &str) -> &'static str {
     }
 }
 
+fn mutation_toolchain_matches(toolchain: &str, path: &str) -> bool {
+    let family = toolchain_language_family(toolchain);
+    family == "other" || changed_file_family(path) == Some(family)
+}
+
+fn changed_file_family(path: &str) -> Option<&'static str> {
+    let base = path.rsplit('/').next().unwrap();
+    let ext = Path::new(base)
+        .extension()
+        .and_then(OsStr::to_str)
+        .map(|e| e.to_ascii_lowercase());
+    match (base, ext.as_deref()) {
+        ("Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml", _) | (_, Some("rs")) => Some("rust"),
+        (
+            "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "bun.lockb"
+            | "tsconfig.json",
+            _,
+        )
+        | (_, Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx")) => Some("node"),
+        ("pyproject.toml" | "pytest.ini" | "requirements.txt" | "setup.py" | "setup.cfg", _)
+        | (_, Some("py" | "pyi")) => Some("python"),
+        ("go.mod" | "go.sum" | "go.work", _) | (_, Some("go")) => Some("go"),
+        ("pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle", _)
+        | (_, Some("java" | "kt" | "kts" | "groovy")) => Some("java"),
+        ("CMakeLists.txt" | "CTestTestfile.cmake", _)
+        | (_, Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx")) => Some("cpp"),
+        (
+            "composer.json" | "composer.lock" | "phpunit.xml" | "phpunit.xml.dist" | "pest.php"
+            | "phpstan.neon" | "phpstan.neon.dist" | "psalm.xml" | "psalm.xml.dist",
+            _,
+        )
+        | (_, Some("php" | "phtml")) => Some("php"),
+        _ => None,
+    }
+}
+
 fn classify_changed_file_families(changed_files: &[String]) -> (BTreeSet<&'static str>, bool) {
     let mut families = BTreeSet::new();
     let mut has_shared_or_unknown = false;
     for path in changed_files {
-        let base = path.rsplit('/').next().unwrap();
-        let ext = Path::new(base)
-            .extension()
-            .and_then(OsStr::to_str)
-            .map(|e| e.to_ascii_lowercase());
-        let fam = match (base, ext.as_deref()) {
-            ("Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml", _) | (_, Some("rs")) => {
-                Some("rust")
-            }
-            (
-                "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "bun.lockb"
-                | "tsconfig.json",
-                _,
-            )
-            | (_, Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx")) => {
-                Some("node")
-            }
-            (
-                "pyproject.toml" | "pytest.ini" | "requirements.txt" | "setup.py" | "setup.cfg",
-                _,
-            )
-            | (_, Some("py" | "pyi")) => Some("python"),
-            ("go.mod" | "go.sum" | "go.work", _) | (_, Some("go")) => Some("go"),
-            ("pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle", _)
-            | (_, Some("java" | "kt" | "kts" | "groovy")) => Some("java"),
-            ("CMakeLists.txt" | "CTestTestfile.cmake", _)
-            | (_, Some("c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx")) => Some("cpp"),
-            (
-                "composer.json" | "composer.lock" | "phpunit.xml" | "phpunit.xml.dist" | "pest.php"
-                | "phpstan.neon" | "phpstan.neon.dist" | "psalm.xml" | "psalm.xml.dist",
-                _,
-            )
-            | (_, Some("php" | "phtml")) => Some("php"),
-            _ => None,
-        };
-        if let Some(f) = fam {
+        if let Some(f) = changed_file_family(path) {
             families.insert(f);
         } else {
             has_shared_or_unknown = true;
@@ -1603,18 +1690,40 @@ fn in_test_dir(path: &str) -> bool {
 struct FileHash {
     hash: String,
     identity: FileMetaIdentity,
+    names: mutation::NameFilter,
 }
 
 type FileHashes = BTreeMap<String, FileHash>;
+// Request-local. Planning runs on a single blocking worker.
+type GitChanges = std::cell::RefCell<BTreeMap<PathBuf, Result<Arc<Vec<String>>, String>>>;
 
 #[derive(Clone, Copy)]
 struct ProjectFiles<'a> {
-    hashes: &'a FileHashes,
+    hashes: &'a Arc<FileHashes>,
     prefix: &'a str,
-    git_changes: Option<&'a Result<Vec<String>>>,
+    root: &'a Path,
+    git_changes: &'a GitChanges,
+}
+
+// A parent repository only reports a nested repository as a directory or
+// submodule. Keep changes from each Git root in workspace-relative form.
+fn git_scope<'a>(root: &Path, subdir: &'a Path) -> &'a Path {
+    subdir
+        .ancestors()
+        .take_while(|dir| !dir.as_os_str().is_empty())
+        .find(|dir| root.join(dir).join(".git").exists())
+        .unwrap_or(Path::new(""))
 }
 
 impl<'a> ProjectFiles<'a> {
+    fn changes(self, scope: &Path) -> Result<Arc<Vec<String>>, String> {
+        self.git_changes
+            .borrow_mut()
+            .entry(scope.to_owned())
+            .or_insert_with(|| git_changes_in_scope(self.root, scope))
+            .clone()
+    }
+
     fn iter(self) -> impl Iterator<Item = (&'a str, &'a str)> + Clone {
         use std::ops::Bound::{Included, Unbounded};
         self.hashes
@@ -1623,6 +1732,17 @@ impl<'a> ProjectFiles<'a> {
                 Some((path.strip_prefix(self.prefix)?, file.hash.as_str()))
             })
     }
+}
+
+fn git_changes_in_scope(root: &Path, scope: &Path) -> Result<Arc<Vec<String>>, String> {
+    let mut paths = detect_git_changed_files(&root.join(scope)).map_err(|e| format!("{e:#}"))?;
+    if !scope.as_os_str().is_empty() {
+        let prefix = format!("{}/", slash_path(scope));
+        for path in &mut paths {
+            path.insert_str(0, &prefix);
+        }
+    }
+    Ok(Arc::new(paths))
 }
 
 fn resolve_verify_plan_direct(
@@ -2187,9 +2307,14 @@ fn resolve_user_verify_allow_network() -> bool {
     false
 }
 
-fn hash_verify_plan_id(scope: VerifyScope, plan: &VerifyPlan) -> String {
+fn hash_verify_plan_id(request: &VerifyRequest, plan: &VerifyPlan) -> String {
     let mut h = blake3::Hasher::new();
+    let scope = request.scope;
     h.update(format!("scope:{scope:?}\0toolchain:{}\0", plan.toolchain).as_bytes());
+    // Identical baseline commands can trigger different mutations on an apply replay.
+    if request.mode == Some(olem_proto::OlemMode::Full) {
+        h.update(b"mode:full\0");
+    }
     if let Some(ref sub) = plan.work_subdir {
         h.update(b"subdir:");
         h.update(sub.to_string_lossy().as_bytes());
@@ -2215,7 +2340,7 @@ pub fn compute_verify_plan_id(
     let canon_orig = olem_proto::normalize_canon_path(orig_root);
     let canon_work = olem_proto::normalize_canon_path(work_root);
     Some(hash_verify_plan_id(
-        request.scope,
+        request,
         &resolve_verify_plan(&canon_orig, &canon_work, request)?,
     ))
 }
@@ -4396,22 +4521,23 @@ fn plan_cargo_verify(
     let detected;
     let scoped;
     let changed = if req.changed_files.is_empty() {
-        let changes = match file_hashes.and_then(|f| f.git_changes) {
-            Some(changes) => changes,
-            None => {
-                detected = detect_git_changed_files(orig_root);
-                &detected
-            }
+        let changes = match file_hashes {
+            Some(files) => files.changes(git_scope(
+                files.root,
+                Path::new(files.prefix.trim_end_matches('/')),
+            )),
+            None => detect_git_changed_files(orig_root)
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}")),
         };
         match changes {
             Ok(paths) => {
-                if let Some(files) =
-                    file_hashes.filter(|f| f.git_changes.is_some() && !f.prefix.is_empty())
-                {
-                    scoped = subproject_files(paths, files.prefix);
+                detected = paths;
+                if let Some(files) = file_hashes.filter(|f| !f.prefix.is_empty()) {
+                    scoped = subproject_files(&detected, files.prefix);
                     &scoped
                 } else {
-                    paths
+                    &*detected
                 }
             }
             Err(error) => {
@@ -5010,7 +5136,14 @@ pub fn compute_input_snapshot_id(
                 let identity = source_stamp(src)?;
                 let hash = hash_file_streaming(src)
                     .with_context(|| format!("stage=snapshot_hash path={rel:?}"))?;
-                index.files.insert(rel, FileHash { hash, identity });
+                index.files.insert(
+                    rel,
+                    FileHash {
+                        hash,
+                        identity,
+                        names: Default::default(),
+                    },
+                );
             }
         }
         Ok(())
@@ -6443,6 +6576,7 @@ struct SyncedSnapshotFile {
     manifest_unchanged: bool,
     rehashed_bytes: u64,
     hash_ns: u64,
+    names: mutation::NameFilter,
     entry: ManifestFileEntry,
 }
 
@@ -6524,8 +6658,14 @@ fn sync_one_snapshot_file(
     now: (i64, i64),
     previous: Option<&ManifestFileEntry>,
     persistent: bool,
+    collect_names: bool,
 ) -> Result<SyncedSnapshotFile> {
     let (src, dst) = (&input.src, &input.dst);
+    let needs_names = || {
+        collect_names
+            && matches!(input.origin, FileOrigin::Workspace)
+            && mutation::is_automatic_source(&input.rel)
+    };
     let cloned = matches!(input.origin, FileOrigin::Composer { cloned: true });
     let src_meta = fs::symlink_metadata(src)?;
     let source = file_stamp_from_meta(src, &src_meta);
@@ -6562,6 +6702,7 @@ fn sync_one_snapshot_file(
                 manifest_unchanged: source == prev.src && target == prev.dst,
                 rehashed_bytes,
                 hash_ns,
+                names: Default::default(),
                 entry: ManifestFileEntry {
                     src: source,
                     dst: target,
@@ -6580,7 +6721,16 @@ fn sync_one_snapshot_file(
         clone_or_copy_with_meta(src, dst, Some(&src_meta), false)?
     };
     // Only the bytes that made it into the snapshot can certify a fresh copy.
-    let blake3_hash = hash(dst)?;
+    let (blake3_hash, names) = if needs_names() {
+        let started = Instant::now();
+        let result = fs::File::open(dst)
+            .and_then(|file| mutation::NameFilter::read(file, source.len))
+            .with_context(|| format!("hashing snapshot source {dst:?}"))?;
+        hash_ns += started.elapsed().as_nanos() as u64;
+        result
+    } else {
+        (hash(dst)?, mutation::NameFilter::default())
+    };
     let mut target = file_stamp_from_meta(dst, &fs::symlink_metadata(dst)?);
     if target.ino == 0
         && let Some(prev) = previous
@@ -6599,6 +6749,7 @@ fn sync_one_snapshot_file(
         manifest_unchanged: false,
         rehashed_bytes: source.len,
         hash_ns,
+        names,
         entry: ManifestFileEntry {
             src: source,
             dst: target,
@@ -6615,6 +6766,7 @@ fn create_frozen_snapshot_for_repo(
     use_persistent_slot: bool,
     dependencies: &NodeDependencies,
     dependency_files: &[DepRoot],
+    collect_names: bool,
 ) -> Result<FrozenSnapshot> {
     let reg_t0 = Instant::now();
     let canon_root = olem_proto::normalize_canon_path(source_root);
@@ -6743,6 +6895,7 @@ fn create_frozen_snapshot_for_repo(
                 now_ts,
                 prev_manifest.files.get(&file.rel),
                 is_persistent,
+                collect_names,
             )
             .with_context(|| format!("stage=snapshot_sync path={:?}", file.rel))?;
             anyhow::Ok((file, sf))
@@ -6775,6 +6928,7 @@ fn create_frozen_snapshot_for_repo(
                 FileHash {
                     hash: sf.entry.blake3_hash.clone(),
                     identity: sf.entry.src,
+                    names: sf.names,
                 },
             );
         }
@@ -6817,7 +6971,14 @@ fn create_frozen_snapshot_for_repo(
             record_ancestor_dir_modes(&canon_root, &norm, &mut index.dirs)?;
             let h_t0 = Instant::now();
             let hash = hash_file_streaming(&target)?;
-            index.files.insert(norm, FileHash { hash, identity });
+            index.files.insert(
+                norm,
+                FileHash {
+                    hash,
+                    identity,
+                    names: Default::default(),
+                },
+            );
             total_hash_ns = total_hash_ns.saturating_add(h_t0.elapsed().as_nanos() as u64);
             rehashed_bytes = rehashed_bytes.saturating_add(identity.len);
         }
@@ -6958,7 +7119,7 @@ fn create_frozen_snapshot_for_repo(
         },
         input_snapshot_id: index.id(dependencies, &php_vendor_stamps),
         shared_dependencies,
-        file_hashes: index.files,
+        file_hashes: Arc::new(index.files),
         cow_backend,
         timings: VerifyPhaseTimings {
             scanned_files,
@@ -7547,6 +7708,8 @@ mod tests {
 
     const TEST_PY_BIN: &str = if cfg!(windows) { "python" } else { "python3" };
 
+    mod caller_selection;
+
     fn write_project_files(root: &Path, files: &[(&str, &str)]) {
         for &(name, source) in files {
             let path = root.join(name);
@@ -8003,6 +8166,7 @@ mod tests {
             false,
             &NodeDependencies::Absent,
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(snap.input_snapshot_id, base_id);
@@ -8962,22 +9126,497 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn full_uses_unchanged_callers_from_reused_snapshots_without_an_index() {
+        let ws = tempdir().unwrap();
+        let root = ws.path();
+        let caller = "from calc import shared as compute\ndef f(x): return compute(x)\n";
+        write_project_files(
+            root,
+            &[
+                (
+                    "calc.py",
+                    "def shared(x): return x + 1\ndef local(x): return x - 1\n",
+                ),
+                ("other.py", "def shared(x): return x + 2\n"),
+                ("test_calc.py", caller),
+                ("a_wrong.py", "from other import shared\nshared(2)\n"),
+                (
+                    "b_notes.py",
+                    "from calc import shared\n# shared(4)\ns = 'shared(1)'\n",
+                ),
+                (
+                    "z_first.py",
+                    "import calc\ncalc.shared(3)\ncalc.shared(4)\n",
+                ),
+                ("z_second.py", caller),
+                ("z_third.py", "from calc import shared\nshared(1)\n"),
+            ],
+        );
+        for i in 0..96 {
+            fs::write(
+                root.join(format!("m{i}.py")),
+                format!("def independent{i}(): return {i}\n"),
+            )
+            .unwrap();
+        }
+        let mut req = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Lite),
+            commands: vec!["echo baseline".into()],
+            changed_files: vec!["calc.py".into()],
+            ..Default::default()
+        };
+        let lite = run_verify(root, &req, None).await.unwrap();
+        assert!(lite.passed && lite.mutation_report.is_none());
+        let slot =
+            CacheArea::Snapshot.entry(&discover_repo(&olem_proto::normalize_canon_path(root)));
+        let filters = slot.join(".caller-names.json");
+        let manifest = slot.join(".snap-manifest.json");
+        let original = fs::read(&manifest).unwrap();
+        assert!(!filters.exists());
+        req.mode = Some(olem_proto::OlemMode::Full);
+        let first = run_verify(root, &req, None).await.unwrap();
+        assert_eq!(first.input_snapshot_id, lite.input_snapshot_id);
+        assert_eq!(fs::read(&manifest).unwrap(), original);
+        assert!(filters.is_file());
+        let report = first
+            .mutation_report
+            .as_ref()
+            .expect("missing call graph must not hide callers");
+        assert_eq!(
+            (report.triggered_by.as_str(), report.total_mutants),
+            ("high_impact", 1)
+        );
+        fs::write(
+            root.join("calc.py"),
+            "def shared(x): return x + 3\ndef local(x): return x - 1\n",
+        )
+        .unwrap();
+        let io = Arc::new(olem_proto::DiskIoBucket::default());
+        let reused = olem_proto::with_request_disk_io(io.clone(), run_verify(root, &req, None))
+            .await
+            .unwrap();
+        let timings = reused.phase_timings.as_ref().unwrap();
+        assert!(timings.reused_files >= 103, "{timings:?}");
+        // None of the 96 unrelated files needs to be reopened to find the callers.
+        assert!(io.snapshot().read_files < 20, "{:?}", io.snapshot());
+        assert_eq!(reused.mutation_report.unwrap().total_mutants, 1);
+        let mut batch = req.clone();
+        batch.changed_files = (0..96).map(|i| format!("m{i}.py")).collect();
+        batch.changed_files.push("calc.py".into());
+        let ranked = run_verify(root, &batch, None).await.unwrap();
+        assert_eq!(ranked.mutation_report.unwrap().results[0].path, "calc.py");
+        fs::write(
+            root.join("z_third.py"),
+            "from calc import shared\n# shared(1)\n",
+        )
+        .unwrap();
+        let two = run_verify(root, &req, None).await.unwrap();
+        assert!(two.passed && two.mutation_report.is_none(), "{two:?}");
+        fs::write(root.join("z_new.py"), caller).unwrap();
+        fs::write(&filters, "truncated").unwrap();
+        let three = run_verify(root, &req, None).await.unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&fs::read(filters).unwrap()).is_ok());
+        assert_eq!(three.mutation_report.unwrap().total_mutants, 1);
+        fs::remove_file(root.join("z_second.py")).unwrap();
+        let removed = run_verify(root, &req, None).await.unwrap();
+        assert!(removed.passed && removed.mutation_report.is_none());
+    }
+
+    #[tokio::test]
+    async fn full_counts_typescript_export_aliases_against_the_local_function() {
+        let ws = tempdir().unwrap();
+        let root = ws.path();
+        write_project_files(
+            root,
+            &[
+                (
+                    "calc.ts",
+                    "export /* public */ default function shared(x: number) { return x + 1; }\nfunction local(x: number) { return x - 1; }\nexport { shared as price };\n",
+                ),
+                ("one.tsx", "import run from './calc'; run(1);"),
+                ("two.ts", "import { price } from './calc'; price(2);"),
+                (
+                    "three.js",
+                    "import { price as cost } from './calc'; cost(3);",
+                ),
+            ],
+        );
+        let req = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            changed_files: vec!["calc.ts".into()],
+            commands: vec!["echo baseline".into()],
+            ..Default::default()
+        };
+        let result = run_verify(root, &req, None).await.unwrap();
+        let report = result.mutation_report.unwrap();
+        assert_eq!(report.total_mutants, 1);
+        assert_eq!(report.results[0].line, 1);
+        fs::write(
+            root.join("one.tsx"),
+            "import run from './calc'; const reference = run;",
+        )
+        .unwrap();
+        let dropped = run_verify(root, &req, None).await.unwrap();
+        assert!(dropped.mutation_report.is_none());
+        let split = "export\ndefault function shared(x: number) { return x + 1; }\n";
+        let user = "import run from './calc'; run(2);";
+        write_project_files(
+            root,
+            &[
+                ("calc.ts", split),
+                ("one.tsx", user),
+                ("two.ts", user),
+                ("three.js", user),
+            ],
+        );
+        let report = run_verify(root, &req, None)
+            .await
+            .unwrap()
+            .mutation_report
+            .unwrap();
+        assert_eq!(report.results[0].line, 2);
+        assert!(
+            report.results[0]
+                .diff
+                .contains("+default function shared(x: number) { return x - 1; }")
+        );
+        assert_eq!(fs::read_to_string(root.join("calc.ts")).unwrap(), split);
+        write_project_files(
+            root,
+            &[
+                (
+                    "calc.ts",
+                    "function shared(x: number) { return x + 1; }\nfunction price(x: number) { return x - 1; }\nexport { shared as price, price as shared };\n",
+                ),
+                ("one.tsx", "import { price } from './calc'; price(2);"),
+                ("two.ts", "import { price } from './calc'; price(2);"),
+                (
+                    "three.js",
+                    "import { price as cost } from './calc'; cost(3);",
+                ),
+            ],
+        );
+        let shadowed = run_verify(root, &req, None)
+            .await
+            .unwrap()
+            .mutation_report
+            .unwrap();
+        assert_eq!(shadowed.total_mutants, 1);
+        assert_eq!(shadowed.results[0].line, 1);
+    }
+
+    #[tokio::test]
+    async fn full_prioritizes_real_callers_among_many_imports_and_comments() {
+        let ws = tempdir().unwrap();
+        let root = ws.path();
+        let alias = "from calc import shared as compute\ndef apply(x): return compute(x)\n";
+        write_project_files(
+            root,
+            &[
+                ("calc.py", "def shared(x): return x + 1\n"),
+                ("z_first.py", alias),
+                ("z_second.py", alias),
+                ("z_third.py", alias),
+            ],
+        );
+        for i in 0..96 {
+            fs::write(
+                root.join(format!("a{i}.py")),
+                format!("from calc import shared\ndef other{i}(): return shared\n"),
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!("b{i}.py")),
+                format!("# calc.shared({i})\n"),
+            )
+            .unwrap();
+        }
+        let req = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            changed_files: vec!["calc.py".into()],
+            commands: vec!["echo baseline".into()],
+            ..Default::default()
+        };
+        let hit = run_verify(root, &req, None).await.unwrap();
+        assert_eq!(hit.mutation_report.unwrap().total_mutants, 1);
+        fs::remove_file(root.join("z_third.py")).unwrap();
+        let miss = run_verify(root, &req, None).await.unwrap();
+        assert!(miss.passed && miss.mutation_report.is_none());
+    }
+
+    #[tokio::test]
+    async fn full_python_replays_each_mutation_with_fresh_bytecode() {
+        let ws = tempdir().unwrap();
+        let root = ws.path();
+        let original = "def shared(x):\n    value = x + 1\n    unused = x + 2\n    return value\n";
+        let caller = "from calc import shared\nshared(2)\n";
+        write_project_files(
+            root,
+            &[
+                ("calc.py", original),
+                ("one.py", caller),
+                ("two.py", caller),
+                ("three.py", caller),
+                (
+                    "test_calc.py",
+                    "import unittest\nfrom calc import shared\nclass Test(unittest.TestCase):\n    def test_increase(self): self.assertEqual(shared(2), 3)\n",
+                ),
+            ],
+        );
+        let request = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            changed_files: vec!["calc.py".into()],
+            commands: vec![format!("{TEST_PY_BIN} -m unittest")],
+            ..Default::default()
+        };
+        let response = run_verify(root, &request, None).await.unwrap();
+        assert!(response.passed, "{response:?}");
+        let report = response.mutation_report.unwrap();
+        assert_eq!(
+            (report.total_mutants, report.killed, report.survived),
+            (2, 1, 1),
+            "{report:?}"
+        );
+        assert_eq!(report.results[0].outcome, olem_proto::MutantOutcome::Killed);
+        assert_eq!(
+            report.results[1].outcome,
+            olem_proto::MutantOutcome::Survived
+        );
+        assert_eq!(fs::read_to_string(root.join("calc.py")).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn full_uses_stored_callers_after_restart_without_loading_the_graph() {
+        let ws = tempdir().unwrap();
+        let root = &fs::canonicalize(ws.path()).unwrap();
+        let caller = "from calc import shared\nshared(2)\n";
+        write_project_files(
+            root,
+            &[
+                (
+                    "calc.py",
+                    "def shared(x): return x + 1\ndef local(x): return x - 1\n",
+                ),
+                ("one.py", caller),
+                ("two.py", caller),
+                ("three.py", caller),
+                ("test_calc.py", caller),
+                ("unrelated.py", "pass\n"),
+            ],
+        );
+        let repo = discover_repo(root);
+        let db = tempdir().unwrap();
+        let path = db.path().join("cold.sqlite");
+        let writer = StoreHandle::open(&path).unwrap();
+        let graph = olem_graph::index_python_worktree(root, &repo.worktree_id).unwrap();
+        writer.save_semantic_index(graph).await.unwrap();
+        writer.shutdown().await;
+        let reader = StoreHandle::open(&path).unwrap();
+        let req = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            changed_files: vec!["calc.py".into()],
+            commands: vec!["echo baseline".into()],
+            ..Default::default()
+        };
+        let filters = CacheArea::Snapshot.entry(&repo).join(".caller-names.json");
+        let result = run_verify(root, &req, Some(&reader)).await.unwrap();
+        assert_eq!(result.mutation_report.unwrap().total_mutants, 1);
+        assert!(
+            !filters.exists(),
+            "stored callers should avoid a source search"
+        );
+        assert!(reader.cached_call_graphs(&repo.worktree_id).is_empty());
+        let perf = reader.performance_snapshot();
+        assert_eq!(
+            perf.csr_cache_hits + perf.csr_cache_misses + perf.csr_decode_us,
+            0
+        );
+        fs::remove_file(root.join("three.py")).unwrap();
+        let removed = run_verify(root, &req, Some(&reader)).await.unwrap();
+        assert!(
+            removed.passed && removed.mutation_report.is_none(),
+            "{removed:?}"
+        );
+        reader.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_refreshes_changed_symbols_and_callers_in_memory_and_after_restart() {
+        let ws = tempdir().unwrap();
+        let root = &fs::canonicalize(ws.path()).unwrap();
+        let old = "from calc import old\nold(2)\n";
+        let new = "from calc import new\nnew(2)\n";
+        write_project_files(
+            root,
+            &[
+                ("calc.py", "def old(x): return x + 1\n"),
+                ("one.py", old),
+                ("two.py", old),
+                ("three.py", old),
+            ],
+        );
+        let repo = discover_repo(root);
+        let db = tempdir().unwrap();
+        let path = db.path().join("changes.sqlite");
+        let writer = StoreHandle::open(&path).unwrap();
+        let graph = olem_graph::index_python_worktree(root, &repo.worktree_id).unwrap();
+        writer.save_semantic_index(graph).await.unwrap();
+        write_project_files(
+            root,
+            &[
+                (
+                    "calc.py",
+                    "def old(x): return x + 1\ndef new(x): return x * 2\n",
+                ),
+                ("four.py", new),
+                ("five.py", new),
+                ("six.py", new),
+            ],
+        );
+        let req = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            changed_files: vec!["calc.py".into()],
+            commands: vec!["echo baseline".into()],
+            ..Default::default()
+        };
+        let reader = StoreHandle::open(&path).unwrap();
+        for store in [&writer, &reader] {
+            let response = run_verify(root, &req, Some(store)).await.unwrap();
+            let report = response.mutation_report.unwrap();
+            assert_eq!(report.total_mutants, 2, "{report:?}");
+        }
+        fs::write(root.join("one.py"), "from calc import old\n# old(2)\n").unwrap();
+        for store in [&writer, &reader] {
+            let response = run_verify(root, &req, Some(store)).await.unwrap();
+            let report = response.mutation_report.unwrap();
+            assert_eq!(report.total_mutants, 1, "{report:?}");
+            assert_eq!(report.results[0].line, 2);
+        }
+        reader.shutdown().await;
+        writer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_without_graph_limits_large_sources_to_changed_production_functions() {
+        let ws = tempdir().unwrap();
+        let root = ws.path();
+        let caller = "from calc import shared\nshared(2)\n";
+        let base = format!(
+            "def shared(x): return x + 1\ndef local(x): return x - 1\n# {}\n",
+            "notes ".repeat(500)
+        );
+        write_project_files(
+            root,
+            &[
+                ("calc.py", &base),
+                ("a.py", caller),
+                ("b.py", caller),
+                ("c.py", caller),
+            ],
+        );
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        ] {
+            assert!(crate::test_git::run(root, args).success());
+        }
+        let req = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            commands: vec!["echo baseline".into()],
+            ..Default::default()
+        };
+        let path = root.join("calc.py");
+        fs::write(&path, format!("{base}# shared(x) + 1\n")).unwrap();
+        let comments = run_verify(root, &req, None).await.unwrap();
+        assert!(comments.passed && comments.mutation_report.is_none());
+        fs::write(&path, base.replace("x - 1", "x - 3")).unwrap();
+        let local = run_verify(root, &req, None).await.unwrap();
+        assert!(local.passed && local.mutation_report.is_none(), "{local:?}");
+        fs::write(&path, base.replace("x + 1", "x + 3")).unwrap();
+        let hot = run_verify(root, &req, None).await.unwrap();
+        let report = hot.mutation_report.unwrap();
+        assert_eq!(
+            (report.triggered_by.as_str(), report.total_mutants),
+            ("high_impact", 1)
+        );
+        assert_eq!(report.results[0].line, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_mutation_skips_a_source_redirected_by_the_baseline() {
+        let ws = tempdir().unwrap();
+        let root = ws.path();
+        let original = "def calc(a): return a + 1\n";
+        write_project_files(
+            root,
+            &[
+                ("core/calc.py", original),
+                ("other.py", "def other(a): return a - 2\n"),
+            ],
+        );
+        let request = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            mutation_core_dirs: vec!["core".into()],
+            changed_files: vec!["core/calc.py".into()],
+            commands: vec!["rm core/calc.py && ln -s ../other.py core/calc.py".into()],
+            ..Default::default()
+        };
+        let result = run_verify(root, &request, None).await.unwrap();
+        assert!(result.passed, "{result:?}");
+        let report = result.mutation_report.unwrap();
+        assert_eq!(report.total_mutants, 0);
+        assert_eq!(
+            report.skipped_reason.as_deref(),
+            Some("selected source path changed during verification: core/calc.py")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("core/calc.py")).unwrap(),
+            original
+        );
+    }
+
     #[test]
     fn mutation_replays_only_effective_python_commands_for_the_selected_project() {
         let mut steps = Vec::new();
-        for (dir, tc) in [("a", "unittest"), ("a", "pytest"), ("b", "pytest")] {
+        for (dir, tc) in [
+            ("a", "cargo"),
+            ("a", "unittest"),
+            ("a", "pytest"),
+            ("b", "pytest"),
+        ] {
             let mut step = VerifySubPlan::simple(tc, vec![tc.into()], "test");
             step.work_subdir = Some(PathBuf::from(dir));
             steps.push(step);
         }
         let plan = VerifyPlan::from_subplans(steps, vec![]).unwrap();
-        let targets = ["suite", "empty filter", "full pytest", "other project"].map(String::from);
-        let (_, selected, dir) = select_mutation_subplan(
+        let targets = [
+            "cargo test",
+            "suite",
+            "empty filter",
+            "full pytest",
+            "other project",
+        ]
+        .map(String::from);
+        let (toolchain, selected, dir) = select_mutation_subplan(
             &plan,
             &targets,
-            &[0..1, 2..3, 3..4],
+            &[0..1, 1..2, 3..4, 4..5],
             &["a/module.py".into()],
         );
+        assert_eq!(toolchain, "unittest");
         assert_eq!(dir, Some(Path::new("a")));
         assert_eq!(&*selected, ["suite", "full pytest"]);
     }
@@ -9164,6 +9803,7 @@ mod tests {
                 persistent,
                 &NodeDependencies::Absent,
                 &[],
+                false,
             )
             .unwrap();
             assert_eq!(
@@ -9201,6 +9841,7 @@ mod tests {
                 true,
                 &NodeDependencies::Absent,
                 &[],
+                false,
             )
             .unwrap()
         };
@@ -9251,6 +9892,7 @@ mod tests {
                 true,
                 &NodeDependencies::Absent,
                 &[],
+                false,
             )
             .unwrap()
         };
@@ -9318,6 +9960,7 @@ mod tests {
             true,
             &scanned,
             &files,
+            false,
         )
         .unwrap();
         let snap = copy.temp_dir.path();
@@ -9367,6 +10010,7 @@ mod tests {
                 true,
                 &scanned,
                 &files,
+                false,
             )
             .unwrap();
             let snap = copy.temp_dir.path();
@@ -9406,6 +10050,7 @@ mod tests {
             false,
             &scanned,
             &files,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -9447,9 +10092,16 @@ mod tests {
         let mut files = Vec::new();
         let scanned = inspect_node_dependencies(&root, Some(&mut files)).unwrap();
         for persistent in [true, true, false] {
-            let copy =
-                create_frozen_snapshot_for_repo(&root, &repo, &[], persistent, &scanned, &files)
-                    .unwrap();
+            let copy = create_frozen_snapshot_for_repo(
+                &root,
+                &repo,
+                &[],
+                persistent,
+                &scanned,
+                &files,
+                false,
+            )
+            .unwrap();
             let snap = olem_proto::normalize_canon_path(copy.temp_dir.path());
             let actual: Value =
                 serde_json::from_slice(&fs::read(snap.join(state)).unwrap()).unwrap();
@@ -9476,7 +10128,8 @@ mod tests {
         let mut files = Vec::new();
         let scanned = inspect_node_dependencies(&root, Some(&mut files)).unwrap();
         let copy =
-            create_frozen_snapshot_for_repo(&root, &repo, &[], false, &scanned, &files).unwrap();
+            create_frozen_snapshot_for_repo(&root, &repo, &[], false, &scanned, &files, false)
+                .unwrap();
         assert_eq!(copy.timings.dep_scanned_files, 2);
         assert!(copy.shared_dependencies.is_none());
         for dir in ["node_modules", "web/node_modules"] {
@@ -9505,7 +10158,7 @@ mod tests {
             if interrupt {
                 fs::remove_file(deps.join("z.js")).unwrap();
             }
-            create_frozen_snapshot_for_repo(&root, &repo, &[], true, &scanned, &files)
+            create_frozen_snapshot_for_repo(&root, &repo, &[], true, &scanned, &files, false)
         };
         drop(freeze(false).unwrap());
         fs::write(deps.join("a.js"), "partial").unwrap();
@@ -9563,6 +10216,7 @@ mod tests {
                 true,
                 &NodeDependencies::Absent,
                 &[],
+                false,
             )
             .unwrap(),
         );
@@ -10643,6 +11297,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_git_changes_drive_both_affected_cargo_and_automatic_mutation() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let project = root.join("orders");
+        write_project_files(
+            &project,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname='orders'\nversion='0.1.0'\nedition='2021'\n",
+                ),
+                (
+                    ".olem/config.toml",
+                    "[verify.mutation]\ncore_dirs = ['src']\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub fn total(a:i32) -> i32 { a + 1 }\n#[test] fn check() { assert!(total(4)>4); }\n",
+                ),
+            ],
+        );
+        assert!(crate::test_git::run(root, &["init", "-q"]).success());
+        assert!(crate::test_git::run(&project, &["init", "-q"]).success());
+        assert!(crate::test_git::run(&project, &["add", "."]).success());
+        assert!(
+            crate::test_git::run(
+                &project,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "base"
+                ]
+            )
+            .success()
+        );
+        fs::write(
+            project.join("src/lib.rs"),
+            "pub fn total(a:i32) -> i32 { a + 2 }\n#[test] fn check() { assert!(total(4)>4); }\n",
+        )
+        .unwrap();
+        let req = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            ..Default::default()
+        };
+        let result = run_verify(root, &req, None).await.unwrap();
+        assert!(
+            result.passed && result.selection_rationale.contains("src/lib.rs"),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .executed_targets
+                .iter()
+                .all(|cmd| !cmd.contains("--workspace"))
+        );
+        let report = result.mutation_report.unwrap();
+        assert_eq!(report.triggered_by, "core_dir:orders/src");
+        assert_eq!((report.total_mutants, report.killed), (1, 1), "{report:?}");
+    }
+
+    #[tokio::test]
     async fn nested_cargo_subprojects_run_mutation_inside_selected_subproject() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -10822,6 +11543,7 @@ mod tests {
             false,
             &NodeDependencies::Absent,
             &[],
+            false,
         )
         .unwrap();
         let snap_root = snap.temp_dir.path();
@@ -10883,6 +11605,7 @@ mod tests {
             false,
             &NodeDependencies::Absent,
             &[],
+            false,
         )
         .unwrap();
         assert!(
@@ -10939,6 +11662,7 @@ mod tests {
                 false,
                 &NodeDependencies::Absent,
                 &[],
+                false,
             )
             .unwrap()
         };
@@ -10988,6 +11712,7 @@ mod tests {
                 false,
                 &NodeDependencies::Absent,
                 &[],
+                false,
             )
             .unwrap()
         };
@@ -11048,8 +11773,16 @@ mod tests {
         fs::write(root.join(rel), "original").unwrap();
         let repo = discover_repo(root);
         let freeze = || {
-            create_frozen_snapshot_for_repo(root, &repo, &[], true, &NodeDependencies::Absent, &[])
-                .unwrap()
+            create_frozen_snapshot_for_repo(
+                root,
+                &repo,
+                &[],
+                true,
+                &NodeDependencies::Absent,
+                &[],
+                false,
+            )
+            .unwrap()
         };
         let overwrite = |path: PathBuf, data: &str| {
             let time = fs::metadata(&path).unwrap().modified().unwrap();
@@ -11119,8 +11852,16 @@ mod tests {
         );
         let repo = discover_repo(root);
         let snapshot = || {
-            create_frozen_snapshot_for_repo(root, &repo, &[], true, &NodeDependencies::Absent, &[])
-                .unwrap()
+            create_frozen_snapshot_for_repo(
+                root,
+                &repo,
+                &[],
+                true,
+                &NodeDependencies::Absent,
+                &[],
+                false,
+            )
+            .unwrap()
         };
 
         let first = snapshot();
@@ -11332,6 +12073,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_rule_commands_wait_for_prerequisites_without_starting_an_auto_plan() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_project_files(
+            root,
+            &[
+                ("package.json", r#"{"scripts":{"test":"exit 31"}}"#),
+                (
+                    "olem.verify.json",
+                    r#"{"rules":[{"name":"db","kind":"integration","paths":["backend/**"],
+                        "requires_files":["db.ini"],"requires_env":["OLEM_TEST_MISSING_DB_ENV"],
+                        "commands":["exit 23"]}]}"#,
+                ),
+            ],
+        );
+        let request = VerifyRequest {
+            rules: true,
+            scope: VerifyScope::Full,
+            commands: vec!["exit 23".into()],
+            ..Default::default()
+        };
+        let result = run_verify(root, &request, None).await.unwrap();
+        assert!(result.executed_targets.is_empty(), "{}", result.output);
+        assert!(!result.passed && result.blocked_by_requirements());
+        let skipped = &result.rule_results[0];
+        assert_eq!(skipped.status, VerifyRuleStatus::Skipped);
+        assert_eq!(skipped.missing_files[0].path, "db.ini");
+        assert_eq!(skipped.missing_env, ["OLEM_TEST_MISSING_DB_ENV"]);
+    }
+
+    #[tokio::test]
+    async fn duplicate_rule_commands_run_once_only_for_matching_paths_and_working_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_project_files(
+            root,
+            &[
+                ("app/input.txt", "ok"),
+                (
+                    "olem.verify.json",
+                    r#"{"rules":[
+                        {"name":"db","kind":"unit","paths":["app/**"],"requires_files":["app/input.txt"],"commands":["echo db"]},
+                        {"name":"other","kind":"unit","paths":["other/**"],"commands":["echo other"]},
+                        {"name":"app","kind":"unit","cwd":"app","commands":["echo app"]}
+                    ]}"#,
+                ),
+            ],
+        );
+        let request = VerifyRequest {
+            rules: true,
+            changed_files: vec!["app/input.txt".into()],
+            commands: vec!["echo db".into(), "echo other".into(), "echo app".into()],
+            ..Default::default()
+        };
+        let result = run_verify(root, &request, None).await.unwrap();
+        assert!(result.passed, "{}", result.output);
+        assert_eq!(
+            result.executed_targets,
+            ["echo other", "echo app", "echo db", "echo app"]
+        );
+        assert_eq!(result.rule_results[0].executed_commands, ["echo db"]);
+        assert_eq!(result.rule_results[1].status, VerifyRuleStatus::Skipped);
+        assert_eq!(result.rule_results[2].executed_commands, ["echo app"]);
+    }
+
+    #[tokio::test]
     async fn rules_disabled_does_not_read_or_run_repository_rules() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("olem.verify.json"), "not valid json").unwrap();
@@ -11468,9 +12275,130 @@ mod tests {
                 .unwrap()
                 .contains("OLEM_ISSUE5_MISSING_TEST_ENV_1")
         );
+        assert!(!response.blocked_by_requirements());
         assert_eq!(response.rule_results[2].status, VerifyRuleStatus::Failed);
         assert_eq!(response.rule_results[2].exit_code, Some(7));
         assert_eq!(response.rule_results[2].executed_commands, ["exit 7"]);
+    }
+
+    #[tokio::test]
+    async fn requires_files_reports_git_ignored_input_without_local_retry() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        assert!(crate::test_git::run(root, &["init", "-q"]).success());
+        write_project_files(
+            root,
+            &[
+                (".gitignore", "/backend/.env\n"),
+                ("backend/.env", "DO_NOT_REPORT_TEST_VALUE"),
+                ("backend/test.ini", ""),
+                (
+                    "olem.verify.json",
+                    r#"{"rules":[
+                {"name":"db","kind":"integration","cwd":"backend","requires_files":["test.ini",".env"],"commands":["echo ran > ran.txt"]},
+                {"name":"unit","kind":"unit","requires_files":["backend/test.ini"],"commands":["echo independent"]}
+            ]}"#,
+                ),
+            ],
+        );
+        let request = VerifyRequest {
+            rules: true,
+            ..Default::default()
+        };
+        let isolated = run_verify(root, &request, None).await.unwrap();
+        assert!(!isolated.passed && isolated.snapshot_isolated && isolated.workspace_cloned);
+        assert!(isolated.blocked_by_requirements());
+        assert_eq!(isolated.exit_code, 68, "{}", isolated.output);
+        assert_eq!(
+            isolated.verified_scope,
+            olem_proto::VerifiedCoverage::Uncovered
+        );
+        assert_eq!(isolated.executed_targets, ["echo independent"]);
+        assert_eq!(isolated.rule_results[1].status, VerifyRuleStatus::Passed);
+        let skipped = &isolated.rule_results[0];
+        assert_eq!(skipped.status, VerifyRuleStatus::Skipped);
+        assert!(skipped.executed_commands.is_empty() && skipped.exit_code.is_none());
+        assert_eq!(
+            skipped.missing_files,
+            [olem_proto::MissingRequiredFile {
+                path: "backend/.env".into(),
+                workspace: olem_proto::VerifyFileState::Present,
+                snapshot: Some(olem_proto::VerifyFileState::Missing),
+                git_ignored: Some(true),
+            }]
+        );
+        let reason = skipped.reason.as_deref().unwrap();
+        for text in [
+            "backend/.env",
+            "git-ignored",
+            "explicit user approval",
+            "olem verify --local",
+        ] {
+            assert!(reason.contains(text), "{reason}");
+        }
+        assert!(!root.join("backend/ran.txt").exists());
+        assert!(
+            !serde_json::to_string(&isolated)
+                .unwrap()
+                .contains("DO_NOT_REPORT_TEST_VALUE")
+        );
+
+        let local = run_local_verify(root, &request).await.unwrap();
+        assert!(local.passed && !local.workspace_cloned, "{}", local.output);
+        assert!(local.rule_results[0].missing_files.is_empty());
+        assert!(root.join("backend/ran.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn requires_files_reports_all_missing_prerequisites_only_on_selected_rules() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_project_files(
+            root,
+            &[
+                ("backend/src/app.txt", ""),
+                (
+                    "olem.verify.json",
+                    r#"{"rules":[
+                {"name":"unrelated","kind":"unit","paths":["other/**"],"requires_files":["other.txt"],"commands":["exit 8"]},
+                {"name":"db","kind":"integration","cwd":"backend","requires_files":[".env","src"],"requires_env":["OLEM_MISSING_TEST_ENV_A","OLEM_MISSING_TEST_ENV_B"],"commands":["exit 9"]}
+            ]}"#,
+                ),
+            ],
+        );
+        let request = VerifyRequest {
+            rules: true,
+            ..Default::default()
+        };
+        for result in [
+            run_verify(root, &request, None).await.unwrap(),
+            run_local_verify(root, &request).await.unwrap(),
+        ] {
+            assert!(!result.passed && result.executed_targets.is_empty());
+            assert!(result.rule_results[0].missing_files.is_empty());
+            let rule = &result.rule_results[1];
+            assert_eq!(rule.status, VerifyRuleStatus::Skipped);
+            assert_eq!(
+                rule.missing_env,
+                ["OLEM_MISSING_TEST_ENV_A", "OLEM_MISSING_TEST_ENV_B"]
+            );
+            assert_eq!(rule.missing_files.len(), 2);
+            let missing = &rule.missing_files[0];
+            assert_eq!(missing.workspace, olem_proto::VerifyFileState::Missing);
+            assert_eq!(
+                missing.snapshot,
+                result
+                    .workspace_cloned
+                    .then_some(olem_proto::VerifyFileState::Missing)
+            );
+            assert_eq!(
+                rule.missing_files[1].workspace,
+                olem_proto::VerifyFileState::NotFile
+            );
+            let reason = rule.reason.as_deref().unwrap();
+            assert!(reason.contains("backend/.env") && reason.contains("not a regular file"));
+            assert!(!reason.contains("--local") && !reason.contains("git-ignored"));
+        }
     }
 
     #[tokio::test]

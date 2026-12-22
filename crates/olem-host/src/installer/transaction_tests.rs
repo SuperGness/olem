@@ -125,7 +125,7 @@ fn antigravity_rules_match_installed_tools_and_leave_hooks_alone() {
     let plugin = dir.path().join(".agents/plugins/olem");
     let rules = plugin.join("rules/AGENTS.md");
     let mut opts = options(dir.path());
-    for mode in [OlemMode::Lite, OlemMode::Full, OlemMode::Ultra] {
+    for mode in [OlemMode::Lite, OlemMode::Full] {
         opts.mode = mode;
         for policy in [RulePolicy::Prefer, RulePolicy::Strict, RulePolicy::Off] {
             opts.policy.rules = policy;
@@ -146,6 +146,7 @@ fn antigravity_rules_match_installed_tools_and_leave_hooks_alone() {
             }
             for (native, tool, arg) in [
                 ("read_file", "olem_explore", "read_files"),
+                ("git diff", "olem_explore", r#"kind:"git""#),
                 ("write_file", "olem_apply", "{path,create}"),
                 ("edit_file", "olem_apply", "replacement"),
                 ("run_command", "olem_verify", "commands"),
@@ -159,6 +160,9 @@ fn antigravity_rules_match_installed_tools_and_leave_hooks_alone() {
             }
             assert_eq!(md.contains("olem_impact"), mode != OlemMode::Lite);
             assert_eq!(md.contains("olem_code_mode"), mode != OlemMode::Lite);
+            assert_eq!(md.contains("call_mcp_tool"), mode == OlemMode::Full);
+            assert!(md.contains("Do not repeat rule commands"));
+            assert!(!md.contains("ToolSearch") && !md.contains("mcp__olem__"));
             assert_eq!(md.contains("Prefer Olem"), policy == RulePolicy::Prefer);
             if policy == RulePolicy::Strict {
                 assert!(md.contains("{path,start_line,end_line,rev,replacement}"));

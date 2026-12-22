@@ -50,7 +50,7 @@ struct Cli {
 }
 
 const HOSTS: [&str; 5] = ["claude", "codex", "agy", "dsh", "pi"];
-const MODES: [&str; 3] = ["lite", "full", "ultra"];
+const MODES: [&str; 2] = ["lite", "full"];
 
 fn parse_choice<T: DeserializeOwned>(value: &str) -> Result<T, ChoiceError> {
     T::deserialize(StrDeserializer::new(value))
@@ -61,6 +61,12 @@ fn choices<T: DeserializeOwned + Clone + Send + Sync + 'static>(
     names: impl IntoIterator<Item = &'static str>,
 ) -> impl TypedValueParser<Value = T> {
     PossibleValuesParser::new(names).try_map(|value| parse_choice(&value))
+}
+
+// Older hosts launch `mcp` and older updaters refresh hosts via `setup` with the saved name.
+fn installed_mode_choices() -> impl TypedValueParser<Value = OlemMode> {
+    let [lite, full] = MODES.map(clap::builder::PossibleValue::new);
+    PossibleValuesParser::new([lite, full.alias("ultra")]).try_map(|value| parse_choice(&value))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -148,6 +154,7 @@ impl PolicyArgs {
         dir: &Path,
         mode: Option<OlemMode>,
         statuses: &[olem_host::DetectedHostInfo],
+        claude_mcp: &Path,
     ) -> Result<(OlemMode, InstallPolicy)> {
         let previous = statuses
             .iter()
@@ -174,16 +181,22 @@ impl PolicyArgs {
         let mut policy = if let Some(saved) = saved {
             saved.policy
         } else if let Some(previous) = previous {
-            // A standalone Pi MCP entry never installed a Bash handler.
-            let static_pi = matches!(host, HostKind::Pi)
-                && !installer::is_managed_pi_extension(&dir.join("extensions/olem.ts"));
+            // 单独注册 MCP 不代表用户已启用 Bash 改写。
+            let rewrite = match host {
+                HostKind::Claude => installer::has_claude_bash_hook(dir, claude_mcp)?,
+                HostKind::Pi => installer::is_managed_pi_extension(&dir.join("extensions/olem.ts")),
+                _ => false,
+            };
+            let standalone = matches!(host, HostKind::Claude | HostKind::Pi)
+                && !rewrite
+                && previous.configured_version.is_none();
             InstallPolicy {
-                rules: if static_pi && previous.configured_version.is_none() {
+                rules: if standalone {
                     RulePolicy::Prefer
                 } else {
                     RulePolicy::Strict
                 },
-                rewrite: !static_pi && matches!(host, HostKind::Claude | HostKind::Pi),
+                rewrite,
             }
         } else {
             InstallPolicy::default()
@@ -220,7 +233,7 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Run the stdio MCP server (3 tools in lite mode, 5 tools in full/ultra mode).
+    /// Run the stdio MCP server (3 tools in lite mode, 5 tools in full mode).
     Mcp {
         #[arg(long)]
         root: Option<PathBuf>,
@@ -230,7 +243,7 @@ enum Commands {
         /// Execute in-process without auto-spawning a background daemon.
         #[arg(long, default_value_t = false)]
         direct: bool,
-        #[arg(long, value_parser = choices::<OlemMode>(MODES), default_value = "full")]
+        #[arg(long, value_parser = installed_mode_choices(), default_value = "full")]
         mode: OlemMode,
         #[arg(long, value_parser = choices::<HostKind>(["auto"].into_iter().chain(HOSTS)), default_value = "auto")]
         host: HostKind,
@@ -254,7 +267,7 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Ultra-fast (<12ms) synchronous lifecycle hook handler (SessionStart L0 map & PreCompact dedup reset).
+    /// Synchronous lifecycle hook handler (<12ms, SessionStart L0 map & PreCompact dedup reset).
     Hook {
         #[arg(value_enum, ignore_case = true)]
         event: HookEvent,
@@ -368,7 +381,7 @@ enum Commands {
         /// Non-interactive mode: auto-configure all detected hosts without prompting.
         #[arg(short = 'y', long, default_value_t = false)]
         yes: bool,
-        #[arg(long, value_parser = choices::<OlemMode>(MODES))]
+        #[arg(long, value_parser = installed_mode_choices())]
         mode: Option<OlemMode>,
         #[command(flatten)]
         policy: PolicyArgs,
@@ -718,6 +731,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
                     &gpaths.config_dir(host.as_str()),
                     mode,
                     &host_statuses,
+                    &gpaths.claude_json_path,
                 )?;
                 planned.push((host, mode, policy));
             }
@@ -871,6 +885,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
                     &gpaths.config_dir(host.as_str()),
                     mode,
                     &detect_host_statuses(&gpaths),
+                    &gpaths.claude_json_path,
                 )?;
                 installer::GlobalSetup::prepare(&gpaths, &bin, dry_run)?.install(
                     host,
@@ -886,6 +901,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
                     &installer::workspace_config_dir(&resolved_target, host.as_str()),
                     mode,
                     &detect_workspace_host_statuses(&resolved_target),
+                    &resolved_target.join(".mcp.json"),
                 )?;
                 let opts = InstallOptions {
                     target_dir: resolved_target,
@@ -1733,6 +1749,7 @@ async fn async_main(command: Commands) -> Result<()> {
             let repo = discover_repo(&root);
             let req = VerifyRequest {
                 worktree_root: Some(repo.worktree_root.clone()),
+                mode: Some(OlemMode::default()),
                 scope,
                 changed_files: changed,
                 commands: cmd,
@@ -2982,6 +2999,22 @@ fn atty_stdin() -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn mode_help_and_new_installs_offer_only_lite_and_full() {
+        for command in ["mcp", "setup", "install", "update"] {
+            let help = Cli::try_parse_from(["olem", command, "--help"])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                help.contains("lite, full") && !help.contains("ultra"),
+                "{help}"
+            );
+        }
+        for command in ["install", "update"] {
+            assert!(Cli::try_parse_from(["olem", command, "--mode", "ultra"]).is_err());
+        }
+    }
 
     #[test]
     fn exec_tee_does_not_report_a_failed_publish_as_a_saved_log() {

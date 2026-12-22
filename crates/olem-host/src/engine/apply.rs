@@ -1220,13 +1220,14 @@ impl OlemEngine {
     }
 
     pub async fn apply(&self, req: ApplyRequest) -> Result<ApplyResponse> {
-        self.apply_cancellable(req, None).await
+        self.apply_cancellable(req, None, OlemMode::default()).await
     }
 
     pub async fn apply_cancellable(
         &self,
         req: ApplyRequest,
         cancel_state: Option<Arc<AtomicU8>>,
+        mode: OlemMode,
     ) -> Result<ApplyResponse> {
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let verify_scope = req.verify;
@@ -1234,10 +1235,17 @@ impl OlemEngine {
         let (op_id, mut resp, hashes, _) = self
             .apply_commit_only_cancellable(req, cancel_state)
             .await?;
-        if let Some(vreq) = verification_after_commit(&root, verify_scope, &resp, hashes).await {
+        if let Some(vreq) =
+            verification_after_commit(&root, verify_scope, mode, &resp, hashes).await
+        {
             let start = self.begin_op_verify(&op_id).await;
-            let pure_verify_error = match olem_verify::run_verify(&root, &vreq, Some(&self.store))
-                .await
+            let pure_verify_error = match olem_verify::run_verify_with_outlines(
+                &root,
+                &vreq,
+                &self.store,
+                self.explore_metrics.clone(),
+            )
+            .await
             {
                 Ok(vresp) => {
                     resp.verify_status = vresp.status();

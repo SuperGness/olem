@@ -48,22 +48,39 @@ pub fn effective_installation(root: &Path, host: &str) -> Result<Option<(Install
     Ok(installation(&GlobalHostPaths::from_env()?.config_dir(host))?.map(|g| (g, true)))
 }
 
-pub fn workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bool) -> String {
-    match rules {
-        RulePolicy::Off => String::new(),
-        _ if host == "agy" => agy_workflow(mode, rules, global),
-        RulePolicy::Prefer => {
-            let cwd = if global {
-                " Pass cwd for the current workspace."
-            } else {
-                ""
-            };
-            format!(
-                "Prefer Olem for code search, editing and isolated verification when suitable.{cwd} Follow project instructions. Use native tools, inspect the diff and run independent checks whenever needed."
-            )
+fn codex_prefer_workflow(mode: OlemMode, global: bool) -> String {
+    let cwd = if global {
+        " Set `cwd` to the absolute workspace root on each call."
+    } else {
+        ""
+    };
+    let extra = match mode {
+        OlemMode::Lite => "",
+        OlemMode::Full => {
+            "\n- Use `olem_impact` before changing shared signatures or schemas and `olem_code_mode` for scripted queries (synchronous TypeScript)."
         }
-        RulePolicy::Strict => strict_workflow(host, mode, global),
-    }
+    };
+    format!(
+        r#"Prefer Olem MCP tools over shell commands for supported repository work. Call listed tools directly. For deferred tools, use the host's tool search first.{cwd}
+- Start searches (`rg`), file reads (`cat`, `sed`) and Git inspection (`git diff`) with `olem_explore`. Batch `queries` (use `kind:"git"` for Git) and `read_files`.
+- Prefer `olem_apply` over `apply_patch`. Group related changes in `edits` and include the file's latest `rev` on each line-range edit.
+- Run tests and lint with `olem_verify`. Use `commands` only for independent checks like `cargo test` or `pytest`.{extra}
+Follow project instructions. Use native tools for independent checks or when Olem is unavailable or unsuitable."#
+    )
+}
+
+pub fn workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bool) -> String {
+    let mut guidance = match (host, rules) {
+        (_, RulePolicy::Off) => return String::new(),
+        ("agy", _) => agy_workflow(mode, rules, global),
+        ("claude" | "pi" | "dsh", _) => namespaced_workflow(host, mode, rules, global),
+        ("codex", RulePolicy::Prefer) => codex_prefer_workflow(mode, global),
+        ("codex", RulePolicy::Strict) => codex_strict_workflow(mode, global),
+        _ => unreachable!("unknown host {host}"),
+    };
+    guidance.push_str("\nUse `rules:true` only for trusted `olem.verify.json`. ");
+    guidance.push_str(VERIFY_GUIDANCE);
+    guidance
 }
 
 impl HostPlan {
@@ -269,6 +286,7 @@ fn legacy_mode(host: &str, dir: &Path, claude_json: &Path, global: bool) -> Opti
         }
     };
     args.windows(2)
-        .find(|a| a[0] == "--mode" && matches!(a[1].as_str(), "lite" | "full" | "ultra"))
-        .map(|a| a[1].clone())
+        .filter(|a| a[0] == "--mode")
+        .find_map(|a| installed_mode(&a[1]))
+        .map(str::to_owned)
 }

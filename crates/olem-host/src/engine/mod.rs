@@ -27,7 +27,7 @@ use olem_proto::{
     DEFAULT_SLICE_INLINE_CAP_BYTES, DEFAULT_TOTAL_INLINE_CAP_BYTES, DecodedFile, EditStatus,
     ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem, ExportedSymbolSig,
     FIREWALL_SPILL_THRESHOLD_BYTES, FileOutline, FileSliceResult, GrammarId, HistoricalFixHint,
-    ImpactRequest, ImpactResponse, MAX_EXPLORE_OUTLINES, RepoIdentity, SearchMatch,
+    ImpactRequest, ImpactResponse, MAX_EXPLORE_OUTLINES, OlemMode, RepoIdentity, SearchMatch,
     SemanticIndexSnapshot, SliceRequest, TxLock, VerifyRequest, VerifyResponse, VerifyScope,
     VerifyStatus, WorktreeIndexStats, discover_repo, discover_repo_fast,
 };
@@ -96,6 +96,7 @@ pub fn verify_satisfies_requested_scope(
 pub(crate) async fn verification_after_commit(
     root: &Path,
     scope: Option<VerifyScope>,
+    mode: OlemMode,
     response: &ApplyResponse,
     hashes: BTreeMap<String, String>,
 ) -> Option<VerifyRequest> {
@@ -103,6 +104,7 @@ pub(crate) async fn verification_after_commit(
     let mut request = VerifyRequest {
         worktree_root: Some(root.to_owned()),
         scope,
+        mode: Some(mode),
         changed_files: response.files.iter().map(|f| f.path.clone()).collect(),
         ..Default::default()
     };

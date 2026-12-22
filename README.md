@@ -130,10 +130,10 @@ Olem 使用 Rust 2024 开发，通过一个原生可执行文件为 Claude Code�
 | 工具名称 | 启用模式 | 核心职责 | 工程实现要点 |
 | :--- | :---: | :--- | :--- |
 | `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 只读）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；已交付且未变更行自动去重 |
-| `olem_impact` | `full` / `ultra` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 历史共变文件及变更片段、函数内逆向切片 |
+| `olem_impact` | `full` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 历史共变文件及变更片段、函数内逆向切片 |
 | `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
-| `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`ultra` 模式默认对有改动的源文件做变异测试 |
-| `olem_code_mode` | `full` / `ultra` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
+| `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`full` 根据源码改动和函数的调用范围决定是否追加变异测试 |
+| `olem_code_mode` | `full` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
 
 ### 按查询类型传参
 
@@ -293,9 +293,58 @@ MCP 的 `olem_verify` 在快照中运行命令，写入不会同步回工作区�
 
 ### 变异测试
 
-在 `olem_verify` 中，`mutate: false` 会关闭本次变异测试，优先于 `ultra` 模式和核心目录配置。`mutate: true` 会在常规测试通过后主动运行变异测试，即使工作区没有改动也可以使用。
+`full` 在常规测试通过后按需追加变异测试。常规测试的范围仍由 `scope` 决定。`olem_verify` 优先使用 `changed_files`，`olem_apply` 的内联验证使用本次编辑的文件。
 
-省略 `mutate` 时，`ultra` 优先使用 `changed_files`。未指定文件时，Olem 从 Git 变更中选取最多 16 个适合变异测试的源文件。没有符合条件的文件时会显示跳过原因。如果有变异样本存活且没有任何样本被测试发现，结果会给出警告。常规测试的通过状态保持不变。
+没有文件清单时，Olem 会复用 Cargo 已读取的改动记录。配置了核心目录，或 `full` 需要判断函数的影响范围时，缺少的 `git status` 查询会和常规测试并行执行。
+
+- **核心目录**可在项目的 `.olem/config.toml` 中配置。`lite` 和 `full` 都遵循这项配置。仅目录存在、工作区没有改动时不会触发。
+- **调用范围较广的函数**由 `full` 自动识别。同一函数被至少 3 个其他非测试源码文件直接调用时，Olem 会在该函数的改动中选择变异点。同一文件内的重复调用只算一次。导入、注释和无法确认目标的调用不计入。
+
+```toml
+[verify.mutation]
+core_dirs = ["src/billing", "src/orders"]
+```
+
+`full` 优先使用内存中的调用图，缺少调用信息时再按文件查询当前工作树已保存的调用方摘要。如果调用方在索引更新后又有改动，旧记录不能单独作为触发依据。
+
+证据不足时，Olem 利用快照缓存中的标识符信息筛选可能的调用方，再解析源码确认调用关系。首次复用缺少这些信息的快照时，Olem 会按需补齐相关语言的记录，之后按文件内容复用。验证过程无需加载或重建完整调用图。
+
+对于 Python、JavaScript 和 TypeScript，Olem 能识别通过常量或字符串拼接指定的方法、函数别名、简单解构赋值和同一文件内实际执行的回调。通过条件表达式或只读映射表选择函数时，只有代码中确实有调用，且所有可能的分支都指向同一函数，才会计数。无法确定有哪些候选键、映射被改写或传给未知函数时，Olem 会跳过这条推断。
+
+遇到多层导入、重新导出和回调转发时，Olem 会沿引用继续查找，遇到循环就停止重复追踪。同一文件既转发又调用函数时，只计一次。仅转发的文件不计入调用数。TypeScript 模块同时导出类型和函数时，Olem 可以继续追踪函数，类型名称本身不算调用。
+
+自动选择会排除文档、配置、测试和已删除文件，在本次验证的子项目中最多采样 16 个源码文件、生成 4 个变异样本。Git 能提供改动行时，只在这些行选择变异点。
+
+每次验证最多补充分析 64 个候选调用文件，各语言和改动文件共用 2 MiB 读取预算。超出预算时，Olem 会在持久化快照中保存已确认的调用关系、能确定来源的转发名称和分析进度。即使模块还包含其他函数，也可以单独复用这些转发关系。用相同快照和目标文件再次验证时，Olem 会继续检查剩余候选，并在转发链补齐后复查先前未能确认的调用。
+
+单个文件超过 2 MiB 时，Olem 会尝试跳过可安全省略的注释和空白。对于 Python、JavaScript 和 TypeScript，还可以按 Git 改动行提取完整的函数或类声明。如果函数体太大，Olem 会尝试提取函数声明和改动行，在能确定嵌套函数结束位置时继续检查外层函数。每个文件的片段共用 256 KiB 预算。
+
+如果仍无法定位改动，Olem 会尝试复用浏览代码时已缓存的源码和函数范围。只有文件内容和语言都与当前快照一致时才能复用。缓存未命中时不会为此重新读取或解析整个文件。生成变异前，Olem 会在完整快照中复核函数和改动行，跳过无法确认归属的片段。
+
+报告中的 `trigger` 说明触发原因。若有变异样本通过了测试，且测试未能检出任何变异，Olem 会给出警告。警告不影响常规测试的通过状态。
+
+在 `olem_verify` 中，`mutate: false` 关闭本次变异测试，`mutate: true` 在常规测试通过后主动运行变异测试。两个选项都优先于自动判断。显式开启时可指定文件，即使工作区没有改动也可以使用。
+
+#### 复用运行时调用记录
+
+如果现有测试会生成调用记录，可以在 `.olem/config.toml` 的 `[verify.mutation]` 下指定文件。路径相对于项目或子项目根目录。未配置时 Olem 不查找报告，也不会主动插桩或启动分析器。
+
+```toml
+[verify.mutation]
+runtime_calls = ["coverage/calls.json", "coverage/node.cpuprofile"]
+```
+
+`full` 仅在常规测试通过且静态信息不足时读取记录。支持 V8 CPU Profile 的相邻调用帧，以及下列 JSON 格式。`symbol` 是被调用函数的定义名，`line` 是从 1 开始的声明行号。相同函数的静态和运行时调用按文件去重，仍需至少 3 个其他非测试源码文件直接调用。
+
+```json
+{
+  "calls": [
+    {"caller": "src/cart.py", "callee": "src/pricing.py", "symbol": "total", "line": 12}
+  ]
+}
+```
+
+没有标识的报告须由本次常规测试在快照中生成或更新。复用之前保存的报告时，在 JSON 顶层同时提供与本次验证一致的 `input_snapshot_id` 和 `plan_id`，并将报告存放在 Git 忽略的输出目录中，避免报告本身改变快照。每次最多读取 8 个指定文件，合计不超过 1 MiB，并计入上述 2 MiB 预算。缺少记录、只有行覆盖率或无法确认调用目标时，Olem 只使用已确认的静态信息。
 
 ### 项目验证规则
 
@@ -315,9 +364,29 @@ MCP 的 `olem_verify` 在快照中运行命令，写入不会同步回工作区�
 }
 ```
 
-`paths` 相对工作区根目录，`tests` 相对规则的 `cwd`。命令中单独写一次 `{tests}`，由工具对每个路径做 shell 转义。完整验证会选择所有规则。规则在主验证计划成功后运行，没有自动计划时可以单独运行。`rule_results` 记录每项的状态、命令、测试和跳过原因。没有规则执行、缺少所需环境变量或匹配不到指定测试时，不会报告验证通过。
+`paths` 相对工作区根目录，`tests` 和 `requires_files` 相对规则的 `cwd`，省略 `cwd` 时使用工作区根目录。命令中单独写一次 `{tests}`，由工具对每个路径做 shell 转义。完整验证会选择所有规则。规则在主验证计划成功后运行，没有自动计划时可以单独运行。`rule_results` 记录每项的状态、命令、测试和跳过原因。没有规则执行或匹配不到指定测试时，验证不通过。
 
-默认在快照中运行。仅在信任项目和命令时使用 CLI 的 `olem verify --local --rules --changed apps/api/src/orders.py`。命令直接在工作区运行，**即使验证失败，写入也会保留**。此模式跳过自动变异测试和失败后的调试重放，结果中的 `workspace_cloned` 和 `snapshot_isolated` 为 `false`。网络策略和超时限制仍然适用。项目配置、MCP 和编辑后的自动验证无法启用本地模式。
+如果集成测试依赖 `backend/.env`，可以把下面的规则写入 `olem.verify.json`，用 `olem verify --rules` 或 MCP 的 `{"rules":true}` 运行。前置条件只约束这条规则中的命令。
+
+`--cmd` 和 MCP 的 `commands` 用于独立检查，无需重复填写规则中的命令。启用项目规则后，如果已选中的规则在工作区根目录执行，且命令文本与显式命令完全相同，Olem 会把这条命令留到规则检查通过后再执行。其他显式命令仍先执行。不同目录下的同名命令分别处理。
+
+```json
+{
+  "rules": [{
+    "name": "backend-integration",
+    "kind": "integration",
+    "cwd": "backend",
+    "requires_files": [".env"],
+    "commands": ["php tests/employee-lifecycle.php", "php tests/caller-numbers.php"]
+  }]
+}
+```
+
+`requires_files` 逐项检查普通文件，使用具体的相对路径，不展开通配符，不允许 `..` 或指向工作区外的链接。检查只使用文件元数据，不会读取文件内容、加载环境变量或改变快照的收录范围。`requires_env` 检查运行环境中是否已有指定变量。
+
+缺少前置条件时，Olem 跳过对应规则，其他匹配的规则仍可执行，整次验证不通过。`rule_results` 中的 `missing_env` 只列变量名，`missing_files` 列出相对工作区的路径、工作区状态和快照状态。本地验证没有快照状态。如果文件仅在工作区存在，Olem 会在 Git 确认匹配忽略规则时标注 `git-ignored`。仅因前置条件缺失而未通过时，MCP 返回 `E_MISSING_PREREQUISITES`。
+
+**默认在隔离快照中运行，缺少前置条件时不会自动切换到本地执行。** 仅在信任项目和命令时使用 CLI 的 `olem verify --local --rules --changed apps/api/src/orders.py`。命令直接在工作区运行，**即使验证失败，写入也会保留**。此模式跳过自动变异测试和失败后的调试重放，结果中的 `workspace_cloned` 和 `snapshot_isolated` 为 `false`。网络策略和超时限制仍然适用。项目配置、MCP 和编辑后的自动验证无法启用本地模式。
 
 ### 跨进程关联
 
@@ -418,6 +487,8 @@ Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite�
 | **DeepSeek Harness** | `.dsh/olem.patch.yml` 或指定的用户配置 | MCP 初始化时提供地图和规则。严格模式另安装 Olem 技能 |
 | **Pi Coding Agent** | `.pi/extensions/olem.ts` 或 `~/.pi/agent/extensions/olem.ts` | 扩展按会话注册 MCP 工具，成功压缩后恢复进度，切换分支时清理旧记录并重新提供地图。仓库级扩展需要在 Pi 中信任该项目 |
 
+如果设置了 `CLAUDE_CONFIG_DIR`，Claude Code 的全局 MCP 配置路径为 `$CLAUDE_CONFIG_DIR/.claude.json`。安装、诊断和卸载都只操作当前选定的配置目录。切换目录后，请在同一环境下运行 `olem setup --host claude`。
+
 Claude、Codex 和 Antigravity 在缺少可靠会话 ID 时，仍可在同一 MCP 连接内省略重复读取的源码，但不会保存或恢复私有进度。压缩通知会使同一仓库、同一宿主的匿名连接重新读取正文。请勿在全局配置中固定 `OLEM_SESSION_ID`。
 
 ### 工作流规则与命令改写
@@ -428,9 +499,15 @@ olem install --host claude --rules off --no-rewrite --target-dir .
 olem install --host codex --rules strict --dry-run
 ```
 
-- 新安装默认使用 `--rules prefer`，允许使用原生工具和独立验证。`strict` 沿用原有强制工作流。`off` 或 `--no-rules` 关闭工作流规则，保留工具说明、项目地图和本会话进度。`--mode` 单独控制工具集。
+- 新安装默认使用 `--rules prefer`，会提示模型优先用 Olem 查找、读取、编辑和验证代码。`strict` 要求模型在 Olem 支持的操作中使用它。两种模式都通过指引影响工具选择，无法保证调用次数。`off` 或 `--no-rules` 关闭工作流指引，保留工具说明、项目地图和本会话进度。`--mode` 单独控制工具集。
+- Claude Code 的安装器通过 `alwaysLoad` 请求预加载。如果 Claude Code 只列出了工具名，会话指引会提示它先用 `ToolSearch` 加载所需工具的参数定义。已加载的工具可以直接调用。
+- Pi 扩展默认以 `direct` 方式注册工具。若自定义配置启用了延迟加载，按需使用 `tool_search`。选用 `codemode` 时通过 Pi 的 `codemode` 调用。
+- Antigravity 插件将检索、编辑和验证工具设为直接可用。Full 模式还提供影响分析，并通过 `call_mcp_tool` 按需调用 `olem_code_mode`。
+- DeepSeek Harness 从仓库子目录启动时，Olem 优先读取仓库根目录的 `.dsh/olem-install.json`。工作流通过 MCP 初始化响应的 `instructions` 传递，客户端需要支持这个字段。`@deepseek-ai/dsh-mcp-client` 的 `0.0.1-rc.1` 会忽略它，`0.3.0-rc.4` 支持读取它。仅当客户端列出 `mcp__olem__load_tools` 且目标工具尚未加载时，才用 `{"tools":["olem_explore"]}` 这样的原始工具名加载。
+- `prefer` 和 `strict` 都要求 AI 报告缺失的文件或环境变量。只有用户明确授权可信命令后，AI 才能使用 `olem verify --local`。不得自动改用终端重试。
 - Pi 和 Claude 新安装默认关闭命令改写。启用 `--rewrite` 后，独立测试和检查命令仍在原 Shell 目录执行，管道、重定向和组合命令保留原样。未改写的原生命令输出不经过 Olem 自动脱敏，读取 `.env` 时需自行保护敏感信息。
-- 每个宿主在相应配置目录的 `olem-install.json` 保存选择。省略选项会保留已有配置。完整的旧安装首次迁移沿用原有强规则，Pi 和 Claude 保留改写。仅配置了静态 MCP 的 Pi 不会自动开启改写。希望关闭两项时请明确传入 `--no-rules --no-rewrite`。
+- 每个宿主在相应配置目录的 `olem-install.json` 保存选择。省略选项会保留已有配置。完整的旧安装首次迁移沿用原有强规则，Pi 和 Claude 保留已启用的改写。如果之前只注册了 Pi 或 Claude 的静态 MCP 服务，首次安装默认使用 `prefer` 并关闭改写。希望关闭两项时请明确传入 `--no-rules --no-rewrite`。
+- 如果能看到工具名却没有收到工作流指引，运行 `olem doctor` 检查安装文件。它还会核对 Claude 和 Codex 的会话钩子，合并各组触发条件，检查是否覆盖启动、恢复和压缩。Codex 的钩子信任状态请在 `/hooks` 中确认。
 - `olem update` 刷新全局接入。仓库级请在对应项目执行 `olem install --host <宿主>`，重启宿主后用 `olem doctor` 检查配置。迁移会清理可识别的旧规则块，不再向共享的 `AGENTS.md`、`CLAUDE.md` 或 Pi 的 `APPEND_SYSTEM.md` 追加工作流。Pi 的自定义静态 MCP 配置优先于扩展，可能阻止会话绑定。
 
 详见[多会话隔离与宿主接入](docs/multi-agent-session-design.md)和[并发及 Pi 对照测试](docs/benchmark.md)。
@@ -486,10 +563,11 @@ olem update                                   # 校验 SHA-256 自升级二进�
 | 运行模式 | 可用工具 | 项目模式 | 项目模式 + 侧车 | 全局模式 | 全局模式 + 侧车 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | `lite` | `explore` · `apply` · `verify` | 2,126 B | 2,183 B | 2,198 B | 2,255 B |
-| `full`（默认） | 全部 5 个 MCP 工具 | 2,669 B | 2,699 B | 2,700 B | 2,692 B |
-| `ultra` | 全部 5 个工具，默认对改动源文件做变异测试 | 2,669 B | 2,699 B | 2,700 B | 2,692 B |
+| `full`（默认） | 全部 5 个 MCP 工具，按改动决定是否运行[变异测试](#变异测试) | 2,669 B | 2,699 B | 2,700 B | 2,692 B |
 
-表中统计 `tools/list` 返回的工具数组按紧凑 JSON 编码后的大小，包含七种查询的参数说明。`lite` 和所有项目模式都声明了 `olem_apply` 编辑块的五个子字段类型。`full` 和 `ultra` 的全局模式声明 `target`、`replacement` 和 `replace_all` 的类型，行号字段见工具说明。全局模式同时启用侧车时，这两个模式将五个子字段都列在工具说明里，Schema 保留对象数组类型。
+表中统计 `tools/list` 返回的工具数组按紧凑 JSON 编码后的大小，包含七种查询的参数说明。`lite` 和所有项目模式都声明了 `olem_apply` 编辑块的五个子字段类型。全局安装的 `full` 声明 `target`、`replacement` 和 `replace_all` 的类型，行号字段见工具说明。同时启用侧车时，五个子字段都列在工具说明里，Schema 保留对象数组类型。
+
+已有安装中的 `ultra` 会按 `full` 启动，重新配置时写回 `full`。无需手动修改宿主配置。
 
 所有模式下，Olem 都会校验每个编辑块。按文本替换时提供 `target` 和 `replacement`。按行范围替换时提供 `start_line`、`end_line` 和 `replacement`，并在编辑项或编辑块中提供 `rev`。
 
@@ -550,7 +628,7 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 ### 已知工程边界
 
 - **静态调用链精度**：纯 Tree-sitter 语法层解析出的多态或跨模块调用边均显式标记为 `inferred`；精确边只来自 `OLEM_SCIP_PATH`（或仓库根 `index.scip`）叠加的外部 SCIP 索引，Olem 不会自行运行编译器索引器。索引生成之后修改过的文件按修改时间判为过期并回退到语法推断，重新生成索引后恢复精确边。
-- **隔离验证与变异开销**：构建快照与 `ultra` 模式变异测试会增加单次验证的本地墙钟耗时。cargo 项目的变异体合并为一次插桩编译后逐个运行；插桩构建无法通过编译或基线测试时（如 `no_std`、`const` 上下文），以及其他工具链，仍逐个变异体重新构建。常规迭代推荐使用默认的 `full` 模式与 `affected` 测试范围。
+- **隔离验证与变异开销**：构建快照和运行变异测试会增加验证耗时。Cargo 项目尽量只做一次插桩编译，然后逐个运行变异样本。插桩构建无法通过编译或基线测试时（如 `no_std`、`const` 上下文），以及其他工具链，仍逐个构建样本。日常开发可使用默认的 `full` 模式和 `affected` 测试范围。
 - **macOS 调试器栈帧采集**：`olem_verify` 附加 DAP 采集失败栈帧（目前仅 cargo 工具链）需系统已启用开发者调试权限（`sudo DevToolsSecurity -enable`），这是系统安全策略，Olem 不会绕过；未启用时自动降级为静态日志诊断，`olem doctor` 会在 Rust 仓库中给出提示，启用后一分钟内生效，无需重启守护进程。
 - **推理侧车传输协议**：仓库级 `.olem/config.toml` 中的端点限定为本机回环明文 HTTP/1.1，避免仓库配置把源码发往外部；远程端点必须是 `https://` 并写在用户级配置或 `OLEM_SIDECAR_URL` 中，依赖系统 `curl`，不跟随重定向。
 - **Antigravity 遥测解析**：`olem gain` 的 Antigravity L2 精细解析依赖宿主内部日志结构；解析失败或解码值明显不合理（时间戳、Token 数、模型名越界）时回退至 L1 通用统计，量级相近的字段错位无法识别。
