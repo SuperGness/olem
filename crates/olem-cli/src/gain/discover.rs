@@ -237,10 +237,22 @@ impl Session<'_> {
     }
 
     fn call(&mut self, time: Option<i64>, id: &Value, name: &Value, args: &Value) {
-        let Some(call) = name
-            .as_str()
-            .and_then(|n| classify(self.host, n, args, &mut self.cli))
-        else {
+        let Some(name) = name.as_str() else { return };
+        let decoded;
+        let (call, args) = if let Some(inner) = olem_arguments(name, args) {
+            // Magpie 也接受把内层 arguments 编码成 JSON 字符串的请求。
+            if let Some(raw) = inner.as_str().filter(|s| !s.trim().is_empty()) {
+                let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                    return;
+                };
+                decoded = value;
+                (Call::Mcp, &decoded)
+            } else {
+                (Call::Mcp, inner)
+            }
+        } else if let Some(call) = classify(self.host, name, args, &mut self.cli) {
+            (call, args)
+        } else {
             return;
         };
         if let Some(t) = time {
@@ -334,20 +346,41 @@ enum Call {
     PossibleHookRewrite(&'static str),
 }
 
+// Magpie 路由会添加服务名前缀。使用 call_tool 时，从内层参数确定工作树。
+fn olem_arguments<'a>(name: &str, args: &'a Value) -> Option<&'a Value> {
+    let (tool, args) = match name {
+        "mcp__magpie__call_tool" | "mcp__magpie.call_tool" | "call_tool" => (
+            args["name"].as_str()?.trim().strip_prefix("olem__")?,
+            &args["arguments"],
+        ),
+        _ => (
+            [
+                "mcp__olem__",
+                "mcp__olem.",
+                "mcp__magpie__olem__",
+                "mcp__magpie.olem__",
+                "olem__",
+            ]
+            .into_iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name),
+            args,
+        ),
+    };
+    matches!(
+        tool,
+        "olem_explore" | "olem_impact" | "olem_apply" | "olem_verify" | "olem_code_mode"
+    )
+    .then_some(args)
+}
+
 fn classify(
     host: JsonlHost,
     name: &str,
     args: &Value,
     cli: &mut Option<clap::Command>,
 ) -> Option<Call> {
-    let name = name
-        .strip_prefix("mcp__olem__")
-        .or_else(|| name.strip_prefix("mcp__olem."))
-        .unwrap_or(name);
     let cmd = match name {
-        "olem_explore" | "olem_impact" | "olem_apply" | "olem_verify" | "olem_code_mode" => {
-            return Some(Call::Mcp);
-        }
         "Read" | "read" | "read_file" => return Some(Call::Native("read")),
         "Grep" | "Glob" | "grep" | "find" => return Some(Call::Native("search")),
         "exec_command" => args["cmd"].as_str()?,
@@ -448,6 +481,36 @@ mod tests {
                 .unwrap()
                 .contains("not-persisted")
         );
+    }
+
+    #[test]
+    fn magpie_counts_only_olems_tools_and_uses_the_nested_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = olem_proto::discover_repo(tmp.path());
+        let mut report = Discovery::new(&repo, parse_iso8601_utc_secs(WHEN).unwrap());
+        let mut session = report.session(JsonlHost::Claude, 0).unwrap();
+        let event = json!({
+            "type":"assistant", "timestamp":WHEN, "cwd":repo.worktree_root,
+            "message":{"content":[
+                {"type":"tool_use", "name":"olem__olem_explore", "input":{}},
+                {"type":"tool_use", "name":"mcp__magpie__olem__olem_impact", "input":{}},
+                {"type":"tool_use", "name":"mcp__magpie.olem__olem_verify", "input":{}},
+                {"type":"tool_use", "name":"mcp__magpie__call_tool", "input":{
+                    "name":"olem__olem_apply", "arguments":{"cwd":repo.worktree_root}}},
+                {"type":"tool_use", "name":"mcp__magpie__call_tool", "input":{
+                    "name":"olem__olem_apply", "arguments":{"cwd":tmp.path().parent()}}},
+                {"type":"tool_use", "name":"mcp__magpie.call_tool", "input":{
+                    "name":"olem__olem_apply", "arguments":json!({"cwd":tmp.path().parent()}).to_string()}},
+                {"type":"tool_use", "name":"mcp__magpie__other__olem_explore", "input":{}},
+                {"type":"tool_use", "name":"mcp__magpie__olem__read", "input":{}},
+                {"type":"tool_use", "name":"mcp__magpie__find_tools", "input":{"query":"olem"}}
+            ]}
+        });
+        session.observe(&event);
+        session.commit();
+        let found = &report.hosts["claude"];
+        assert_eq!(found.direct_olem_calls, 4);
+        assert!(found.native_candidates.is_empty());
     }
 
     #[test]

@@ -725,7 +725,12 @@ struct JsonlCache {
     guards: [String; 2],
     committed: TokenUsage,
     terminal: TokenUsage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // 旧版未统计 Magpie 转发的工具。只重算调用分类，保留实测用量缓存。
+    #[serde(
+        default,
+        rename = "discovery_v2",
+        skip_serializing_if = "Option::is_none"
+    )]
     discovery: Option<discover::CachedCoverage>,
 }
 

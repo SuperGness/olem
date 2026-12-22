@@ -25,6 +25,10 @@ pub struct HostHealth {
     pub host: String,
     pub detected: bool,
     pub global_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_policy: Option<olem_host::InstallPolicy>,
     pub workspace_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules_version: Option<String>,
@@ -254,13 +258,20 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         let detected = info.detected || ws_cfg;
         let mut advisories = Vec::new();
         let mut policy = None;
+        let mut global_policy = None;
         for (local, dir, repair) in [(true, &ws_dir, "install"), (false, &global_dir, "setup")] {
             match installer::installation(dir) {
-                Ok(Some(saved)) if local == ws_cfg => {
-                    version = Some(saved.version);
-                    policy = Some(saved.policy);
+                Ok(Some(saved)) => {
+                    // 全局接入的默认值必须独立于项目覆盖的规则。
+                    if !local && global_cfg {
+                        global_policy = Some(saved.policy);
+                    }
+                    if local == ws_cfg {
+                        version = Some(saved.version);
+                        policy = Some(saved.policy);
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(err) => {
                     settings_healthy = false;
                     advisories.push(format!(
@@ -370,6 +381,8 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             host: id.into(),
             detected,
             global_configured: global_cfg,
+            global_mode: info.configured_mode,
+            global_policy,
             workspace_configured: ws_cfg,
             policy,
             rules_version: version,
@@ -623,6 +636,16 @@ mod tests {
             fs::create_dir_all(codex).unwrap();
             fs::write(codex.join("config.toml"), mcp).unwrap();
         }
+        for (dir, mode, rules) in [
+            (&gp.codex_dir, "lite", "prefer"),
+            (&local, "ultra", "strict"),
+        ] {
+            fs::write(
+                dir.join("olem-install.json"),
+                serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "mode": mode, "rules": rules, "rewrite": false}).to_string(),
+            )
+            .unwrap();
+        }
         let session = r#"[[hooks.SessionStart]]
 [[hooks.SessionStart.hooks]]
 type = "command"
@@ -632,6 +655,9 @@ command = "olem hook session-start --host codex"
         let report = run_doctor(&ws, Some(gp.clone())).await.unwrap();
         let codex = report.hosts.iter().find(|h| h.host == "codex").unwrap();
         assert!(codex.global_configured && codex.workspace_configured);
+        assert_eq!(codex.global_mode.as_deref(), Some("lite"));
+        assert_eq!(codex.global_policy.unwrap().rules.as_str(), "prefer");
+        assert_eq!(codex.policy.unwrap().rules.as_str(), "strict");
         assert!(!report.healthy);
         assert!(
             codex
