@@ -166,7 +166,7 @@ impl FileUpdate {
 }
 
 #[derive(Default)]
-pub(crate) struct ConfigTransaction {
+pub struct ConfigTransaction {
     updates: Vec<FileUpdate>,
 }
 
@@ -179,35 +179,52 @@ impl ConfigTransaction {
         });
     }
     pub(super) fn write(&mut self, file: ConfigFile, content: impl Into<Vec<u8>>) -> Result<()> {
-        self.stage(file, Some(content.into()), true)
+        self.stage(file, Some(content.into()), None)
     }
     pub(super) fn delete(&mut self, file: ConfigFile) -> Result<()> {
-        self.stage(file, None, true)
+        self.stage(file, None, None)
     }
 
     pub(crate) fn write_preserving_backup(
         &mut self,
         file: ConfigFile,
         updated: String,
-    ) -> Result<()> {
-        self.stage(file, Some(updated.into_bytes()), false)
+    ) -> Result<PathBuf> {
+        let mut path = file.backup_path();
+        if path.try_exists()? || path.is_symlink() {
+            let mut name = file.path.as_os_str().to_owned();
+            name.push(format!(
+                ".{}.olem.bak",
+                olem_proto::next_unique_id("conflict")
+            ));
+            path = name.into();
+        }
+        let backup = ConfigFile::read(path.clone())?;
+        ensure!(
+            !backup.exists() && backup.snapshot.symlink.is_none(),
+            "backup already exists at {}",
+            path.display()
+        );
+        self.stage(file, Some(updated.into_bytes()), Some(backup))?;
+        Ok(path)
     }
 
     fn stage(
         &mut self,
         file: ConfigFile,
         updated: Option<Vec<u8>>,
-        replace_backup: bool,
+        backup: Option<ConfigFile>,
     ) -> Result<()> {
         let permissions = if let Some(original) = &file.snapshot.contents {
-            let backup = ConfigFile::read(file.backup_path())?;
-            if replace_backup || backup.snapshot.contents.is_none() {
-                self.updates.push(FileUpdate {
-                    file: backup,
-                    updated: Some(original.bytes.clone()),
-                    permissions: Some(original.permissions.clone()),
-                });
-            }
+            let backup = match backup {
+                Some(backup) => backup,
+                None => ConfigFile::read(file.backup_path())?,
+            };
+            self.updates.push(FileUpdate {
+                file: backup,
+                updated: Some(original.bytes.clone()),
+                permissions: Some(original.permissions.clone()),
+            });
             Some(original.permissions.clone())
         } else {
             None
@@ -227,7 +244,37 @@ impl ConfigTransaction {
         self.commit_then(|| Ok(()))
     }
 
-    pub(crate) fn commit_then<T>(self, finish: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// Publish output prepared by another CLI version only if its input is still current.
+    pub fn stage_checked(
+        &mut self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        updated: Option<Vec<u8>>,
+        backup: bool,
+    ) -> Result<()> {
+        let file = ConfigFile::read(path.to_owned())?;
+        let original = file.snapshot.contents.as_ref();
+        ensure!(
+            original.map(|c| c.bytes.as_slice()) == expected,
+            "configuration changed since preview: {}",
+            path.display()
+        );
+        if updated.as_deref() == expected {
+            return Ok(());
+        }
+        if backup {
+            return self.stage(file, updated, None);
+        }
+        let permissions = original.map(|c| c.permissions.clone());
+        self.updates.push(FileUpdate {
+            file,
+            updated,
+            permissions,
+        });
+        Ok(())
+    }
+
+    pub fn commit_then<T>(self, finish: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut applied = Vec::new();
         let mut created_dirs = Vec::new();
         let result = self

@@ -23,10 +23,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 mod callers;
+mod daily;
 use callers::CallerSummaries;
 pub use callers::{CachedCallGraph, StoredCallers};
+pub use daily::{DailyTelemetry, DailyToolTotals};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 6;
+pub const CURRENT_SCHEMA_VERSION: i32 = 7;
 
 const SPILL_CHUNK_TARGET_BYTES: usize = 1200;
 /// One returned spill page. Both byte columns hold its unchanged payload length.
@@ -1970,6 +1972,9 @@ fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
              INSERT INTO spill_fts_trigram(spill_fts_trigram) VALUES ('rebuild');",
         )
         .context("failed to migrate SQLite schema to v5 CSR + trigram FTS")?;
+    }
+    if user_ver < 7 {
+        daily::install(&tx).context("failed to migrate daily telemetry to v7")?;
     }
     if user_ver < CURRENT_SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;

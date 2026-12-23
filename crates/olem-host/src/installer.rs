@@ -20,7 +20,8 @@ mod transaction_tests;
 
 use hooks::{codex_mcp_command, plan_codex_hooks, remove_codex_hooks_file, remove_olem_hooks};
 pub use hooks::{has_claude_bash_hook, missing_claude_hooks, missing_codex_hooks};
-pub(crate) use transaction::{ConfigFile, ConfigTransaction};
+pub(crate) use transaction::ConfigFile;
+pub use transaction::ConfigTransaction;
 
 pub const CLAUDE_BLOCK_START: &str = "<!-- OLEM_MANAGED_START -->";
 pub const CLAUDE_BLOCK_END: &str = "<!-- OLEM_MANAGED_END -->";
@@ -1121,6 +1122,26 @@ fn prepend_windows_path_entry(
     }
 }
 
+#[cfg(any(windows, test))]
+fn prioritize_path_entry(
+    existing: Option<&str>,
+    target_dir: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let Some(raw) = existing else {
+        return prepend_windows_path_entry(None, target_dir, lookup);
+    };
+    if windows_path_contains_dir(raw.split(';').next().unwrap(), target_dir, lookup) {
+        return None;
+    }
+    let remaining = raw
+        .split(';')
+        .filter(|s| !windows_path_contains_dir(s, target_dir, lookup))
+        .collect::<Vec<_>>()
+        .join(";");
+    prepend_windows_path_entry(Some(&remaining), target_dir, lookup)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_env_truthy_str(raw: Option<&str>) -> bool {
     raw.map(|v| v.trim().to_ascii_lowercase())
@@ -1289,7 +1310,11 @@ mod win_user_path {
         ADDED.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
-    pub fn ensure_dir_in_user_path(dir: &Path, dry_run: bool) -> Result<UserPathRegistration> {
+    pub fn ensure_dir_in_user_path(
+        dir: &Path,
+        dry_run: bool,
+        first: bool,
+    ) -> Result<UserPathRegistration> {
         let clean = olem_proto::strip_windows_verbatim_prefix(dir.to_path_buf());
         let no_update = std::env::var("OLEM_NO_PATH_UPDATE").ok();
         let temp_dir = std::env::temp_dir();
@@ -1304,9 +1329,10 @@ mod win_user_path {
         }
 
         let norm_key = normalize_windows_path_entry(&clean.to_string_lossy()).to_ascii_lowercase();
-        if process_added_dirs()
-            .lock()
-            .is_ok_and(|set| set.contains(&norm_key))
+        if !first
+            && process_added_dirs()
+                .lock()
+                .is_ok_and(|set| set.contains(&norm_key))
         {
             return Ok(UserPathRegistration::Added);
         }
@@ -1339,9 +1365,12 @@ mod win_user_path {
         let _guard = RegKeyGuard(hkey);
 
         let (existing, existing_type) = read_reg_path(hkey)?;
-        let Some(new_path) =
+        let next = if first {
+            prioritize_path_entry(existing.as_deref(), &dir_str, &env_lookup_ci)
+        } else {
             prepend_windows_path_entry(existing.as_deref(), &dir_str, &env_lookup_ci)
-        else {
+        };
+        let Some(new_path) = next else {
             return Ok(UserPathRegistration::AlreadyPresent);
         };
 
@@ -1391,6 +1420,12 @@ mod win_user_path {
         }
         Ok(UserPathRegistration::Added)
     }
+}
+
+/// Give an explicitly selected desktop installation precedence over other user installs.
+#[cfg(windows)]
+pub fn prioritize_windows_user_path(dir: &Path) -> Result<bool> {
+    Ok(win_user_path::ensure_dir_in_user_path(dir, false, true)? != UserPathRegistration::Skipped)
 }
 
 pub fn is_dir_in_windows_user_path(dir: &Path) -> bool {
@@ -1508,7 +1543,7 @@ fn record_user_path_guidance(
         } else {
             String::new()
         };
-        match win_user_path::ensure_dir_in_user_path(bin_install_dir, dry_run) {
+        match win_user_path::ensure_dir_in_user_path(bin_install_dir, dry_run, false) {
             Ok(UserPathRegistration::Added) => {
                 if dry_run {
                     warnings.push(format!(
@@ -3292,6 +3327,17 @@ mod path_and_staging_tests {
             _ => None,
         };
         let target = r"C:\Users\HappyBoy\AppData\Local\olem\bin";
+
+        let existing = r"C:\other;%LOCALAPPDATA%\olem\bin;%USERPROFILE%\.cargo\bin";
+        let prioritized = prioritize_path_entry(Some(existing), target, &lookup).unwrap();
+        assert_eq!(
+            prioritized,
+            format!(r"{target};C:\other;%USERPROFILE%\.cargo\bin")
+        );
+        assert_eq!(
+            prioritize_path_entry(Some(&prioritized), target, &lookup),
+            None
+        );
 
         // Missing or empty PATH -> creates clean entry
         assert_eq!(

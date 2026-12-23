@@ -14,7 +14,7 @@
 [![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-64748B)](LICENSE)
 
-[官网与交互式实测面板](https://olemer.com) · [第一次使用](#第一次使用) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [测试方案](docs/benchmark.md)
+[官网与交互式实测面板](https://olemer.com) · [Olem Desktop](crates/olem-desktop/README.md) · [第一次使用](#第一次使用) · [设计定位](#设计定位) · [核心工作流](#核心工作流) · [A/B 实测](#ab-实测结果) · [MCP 工具集](#mcp-工具集与上下文防火墙) · [系统架构](#系统架构) · [快速开始](#快速开始) · [测试方案](docs/benchmark.md)
 
 </div>
 
@@ -456,7 +456,7 @@ Magpie 还会通过 `--global --projects-stdin` 传入资源库中的项目目�
 
 `net_saved_bytes = total_saved_bytes - expanded_log_bytes - spill_read_bytes`，结果可以为负。`estimated.net_saved_tokens` 按每 4 字节约 1 个 Token 估算，金额也属于估算。全局先汇总字节再换算，结果和各项目分别取整后相加可能略有差异。宿主报告的 Token 用量单独列在 `measured`，范围是所扫描的宿主日志，不受项目筛选或 7 天窗口限制。
 
-`--discover` 筛选最近 7 天内 Claude Code、Codex CLI 和 Pi 的工具请求。默认只统计当前工作树。全局模式在同一轮日志扫描中把每个请求归到最近的已知项目根目录，遇到未登记的嵌套 Git 仓库时不会计入上级项目。`unmatched_workspace` 记录未匹配到已知项目的请求数。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
+`--discover` 筛选最近 7 天内 Claude Code、Codex CLI、Pi、Antigravity 和 DeepSeek Harness 的工具请求。默认只统计当前工作树。全局模式在同一轮日志扫描中把每个请求归到最近的已知项目根目录，遇到未登记的嵌套 Git 仓库时不会计入上级项目。`unmatched_workspace` 记录未匹配到已知项目的请求数。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
 
 Antigravity 只统计对话回退后保留的模型请求，排除检查点。DeepSeek Harness 从 `sessions/` 下的 `.jsonl` 和 `.jsonl.zstd` 文件读取 `tool/call`。缺少工作目录或时间的请求分别计入 `missing_workspace` 和 `missing_timestamp`，不参与占比计算。
 

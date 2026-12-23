@@ -1,0 +1,713 @@
+use super::*;
+use chrono::Days;
+use cpui::{App, Context, Offscreen, TitleBarInsets};
+use olem_desktop::{
+    manager::{Host, Program, Release, Settings},
+    usage::{LocalOlemGain, Snapshot},
+};
+use std::sync::Arc;
+
+struct Harness(Desktop);
+impl App for Harness {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.0.draw(ui)
+    }
+}
+fn fixture() -> Report {
+    let mut r = Snapshot::default()
+        .report(Period::default().range(None).unwrap())
+        .unwrap();
+    let totals = |n: i128| Totals {
+        calls: Some(10),
+        by_host: [
+            ("claude".into(), 4),
+            ("codex".into(), 3),
+            ("agy".into(), 1),
+            ("dsh".into(), 1),
+            ("pi".into(), 1),
+        ]
+        .into(),
+        savings_coverage: Coverage::Complete,
+        calls_coverage: Coverage::Complete,
+        net_saved_tokens: Some(n),
+        ..Default::default()
+    };
+    r.daily = (0..=(r.end - r.start).num_days() as u64)
+        .map(|d| Day {
+            date: r.start + Days::new(d),
+            totals: totals(5900 + ((d * 2373 + d * d * 93) % 8300) as i128),
+        })
+        .collect();
+    let total = r
+        .daily
+        .iter()
+        .map(|d| d.totals.net_saved_tokens.unwrap())
+        .sum::<i128>();
+    r.tools = [
+        ("olem_explore", 298, Some(total - 42366)),
+        ("olem_verify", 105, Some(42366)),
+        ("olem_apply", 80, None),
+        ("olem_impact", 48, None),
+        ("olem_code_mode", 29, None),
+    ]
+    .into_iter()
+    .map(|(name, n, saved)| olem_desktop::usage::ToolUsage {
+        name: name.into(),
+        calls: Some(n),
+        net_saved_tokens: saved,
+        net_saved_bytes: saved.map(|x| x * 4),
+        by_host: Default::default(),
+    })
+    .collect();
+    r.totals = totals(total);
+    r.totals.calls = Some(560);
+    for v in r.totals.by_host.values_mut() {
+        *v *= 56
+    }
+    r.totals.local = Some(LocalOlemGain {
+        duplicate_read_saved_bytes: 318_420,
+        log_saved_bytes: 286_304,
+        expanded_log_bytes: 41_260,
+        spill_read_bytes: 9_872,
+        net_saved_bytes: total * 4,
+        ..Default::default()
+    });
+    r.previous = Some(totals(115000));
+    r
+}
+fn save(target: &Offscreen, name: &str, w: u32, h: u32) {
+    let Some(dir) = std::env::var_os("OLEM_DESKTOP_RENDER_DIR") else {
+        return;
+    };
+    let img = target.snapshot();
+    let file =
+        std::fs::File::create(std::path::PathBuf::from(dir).join(format!("{name}.png"))).unwrap();
+    let mut png = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    png.set_color(png::ColorType::Rgb);
+    png.set_depth(png::BitDepth::Eight);
+    let rgb: Vec<_> = img
+        .pixels
+        .iter()
+        .flat_map(|&v| [(v >> 16) as u8, (v >> 8) as u8, v as u8])
+        .collect();
+    png.write_header().unwrap().write_image_data(&rgb).unwrap();
+}
+fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut Harness, at: (f32, f32)) {
+    ctx.input.pointer = Some(at);
+    ctx.frame(target, app);
+    ctx.input.pressed = true;
+    ctx.frame(target, app);
+    ctx.input.released = true;
+    ctx.frame(target, app);
+    ctx.frame(target, app);
+}
+fn populate(d: &mut Desktop) {
+    d.overview = Some(Arc::new(fixture()));
+    d.report = d.overview.clone();
+    d.today = Some(11_842);
+    d.history_bytes = Some(Ok(1_500_000));
+    d.state.active = Some("0.1.16".into());
+    d.state.binary = "/temp/.local/bin/olem".into();
+    d.state.local.push(Program {
+        version: "0.1.16".into(),
+        path: d.state.binary.clone(),
+        source: "GitHub Releases".into(),
+    });
+    d.releases = Some(vec![Release {
+        version: "0.1.16".into(),
+        prerelease: false,
+        published_at: None,
+    }]);
+    for (id, name, version) in [
+        ("claude", "Claude Code", "2.1.346"),
+        ("codex", "Codex CLI", "0.177.4"),
+        ("agy", "Google Antigravity", "2.43.0"),
+        ("dsh", "DeepSeek Harness", "0.3.0-rc.3"),
+        ("pi", "Pi Coding Agent", "1.9.0"),
+    ] {
+        d.state.hosts.push(Host {
+            id,
+            name,
+            detected: true,
+            configured: id != "pi",
+            magpie: id == "claude",
+            magpie_project: false,
+            read_only: id == "claude",
+            settings: Settings::default(),
+            installation: Some(olem_desktop::manager::HostInstallation {
+                path: PathBuf::from("/temp/bin").join(id),
+                version: Ok(version.into()),
+            }),
+            olem_version: (id != "pi").then(|| "0.1.16".into()),
+            command: None,
+            issues: Vec::new(),
+            conflicts: Default::default(),
+        })
+    }
+}
+
+#[test]
+fn health_summarizes_conflicting_plugins_and_failed_checks() {
+    use olem_desktop::manager::Diagnostic;
+    use olem_host::{ConflictSeverity, DetectedConflict};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.page = Page::Health;
+    let t = Palette::new(false);
+    assert_eq!(app.0.health_status(t).2, "配置正常");
+    app.0.state.diagnostics = vec![
+        Diagnostic {
+            label: "终端命令",
+            result: Ok("与所选 CLI 路径一致".into()),
+        },
+        Diagnostic {
+            label: "守护进程",
+            result: Err("守护进程检查超时，请稍后重试".into()),
+        },
+    ];
+    assert_eq!(app.0.health_status(t).2, "1 项需关注");
+    for h in &mut app.0.state.hosts {
+        h.configured = matches!(h.id, "agy" | "dsh");
+        if h.configured {
+            h.command = Some(app.0.state.binary.clone());
+        }
+        if h.id == "agy" {
+            for (plugin_id, kind, path) in [
+                ("agy-fast", "agy_plugin", "antigravity/plugins/agy-fast"),
+                ("codegraph", "mcp_server", "antigravity/mcp_config.json"),
+                ("codegraph", "managed_rule", "GEMINI.md"),
+            ] {
+                h.conflicts
+                    .entry(plugin_id)
+                    .or_default()
+                    .push(DetectedConflict {
+                        host: h.id,
+                        plugin_id,
+                        scope: "global",
+                        server_key: None,
+                        severity: ConflictSeverity::HardConflict,
+                        config_path: PathBuf::from("/temp/.gemini").join(path),
+                        kind,
+                        estimated_turn1_tokens: 0,
+                        summary: String::new(),
+                    });
+            }
+        }
+    }
+    assert_eq!(app.0.health_status(t).2, "3 项需关注");
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 2.).unwrap();
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "HealthFailed", 1440, 1600);
+    app.0.state.diagnostics[1].result = Ok("已检查 3 个工作树，1 个守护进程正在运行".into());
+    assert_eq!(app.0.health_status(t).2, "2 项插件冲突");
+    ctx.frame(&mut target, &mut app);
+    save(&target, "HealthConflicts", 1440, 1600);
+    ctx.set_system_dark(true);
+    let mut narrow = Offscreen::new(640., 600., 2.).unwrap();
+    for _ in 0..24 {
+        ctx.frame(&mut narrow, &mut app);
+    }
+    assert!(ctx.theme().is_dark());
+    save(&narrow, "HealthDark", 1280, 1200);
+    click(&mut ctx, &mut narrow, &mut app, (560., 200.));
+    assert_eq!(app.0.page, Page::Hosts);
+}
+
+#[test]
+fn desktop_pages_render_and_navigate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 1.).unwrap();
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "Fresh", 720, 800);
+    populate(&mut app.0);
+    for page in [
+        Page::Home,
+        Page::Usage,
+        Page::Hosts,
+        Page::Versions,
+        Page::Health,
+        Page::Preferences,
+    ] {
+        app.0.page = page;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pointer = Some((430., 560.));
+        ctx.frame(&mut target, &mut app);
+        save(&target, &format!("{page:?}"), 720, 800);
+        if page == Page::Hosts {
+            let tree = ctx.accessibility();
+            let labels: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.value()).collect();
+            for version in ["v2.1.346", "v0.177.4", "v2.43.0", "v0.3.0-rc.3", "v1.9.0"] {
+                assert!(
+                    labels.contains(&version),
+                    "{version} missing from {labels:?}"
+                );
+            }
+            assert!(!labels.contains(&"v0.1.16"));
+            assert!(
+                tree.nodes
+                    .iter()
+                    .all(|(_, n)| n.label() != Some("一键接入"))
+            );
+        }
+    }
+    let mut tall = Offscreen::new(720., 1560., 1.).unwrap();
+    app.0.page = Page::Usage;
+    for _ in 0..2 {
+        ctx.frame(&mut tall, &mut app);
+    }
+    save(&tall, "UsageFull", 720, 1560);
+
+    app.0.page = Page::Home;
+    ctx.frame(&mut target, &mut app);
+    click(&mut ctx, &mut target, &mut app, (110., 112.));
+    assert_eq!(app.0.page, Page::Versions);
+    click(&mut ctx, &mut target, &mut app, (41., 30.));
+    assert_eq!(app.0.page, Page::Home);
+    click(&mut ctx, &mut target, &mut app, (500., 112.));
+    assert_eq!(app.0.page, Page::Health);
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.keys.clear();
+    assert_eq!(app.0.page, Page::Home);
+    click(&mut ctx, &mut target, &mut app, (120., 250.));
+    assert_eq!(app.0.page, Page::Hosts);
+    ctx.input.back = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.input.back = false;
+    assert_eq!(app.0.page, Page::Home);
+    click(&mut ctx, &mut target, &mut app, (642., 445.));
+    assert_eq!(app.0.page, Page::Usage);
+    ctx.input.shortcuts.push(Shortcut::command(','));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.shortcuts.clear();
+    assert_eq!(app.0.page, Page::Preferences);
+    ctx.input.shortcuts.push(Shortcut::command('['));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.shortcuts.clear();
+    assert_eq!(app.0.page, Page::Home);
+
+    ctx.input.pointer = None;
+    ctx.set_system_dark(true);
+    ctx.set_title_bar_insets(TitleBarInsets::new(78., 0., 28.));
+    app.0.state.hosts[1]
+        .issues
+        .push("钩子指向的程序不存在".into());
+    let mut target = Offscreen::new(640., 600., 2.).unwrap();
+    for _ in 0..24 {
+        ctx.frame(&mut target, &mut app);
+    }
+    assert!(ctx.theme().is_dark());
+    save(&target, "Dark", 1280, 1200);
+    assert!(
+        target
+            .snapshot()
+            .pixels
+            .iter()
+            .any(|&v| v & 0xffffff == 0x101417)
+    );
+    for (page, name) in [(Page::Hosts, "DarkHosts"), (Page::Usage, "DarkUsage")] {
+        app.0.page = page;
+        app.0.period = Period::Custom;
+        app.0.custom = cpui::Date::new(2026, 12, 10).zip(cpui::Date::new(2026, 12, 23));
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut app);
+        }
+        save(&target, name, 1280, 1200);
+    }
+    app.0.page = Page::Home;
+    app.0.overview = Some(Arc::new(
+        Snapshot::default()
+            .report(Period::Week.range(None).unwrap())
+            .unwrap(),
+    ));
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "Empty", 1280, 1200);
+}
+#[test]
+fn home_shows_a_week_and_connected_hosts_then_offers_detected_hosts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    assert!(app.0.period == Period::Week);
+    assert_eq!(app.0.overview.as_ref().unwrap().daily.len(), 7);
+    for h in &mut app.0.state.hosts {
+        h.configured = matches!(h.id, "agy" | "dsh");
+        h.magpie = false;
+        h.read_only = false;
+        h.detected = h.id != "pi";
+    }
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 1.).unwrap();
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "HomeTwoHosts", 720, 800);
+    let tree = ctx.accessibility();
+    assert!(
+        tree.nodes
+            .iter()
+            .all(|(_, n)| !matches!(n.label(), Some("一键接入" | "统计周期")))
+    );
+    let before = target.snapshot().pixels.clone();
+    app.0.period = Period::Month;
+    app.0.report = Some(Arc::new(
+        Snapshot::default()
+            .report(Period::Month.range(None).unwrap())
+            .unwrap(),
+    ));
+    ctx.frame(&mut target, &mut app);
+    assert!(target.snapshot().pixels == before);
+    let is_host = |s: &str| app.0.state.hosts.iter().any(|h| reports::host(h.id) == s);
+    let labels: Vec<_> = tree
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .filter(|s| is_host(s) || *s == "接入宿主")
+        .collect();
+    assert_eq!(labels, ["Antigravity", "DeepSeek Harness", "接入宿主"]);
+    let (_, button) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("接入宿主"))
+        .unwrap();
+    let add = button.bounds().unwrap();
+    let point = ((add.x0 + add.x1) as f32 / 2., (add.y0 + add.y1) as f32 / 2.);
+    click(&mut ctx, &mut target, &mut app, point);
+    save(&target, "ConnectMenu", 720, 800);
+    let menu = ctx.accessibility();
+    let choices: Vec<_> = menu
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label())
+        .filter(|s| matches!(*s, "Claude Code" | "Codex" | "Pi"))
+        .collect();
+    assert_eq!(choices, ["Claude Code", "Codex"]);
+    assert_eq!(app.0.page, Page::Home);
+}
+#[test]
+fn usage_hides_hosts_without_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.page = Page::Usage;
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 1560., 1.).unwrap();
+    let mut render = |app: &mut Harness, report: &Report, name: &str| {
+        app.0.report = Some(Arc::new(report.clone()));
+        for _ in 0..2 {
+            ctx.frame(&mut target, app);
+        }
+        save(&target, name, 720, 1560);
+        target.snapshot().pixels.clone()
+    };
+    let mut report = fixture();
+    let full = render(&mut app, &report, "UsageHosts");
+    report.totals.by_host.remove("claude");
+    report.totals.by_host.remove("pi");
+    report.totals.calls = Some(280);
+    let trimmed = render(&mut app, &report, "UsageTrimmed");
+    assert!(full != trimmed);
+
+    report.totals.by_host.insert("pi".into(), 0);
+    assert!(trimmed == render(&mut app, &report, "UsageTrimmed"));
+
+    report.totals.by_host.clear();
+    report.totals.calls = None;
+    assert!(trimmed != render(&mut app, &report, "UsageNoHosts"));
+}
+#[test]
+fn refresh_spins_then_confirms_for_one_second() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 1.).unwrap();
+    let start = std::time::Instant::now();
+    let mut frame = |app: &mut Harness, ms: u64, name: &str| {
+        ctx.input.time = Some(start + Duration::from_millis(ms));
+        let out = ctx.frame(&mut target, app);
+        save(&target, name, 720, 800);
+        out
+    };
+    let idle = frame(&mut app, 0, "RefreshIdle");
+    assert!(!idle.repaint);
+
+    app.0.busy = Some("正在检测本机程序和全局配置");
+    app.0.loading = true;
+    app.0.job = Some(Action::Scan);
+    app.0.progress = Progress::Running;
+    assert!(frame(&mut app, 100, "Refreshing").repaint);
+    assert_eq!(app.0.progress, Progress::Running);
+    app.0.busy = None;
+    assert!(frame(&mut app, 200, "Refreshing").repaint);
+    assert_eq!(app.0.progress, Progress::Running);
+
+    app.0.loading = false;
+    let done = frame(&mut app, 300, "Refreshed");
+    assert_eq!(app.0.progress, Progress::Done(Duration::from_millis(1300)));
+    assert_eq!(done.wake, Some(start + Duration::from_millis(1300)));
+    frame(&mut app, 1200, "Refreshed");
+    assert!(matches!(app.0.progress, Progress::Done(_)));
+    frame(&mut app, 1300, "RefreshIdle");
+    assert_eq!(app.0.progress, Progress::Idle);
+
+    app.0.progress = Progress::Running;
+    app.0.error("统计读取失败。");
+    frame(&mut app, 1400, "RefreshFailed");
+    assert_eq!(app.0.progress, Progress::Idle);
+}
+#[test]
+fn actions_report_progress_without_moving_the_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.releases.as_mut().unwrap().insert(
+        0,
+        Release {
+            version: "0.1.17".into(),
+            prerelease: false,
+            published_at: None,
+        },
+    );
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 1.).unwrap();
+    let start = std::time::Instant::now();
+    // 取卡片左边缘内侧的一列像素，卡片上下移动时这一列会变化。
+    let mut frame = |app: &mut Harness, ms: u64, name: &str| {
+        ctx.input.time = Some(start + Duration::from_millis(ms));
+        let out = ctx.frame(&mut target, app);
+        save(&target, name, 720, 800);
+        let edge: Vec<u32> = target
+            .snapshot()
+            .pixels
+            .iter()
+            .skip(26)
+            .step_by(720)
+            .copied()
+            .collect();
+        (out, edge)
+    };
+    let connect = |id| Action::Host(id, Some(Settings::default()));
+    let apply = "正在检查并应用全局配置";
+    let cases = [
+        ("HomeConnect", Page::Home, connect("pi"), apply),
+        ("HostsConnect", Page::Hosts, connect("pi"), apply),
+        ("HostsReconnect", Page::Hosts, connect("codex"), apply),
+        ("HostsUnlink", Page::Hosts, Action::Host("agy", None), apply),
+        (
+            "VersionsReleases",
+            Page::Versions,
+            Action::Releases,
+            "正在读取官方版本列表",
+        ),
+        (
+            "VersionsDownload",
+            Page::Versions,
+            Action::Download("0.1.17".into()),
+            "正在下载并校验程序",
+        ),
+        (
+            "HealthDiagnostics",
+            Page::Health,
+            Action::Diagnostics,
+            "正在检查终端、宿主和守护进程",
+        ),
+    ];
+    let mut ms = 0;
+    for (name, page, action, label) in cases {
+        app.0.page = page;
+        frame(&mut app, ms, name);
+        let (idle, before) = frame(&mut app, ms, name);
+        assert!(!idle.repaint, "{name}");
+        assert!(before.iter().any(|&v| v != before[0]), "{name}");
+
+        app.0.busy = Some(label);
+        app.0.job = Some(action);
+        app.0.progress = Progress::Running;
+        let (busy, during) = frame(&mut app, ms + 100, &format!("{name}Busy"));
+        assert!(busy.repaint, "{name}");
+        assert!(before == during, "{name} 执行时页面发生了移动");
+
+        app.0.busy = None;
+        let (done, after) = frame(&mut app, ms + 200, &format!("{name}Done"));
+        let until = Duration::from_millis(ms + 1200);
+        assert_eq!(app.0.progress, Progress::Done(until), "{name}");
+        assert_eq!(done.wake, Some(start + until), "{name}");
+        assert!(before == after, "{name} 完成时页面发生了移动");
+
+        let (_, restored) = frame(&mut app, ms + 1200, name);
+        assert_eq!(app.0.progress, Progress::Idle, "{name}");
+        assert!(before == restored, "{name}");
+        ms += 2000;
+    }
+
+    app.0.busy = Some(apply);
+    app.0.progress = Progress::Running;
+    frame(&mut app, ms, "HealthDiagnostics");
+    app.0.busy = None;
+    app.0.confirm(Confirmation::Remove("0.1.15".into()));
+    frame(&mut app, ms + 100, "HealthDiagnostics");
+    assert_eq!(app.0.progress, Progress::Idle);
+
+    let path = |s: &str| std::path::PathBuf::from(s);
+    assert!(connect("pi").same(&Action::Host("pi", Some(Settings::default()))));
+    assert!(!connect("pi").same(&Action::Host("pi", None)));
+    assert!(!connect("pi").same(&connect("codex")));
+    assert!(Action::Import(path("a")).same(&Action::Import(path("b"))));
+    assert!(!Action::Use(path("a")).same(&Action::Use(path("b"))));
+}
+#[test]
+fn host_settings_edit_a_draft_until_saved() {
+    use olem_desktop::manager::{OlemMode, RulePolicy};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.page = Page::Hosts;
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 2.).unwrap();
+    let start = std::time::Instant::now();
+    let settle = |ctx: &mut Context, target: &mut Offscreen, app: &mut Harness, ms: u64| {
+        ctx.input.time = Some(start + Duration::from_millis(ms));
+        for _ in 0..3 {
+            ctx.frame(target, app);
+        }
+    };
+    app.0.editing = Some(("dsh", Settings::default()));
+    settle(&mut ctx, &mut target, &mut app, 0);
+    save(&target, "HostSettings", 1440, 1600);
+    let labels: Vec<_> = ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    assert!(labels.iter().any(|s| s == "工作流规则"));
+    assert!(labels.iter().all(|s| s != "命令改写"));
+
+    app.0.editing = Some(("pi", Settings::default()));
+    settle(&mut ctx, &mut target, &mut app, 1000);
+    save(&target, "HostSettingsRewrite", 1440, 1600);
+    for (i, label) in ["精简工具", "严格执行", "命令改写"].into_iter().enumerate() {
+        let tree = ctx.accessibility();
+        // 开关排在同名标题之后。
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .rfind(|(_, n)| n.label() == Some(label))
+            .unwrap();
+        let b = node.bounds().unwrap();
+        let point = ((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.);
+        ctx.input.time = Some(start + Duration::from_millis(2000 + i as u64 * 1000));
+        click(&mut ctx, &mut target, &mut app, point);
+    }
+    let changed = Settings {
+        mode: OlemMode::Lite,
+        rules: RulePolicy::Strict,
+        rewrite: true,
+    };
+    assert_eq!(app.0.editing, Some(("pi", changed)));
+    assert_eq!(app.0.state.hosts[4].settings, Settings::default());
+    ctx.input.pointer = None;
+    settle(&mut ctx, &mut target, &mut app, 6000);
+    save(&target, "HostSettingsChanged", 1440, 1600);
+
+    ctx.set_system_dark(true);
+    for i in 0..24 {
+        ctx.input.time = Some(start + Duration::from_millis(7000 + i * 100));
+        ctx.frame(&mut target, &mut app);
+    }
+    assert!(ctx.theme().is_dark());
+    save(&target, "HostSettingsDark", 1440, 1600);
+}
+#[test]
+fn export_preserves_filter_dates_and_missing_values() {
+    let mut report = fixture();
+    report.tools[0].net_saved_tokens = None;
+    report.tools[0].by_host = [("agy".into(), 142), ("dsh".into(), 2)].into();
+    let s = reports::csv(&report);
+    assert!(
+        s.lines()
+            .next()
+            .unwrap()
+            .ends_with("Antigravity,DeepSeek Harness")
+    );
+    assert!(s.lines().nth(1).unwrap().ends_with(",142,2"));
+    assert!(s.contains(&format!(
+        "{},{},\"olem_explore\",298,,",
+        report.start, report.end
+    )));
+    assert!(!s.contains("工作树"));
+    assert_eq!(s.lines().count(), 6);
+}
+
+#[test]
+fn preferences_show_database_size_and_confirm_only_full_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.page = Page::Preferences;
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(640., 600., 2.).unwrap();
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "PreferencesNarrow", 1280, 1200);
+    let tree = ctx.accessibility();
+    let labels: Vec<_> = tree
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .collect();
+    assert!(labels.contains(&"1.5 MB"));
+    assert!(labels.contains(&"清除截至今天的本机用量统计，保留仓库数据和会话日志。"));
+    assert!(!labels.contains(&"选择要清理的日期"));
+    assert!(!labels.contains(&"清理所选日期"));
+    let (_, button) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("清理全部历史"))
+        .unwrap();
+    let b = button.bounds().unwrap();
+    let point = ((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.);
+    click(&mut ctx, &mut target, &mut app, point);
+    assert!(matches!(app.0.dialog, Some(Confirmation::ClearAll(_))));
+    let start = std::time::Instant::now();
+    for frame in 1..=16 {
+        ctx.input.time = Some(start + Duration::from_millis(frame * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "PreferencesConfirm", 1280, 1200);
+}
+
+#[test]
+fn preferences_survive_reopening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut d = Desktop::new(tmp.path().into()).unwrap();
+    let before = d.prefs.clone();
+    assert!(before.stay);
+    d.prefs.stay = false;
+    d.save(before);
+    let loaded = Desktop::new(tmp.path().into()).unwrap();
+    assert!(!loaded.prefs.stay);
+    assert!(
+        !std::fs::read_to_string(tmp.path().join("preferences.json"))
+            .unwrap()
+            .contains("dark")
+    );
+    assert_eq!(number(Some(-120034)), "-120,034");
+}

@@ -805,16 +805,53 @@ fn move_plugins(moves: &[(PathBuf, PathBuf)]) -> Result<()> {
     Ok(())
 }
 
-/// Disable only the selected hard conflicts. Parse each file once and preserve
-/// existing backups, including the backup made during setup itself.
+/// Prepared edits keep the original file snapshots and the exact backup names shown for review.
+pub struct ConflictPlan {
+    actions: Vec<ConflictDisableAction>,
+    transaction: ConfigTransaction,
+    moves: Vec<(PathBuf, PathBuf)>,
+}
+
+impl ConflictPlan {
+    pub fn actions(&self) -> &[ConflictDisableAction] {
+        &self.actions
+    }
+
+    pub fn apply(mut self) -> Result<Vec<ConflictDisableAction>> {
+        for (_, dest) in &self.moves {
+            anyhow::ensure!(
+                !dest.try_exists()? && !dest.is_symlink(),
+                "plugin backup already exists at {}",
+                dest.display()
+            );
+        }
+        self.transaction.commit_then(|| move_plugins(&self.moves))?;
+        for action in &mut self.actions {
+            // Manual DSH reviews have no backup or write.
+            action.applied = action.backup_path.is_some();
+        }
+        Ok(self.actions)
+    }
+}
+
+/// Disable only the selected hard conflicts. Preserve earlier backups, including setup's.
 pub fn disable_hard_conflicts(
     conflicts: &[DetectedConflict],
     dry_run: bool,
 ) -> Result<Vec<ConflictDisableAction>> {
+    let plan = prepare_hard_conflicts(conflicts)?;
+    if dry_run {
+        Ok(plan.actions)
+    } else {
+        plan.apply()
+    }
+}
+
+pub fn prepare_hard_conflicts(conflicts: &[DetectedConflict]) -> Result<ConflictPlan> {
     let mut files = std::collections::BTreeMap::<&Path, Vec<_>>::new();
     let mut moves = Vec::new();
     let mut actions = vec![None; conflicts.len()];
-    let mut report = |i: usize, action: String, backup_path: Option<PathBuf>, applied: bool| {
+    let mut report = |i: usize, action: String, backup_path: Option<PathBuf>| {
         let c = &conflicts[i];
         actions[i] = Some(ConflictDisableAction {
             host: c.host,
@@ -822,7 +859,7 @@ pub fn disable_hard_conflicts(
             config_path: c.config_path.clone(),
             backup_path,
             action,
-            applied,
+            applied: false,
         });
     };
     for (i, c) in conflicts.iter().enumerate() {
@@ -839,7 +876,7 @@ pub fn disable_hard_conflicts(
                     continue;
                 }
                 let mut backup = path.with_file_name(format!(".{name}.olem-disabled"));
-                if backup.try_exists()? {
+                if backup.try_exists()? || backup.is_symlink() {
                     backup = path.with_file_name(format!(
                         ".{}.olem-disabled",
                         olem_proto::next_unique_id(name)
@@ -850,17 +887,11 @@ pub fn disable_hard_conflicts(
                     i,
                     format!("disable Antigravity plugin '{}'", c.plugin_id),
                     Some(backup),
-                    !dry_run,
                 );
             }
             "mcp_server" if c.host == "dsh" => {
                 // YAML lines identify potential conflicts, not safe block boundaries.
-                report(
-                    i,
-                    "review the matching DSH patch manually".into(),
-                    None,
-                    false,
-                );
+                report(i, "review the matching DSH patch manually".into(), None);
             }
             "hook" if c.plugin_id != "rtk" => continue,
             "mcp_server" | "managed_rule" | "hook" => files.entry(path).or_default().push((i, c)),
@@ -872,18 +903,21 @@ pub fn disable_hard_conflicts(
     for (path, group) in files {
         let file = ConfigFile::read(path.to_owned())?;
         let Some(raw) = file.text()? else { continue };
-        let updated = edit_conflicts(raw, &group, |i, action| {
-            report(i, action, (!dry_run).then(|| file.backup_path()), !dry_run)
-        })
-        .with_context(|| format!("failed to edit conflicts in {}", path.display()))?;
-        if !dry_run && updated != raw {
-            transaction.write_preserving_backup(file, updated)?;
+        let mut edits = Vec::new();
+        let updated = edit_conflicts(raw, &group, |i, action| edits.push((i, action)))
+            .with_context(|| format!("failed to edit conflicts in {}", path.display()))?;
+        if updated != raw {
+            let backup = transaction.write_preserving_backup(file, updated)?;
+            for (i, action) in edits {
+                report(i, action, Some(backup.clone()));
+            }
         }
     }
-    if !dry_run {
-        transaction.commit_then(|| move_plugins(&moves))?;
-    }
-    Ok(actions.into_iter().flatten().collect())
+    Ok(ConflictPlan {
+        actions: actions.into_iter().flatten().collect(),
+        transaction,
+        moves,
+    })
 }
 
 #[cfg(test)]
@@ -911,8 +945,16 @@ mod tests {
         .unwrap();
         let backup = dir.path().join(".claude.json.olem.bak");
         fs::write(&backup, "first backup").unwrap();
-        let actions = disable_hard_conflicts(&found, false).unwrap();
+        let before = fs::read(path).unwrap();
+        let plan = prepare_hard_conflicts(&found).unwrap();
+        assert_eq!(plan.actions().len(), 1);
+        let fresh = plan.actions()[0].backup_path.clone().unwrap();
+        assert!(!fresh.exists());
+        assert_eq!(fs::read(path).unwrap(), before);
+        let actions = plan.apply().unwrap();
         assert_eq!(actions.len(), 1);
+        assert!(actions[0].applied);
+        assert_eq!(fs::read(fresh).unwrap(), before);
         let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(value["mcpServers"]["custom"]["command"], "user-tool");
         assert!(value["mcpServers"].get("serena").is_none());

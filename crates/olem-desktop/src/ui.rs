@@ -1,0 +1,674 @@
+mod charts;
+mod health;
+mod home;
+mod management;
+mod reports;
+#[cfg(test)]
+mod tests;
+
+use crate::app::{Action, Confirmation, Desktop, Page, Period, Progress};
+use cpui::{
+    Align, Button, Color, CursorIcon, Element, FileDialog, FileDialogOutcome, FontWeight,
+    IconName as Icon, Key, Shortcut, Sizing, Theme, Ui,
+};
+use olem_desktop::usage::{Coverage, Day, Report, Totals};
+use std::{fmt::Display, path::PathBuf, time::Duration};
+
+const CONTENT_MAX: f32 = 780.;
+const HEADER_H: f32 = 60.;
+
+#[derive(Clone, Copy)]
+pub(super) struct Palette {
+    pub page: Color,
+    pub nav: Color,
+    pub card: Color,
+    pub line: Color,
+    pub ink: Color,
+    pub body: Color,
+    pub dim: Color,
+    pub accent: Color,
+    pub green: Color,
+    pub purple: Color,
+    pub gold: Color,
+    pub blue: Color,
+    pub coral: Color,
+    pub danger: Color,
+    pub warning: Color,
+    pub shadow: Color,
+}
+impl Palette {
+    fn new(dark: bool) -> Self {
+        let c = |a, b| Color::hex(if dark { b } else { a });
+        Self {
+            page: c(0xf5f7f8, 0x101417),
+            nav: c(0xeef2f4, 0x232b31),
+            card: c(0xffffff, 0x1a2025),
+            line: c(0xe5e9ec, 0x2a3238),
+            ink: c(0x111b22, 0xf0f5f7),
+            body: c(0x41505a, 0xb9c5cb),
+            dim: c(0x6b7b86, 0x93a3ad),
+            accent: c(0x00856d, 0x4fd8b8),
+            green: c(0x10b38f, 0x35d4b0),
+            purple: c(0x8b6cf0, 0xa48bfa),
+            gold: c(0xf2a93b, 0xffbd63),
+            blue: c(0x4c8fe0, 0x73aff3),
+            coral: c(0xe5735a, 0xf08a6f),
+            danger: c(0xd23c3c, 0xfa8a80),
+            warning: c(0xd98a10, 0xf5b74a),
+            shadow: if dark {
+                Color::hex(0x000000).alpha(0.35)
+            } else {
+                Color::hex(0x0b1a24).alpha(0.06)
+            },
+        }
+    }
+}
+pub(super) fn card(ui: &mut Ui<'_>, t: Palette, content: impl FnOnce(&mut Ui<'_>)) {
+    ui.column()
+        .w_fill()
+        .p(20)
+        .gap(14)
+        .bg(t.card)
+        .border(1, t.line)
+        .rounded(12)
+        .shadow(12, 2, t.shadow)
+        .children(content);
+}
+pub(super) fn card_flush(ui: &mut Ui<'_>, t: Palette, content: impl FnOnce(&mut Ui<'_>)) {
+    ui.column()
+        .w_fill()
+        .p(0)
+        .gap(0)
+        .bg(t.card)
+        .border(1, t.line)
+        .rounded(12)
+        .shadow(12, 2, t.shadow)
+        .children(content);
+}
+pub(super) fn card_header(
+    ui: &mut Ui<'_>,
+    title: impl Display,
+    subtitle: Option<&str>,
+    actions: impl FnOnce(&mut Ui<'_>),
+) {
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.column().gap(2).children(|ui| {
+            heading(ui, title);
+            if let Some(sub) = subtitle {
+                note(ui, sub);
+            }
+        });
+        ui.spacer();
+        actions(ui);
+    });
+}
+pub(super) fn heading(ui: &mut Ui<'_>, label: impl Display) {
+    ui.text(label).text_size(15.).font_semibold();
+}
+pub(super) fn note(ui: &mut Ui<'_>, text: impl Display) {
+    ui.text(text).w_fill().text_size(13.).muted();
+}
+pub(super) fn tag(ui: &mut Ui<'_>, text: &str, color: Color) {
+    ui.row()
+        .bg(color.alpha(0.12))
+        .rounded(10)
+        .px(8)
+        .py(3)
+        .items_center()
+        .children(|ui| {
+            ui.text(text).text_color(color).text_size(12.).font_medium();
+        });
+}
+pub(super) fn icon_box(ui: &mut Ui<'_>, icon: Icon, color: Color, size: f32) {
+    ui.row()
+        .w(size)
+        .h(size)
+        .items_center()
+        .justify_center()
+        .rounded(size * 0.28)
+        .bg(color.alpha(0.12))
+        .children(|ui| {
+            ui.icon(icon).size(size * 0.55).text_color(color);
+        });
+}
+fn host_icon(id: &str) -> (&'static cpui::Bitmap, f32) {
+    use cpui::Bitmap;
+    use std::sync::LazyLock;
+
+    // 图标原图的透明留白不同。保留统一的布局宽度，分别调整标志的显示大小。
+    static ICONS: LazyLock<[(&str, Bitmap, f32); 5]> = LazyLock::new(|| {
+        let png = |bytes: &[u8]| Bitmap::from_png(bytes).expect("无法解码内置宿主图标");
+        [
+            ("agy", png(include_bytes!("../assets/hosts/agy.png")), 1.0),
+            (
+                "claude",
+                png(include_bytes!("../assets/hosts/claude.png")),
+                0.72,
+            ),
+            (
+                "codex",
+                png(include_bytes!("../assets/hosts/codex.png")),
+                0.84,
+            ),
+            ("dsh", png(include_bytes!("../assets/hosts/dsh.png")), 1.0),
+            ("pi", png(include_bytes!("../assets/hosts/pi.png")), 0.6),
+        ]
+    });
+    let (_, icon, scale) = ICONS
+        .iter()
+        .find(|(host, _, _)| *host == id)
+        .expect("缺少宿主图标");
+    (icon, *scale)
+}
+
+fn host_logo(ui: &mut Ui<'_>, id: &str, slot: f32) {
+    let (icon, scale) = host_icon(id);
+    let size = (slot * scale).round();
+    ui.row()
+        .w(slot)
+        .h(slot)
+        .items_center()
+        .justify_center()
+        .children(|ui| {
+            ui.image(icon).size(size, size);
+        });
+}
+pub(super) fn source_label(source: &str) -> &'static str {
+    match source {
+        "npm" => "npm",
+        "homebrew" => "Homebrew",
+        "cargo_dev_build" => "开发构建",
+        _ => "独立安装",
+    }
+}
+pub(super) fn tile(ui: &mut Ui<'_>, t: Palette, content: impl FnOnce(&mut Ui<'_>)) -> bool {
+    let (_, r) = ui
+        .row()
+        .w_fill()
+        .p(16)
+        .gap(12)
+        .items_center()
+        .bg(t.card)
+        .border(1, t.line)
+        .rounded(12)
+        .shadow(12, 2, t.shadow)
+        .hover(|s| s.border(1, t.accent.alpha(0.55)))
+        .children_with_response(|ui| {
+            content(ui);
+            ui.icon(Icon::ChevronRight).size(16.).text_color(t.dim);
+        });
+    if r.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    r.clicked()
+}
+pub(super) fn more(ui: &mut Ui<'_>, label: &str) -> bool {
+    ui.button(label)
+        .icon_end(Icon::ChevronRight)
+        .ghost()
+        .small()
+        .clicked()
+}
+pub(super) fn setting_row<R>(
+    ui: &mut Ui<'_>,
+    details: impl FnOnce(&mut Ui<'_>),
+    control: impl FnOnce(&mut Ui<'_>) -> R,
+) -> R {
+    ui.row()
+        .w_fill()
+        .px(20)
+        .py(16)
+        .gap(16)
+        .items_center()
+        .children(|ui| {
+            ui.column().w_fill().gap(3).children(details);
+            control(ui)
+        })
+}
+pub(super) fn path_line(ui: &mut Ui<'_>, t: Palette, path: impl Display) {
+    let text = path.to_string();
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
+        ui.text(&text)
+            .mono()
+            .text_size(12.5)
+            .text_color(t.body)
+            .selectable()
+            .truncate()
+            .w_fill()
+            .tooltip(&text);
+        if icon_button(ui, Icon::Copy, "复制路径") {
+            ui.copy_text(&text);
+            ui.toast("已复制路径").success();
+        }
+    });
+}
+pub fn number(n: Option<impl ToString>) -> String {
+    let Some(value) = n else { return "—".into() };
+    let s = value.to_string();
+    let digits = s.trim_start_matches('-');
+    let mut out = String::new();
+    if s.starts_with('-') {
+        out.push('-')
+    }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',')
+        }
+        out.push(c)
+    }
+    out
+}
+fn docs() -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(windows)]
+    let mut cmd = std::process::Command::new("explorer.exe");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg("https://github.com/SuperGness/olem#readme")
+        .spawn()
+        .map(|_| ())
+}
+fn theme(dark: bool) -> Theme {
+    let t = Palette::new(dark);
+    let base = if dark { Theme::dark() } else { Theme::light() };
+    Theme {
+        background: t.page,
+        surface: t.card,
+        muted: t.nav,
+        muted_foreground: t.dim,
+        border: t.line,
+        foreground: t.ink,
+        shadow: t.shadow,
+        control_height: 34.,
+        row_height: 38.,
+        ..base
+            .with_accent(t.accent)
+            .with_font_size(14.)
+            .with_radius(8.)
+    }
+}
+fn icon_button(ui: &mut Ui<'_>, icon: Icon, label: &str) -> bool {
+    ui.button(label)
+        .icon(icon)
+        .icon_only()
+        .ghost()
+        .tooltip(label)
+        .clicked()
+}
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stage {
+    Idle,
+    Running,
+    Done,
+}
+pub(super) struct Feedback {
+    job: Option<Action>,
+    stage: Stage,
+}
+impl Feedback {
+    fn of(&self, action: &Action) -> Stage {
+        if self.job.as_ref().is_some_and(|job| job.same(action)) {
+            self.stage
+        } else {
+            Stage::Idle
+        }
+    }
+}
+// 触发操作的按钮原地转圈，成功后短暂打勾；其余操作按钮在此期间禁用。
+pub(super) trait Act {
+    fn act(self, fb: &Feedback, action: &Action) -> Self;
+}
+impl Act for Element<'_, '_, Button> {
+    fn act(self, fb: &Feedback, action: &Action) -> Self {
+        match fb.of(action) {
+            Stage::Running => self.loading(true),
+            Stage::Done => self.icon(Icon::Check),
+            Stage::Idle => self.disabled(fb.stage == Stage::Running),
+        }
+    }
+}
+impl Desktop {
+    pub(super) fn navigate(&mut self, p: Page) {
+        self.page = p;
+        self.editing = None;
+    }
+    pub(super) fn feedback(&self) -> Feedback {
+        Feedback {
+            job: self.job.clone(),
+            stage: if self.busy.is_some() {
+                Stage::Running
+            } else if matches!(self.progress, Progress::Done(_)) {
+                Stage::Done
+            } else {
+                Stage::Idle
+            },
+        }
+    }
+    fn syncing(&self) -> bool {
+        matches!(self.page, Page::Home | Page::Usage) && self.loading
+    }
+    fn settle(&mut self, ui: &mut Ui<'_>) {
+        let syncing = self.syncing() && self.job == Some(Action::Scan);
+        if self.progress == Progress::Running && self.busy.is_none() && !syncing {
+            // 等待确认或出错时不显示完成标记。
+            let unfinished = self.dialog.is_some() || matches!(self.notice, Some((true, _)));
+            self.progress = if unfinished {
+                Progress::Idle
+            } else {
+                Progress::Done(ui.elapsed() + Duration::from_secs(1))
+            };
+        }
+        if let Progress::Done(until) = self.progress {
+            match until.checked_sub(ui.elapsed()) {
+                Some(left) if !left.is_zero() => ui.request_repaint_after(left),
+                _ => self.progress = Progress::Idle,
+            }
+        }
+    }
+    fn refresh(&mut self) {
+        if self.page == Page::Preferences || self.busy.is_some() || self.syncing() {
+            return;
+        }
+        self.run(Action::Scan);
+        if matches!(self.page, Page::Home | Page::Usage) {
+            self.query(true, None);
+        }
+    }
+    fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        const PAGES: [(char, Page); 5] = [
+            ('1', Page::Home),
+            ('2', Page::Usage),
+            ('3', Page::Hosts),
+            ('4', Page::Versions),
+            ('5', Page::Health),
+        ];
+        for (ch, page) in PAGES {
+            if ui.shortcut_pressed(Shortcut::command(ch)) {
+                self.navigate(page);
+            }
+        }
+        if ui.shortcut_pressed(Shortcut::command(',')) {
+            self.navigate(Page::Preferences);
+        }
+        if ui.shortcut_pressed(Shortcut::command('r')) {
+            self.refresh();
+        }
+        if self.page == Page::Home || self.dialog.is_some() {
+            return;
+        }
+        let escape = ui.key_pressed(Key::Escape);
+        if escape && self.editing.is_some() {
+            self.editing = None;
+        } else if escape || ui.back_pressed() || ui.shortcut_pressed(Shortcut::command('[')) {
+            self.navigate(Page::Home);
+        }
+    }
+    pub fn draw(&mut self, ui: &mut Ui<'_>) {
+        let old = self.prefs.clone();
+        ui.set_themes(theme(false), theme(true));
+        let t = Palette::new(ui.theme().is_dark());
+        self.files(ui);
+        self.shortcuts(ui);
+        self.settle(ui);
+        if let Some((false, _)) = &self.notice {
+            let (_, msg) = self.notice.take().unwrap();
+            ui.toast(msg).success();
+        }
+        let (w, _) = ui.window_size();
+        let content = (w - 48.).min(CONTENT_MAX);
+        let pad = ((w - content) / 2.).floor();
+        ui.column().fill().gap(0).bg(t.page).children(|ui| {
+            self.header(ui, t, pad);
+            self.banners(ui, t, pad);
+            if self.page == Page::Usage {
+                self.filter_bar(ui, pad);
+            }
+            ui.key(self.page, |ui| {
+                ui.scroll()
+                    .fill()
+                    .px(pad)
+                    .pt(4)
+                    .pb(28)
+                    .gap(14)
+                    .children(|ui| match self.page {
+                        Page::Home => self.home(ui, t),
+                        Page::Usage => self.usage(ui, t, content),
+                        Page::Hosts => self.hosts(ui, t),
+                        Page::Versions => self.versions(ui, t),
+                        Page::Health => self.health(ui, t),
+                        Page::Preferences => self.preferences(ui, t),
+                    });
+            });
+        });
+        self.dialogs(ui, t);
+        self.save(old);
+    }
+
+    fn header(&mut self, ui: &mut Ui<'_>, t: Palette, pad: f32) {
+        let bar = ui.title_bar_insets();
+        let fb = self.feedback();
+        let scan = fb.of(&Action::Scan);
+        let spinning = scan == Stage::Running || self.syncing();
+        let working = self.busy.filter(|_| scan != Stage::Running);
+        let sync = if let Some(label) = working {
+            label.to_owned()
+        } else if self.loading {
+            "正在同步…".to_owned()
+        } else if !self.refreshed.is_empty() {
+            format!("更新于 {}", self.refreshed)
+        } else {
+            String::new()
+        };
+        let (title, subtitle) = match self.page {
+            Page::Home => ("", ""),
+            Page::Usage if sync.is_empty() => ("收益明细", "本机 Olem 用量统计"),
+            Page::Usage => ("收益明细", sync.as_str()),
+            Page::Hosts => ("宿主接入", "管理 Claude Code、Codex 等宿主的全局直连"),
+            Page::Versions => ("版本管理", "本机 Olem CLI 与官方发布版本"),
+            Page::Health => ("健康检查", "宿主插件、终端与守护进程"),
+            Page::Preferences => ("偏好设置", "运行方式、数据与关于"),
+        };
+        let subtitle = working.unwrap_or(subtitle);
+        let mut go = None;
+        ui.row()
+            .w_fill()
+            .h((bar.height + 48.).max(HEADER_H))
+            .pt(bar.height)
+            .px(pad)
+            .gap(8)
+            .items_center()
+            .drag_window()
+            .children(|ui| {
+                if self.page == Page::Home {
+                    charts::logo(ui, 26.);
+                    ui.text("Olem").text_size(17.).font_weight(FontWeight(700));
+                    ui.text("Desktop").text_size(12.).muted();
+                    ui.spacer();
+                    ui.text(&sync).text_size(12.).muted();
+                } else {
+                    if ui
+                        .button("返回")
+                        .icon(Icon::ArrowLeft)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("返回首页（Esc）")
+                        .clicked()
+                    {
+                        go = Some(Page::Home);
+                    }
+                    ui.column().w_fill().gap(1).children(|ui| {
+                        ui.text(title)
+                            .w_fill()
+                            .text_size(17.)
+                            .font_weight(FontWeight(650))
+                            .truncate();
+                        ui.text(subtitle).w_fill().text_size(12.).muted().truncate();
+                    });
+                }
+                if self.page == Page::Versions {
+                    if ui
+                        .button("选择本机程序")
+                        .icon(Icon::Folder)
+                        .outline()
+                        .act(&fb, &Action::Import(PathBuf::new()))
+                        .clicked()
+                    {
+                        ui.show_file_dialog(
+                            "import",
+                            FileDialog::open_file().title("选择可信的 Olem 可执行文件"),
+                        );
+                    }
+                    if ui
+                        .button("检查更新")
+                        .icon(Icon::Download)
+                        .primary()
+                        .act(&fb, &Action::Releases)
+                        .clicked()
+                    {
+                        self.run(Action::Releases);
+                    }
+                }
+                if self.page == Page::Health
+                    && ui
+                        .button("运行诊断")
+                        .icon(Icon::ShieldCheck)
+                        .primary()
+                        .act(&fb, &Action::Diagnostics)
+                        .clicked()
+                {
+                    self.run(Action::Diagnostics);
+                }
+                if self.page != Page::Preferences {
+                    if spinning || scan == Stage::Done {
+                        let side = ui.theme().control_height;
+                        let ink = ui.theme().foreground;
+                        ui.row()
+                            .w(side)
+                            .h(side)
+                            .items_center()
+                            .justify_center()
+                            .children(|ui| {
+                                if spinning {
+                                    charts::spin(ui, 16., ink);
+                                } else {
+                                    ui.icon(Icon::Check).size(16).text_color(t.green);
+                                }
+                            });
+                    } else if ui
+                        .button("刷新")
+                        .icon(Icon::Refresh)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("刷新（⌘R / Ctrl+R）")
+                        .disabled(self.busy.is_some())
+                        .clicked()
+                    {
+                        self.refresh();
+                    }
+                }
+                if self.page == Page::Home
+                    && ui
+                        .button("偏好设置")
+                        .icon(Icon::Settings)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("偏好设置（⌘, / Ctrl+,）")
+                        .clicked()
+                {
+                    go = Some(Page::Preferences);
+                }
+            });
+        if let Some(page) = go {
+            self.navigate(page);
+        }
+    }
+
+    fn filter_bar(&mut self, ui: &mut Ui<'_>, pad: f32) {
+        ui.row()
+            .w_fill()
+            .px(pad)
+            .pb(12)
+            .gap(10)
+            .items_center()
+            .children(|ui| {
+                self.filters(ui);
+                ui.spacer();
+                if self.period == Period::Custom {
+                    let mut dates = self.custom;
+                    if ui
+                        .date_range_picker(&mut dates)
+                        .w(236)
+                        .max(cpui::Date::today())
+                        .changed()
+                        && dates.is_some()
+                    {
+                        self.custom = dates;
+                        self.query(false, None);
+                    }
+                }
+            });
+    }
+
+    fn banners(&mut self, ui: &mut Ui<'_>, t: Palette, pad: f32) {
+        let Some((true, text)) = &self.notice else {
+            return;
+        };
+        let mut clear = false;
+        ui.column().w_fill().px(pad).pb(12).children(|ui| {
+            ui.row()
+                .w_fill()
+                .p(12)
+                .gap(10)
+                .items_start()
+                .rounded(10)
+                .bg(t.danger.alpha(0.07))
+                .border(1, t.danger.alpha(0.22))
+                .children(|ui| {
+                    ui.icon(Icon::Warning).text_color(t.danger);
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text("操作未完成")
+                            .font_semibold()
+                            .text_size(13.)
+                            .text_color(t.danger);
+                        ui.text(text)
+                            .w_fill()
+                            .selectable()
+                            .text_size(13.)
+                            .text_color(t.body);
+                    });
+                    clear = icon_button(ui, Icon::Close, "关闭提示");
+                });
+        });
+        if clear {
+            self.notice = None;
+        }
+    }
+
+    fn files(&mut self, ui: &mut Ui<'_>) {
+        for key in ["import", "project", "export"] {
+            match ui.file_dialog_outcome(key) {
+                Some(FileDialogOutcome::Chosen(paths)) => {
+                    let path = paths[0].clone();
+                    match key {
+                        "import" => self.run(Action::Import(path)),
+                        "project" => {
+                            if !self.prefs.projects.contains(&path) {
+                                self.prefs.projects.push(path)
+                            }
+                            self.query(true, None)
+                        }
+                        _ => match self.export_csv(&path) {
+                            Ok(()) => {
+                                self.notice = Some((false, format!("已导出到 {}", path.display())))
+                            }
+                            Err(e) => self.error(format!("无法导出。{e:#}")),
+                        },
+                    }
+                }
+                Some(FileDialogOutcome::Unavailable) => self.error("无法打开系统文件选择器"),
+                _ => (),
+            }
+        }
+    }
+}
