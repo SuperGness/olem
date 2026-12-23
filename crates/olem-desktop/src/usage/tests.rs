@@ -13,7 +13,7 @@ fn repo(dir: &Path, id: &str) -> Result<RepoIdentity> {
     let worktree_root = dir.join(id);
     fs::create_dir_all(worktree_root.join(".git"))?;
     Ok(RepoIdentity {
-        worktree_root: worktree_root.canonicalize()?,
+        worktree_root: olem_proto::try_normalize_canon_path(&worktree_root)?,
         common_dir: dir.join("shared.git"),
         git_dir: worktree_root.join(".git"),
         repo_id: "shared".into(),

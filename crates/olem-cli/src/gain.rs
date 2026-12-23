@@ -511,6 +511,9 @@ fn record_jsonl(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct JsonlStamp {
     identity: String,
+    // Windows 追加写入也会更新 ChangeTime。它只参与完整缓存校验，不用于判断是否为同一文件。
+    #[cfg(windows)]
+    change_time: Option<(i64, i64)>,
     modified_ns: u64,
     size: u64,
 }
@@ -523,13 +526,9 @@ fn jsonl_stamp(path: &Path, meta: &fs::Metadata) -> JsonlStamp {
         format!("{}:{}", meta.dev(), meta.ino())
     };
     #[cfg(windows)]
-    let identity = {
-        if let Some((dev, ino, ctime_secs, ctime_nanos)) = olem_proto::query_file_os_identity(path)
-        {
-            format!("{dev}:{ino}:{ctime_secs}:{ctime_nanos}")
-        } else {
-            format!("{:?}", meta.created().ok())
-        }
+    let (identity, change_time) = match olem_proto::query_file_os_identity(path) {
+        Some((dev, ino, secs, nanos)) => (format!("{dev}:{ino}"), Some((secs, nanos))),
+        None => (format!("{:?}", meta.created().ok()), None),
     };
     #[cfg(not(any(unix, windows)))]
     let identity = {
@@ -538,6 +537,8 @@ fn jsonl_stamp(path: &Path, meta: &fs::Metadata) -> JsonlStamp {
     };
     JsonlStamp {
         identity,
+        #[cfg(windows)]
+        change_time,
         modified_ns: meta
             .modified()
             .ok()
