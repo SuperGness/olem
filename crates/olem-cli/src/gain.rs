@@ -4,14 +4,18 @@ pub use global::run_global_gain;
 
 use anyhow::{Context, Result};
 use discover::Discovery;
+use olem_cli::statistics::sessions::{Source, dsh_frames};
+use olem_cli::statistics::{
+    BYTES_PER_TOKEN_ESTIMATE, JsonlHost, LocalOlemGain, TokenUsage, local_totals, net_saved_tokens,
+};
 use olem_proto::discover_repo;
 use olem_proto::protobuf::{
     Field::{Bytes, Number},
     read_field,
 };
+use olem_store::{LogWatermark, StoreHandle};
 #[cfg(test)]
-use olem_store::TelemetryEvent;
-use olem_store::{LogWatermark, StoreHandle, ToolTelemetryTotals};
+use olem_store::{TelemetryEvent, ToolTelemetryTotals};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,7 +29,6 @@ const CHECKPOINT_CONTEXT_OVERHEAD_TOKENS: u64 = 12_800;
 const CACHE_DROP_MIN_PREV_TOKENS: u64 = 4_096;
 const IDLE_TTL_SECS: i64 = 300;
 const EVENTS_PER_PROJECT: usize = 50_000;
-const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
 const DEFAULT_INPUT_USD_PER_MTOK: f64 = 3.0;
 const DEFAULT_CACHE_READ_USD_PER_MTOK: f64 = 0.30;
 const DEFAULT_CACHE_WRITE_USD_PER_MTOK: f64 = 3.75;
@@ -49,25 +52,6 @@ pub enum MetricProvenance {
     Measured,
     Estimated,
     Missing,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LocalOlemGain {
-    pub db_path: Option<String>,
-    pub event_count: usize,
-    pub duplicate_read_saved_bytes: u64,
-    pub raw_log_bytes: u64,
-    pub folded_log_bytes: u64,
-    pub log_saved_bytes: u64,
-    pub expanded_log_bytes: u64,
-    pub expanded_log_events: usize,
-    pub spill_reads: usize,
-    pub spill_read_bytes: u64,
-    /// Gross savings retain the published positive-only metric.
-    pub total_saved_bytes: u64,
-    pub net_saved_bytes: i128,
-    pub redaction_count: u64,
-    pub by_tool: BTreeMap<String, ToolTelemetryTotals>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,7 +266,7 @@ fn estimate(local_olem: &LocalOlemGain) -> EstimatedLocalSavings {
 
     let net = local_olem.net_saved_bytes;
     let unit = i128::from(BYTES_PER_TOKEN_ESTIMATE);
-    let net_saved_tokens = net.signum() * ((net.abs() + unit - 1) / unit);
+    let net_saved_tokens = net_saved_tokens(net);
     EstimatedLocalSavings {
         provenance: MetricProvenance::Estimated,
         bytes_per_token: BYTES_PER_TOKEN_ESTIMATE,
@@ -374,6 +358,23 @@ impl GainReport {
         }
         if let Some(dir) = dsh_dir {
             record(parse_dsh_logs_cached(&dir, store).await?);
+            if let Some(report) = discovery.as_mut() {
+                let sessions = dir.join("sessions");
+                let root = if opts.dsh_dir.is_some() && !sessions.is_dir() {
+                    &dir
+                } else {
+                    &sessions
+                };
+                for path in collect_files_matching(root, 5, &|p| Source::Dsh.accepts(p)) {
+                    if let Err(error) = discover_dsh_session(&path, store, report).await {
+                        olem_proto::log_daemon_event(
+                            "warn",
+                            "gain_log_skipped",
+                            &format!("path={} error={error:#}", path.display()),
+                        );
+                    }
+                }
+            }
         }
         if let Some(dir) = pi_dir {
             let sessions = dir.join("sessions");
@@ -391,7 +392,8 @@ impl GainReport {
         } else {
             Vec::new()
         };
-        let (agy_usage, agy_report) = parse_antigravity_dual_layer(&agy_dirs, store).await?;
+        let (agy_usage, agy_report) =
+            parse_antigravity_dual_layer(&agy_dirs, store, discovery.as_mut()).await?;
         record(agy_usage);
 
         if let Some(report) = discovery {
@@ -413,45 +415,6 @@ async fn load_local_telemetry(
         by_tool,
         Some(store.db_path().to_string_lossy().into_owned()),
     )
-}
-
-fn local_totals(
-    by_tool: BTreeMap<String, ToolTelemetryTotals>,
-    db_path: Option<String>,
-) -> Result<LocalOlemGain> {
-    let mut total = ToolTelemetryTotals::default();
-    let mut spill_reads = 0;
-    let mut spill_read_bytes = 0;
-    for (name, tool) in &by_tool {
-        if name == olem_store::SPILL_READ_TOOL {
-            spill_reads = tool.events;
-            spill_read_bytes = tool.folded_bytes;
-        } else {
-            total.add(tool)?;
-        }
-    }
-    let gross = total
-        .saved_read_bytes
-        .checked_add(total.saved_log_bytes)
-        .context("telemetry_events total saved bytes overflow")?;
-    Ok(LocalOlemGain {
-        db_path,
-        event_count: total.events + spill_reads,
-        duplicate_read_saved_bytes: total.saved_read_bytes,
-        raw_log_bytes: total.raw_bytes,
-        folded_log_bytes: total.folded_bytes,
-        log_saved_bytes: total.saved_log_bytes,
-        expanded_log_bytes: total.expanded_log_bytes,
-        expanded_log_events: total.expanded_log_events,
-        spill_reads,
-        spill_read_bytes,
-        redaction_count: total.redaction_count,
-        total_saved_bytes: gross,
-        net_saved_bytes: i128::from(gross)
-            - i128::from(total.expanded_log_bytes)
-            - i128::from(spill_read_bytes),
-        by_tool,
-    })
 }
 
 #[cfg(test)]
@@ -526,143 +489,23 @@ fn collect_files_matching(
     out
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct TokenUsage {
-    entries: usize,
-    missing: usize,
-    input: u64,
-    cache_read: u64,
-    cache_create: u64,
-    output: u64,
-}
-
-#[derive(Clone, Copy)]
-enum JsonlHost {
-    Claude,
-    Codex,
-    Pi,
-}
-
-impl JsonlHost {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Pi => "pi",
-        }
+fn record_jsonl(
+    usage: &mut TokenUsage,
+    bytes: &[u8],
+    host: JsonlHost,
+    session: Option<&mut discover::Session<'_>>,
+) -> Result<()> {
+    let line = std::str::from_utf8(bytes)?.trim();
+    if !line.starts_with('{') {
+        return Ok(());
     }
-}
-
-impl TokenUsage {
-    fn add(&mut self, other: &Self) -> Result<()> {
-        self.entries += other.entries;
-        self.missing += other.missing;
-        self.input = self
-            .input
-            .checked_add(other.input)
-            .context("input token total overflow")?;
-        self.cache_read = self
-            .cache_read
-            .checked_add(other.cache_read)
-            .context("cache read token total overflow")?;
-        self.cache_create = self
-            .cache_create
-            .checked_add(other.cache_create)
-            .context("cache write token total overflow")?;
-        self.output = self
-            .output
-            .checked_add(other.output)
-            .context("output token total overflow")?;
-        Ok(())
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return Ok(());
+    };
+    if let Some(session) = session {
+        session.observe(&v);
     }
-
-    fn record(
-        &mut self,
-        bytes: &[u8],
-        host: JsonlHost,
-        session: Option<&mut discover::Session<'_>>,
-    ) -> Result<()> {
-        let line = std::str::from_utf8(bytes)?.trim();
-        if !line.starts_with('{') {
-            return Ok(());
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            return Ok(());
-        };
-        if let Some(session) = session {
-            session.observe(&v);
-        }
-        let event = v.get("type").and_then(Value::as_str);
-        let (usage, expected) = match host {
-            JsonlHost::Pi => {
-                if event != Some("message")
-                    || v.pointer("/message/role").and_then(Value::as_str) != Some("assistant")
-                {
-                    return Ok(());
-                }
-                (v.pointer("/message/usage"), true)
-            }
-            JsonlHost::Claude => (
-                v.pointer("/message/usage").or_else(|| v.get("usage")),
-                event == Some("assistant"),
-            ),
-            JsonlHost::Codex => (
-                v.pointer("/payload/info/last_token_usage")
-                    .or_else(|| v.get("usage")),
-                event == Some("token_count"),
-            ),
-        };
-        let Some(u) = usage else {
-            self.missing += usize::from(expected);
-            return Ok(());
-        };
-        let number = |key: &str| u.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let (input, cache_read, cache_create, output) = match host {
-            JsonlHost::Codex => {
-                let Some(cached) = u
-                    .get("cached_input_tokens")
-                    .or_else(|| u.get("cached_tokens"))
-                    .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-                    .and_then(Value::as_u64)
-                else {
-                    self.missing += 1;
-                    return Ok(());
-                };
-                // Codex includes cached input in its input total. Claude and Pi already exclude it.
-                (
-                    number("input_tokens").saturating_sub(cached),
-                    cached,
-                    0,
-                    number("output_tokens"),
-                )
-            }
-            JsonlHost::Claude | JsonlHost::Pi => {
-                let (input, read, write, output) = if matches!(host, JsonlHost::Pi) {
-                    ("input", "cacheRead", "cacheWrite", "output")
-                } else {
-                    (
-                        "input_tokens",
-                        "cache_read_input_tokens",
-                        "cache_creation_input_tokens",
-                        "output_tokens",
-                    )
-                };
-                if u.get(read).is_none() && u.get(write).is_none() {
-                    self.missing += 1;
-                    return Ok(());
-                }
-                (number(input), number(read), number(write), number(output))
-            }
-        };
-        self.add(&Self {
-            entries: 1,
-            missing: 0,
-            input,
-            cache_read,
-            cache_create,
-            output,
-        })
-    }
+    usage.observe(host, &v)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,10 +616,10 @@ struct JsonlCache {
     guards: [String; 2],
     committed: TokenUsage,
     terminal: TokenUsage,
-    // 旧版未统计 Magpie 转发的工具。只重算调用分类，保留实测用量缓存。
+    // v2 漏计了 Get-Content 和 rg.exe。更新调用分类，保留宿主用量缓存。
     #[serde(
         default,
-        rename = "discovery_v2",
+        rename = "discovery_v3",
         skip_serializing_if = "Option::is_none"
     )]
     discovery: Option<discover::CachedCoverage>,
@@ -817,7 +660,8 @@ async fn cached_jsonl_usage(
     let mut committed = TokenUsage::default();
     // Changed discovery inputs need a full pass. The directory context and call IDs
     // used for deduplication are deliberately not persisted.
-    let mut session = discovery.and_then(|report| report.session(host, stamp.modified_ns));
+    let mut session =
+        discovery.and_then(|report| report.session(Source::Jsonl(host), stamp.modified_ns));
     if let Some((saved_offset, cache)) = load_usage_state::<JsonlCache>(store, &source_key).await
         && (session.is_none() || (cache.stamp == stamp && cache.discovery.is_some()))
         && cache.stamp.identity == stamp.identity
@@ -849,10 +693,10 @@ async fn cached_jsonl_usage(
             break;
         }
         if line.last() == Some(&b'\n') {
-            committed.record(&line, host, session.as_mut())?;
+            record_jsonl(&mut committed, &line, host, session.as_mut())?;
             offset += n as u64;
         } else {
-            terminal.record(&line, host, session.as_mut())?;
+            record_jsonl(&mut terminal, &line, host, session.as_mut())?;
             break;
         }
     }
@@ -940,9 +784,7 @@ async fn parse_jsonl_logs(
             "Pi JSONL assistant entries without usage.cacheRead/cacheWrite",
         ),
     };
-    let files = collect_files_matching(dir, depth, &|p| {
-        p.extension().is_some_and(|ext| ext == "jsonl")
-    });
+    let files = collect_files_matching(dir, depth, &|p| Source::Jsonl(host).accepts(p));
     let mut scan = UsageScan::default();
     for path in &files {
         match cached_jsonl_usage(path, host, store, discovery.as_deref_mut()).await {
@@ -1122,6 +964,64 @@ async fn parse_dsh_logs_cached(
     Ok(scan.finish("dsh", files.len(), DSH_MISSING))
 }
 
+// DSH 的工具请求在会话日志中，与统计 Token 用量的投影文件分开。
+#[derive(Serialize, Deserialize)]
+struct DshCallCache {
+    stamp: JsonlStamp,
+    guards: [String; 2],
+    counts: discover::CachedCoverage,
+}
+
+async fn discover_dsh_session(
+    path: &Path,
+    store: Option<&StoreHandle>,
+    report: &mut Discovery,
+) -> Result<()> {
+    let path = olem_proto::try_normalize_canon_path(path)?;
+    let mut file = File::open(&path)?;
+    let stamp = jsonl_stamp(&path, &file.metadata()?);
+    let Some(mut session) = report.session(Source::Dsh, stamp.modified_ns) else {
+        return Ok(());
+    };
+    let key = format!("gain-dsh-calls:{}", path.display());
+    if let Some((_, cache)) = load_usage_state::<DshCallCache>(store, &key).await
+        && cache.stamp == stamp
+        && jsonl_guards(&mut file, stamp.size)? == cache.guards
+        && session.restore(Some(cache.counts))
+    {
+        session.commit();
+        return Ok(());
+    }
+    file.rewind()?;
+    let input = (&mut file).take(stamp.size);
+    let reader: Box<dyn Read + '_> = if path.extension().is_some_and(|ext| ext == "zstd") {
+        Box::new(dsh_frames(input)?)
+    } else {
+        Box::new(input)
+    };
+    for line in BufReader::new(reader).lines() {
+        if let Ok(event) = serde_json::from_str::<Value>(&line?) {
+            session.observe(&event);
+        }
+    }
+    if let Some(store) = store
+        && let Some(counts) = session.cache()
+        && jsonl_stamp(&path, &file.metadata()?) == stamp
+    {
+        let guards = jsonl_guards(&mut file, stamp.size)?;
+        if jsonl_stamp(&path, &file.metadata()?) == stamp {
+            let cache = DshCallCache {
+                stamp,
+                guards,
+                counts,
+            };
+            save_usage_state(store, key, &cache.stamp, cache.stamp.size, &cache).await;
+        }
+    }
+    session.commit();
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AgyActiveStep {
     step_index: u64,
@@ -1135,6 +1035,9 @@ struct AgyActiveStep {
     output_tokens: u64,
     has_measured_cache: bool,
     is_checkpoint: bool,
+    // 回退时一起丢弃旧步骤的调用。缓存只保存汇总，不保存请求或调用 ID。
+    #[serde(skip)]
+    requests: Vec<discover::Request>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1150,6 +1053,8 @@ struct AgyTranscriptWatermark {
     head_len: usize,
     head_hash: String,
     state: AgyTranscriptState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovery: Option<discover::CachedCoverage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1227,13 +1132,12 @@ async fn enrich_agy_conversation_db_cached(
 async fn parse_antigravity_dual_layer(
     agy_dirs: &[PathBuf],
     store: Option<&StoreHandle>,
+    mut discovery: Option<&mut Discovery>,
 ) -> Result<((MeasuredHostUsage, MissingUsageReport), AgyDualLayerReport)> {
     let mut seen_canon = std::collections::HashSet::new();
     let mut transcripts: Vec<(PathBuf, PathBuf)> = Vec::new();
     for agy_dir in agy_dirs {
-        for p in collect_files_matching(agy_dir, 5, &|p| {
-            p.file_name().and_then(|s| s.to_str()) == Some("transcript.jsonl")
-        }) {
+        for p in collect_files_matching(agy_dir, 5, &|p| Source::Antigravity.accepts(p)) {
             let key = olem_proto::normalize_canon_path(&p);
             if seen_canon.insert(key) {
                 transcripts.push((agy_dir.clone(), p));
@@ -1256,28 +1160,44 @@ async fn parse_antigravity_dual_layer(
             continue;
         };
         let stamp = jsonl_stamp(&canon, &meta);
+        let mut session = discovery
+            .as_deref_mut()
+            .and_then(|report| report.session(Source::Antigravity, stamp.modified_ns));
         let saved = load_usage_state::<AgyTranscriptWatermark>(store, &wm_key).await;
-        let (offset, mut state, hit) = match saved {
-            Some((offset, prev))
-                if prev.stamp.identity == stamp.identity
-                    && offset <= prev.stamp.size
-                    && (prev.stamp == stamp || prev.stamp.size < stamp.size)
-                    && prev.head_len <= prev.stamp.size as usize
-                    && read_head_blake3(&canon, prev.head_len).as_deref()
-                        == Some(&prev.head_hash) =>
-            {
-                (offset, prev.state, prev.stamp == stamp)
-            }
-            _ => (0, AgyTranscriptState::default(), false),
+        let (offset, mut state, hit) = if let Some((offset, prev)) = saved
+            && prev.stamp.identity == stamp.identity
+            && offset <= prev.stamp.size
+            && (prev.stamp == stamp || prev.stamp.size < stamp.size)
+            && prev.head_len <= prev.stamp.size as usize
+            && read_head_blake3(&canon, prev.head_len).as_deref() == Some(&prev.head_hash)
+            // 有新步骤时可能回退。旧缓存没有逐步调用信息，必须从头确认有效分支。
+            && session.as_mut().is_none_or(|s| prev.stamp == stamp && s.restore(prev.discovery))
+        {
+            (offset, prev.state, prev.stamp == stamp)
+        } else {
+            (0, AgyTranscriptState::default(), false)
         };
         let consumed = if hit {
             dual.incremental_watermark_hits += 1;
             0
         } else {
-            scan_agy_transcript_incremental(&canon, offset, stamp.size, &mut state)
-                .with_context(|| format!("reading transcript {}", canon.display()))?
+            scan_agy_transcript_incremental(
+                &canon,
+                offset,
+                stamp.size,
+                &mut state,
+                session.as_mut(),
+            )
+            .with_context(|| format!("reading transcript {}", canon.display()))?
         };
         dual.incremental_bytes_read += consumed;
+        if let Some(session) = session.as_mut() {
+            for step in &mut state.active_steps {
+                for request in step.requests.drain(..) {
+                    session.record(request);
+                }
+            }
+        }
 
         // Aggregate Layer 1 metrics over active (non-rewound) steps!
         dual.rewound_steps_pruned += state.rewound_steps_pruned;
@@ -1369,9 +1289,14 @@ async fn parse_antigravity_dual_layer(
                     head_len,
                     head_hash,
                     state,
+                    discovery: session.as_ref().and_then(discover::Session::cache),
                 };
                 save_usage_state(store, wm_key, &mark.stamp, offset + consumed, &mark).await;
             }
+        }
+
+        if let Some(session) = session {
+            session.commit();
         }
 
         // Layer 2: Fault-tolerant read-only `conversations/<id>.db` Protobuf enricher (watermark-cached)
@@ -1418,6 +1343,7 @@ fn scan_agy_transcript_incremental(
     start_offset: u64,
     size: u64,
     state: &mut AgyTranscriptState,
+    mut session: Option<&mut discover::Session<'_>>,
 ) -> Result<u64> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(start_offset))?;
@@ -1426,17 +1352,17 @@ fn scan_agy_transcript_incremental(
     let mut consumed = 0;
     loop {
         raw.clear();
-        reader.read_until(b'\n', &mut raw)?;
-        if !raw.ends_with(b"\n") {
+        if reader.read_until(b'\n', &mut raw)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let event = serde_json::from_str::<Value>(line.trim());
+        // 末行可以没有换行符。只在 JSON 还没写完时保留原偏移量，等下次追加。
+        if !raw.ends_with(b"\n") && event.is_err() {
             break;
         }
         consumed += raw.len() as u64;
-        let line = String::from_utf8_lossy(&raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+        let Ok(v @ Value::Object(_)) = event else {
             continue;
         };
         let step_index = match v.get("step_index").and_then(Value::as_u64) {
@@ -1498,6 +1424,9 @@ fn scan_agy_transcript_incremental(
             output_tokens: v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
             has_measured_cache,
             is_checkpoint,
+            requests: session
+                .as_deref_mut()
+                .map_or_else(Vec::new, |s| s.step_requests(&v)),
         });
     }
 
@@ -2039,9 +1968,9 @@ mod tests {
             root: root.clone(),
             claude_dir: Some(claude_dir),
             codex_dir: Some(codex_dir),
-            agy_dir: None,
+            agy_dir: Some(dir.path().join("agy")),
             dsh_dir: Some(dsh_dir),
-            pi_dir: None,
+            pi_dir: Some(dir.path().join("pi")),
             json: true,
         };
         let report = compute_gain_report(&root, &opts, Some(&store), vec![])
@@ -2272,11 +2201,11 @@ mod tests {
         let opts = GainOptions {
             discover: false,
             root: root.clone(),
-            claude_dir: None,
-            codex_dir: None,
+            claude_dir: Some(dir.path().join("claude")),
+            codex_dir: Some(dir.path().join("codex")),
             agy_dir: Some(agy_dir.clone()),
-            dsh_dir: None,
-            pi_dir: None,
+            dsh_dir: Some(dir.path().join("dsh")),
+            pi_dir: Some(dir.path().join("pi")),
             json: true,
         };
 
@@ -2348,6 +2277,34 @@ mod tests {
             .unwrap();
         assert_eq!(agy_m3.cache_read_tokens, 292_000);
 
+        // 补全上次的半行。随后单独写入的换行符不能让这条记录再计一次。
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        write!(f, r#","source":"MODEL","cache_read_tokens":700}}"#).unwrap();
+        let r4 = compute_gain_report(&root, &opts, Some(&store), vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            r4.antigravity_dual_layer.active_steps_kept,
+            r3.antigravity_dual_layer.active_steps_kept + 1
+        );
+        let agy_m4 = r4
+            .measured
+            .iter()
+            .find(|m| m.host == "antigravity")
+            .unwrap();
+        assert_eq!(agy_m4.cache_read_tokens, 292_700);
+        writeln!(f).unwrap();
+        let r5 = compute_gain_report(&root, &opts, Some(&store), vec![])
+            .await
+            .unwrap();
+        assert_eq!(r5.antigravity_dual_layer.incremental_bytes_read, 1);
+        assert_eq!(
+            r5.antigravity_dual_layer.rewound_steps_pruned,
+            r4.antigravity_dual_layer.rewound_steps_pruned
+        );
         store.shutdown().await;
     }
 

@@ -458,7 +458,11 @@ Magpie 还会通过 `--global --projects-stdin` 传入资源库中的项目目�
 
 `--discover` 筛选最近 7 天内 Claude Code、Codex CLI 和 Pi 的工具请求。默认只统计当前工作树。全局模式在同一轮日志扫描中把每个请求归到最近的已知项目根目录，遇到未登记的嵌套 Git 仓库时不会计入上级项目。`unmatched_workspace` 记录未匹配到已知项目的请求数。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
 
-`direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。当前源码也识别 Magpie 以 `olem` 为服务名转发的调用，包括 `olem__olem_explore` 和 `call_tool` 的内层参数。无法判断是否由 Hook 自动改写的测试命令列入 `possible_hook_rewrites`，不参与比例计算。没有可计算的样本时返回 `null`。
+Antigravity 只统计对话回退后保留的模型请求，排除检查点。DeepSeek Harness 从 `sessions/` 下的 `.jsonl` 和 `.jsonl.zstd` 文件读取 `tool/call`。缺少工作目录或时间的请求分别计入 `missing_workspace` 和 `missing_timestamp`，不参与占比计算。
+
+`direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。单独执行的 `rg --files src` 和 `rg.exe Upload src` 计入 `native_candidates.search`，`Get-Content src/Upload.tsx` 计入 `native_candidates.read`。安装依赖、管道和组合命令不计入这些候选操作。
+
+当前源码也识别 Magpie 以 `olem` 为服务名转发的调用，包括 `olem__olem_explore` 和 `call_tool` 的内层参数。无法判断是否由 Hook 自动改写的测试命令列入 `possible_hook_rewrites`，不参与比例计算。没有可计算的样本时返回 `null`。
 
 `session_files` 只统计包含以上请求的会话文件，`cached_session_files` 是其中复用了统计结果的文件数。全局统计缓存放在当前用户的 Olem 缓存目录 `overview/usage.db`，单项目仍使用已有的本地数据库。调用统计缓存只保存各类别计数，不保存工具参数或调用 ID。日志、统计时间范围或项目集合变化时会重新计算。此命令不会修改宿主配置。
 

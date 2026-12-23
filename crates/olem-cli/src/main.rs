@@ -1,6 +1,5 @@
-mod doctor;
 mod gain;
-mod projects;
+use olem_cli::{doctor, projects, statistics::standalone_bash_command, update};
 mod setup_ui;
 #[cfg(test)]
 #[path = "../../test-support/cache.rs"]
@@ -8,7 +7,6 @@ mod test_cache;
 #[cfg(test)]
 #[path = "../../test-support/git.rs"]
 mod test_git;
-mod update;
 
 use anyhow::{Context, Result};
 use clap::{
@@ -2197,19 +2195,6 @@ fn format_bash_path_arg(p: &Path) -> String {
     }
     escaped.push('"');
     escaped
-}
-
-// Only shell separators before the command can be discarded. A final space
-// or tab may be escaped and belong to the last argument.
-fn standalone_bash_command(input: &str) -> Option<&str> {
-    let cmd = input.trim_start_matches([' ', '\t']);
-    if cmd.is_empty()
-        || cmd.contains(['|', '>', '<', '&', ';', '\n', '\r', '`'])
-        || cmd.contains("$(")
-    {
-        return None;
-    }
-    Some(cmd)
 }
 
 fn supported_check(cmd: &str) -> Option<&'static str> {

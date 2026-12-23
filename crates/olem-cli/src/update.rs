@@ -251,6 +251,12 @@ pub struct Sha256 {
     buf_len: usize,
 }
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256 {
     const INIT: [u32; 8] = [
         0x6a09_e667,
@@ -462,7 +468,7 @@ pub fn parse_sha256_checksum(raw: &str) -> Result<String> {
     Ok(token)
 }
 
-fn release_triple() -> Result<&'static str> {
+pub fn release_triple() -> Result<&'static str> {
     let os = std::env::consts::OS;
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut arch = std::env::consts::ARCH;
@@ -703,6 +709,14 @@ fn fetch_release(url: &str, dest: Option<&Path>) -> Result<Vec<u8>> {
     }
     header.context("failed to supply GitHub authorization to curl")?;
     Ok(output.stdout)
+}
+
+/// Fetch one page from the official repository. Never send GitHub credentials to a caller-supplied URL.
+pub fn official_releases_page(page: usize) -> Result<Vec<u8>> {
+    fetch_release(
+        &format!("https://api.github.com/repos/{DEFAULT_REPO}/releases?per_page=100&page={page}"),
+        None,
+    )
 }
 
 fn find_tar_bin() -> Option<PathBuf> {

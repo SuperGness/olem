@@ -194,7 +194,7 @@ fn check_workflow_files(
 pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<DoctorReport> {
     let repo = discover_repo(root);
     let mut report = host_report(Some(&repo.worktree_root), gpaths)?;
-    let daemon = probe(&repo).await;
+    let daemon = probe(&repo, &report.version).await;
     if let Some(error) = &daemon.daemon_error {
         report.recommendations.push(error.clone());
     } else if !daemon.daemon_up_to_date {
@@ -208,7 +208,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     Ok(report)
 }
 
-async fn probe(repo: &RepoIdentity) -> RepoDaemonHealth {
+async fn probe(repo: &RepoIdentity, cli_version: &str) -> RepoDaemonHealth {
     let mut status = RepoDaemonHealth {
         is_git_repo: repo.is_git_repo,
         worktree_root: repo.worktree_root.clone(),
@@ -242,7 +242,7 @@ async fn probe(repo: &RepoIdentity) -> RepoDaemonHealth {
             status.daemon_running = true;
             status.daemon_pid = Some(pid);
             status.daemon_up_to_date =
-                version == env!("CARGO_PKG_VERSION") && protocol_version == DAEMON_PROTOCOL_VERSION;
+                version == cli_version && protocol_version == DAEMON_PROTOCOL_VERSION;
             status.daemon_version = Some(version);
             status.daemon_protocol_version = Some(protocol_version);
         }
@@ -255,15 +255,17 @@ async fn probe(repo: &RepoIdentity) -> RepoDaemonHealth {
     status
 }
 
-pub async fn run_global_doctor(projects: Projects) -> Result<DoctorReport> {
-    let mut report = host_report(None, None)?;
+/// Probe each repository once, comparing with the CLI selected by the caller.
+pub async fn check_daemons(projects: Projects, cli_version: &str) -> GlobalHealth {
     let Projects { repos, issues } = projects;
     let mut daemons = BTreeMap::new();
     let mut rows = Vec::new();
     for repo in repos {
         // Linked worktrees have distinct telemetry, but one repository daemon.
         let daemon = match daemons.entry(repo.repo_id.clone()) {
-            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(probe(&repo).await),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(probe(&repo, cli_version).await)
+            }
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
         };
         rows.push(RepoDaemonHealth {
@@ -271,12 +273,19 @@ pub async fn run_global_doctor(projects: Projects) -> Result<DoctorReport> {
             ..daemon.clone()
         });
     }
-    report.healthy &= issues.is_empty() && rows.iter().all(|p| p.daemon_up_to_date);
-    report.overview = Some(GlobalHealth {
+    GlobalHealth {
         projects: rows,
         running_daemons: daemons.values().filter(|d| d.daemon_running).count(),
         issues,
-    });
+    }
+}
+
+pub async fn run_global_doctor(projects: Projects) -> Result<DoctorReport> {
+    let mut report = host_report(None, None)?;
+    let overview = check_daemons(projects, &report.version).await;
+    report.healthy &=
+        overview.issues.is_empty() && overview.projects.iter().all(|p| p.daemon_up_to_date);
+    report.overview = Some(overview);
     Ok(report)
 }
 

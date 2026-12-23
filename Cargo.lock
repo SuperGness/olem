@@ -537,6 +537,7 @@ dependencies = [
  "olem-store",
  "olem-verify",
  "rusqlite",
+ "ruzstd",
  "serde",
  "serde_json",
  "shlex",

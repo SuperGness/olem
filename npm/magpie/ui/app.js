@@ -213,7 +213,7 @@ function drawUsage(d) {
     ${global ? projectList(current.doctor.overview, d) : ''}
     ${unavailable ? '' : `<section class="card"><h3>节省与开销</h3>${stats.map(([label, n, cost]) => meter(label, n, max, cost)).join('')}</section>`}
     <section class="card"><h2>近 7 天直接调用占比</h2><p>${global ? '按已知项目的总调用次数计算。' : '仅统计当前项目。'}可能由钩子改写的调用不计入占比。</p>
-      <dl>${coverage}</dl>${coverage ? '' : `<p>${d.coverage ? '未找到可统计的 Claude Code、Codex 或 Pi 会话。' : '此版本不支持调用分析，请升级 Olem。'}</p>`}</section>
+      <dl>${coverage}</dl>${coverage ? '' : `<p>${d.coverage ? '未找到可统计的宿主会话。' : '此版本不支持调用分析，请升级 Olem。'}</p>`}</section>
     ${global || d.supportsOverview === false ? `<section class="card"><h2>宿主报告的用量</h2><p>来自本机可读取的宿主日志，可能跨项目和时间段。单位为 Token。</p>
       <dl>${measured}</dl>${measured ? '' : '<p>没有可用的实测记录。</p>'}
       ${incomplete.length ? `<p>部分 ${esc(incomplete.join('、'))} 记录缺少用量或缓存字段，未计入上表。</p>` : ''}</section>` : '<p class="hint">宿主报告的 Token 总用量请在全局概览中查看。</p>'}`;

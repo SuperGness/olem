@@ -207,6 +207,135 @@ async fn global_gain_sums_each_worktree_once_and_scans_a_multi_project_session_o
     assert!(!home.join("cache/projects").exists());
 }
 
+#[tokio::test]
+async fn discovery_reads_dsh_frames_and_recomputes_antigravity_calls_after_rewind() {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (root, linked) = worktrees(home);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let sessions = home.join("dsh/sessions");
+    let logs = home.join("gemini/antigravity/brain/test/.system_generated/logs");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+    let dsh = sessions.join("session.v4.jsonl.zstd");
+    let transcript = logs.join("transcript.jsonl");
+    let call = json!({"type":"tool/call", "time":now, "data":{
+        "name":"mcp__olem__olem_explore", "callId":"private-id", "arguments":"{}"
+    }});
+    let events = [
+        json!({"type":"session", "cwd":root}),
+        call.clone(),
+        call,
+        json!({"type":"tool/result", "time":now, "data":{"name":"olem_verify"}}),
+        json!({"type":"tool/call", "time":now, "data":{"name":"bash",
+            "arguments":json!({"command":"Get-Content private-source"}).to_string()}}),
+        json!({"type":"tool/call", "time":now, "data":{"name":"glob", "arguments":{"cwd":linked}}}),
+        json!({"type":"tool/call", "time":1, "data":{"name":"olem_verify"}}),
+    ];
+    let raw = events
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let compressed: Vec<u8> = raw
+        .as_bytes()
+        .chunks(71)
+        .flat_map(|chunk| compress_to_vec(chunk, CompressionLevel::Uncompressed))
+        .collect();
+    fs::write(&dsh, &compressed).unwrap();
+    fs::write(
+        sessions.join("broken.jsonl.zstd"),
+        &compressed[..compressed.len() - 3],
+    )
+    .unwrap();
+
+    let direct = json!({"name":"mcp_olem_olem_olem_explore", "id":"private-id",
+        "args":{"cwd":json!(root).to_string(), "read_files":["private-source"]}});
+    let mut steps = vec![
+        json!({"source":"USER", "step_index":0, "created_at":now, "tool_calls":[direct]}),
+        json!({"source":"MODEL", "step_index":1, "created_at":now, "cache_read_tokens":3,
+            "input_tokens":20, "tool_calls":[direct,direct,
+                {"name":"run_command", "args":{"Cwd":root, "CommandLine":"rg.exe --files"}}]}),
+        json!({"source":"MODEL", "step_index":2, "created_at":now, "tool_calls":[
+            {"name":"call_mcp_tool", "args":{"ServerName":"olem", "ToolName":"olem_verify", "Arguments":"{"}},
+            {"name":"mcp_olem_grep", "args":{"cwd":root}},
+            {"name":"call_mcp_tool", "args":{"ServerName":"\"olem_olem\"", "ToolName":"\"olem_apply\"",
+                "Arguments":json!({"cwd":linked}).to_string()}},
+            {"name":"call_mcp_tool", "args":{"ServerName":"other", "ToolName":"olem_verify"}},
+            {"name":"read_file", "args":{}}]}),
+        json!({"source":"MODEL", "step_index":3, "created_at":now, "type":"CHECKPOINT",
+            "tool_calls":[{"name":"olem_verify", "args":{"cwd":root}}]}),
+        json!({"source":"MODEL", "step_index":4, "created_at":now, "type":"checkpoint",
+            "tool_calls":[{"name":"olem_verify", "args":{"cwd":root}}]}),
+    ];
+    let write = |steps: &[Value]| {
+        let data = steps
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&transcript, data).unwrap();
+    };
+    write(&steps);
+    let plain = command(home)
+        .args(["gain", "--global", "--json"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let plain: Value = serde_json::from_slice(&plain.stdout).unwrap();
+    assert!(plain.get("discovery").is_none());
+    let run = || global(home, "gain", &[&root, &linked]);
+    for cached in [0, 1] {
+        let report = run();
+        assert_eq!(report["measured"], plain["measured"]);
+        assert!(!report.to_string().contains("private-"));
+        for host in ["agy", "dsh"] {
+            let data = &report["discovery"]["hosts"][host];
+            assert_eq!(data["session_files"], 1, "{data}");
+            assert_eq!(data["cached_session_files"], cached, "{data}");
+            assert_eq!(data["native_candidates"]["search"], 1);
+            assert_eq!(
+                row(&report, &root)["coverage"][host]["direct_use_ratio"],
+                0.5
+            );
+        }
+        let hosts = &report["discovery"]["hosts"];
+        assert_eq!(hosts["agy"]["missing_workspace"], 1);
+        assert_eq!(hosts["agy"]["direct_use_ratio"], 2.0 / 3.0);
+        assert_eq!(hosts["dsh"]["direct_use_ratio"], 1.0 / 3.0);
+        assert_eq!(hosts["dsh"]["native_candidates"]["read"], 1);
+        let linked_hosts = &row(&report, &linked)["coverage"];
+        assert_eq!(linked_hosts["agy"]["direct_use_ratio"], 1.0);
+        assert_eq!(linked_hosts["dsh"]["direct_use_ratio"], 0.0);
+    }
+    let cache = olem_store::StoreHandle::open(home.join("cache/overview/usage.db")).unwrap();
+    for (prefix, path) in [("gain-agy-l1-v2", &transcript), ("gain-dsh-calls", &dsh)] {
+        let key = format!("{prefix}:{}", normalize_canon_path(path).display());
+        let mark = cache.load_log_watermark(key).await.unwrap().unwrap();
+        assert!(!mark.state_json.contains("private-"));
+    }
+    cache.shutdown().await;
+    steps.push(json!({"source":"MODEL", "step_index":1, "created_at":now, "tool_calls":[
+        {"name":"run_command", "id":"private-id", "args":{"Cwd":linked, "CommandLine":"Get-Content app.ts"}}
+    ]}));
+    write(&steps);
+    let after = run();
+    let agy = &after["discovery"]["hosts"]["agy"];
+    assert_eq!(agy["direct_olem_calls"], 0);
+    assert_eq!(agy["native_candidates"], json!({"read":1}));
+    assert_eq!(agy["missing_workspace"], 0);
+    assert!(row(&after, &root)["coverage"].get("agy").is_none());
+    assert_eq!(
+        after["discovery"]["hosts"]["dsh"]["cached_session_files"],
+        1
+    );
+}
+
 #[test]
 fn a_global_query_is_read_only_for_projects_and_reports_partial_failures() {
     let tmp = tempfile::tempdir().unwrap();

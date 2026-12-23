@@ -28,7 +28,11 @@ const projectUsage = {
 };
 const positive = {
   ...projectUsage, root: second, net_saved_tokens: 1442, net_saved_bytes: 5768, event_count: 12, duplicate_read_saved_bytes: 5782,
-  coverage: { codex: { direct_olem_calls: 4, direct_use_ratio: 0.8, native_candidates: { read: 1 }, possible_hook_rewrites: {} } },
+  coverage: {
+    codex: { direct_olem_calls: 4, direct_use_ratio: 0.8, native_candidates: { read: 1 }, possible_hook_rewrites: {} },
+    agy: { direct_olem_calls: 1, direct_use_ratio: 0.5, native_candidates: { search: 1 }, possible_hook_rewrites: {} },
+    dsh: { direct_olem_calls: 1, direct_use_ratio: 1 / 3, native_candidates: { read: 2 }, possible_hook_rewrites: {} },
+  },
 };
 
 async function open(t, { occupied = false, web = false, initial = {}, mode = 'global', holdUsage } = {}) {
@@ -85,6 +89,7 @@ async function open(t, { occupied = false, web = false, initial = {}, mode = 'gl
         if (holdUsage) await holdUsage;
         return {
           ...positive, root: '', net_saved_tokens: 1441, net_saved_bytes: 5764, event_count: 19, duplicate_read_saved_bytes: 5792, spill_read_bytes: 28,
+          coverage: mode === 'empty' ? {} : positive.coverage,
           projects: mode === 'empty' ? [] : [projectUsage, positive],
           issues: mode === 'empty' ? [{ kind: 'directory', root: '/work/moved <test>' }] : [],
           measured: [{ host: 'codex', entries_measured: 1, input_tokens: 90, output_tokens: 40, cache_read_tokens: 30, cache_creation_tokens: 0 }],
@@ -310,6 +315,9 @@ test('global overview opens without a folder and filters the current snapshot wi
   assert.deepEqual(await frame.locator('.project-title b').allTextContents(), ['storefront', 'project <test>']);
   assert.equal(await frame.locator('.project-row test').count(), 0);
   assert.match(await frame.locator('#view').innerText(), /未缓存输入 90/);
+  const coverage = frame.locator('section').filter({ hasText: '近 7 天直接调用占比' });
+  assert.match(await coverage.locator('.two').filter({ hasText: 'Antigravity' }).innerText(), /50%[\s\S]*搜索 1 次/);
+  assert.match(await coverage.locator('.two').filter({ hasText: 'DeepSeek Harness' }).innerText(), /33\.3%[\s\S]*读取文件 2 次/);
   for (const width of [820, 610, 375, 320]) {
     await page.setViewportSize({ width, height: 800 });
     assert.equal(await frame.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth), true, `${width}px`);
@@ -355,6 +363,7 @@ test('an empty overview retains host totals and explains skipped projects', asyn
   await frame.locator('summary').click();
   assert.match(await frame.locator('.project-warnings').innerText(), /moved <test>.*无法访问/);
   assert.match(await frame.locator('#view').innerText(), /未缓存输入 90/);
+  assert.match(await frame.locator('#view').innerText(), /未找到可统计的宿主会话/);
   assert.deepEqual(errors, []);
 });
 

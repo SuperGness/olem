@@ -207,6 +207,56 @@ test('gain returns project coverage and measured totals without session paths or
   assert.doesNotMatch(JSON.stringify(all), /private-(id|source|session)|db_path|sample_source_files|olem\.db|usage\.db/);
 });
 
+test('all five hosts distinguish repository reads and searches from shell-only setup', async t => {
+  const { root, env, run, directory } = await isolated(t);
+  const timestamp = new Date().toISOString();
+  const commands = ['npm install', 'rg.exe --files src', 'Get-Content private-source'];
+  async function log(dir, events, file = 'private-session.jsonl') {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, file), events.map(event => JSON.stringify(event) + '\n').join(''));
+  }
+  await log(join(env.CLAUDE_CONFIG_DIR, 'projects'), [{ type: 'assistant', timestamp, cwd: root, message: { content: [
+    { type: 'tool_use', name: 'mcp__olem__olem_explore', input: {} },
+    ...commands.map(command => ({ type: 'tool_use', name: 'Bash', input: { command } })),
+  ] } }]);
+  await log(join(env.CODEX_HOME, 'sessions'), [
+    { type: 'session_meta', payload: { cwd: root } },
+    { type: 'response_item', timestamp, payload: { type: 'function_call', name: 'olem_explore', arguments: '{}' } },
+    ...commands.map(cmd => ({ type: 'response_item', timestamp, payload: {
+      type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd }),
+    } })),
+  ]);
+  await log(join(env.PI_CODING_AGENT_DIR, 'sessions'), [
+    { type: 'session', cwd: root },
+    { type: 'message', message: { role: 'assistant', timestamp: Date.now(), content: [
+      { type: 'toolCall', name: 'mcp__olem__olem_explore', arguments: {} },
+      ...commands.map(command => ({ type: 'toolCall', name: 'bash', arguments: { command } })),
+    ] } },
+  ]);
+  await log(join(env.DSH_HOME, 'sessions'), [
+    { type: 'session', cwd: root },
+    { type: 'tool/call', time: Date.now(), data: { name: 'mcp__olem__olem_explore', arguments: '{}' } },
+    ...commands.map(command => ({ type: 'tool/call', time: Date.now(), data: { name: 'bash', arguments: { command } } })),
+  ]);
+  await log(join(env.GEMINI_HOME, 'antigravity-cli/brain/sample/.system_generated/logs'), [
+    { source: 'MODEL', step_index: 1, created_at: timestamp, tool_calls: [
+      { name: 'mcp_olem_olem_olem_explore', args: { cwd: root } },
+      ...commands.map(cmd => ({ name: 'run_command', args: { Cwd: JSON.stringify(root), CommandLine: JSON.stringify(cmd) } })),
+    ] },
+  ], 'transcript.jsonl');
+  await writeFile(join(directory, 'library.json'), JSON.stringify({ projects: [{ dir: root }] }));
+  const project = await run('usage', { root });
+  const all = await run('usage', {});
+  for (const host of ['claude', 'codex', 'pi', 'dsh', 'agy']) {
+    for (const stats of [project.coverage, all.coverage, all.projects[0].coverage]) {
+      assert.equal(stats[host].direct_olem_calls, 1, host);
+      assert.equal(stats[host].direct_use_ratio, 1 / 3, host);
+      assert.deepEqual(stats[host].native_candidates, { search: 1, read: 1 }, host);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify([project, all]), /private-(source|session)/);
+});
+
 test('refreshing a non-Git parent keeps the same project boundaries as its overview row', async t => {
   const { directory, home, env, run } = await isolated(t);
   const parent = join(home, 'projects');
