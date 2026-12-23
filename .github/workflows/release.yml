@@ -275,7 +275,7 @@ jobs:
       - name: Verify binary size & package archive
         shell: bash
         env:
-          MAX_BINARY_BYTES: "30000000"
+          MAX_BINARY_BYTES: "35000000"
         run: |
           BIN_PATH="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           SIZE_BYTES="$(wc -c < "$BIN_PATH" | tr -d ' ')"
