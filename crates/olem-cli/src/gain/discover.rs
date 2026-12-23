@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const WINDOW_DAYS: i64 = 7;
 const WINDOW_SECS: i64 = WINDOW_DAYS * 86_400;
@@ -13,7 +13,12 @@ const WINDOW_SECS: i64 = WINDOW_DAYS * 86_400;
 pub(super) struct Discovery {
     #[serde(skip)]
     worktree_id: String,
-    worktree_root: PathBuf,
+    #[serde(skip)]
+    roots: BTreeMap<PathBuf, usize>,
+    #[serde(skip)]
+    pub(super) by_project: Vec<BTreeMap<String, Coverage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_root: Option<PathBuf>,
     since_unix_secs: i64,
     until_unix_secs: i64,
     provenance: MetricProvenance,
@@ -21,7 +26,7 @@ pub(super) struct Discovery {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Coverage {
+pub(super) struct Coverage {
     session_files: usize,
     cached_session_files: usize,
     direct_olem_calls: usize,
@@ -29,9 +34,56 @@ struct Coverage {
     possible_hook_rewrites: BTreeMap<String, usize>,
     missing_timestamp: usize,
     missing_workspace: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    unmatched_workspace: usize,
     direct_use_ratio: Option<f64>,
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+impl Coverage {
+    fn record(&mut self, call: &Call) {
+        self.session_files = 1;
+        match call {
+            Call::Mcp | Call::Cli(_) => self.direct_olem_calls += 1,
+            Call::Native(label) => *self.native_candidates.entry((*label).into()).or_default() += 1,
+            Call::PossibleHookRewrite(label) => {
+                *self
+                    .possible_hook_rewrites
+                    .entry((*label).into())
+                    .or_default() += 1
+            }
+        }
+    }
+
+    fn merge(&mut self, file: Coverage, cached: bool) {
+        self.session_files += file.session_files;
+        if cached {
+            self.cached_session_files += file.session_files;
+        }
+        self.direct_olem_calls += file.direct_olem_calls;
+        self.missing_timestamp += file.missing_timestamp;
+        self.missing_workspace += file.missing_workspace;
+        self.unmatched_workspace += file.unmatched_workspace;
+        for (total, counts) in [
+            (&mut self.native_candidates, file.native_candidates),
+            (
+                &mut self.possible_hook_rewrites,
+                file.possible_hook_rewrites,
+            ),
+        ] {
+            for (category, count) in counts {
+                *total.entry(category).or_default() += count;
+            }
+        }
+    }
+
+    pub(super) fn calls(&self) -> usize {
+        self.direct_olem_calls
+    }
+}
 /// Only aggregate counts go into the existing per-file watermark.
 #[derive(Serialize, Deserialize)]
 pub(super) struct CachedCoverage {
@@ -39,13 +91,60 @@ pub(super) struct CachedCoverage {
     scanned_at: i64,
     expires_at: i64,
     counts: Coverage,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    projects: BTreeMap<usize, Coverage>,
 }
 
 impl Discovery {
     pub(super) fn new(repo: &olem_proto::RepoIdentity, now: i64) -> Self {
+        Self::for_scope(std::slice::from_ref(repo), now, false)
+    }
+
+    pub(super) fn project(
+        repo: &olem_proto::RepoIdentity,
+        known: &[olem_proto::RepoIdentity],
+        now: i64,
+    ) -> Self {
+        let mut roots = vec![repo.clone()];
+        roots.extend(
+            known
+                .iter()
+                .filter(|r| {
+                    r.worktree_id != repo.worktree_id
+                        && r.worktree_root.starts_with(&repo.worktree_root)
+                })
+                .cloned(),
+        );
+        Self::for_scope(&roots, now, false)
+    }
+
+    pub(super) fn global(repos: &[olem_proto::RepoIdentity], now: i64) -> Self {
+        Self::for_scope(repos, now, true)
+    }
+
+    fn for_scope(repos: &[olem_proto::RepoIdentity], now: i64, global: bool) -> Self {
+        // The same file can cover several projects. Only reuse its per-project counts
+        // while the ordered list of worktrees is unchanged, including nested roots.
+        let worktree_id = if global || repos.len() > 1 {
+            let ids: String = repos.iter().map(|repo| repo.worktree_id.as_str()).collect();
+            let scope = if global { "global" } else { "project" };
+            format!("{scope}-{}", olem_store::blake3_hex(ids.as_bytes()))
+        } else {
+            repos[0].worktree_id.clone()
+        };
         Self {
-            worktree_id: repo.worktree_id.clone(),
-            worktree_root: repo.worktree_root.clone(),
+            worktree_id,
+            roots: repos
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.worktree_root.clone(), i))
+                .collect(),
+            by_project: if global {
+                vec![BTreeMap::new(); repos.len()]
+            } else {
+                Vec::new()
+            },
+            worktree_root: (!global).then(|| repos[0].worktree_root.clone()),
             since_unix_secs: now - WINDOW_SECS,
             until_unix_secs: now,
             provenance: MetricProvenance::Estimated,
@@ -60,7 +159,11 @@ impl Discovery {
         }
         Some(Session {
             host,
-            root: &self.worktree_root,
+            roots: &self.roots,
+            global: self.worktree_root.is_none(),
+            by_project: &mut self.by_project,
+            projects: BTreeMap::new(),
+            cached: false,
             worktree_id: &self.worktree_id,
             window: self.since_unix_secs..=self.until_unix_secs,
             expires_at: self.until_unix_secs + WINDOW_SECS + 1,
@@ -74,7 +177,11 @@ impl Discovery {
     }
 
     pub(super) fn finish(&mut self) {
-        for host in self.hosts.values_mut() {
+        for host in self
+            .hosts
+            .values_mut()
+            .chain(self.by_project.iter_mut().flat_map(|p| p.values_mut()))
+        {
             let known = host.direct_olem_calls + host.native_candidates.values().sum::<usize>();
             if known > 0 {
                 host.direct_use_ratio = Some(host.direct_olem_calls as f64 / known as f64);
@@ -86,7 +193,10 @@ impl Discovery {
         let _ = writeln!(
             out,
             "\n[Discovery | last {WINDOW_DAYS} days | provenance=estimated] {}",
-            self.worktree_root.display()
+            self.worktree_root.as_deref().map_or_else(
+                || "all known projects".to_owned(),
+                |p| p.display().to_string()
+            )
         );
         out.push_str("  Direct share = explicit Olem requests / (explicit Olem + native candidates). Possible hook rewrites are excluded.\n");
         if self.hosts.is_empty() {
@@ -111,6 +221,13 @@ impl Discovery {
                     let _ = writeln!(out, "    {label}: {category} x{count}");
                 }
             }
+            if data.unmatched_workspace > 0 {
+                let _ = writeln!(
+                    out,
+                    "    outside known projects: {}",
+                    data.unmatched_workspace
+                );
+            }
             if data.missing_workspace + data.missing_timestamp > 0 {
                 let _ = writeln!(
                     out,
@@ -124,14 +241,18 @@ impl Discovery {
 
 pub(super) struct Session<'a> {
     host: JsonlHost,
-    root: &'a Path,
+    roots: &'a BTreeMap<PathBuf, usize>,
+    global: bool,
+    by_project: &'a mut [BTreeMap<String, Coverage>],
+    projects: BTreeMap<usize, Coverage>,
+    cached: bool,
     worktree_id: &'a str,
     window: std::ops::RangeInclusive<i64>,
     expires_at: i64,
     totals: &'a mut Coverage,
     coverage: Coverage,
     cwd: Option<PathBuf>,
-    last_dir: Option<(PathBuf, bool)>,
+    last_dir: Option<(PathBuf, Option<usize>)>,
     seen: HashSet<String>,
     cli: Option<clap::Command>,
 }
@@ -144,38 +265,32 @@ impl Session<'_> {
             scanned_at: now,
             expires_at: self.expires_at,
             counts: self.coverage.clone(),
+            projects: self.projects.clone(),
         })
     }
 
     pub(super) fn restore(&mut self, cached: Option<CachedCoverage>) -> bool {
         let Some(cached) = cached else { return false };
         if cached.worktree_id != self.worktree_id
+            || cached.projects.keys().any(|&i| i >= self.by_project.len())
             || !(cached.scanned_at..cached.expires_at).contains(self.window.end())
         {
             return false;
         }
         self.coverage = cached.counts;
-        self.totals.cached_session_files += self.coverage.session_files;
+        self.projects = cached.projects;
+        self.cached = true;
         true
     }
 
     /// Publish this file only after the usage scanner has read it successfully.
     pub(super) fn commit(self) {
-        let file = self.coverage;
-        self.totals.session_files += file.session_files;
-        self.totals.direct_olem_calls += file.direct_olem_calls;
-        self.totals.missing_timestamp += file.missing_timestamp;
-        self.totals.missing_workspace += file.missing_workspace;
-        for (total, counts) in [
-            (&mut self.totals.native_candidates, file.native_candidates),
-            (
-                &mut self.totals.possible_hook_rewrites,
-                file.possible_hook_rewrites,
-            ),
-        ] {
-            for (category, count) in counts {
-                *total.entry(category).or_default() += count;
-            }
+        self.totals.merge(self.coverage, self.cached);
+        for (index, file) in self.projects {
+            self.by_project[index]
+                .entry(self.host.name().into())
+                .or_default()
+                .merge(file, self.cached);
         }
     }
 
@@ -290,27 +405,43 @@ impl Session<'_> {
         }
         if self.last_dir.as_ref().is_none_or(|(last, _)| last != &dir) {
             let canon = olem_proto::normalize_canon_path(&dir);
-            // Directory membership below the root can change when a nested repository
-            // is created or removed. Re-evaluate those sessions without caching paths.
-            if canon != self.root && (canon.starts_with(self.root) || dir != canon) {
+            // Pick only the nearest known root. A nested Git repository blocks
+            // attribution to its parent even if the nested project is unknown.
+            let closest = canon
+                .ancestors()
+                .find_map(|p| self.roots.get(p).map(|&i| (p, i)));
+            if closest.map_or(dir != canon, |(root, _)| root != canon) {
+                // Recheck subdirectories for new nested repositories. Exact roots
+                // keep their cache even when the OS canonicalizes the path.
                 self.expires_at = *self.window.end();
             }
-            let matches = canon == self.root
-                || (canon.starts_with(self.root)
-                    && !canon
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                    && !canon
+            let matched = closest.and_then(|(root, i)| {
+                let blocked = canon
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                    || canon
                         .ancestors()
-                        .take_while(|p| *p != self.root)
-                        .any(|p| p.join(".git").exists()));
-            self.last_dir = Some((dir, matches));
+                        .take_while(|p| *p != root)
+                        .any(|p| p.join(".git").exists());
+                (!blocked).then_some(i)
+            });
+            self.last_dir = Some((dir, matched));
         }
-        if !matches!(self.last_dir, Some((_, true))) {
+        let Some((_, Some(index))) = self.last_dir else {
+            if self.global {
+                self.coverage.unmatched_workspace += 1;
+            }
+            return;
+        };
+        // In a filtered report the first root is selected. Child roots are boundaries only.
+        if !self.global && index != 0 {
             return;
         }
         if time.is_none() {
             self.coverage.missing_timestamp += 1;
+            if self.global {
+                self.projects.entry(index).or_default().missing_timestamp += 1;
+            }
             return;
         }
         if let Some(id) = id.as_str().filter(|s| !s.is_empty())
@@ -318,23 +449,9 @@ impl Session<'_> {
         {
             return;
         }
-        self.coverage.session_files = 1;
-        match call {
-            Call::Mcp | Call::Cli(_) => self.coverage.direct_olem_calls += 1,
-            Call::Native(label) => {
-                *self
-                    .coverage
-                    .native_candidates
-                    .entry(label.into())
-                    .or_default() += 1
-            }
-            Call::PossibleHookRewrite(label) => {
-                *self
-                    .coverage
-                    .possible_hook_rewrites
-                    .entry(label.into())
-                    .or_default() += 1
-            }
+        self.coverage.record(&call);
+        if self.global {
+            self.projects.entry(index).or_default().record(&call);
         }
     }
 }

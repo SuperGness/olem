@@ -1564,6 +1564,7 @@ impl DaemonClient {
             engine.shutdown().await;
             return result;
         }
+        repo.remember_project();
         if let DaemonRequest::Apply(req) = request {
             return Self::apply_two_phase(&socket, &repo.worktree_root, req)
                 .await

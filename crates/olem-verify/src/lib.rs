@@ -1158,7 +1158,10 @@ async fn run_verify_with_hook_inner(
     let mut open_warning = None;
     let local_store = if local {
         match StoreHandle::open(repo.db_path()) {
-            Ok(store) => Some(store),
+            Ok(store) => {
+                repo.remember_project();
+                Some(store)
+            }
             Err(err) => {
                 open_warning = Some(format!("stage=verify_store_open: {err:#}"));
                 None

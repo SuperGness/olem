@@ -1,12 +1,15 @@
+use crate::projects::{ProjectIssue, Projects};
 use anyhow::{Context, Result};
 use olem_host::{
     ConflictSeverity, DaemonClient, DetectedConflict, GlobalHostPaths, detect_host_statuses,
     extract_managed_block_version, find_olem_in_path, installer, scan_host_conflicts,
     tool_definitions_for_mode, tool_definitions_with_options, tool_definitions_with_sidecar,
 };
+use olem_proto::RepoIdentity;
 use olem_proto::{DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, OlemMode, discover_repo};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +56,15 @@ pub struct RepoDaemonHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon_protocol_version: Option<u32>,
     pub daemon_up_to_date: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobalHealth {
+    pub projects: Vec<RepoDaemonHealth>,
+    pub running_daemons: usize,
+    pub issues: Vec<ProjectIssue>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,7 +80,10 @@ pub struct DoctorReport {
     pub in_path: bool,
     pub schema: SchemaHealth,
     pub hosts: Vec<HostHealth>,
-    pub repository: RepoDaemonHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<RepoDaemonHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<GlobalHealth>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recommendations: Vec<String>,
 }
@@ -134,8 +149,8 @@ fn read_rules_version(paths: &[PathBuf]) -> Option<String> {
     None
 }
 
-fn shared_rules_version(ws: &Path, global: &Path, host: &str) -> Option<String> {
-    [ws, global].into_iter().find_map(|dir| {
+fn shared_rules_version(ws: Option<&Path>, global: &Path, host: &str) -> Option<String> {
+    ws.into_iter().chain([global]).find_map(|dir| {
         let text = fs::read_to_string(dir.join("AGENTS.md")).ok()?;
         olem_host::installer::managed_version_for_host(&text, host)
     })
@@ -177,6 +192,95 @@ fn check_workflow_files(
 }
 
 pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<DoctorReport> {
+    let repo = discover_repo(root);
+    let mut report = host_report(Some(&repo.worktree_root), gpaths)?;
+    let daemon = probe(&repo).await;
+    if let Some(error) = &daemon.daemon_error {
+        report.recommendations.push(error.clone());
+    } else if !daemon.daemon_up_to_date {
+        report.recommendations.push(format!(
+            "Running daemon (v{}, proto={}) differs from binary (v{}, proto={}). Close older clients and retry the MCP request to upgrade an idle daemon, or run `olem stop` in this repository.",
+            daemon.daemon_version.as_deref().unwrap_or_default(), daemon.daemon_protocol_version.unwrap_or_default(), report.version, DAEMON_PROTOCOL_VERSION
+        ));
+    }
+    report.healthy &= daemon.daemon_up_to_date;
+    report.repository = Some(daemon);
+    Ok(report)
+}
+
+async fn probe(repo: &RepoIdentity) -> RepoDaemonHealth {
+    let mut status = RepoDaemonHealth {
+        is_git_repo: repo.is_git_repo,
+        worktree_root: repo.worktree_root.clone(),
+        daemon_running: false,
+        daemon_pid: None,
+        daemon_version: None,
+        daemon_protocol_version: None,
+        daemon_up_to_date: true,
+        daemon_error: None,
+    };
+    let sock = repo.socket_path();
+    let response = match DaemonClient::send(&sock, &DaemonRequest::Ping).await {
+        Ok(reply) => Some(reply),
+        Err(error) => {
+            let legacy = DaemonClient::probe_legacy_daemon(repo).await;
+            if legacy.is_none() && repo.read_any_live_daemon_discovery().is_some() {
+                status.daemon_error =
+                    Some(format!("Cannot reach the repository daemon: {error:#}"));
+            }
+            legacy
+        }
+    };
+    match response {
+        Some(DaemonResponse::Pong {
+            pid,
+            repo_id,
+            version,
+            protocol_version,
+            ..
+        }) if repo_id == repo.repo_id => {
+            status.daemon_running = true;
+            status.daemon_pid = Some(pid);
+            status.daemon_up_to_date =
+                version == env!("CARGO_PKG_VERSION") && protocol_version == DAEMON_PROTOCOL_VERSION;
+            status.daemon_version = Some(version);
+            status.daemon_protocol_version = Some(protocol_version);
+        }
+        Some(_) => {
+            status.daemon_error = Some("Unexpected response to the repository daemon probe".into())
+        }
+        None => (),
+    }
+    status.daemon_up_to_date &= status.daemon_error.is_none();
+    status
+}
+
+pub async fn run_global_doctor(projects: Projects) -> Result<DoctorReport> {
+    let mut report = host_report(None, None)?;
+    let Projects { repos, issues } = projects;
+    let mut daemons = BTreeMap::new();
+    let mut rows = Vec::new();
+    for repo in repos {
+        // Linked worktrees have distinct telemetry, but one repository daemon.
+        let daemon = match daemons.entry(repo.repo_id.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(probe(&repo).await),
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        rows.push(RepoDaemonHealth {
+            worktree_root: repo.worktree_root,
+            ..daemon.clone()
+        });
+    }
+    report.healthy &= issues.is_empty() && rows.iter().all(|p| p.daemon_up_to_date);
+    report.overview = Some(GlobalHealth {
+        projects: rows,
+        running_daemons: daemons.values().filter(|d| d.daemon_running).count(),
+        issues,
+    });
+    Ok(report)
+}
+
+fn host_report(ws: Option<&Path>, gpaths: Option<GlobalHostPaths>) -> Result<DoctorReport> {
     let cur_ver = env!("CARGO_PKG_VERSION").to_string();
     let current_exe = std::env::current_exe().ok();
     let path_exe = find_olem_in_path();
@@ -187,9 +291,10 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         Some(p) => p,
         None => GlobalHostPaths::from_env()?,
     };
-    let repo = discover_repo(root);
-    let ws = &repo.worktree_root;
-    let all_conflicts = scan_host_conflicts(&gp, ws);
+    let all_conflicts = match ws {
+        Some(root) => scan_host_conflicts(&gp, root),
+        None => olem_host::conflicts::scan_global_host_conflicts(&gp),
+    };
     let collect_host_conflicts =
         |host_id: &str, advisories: &mut Vec<String>| -> Vec<DetectedConflict> {
             let host_conflicts: Vec<DetectedConflict> = all_conflicts
@@ -243,49 +348,55 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
     }
 
     let global_mcp = gp.pi_agent_dir.join("mcp.json");
-    let ws_mcp = ws.join(".pi/mcp.json");
+    let ws_mcp = ws.map(|root| root.join(".pi/mcp.json"));
     let global_server = installer::json_olem_server(&global_mcp);
-    let ws_server = installer::json_olem_server(&ws_mcp);
+    let ws_server = ws_mcp.as_deref().and_then(installer::json_olem_server);
     let global_ext =
         installer::is_managed_pi_extension(&gp.pi_agent_dir.join("extensions/olem.ts"));
-    let ws_ext = installer::is_managed_pi_extension(&ws.join(".pi/extensions/olem.ts"));
+    let ws_ext = ws.is_some_and(|root| {
+        installer::is_managed_pi_extension(&root.join(".pi/extensions/olem.ts"))
+    });
     for info in detect_host_statuses(&gp) {
         let id = info.id;
         let global_dir = gp.config_dir(id);
-        let ws_dir = installer::workspace_config_dir(ws, id);
+        let ws_dir = ws.map(|root| installer::workspace_config_dir(root, id));
+        let rules = |base: Option<&Path>, local: &str, global: &str| {
+            base.and_then(|p| read_rules_version(&[p.join(local)]))
+                .or_else(|| read_rules_version(&[global_dir.join(global)]))
+        };
         let global_cfg = info.configured;
         // A legacy skill or rules file alone does not provide an MCP connection.
         let (label, ws_cfg, mut version) = match id {
             "agy" => (
                 "Antigravity",
-                installer::has_agy_plugin(&ws_dir),
-                read_rules_version(&[
-                    ws_dir.join("rules/AGENTS.md"),
-                    global_dir.join("rules/AGENTS.md"),
-                ]),
+                ws_dir.as_deref().is_some_and(installer::has_agy_plugin),
+                rules(ws_dir.as_deref(), "rules/AGENTS.md", "rules/AGENTS.md"),
             ),
             "claude" => (
                 "Claude",
-                installer::json_olem_server(&ws.join(".mcp.json")).is_some(),
-                read_rules_version(&[ws.join("CLAUDE.md"), global_dir.join("CLAUDE.md")]),
+                ws.is_some_and(|root| {
+                    installer::json_olem_server(&root.join(".mcp.json")).is_some()
+                }),
+                rules(ws, "CLAUDE.md", "CLAUDE.md"),
             ),
             "codex" => (
                 "Codex",
-                olem_host::codex_config_has_olem(&ws_dir.join("config.toml")),
+                ws_dir
+                    .as_ref()
+                    .is_some_and(|dir| olem_host::codex_config_has_olem(&dir.join("config.toml"))),
                 shared_rules_version(ws, &global_dir, id),
             ),
             "dsh" => (
                 "DSH",
-                installer::has_dsh_patch(&ws_dir.join("olem.patch.yml")),
+                ws_dir
+                    .as_ref()
+                    .is_some_and(|dir| installer::has_dsh_patch(&dir.join("olem.patch.yml"))),
                 shared_rules_version(ws, &global_dir, id),
             ),
             "pi" => (
                 "Pi",
                 ws_ext || ws_server.is_some(),
-                read_rules_version(&[
-                    ws_dir.join("APPEND_SYSTEM.md"),
-                    global_dir.join("AGENTS.md"),
-                ]),
+                rules(ws_dir.as_deref(), "APPEND_SYSTEM.md", "AGENTS.md"),
             ),
             _ => unreachable!(),
         };
@@ -294,10 +405,14 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         let mut policy = None;
         let mut global_policy = None;
         let mut files_healthy = true;
-        for (local, configured, scope, dir, repair) in [
-            (true, ws_cfg, "workspace", &ws_dir, "install"),
-            (false, global_cfg, "global", &global_dir, "setup"),
-        ] {
+        let workspace = ws_dir
+            .as_ref()
+            .map(|dir| (true, ws_cfg, "workspace", dir, "install"));
+        for (local, configured, scope, dir, repair) in
+            workspace
+                .into_iter()
+                .chain([(false, global_cfg, "global", &global_dir, "setup")])
+        {
             let (selected, files) = match installer::installation(dir) {
                 Ok(state) => {
                     let files = check_workflow_files(id, dir, configured, state.as_ref());
@@ -329,7 +444,10 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
             let issue = match id {
                 "claude" => {
                     let (mcp, settings) = if local {
-                        (ws.join(".mcp.json"), dir.join("settings.local.json"))
+                        (
+                            dir.with_file_name(".mcp.json"),
+                            dir.join("settings.local.json"),
+                        )
                     } else {
                         (gp.claude_json_path.clone(), dir.join("settings.json"))
                     };
@@ -378,16 +496,18 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                     global_mcp.display()
                 ));
             }
-            if ws_server.as_ref().is_some_and(|s| !exposure(s)) {
+            if let Some(ws_mcp) = &ws_mcp
+                && ws_server.as_ref().is_some_and(|s| !exposure(s))
+            {
                 advisories.push(format!(
                     "Pi '{}' mcpServers.olem is not set to exposure=\"direct\"; re-run `olem install --host pi`.",
                     ws_mcp.display()
                 ));
             }
-            for (configured, managed, dir) in [
-                (global_cfg, global_ext, &gp.pi_agent_dir),
-                (ws_cfg, ws_ext, &ws_dir),
-            ] {
+            for (configured, managed, dir) in
+                std::iter::once((global_cfg, global_ext, &gp.pi_agent_dir))
+                    .chain(ws_dir.as_ref().map(|dir| (ws_cfg, ws_ext, dir)))
+            {
                 if configured && !managed {
                     advisories.push(format!("Pi has a static Olem server without a managed extension at {}. Session hooks and per-session registration are unavailable in this scope.", dir.join("extensions/olem.ts").display()));
                 }
@@ -398,7 +518,7 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
                         .to_string(),
                 );
             }
-            if detected {
+            if detected && let Some(ws) = ws {
                 let has_root_claude = read_rules_version(&[ws.join("CLAUDE.md")]).is_some();
                 let has_root_agents = read_rules_version(&[ws.join("AGENTS.md")]).is_some();
                 if has_root_claude && has_root_agents {
@@ -450,51 +570,19 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         );
     }
 
-    let sock = repo.socket_path();
-    let probe_res = match DaemonClient::send(&sock, &DaemonRequest::Ping).await {
-        Ok(resp) => Some(resp),
-        Err(_) => DaemonClient::probe_legacy_daemon(&repo).await,
-    };
-    let (daemon_running, daemon_pid, daemon_version, daemon_protocol_version, daemon_up_to_date) =
-        match probe_res {
-            Some(DaemonResponse::Pong {
-                pid,
-                version,
-                protocol_version,
-                ..
-            }) => {
-                let matches = version == cur_ver && protocol_version == DAEMON_PROTOCOL_VERSION;
-                if !matches {
-                    recommendations.push(format!(
-                        "Running daemon (v{}, proto={}) differs from binary (v{}, proto={}). Close older clients and retry the MCP request to upgrade an idle daemon, or run `olem stop` in this repository.",
-                        version, protocol_version, cur_ver, DAEMON_PROTOCOL_VERSION
-                    ));
-                }
-                (
-                    true,
-                    Some(pid),
-                    Some(version),
-                    Some(protocol_version),
-                    matches,
-                )
-            }
-            _ => (false, None, None, None, true),
-        };
-
-    if olem_verify::dap::macos_developer_mode_enabled() == Some(false)
-        && repo.worktree_root.join("Cargo.toml").is_file()
+    if ws.is_some_and(|root| root.join("Cargo.toml").is_file())
+        && olem_verify::dap::macos_developer_mode_enabled() == Some(false)
     {
         recommendations.push(
             "macOS developer mode is disabled, so olem_verify falls back to static backtraces for failing Rust tests. Enable live stack-frame capture once with `sudo DevToolsSecurity -enable`.".to_string(),
         );
     }
 
-    let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
+    if ws.is_some() {
+        let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
+    }
 
-    let healthy = schema.passed
-        && hosts.iter().all(|h| h.rules_up_to_date)
-        && hooks_healthy
-        && daemon_up_to_date;
+    let healthy = schema.passed && hosts.iter().all(|h| h.rules_up_to_date) && hooks_healthy;
 
     Ok(DoctorReport {
         healthy,
@@ -506,15 +594,8 @@ pub async fn run_doctor(root: &Path, gpaths: Option<GlobalHostPaths>) -> Result<
         in_path,
         schema,
         hosts,
-        repository: RepoDaemonHealth {
-            is_git_repo: repo.is_git_repo,
-            worktree_root: repo.worktree_root,
-            daemon_running,
-            daemon_pid,
-            daemon_version,
-            daemon_protocol_version,
-            daemon_up_to_date,
-        },
+        repository: None,
+        overview: None,
         recommendations,
     })
 }
@@ -581,21 +662,52 @@ pub fn render_doctor_terminal(r: &DoctorReport) -> String {
         }
     }
 
-    out.push_str("\nRepository & Daemon:\n");
-    out.push_str(&format!(
-        "  - root  : {} (git={})\n",
-        r.repository.worktree_root.display(),
-        r.repository.is_git_repo
-    ));
-    if r.repository.daemon_running {
+    if let Some(overview) = &r.overview {
         out.push_str(&format!(
-            "  - daemon: running (pid={}, v{}, proto={})\n",
-            r.repository.daemon_pid.unwrap_or(0),
-            r.repository.daemon_version.as_deref().unwrap_or("?"),
-            r.repository.daemon_protocol_version.unwrap_or(0)
+            "\nGlobal overview: {} projects, {} running daemons\n",
+            overview.projects.len(),
+            overview.running_daemons
         ));
+        for issue in &overview.issues {
+            let path = issue
+                .worktree_root
+                .as_deref()
+                .map_or_else(String::new, |p| p.display().to_string());
+            out.push_str(&format!(
+                "  Warning [{}] {} {}\n",
+                issue.kind, path, issue.message
+            ));
+        }
     } else {
-        out.push_str("  - daemon: idle (spawns on demand)\n");
+        out.push_str("\nRepository & Daemon:\n");
+    }
+    for repo in r
+        .repository
+        .iter()
+        .chain(r.overview.iter().flat_map(|o| &o.projects))
+    {
+        out.push_str(&format!(
+            "  - root  : {} (git={})\n",
+            repo.worktree_root.display(),
+            repo.is_git_repo
+        ));
+        if let Some(error) = &repo.daemon_error {
+            out.push_str(&format!("  - daemon: {error}\n"));
+        } else if repo.daemon_running {
+            out.push_str(&format!(
+                "  - daemon: running (pid={}, v{}, proto={}){}\n",
+                repo.daemon_pid.unwrap_or(0),
+                repo.daemon_version.as_deref().unwrap_or("?"),
+                repo.daemon_protocol_version.unwrap_or(0),
+                if repo.daemon_up_to_date {
+                    ""
+                } else {
+                    " [version mismatch]"
+                }
+            ));
+        } else {
+            out.push_str("  - daemon: idle (spawns on demand)\n");
+        }
     }
 
     if !r.recommendations.is_empty() {

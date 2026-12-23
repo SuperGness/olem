@@ -447,8 +447,8 @@ impl ConflictScan {
 
     // Pi project definitions replace global ones. A project containing only settings
     // can mask or re-enable a global definition without owning it.
-    fn pi(&mut self, global: &Path, project: &Path) {
-        let local = read_mcp_servers(project);
+    fn pi(&mut self, global: &Path, project: Option<&Path>) {
+        let local = project.map(read_mcp_servers).unwrap_or_default();
         let definition = |entry: &Value| {
             ["command", "url", "type"]
                 .iter()
@@ -465,6 +465,7 @@ impl ConflictScan {
                 self.record("mcp_server", "pi", "global", global, &key, fp);
             }
         }
+        let Some(project) = project else { return };
         for (key, entry) in local {
             if definition(&entry)
                 && enabled(&entry)
@@ -523,14 +524,22 @@ impl ConflictScan {
 
 /// Scan host and workspace configurations. Preserve the discovery order of equal-priority findings.
 pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConflict> {
+    scan_conflicts(gp, Some(ws))
+}
+
+/// The global diagnostic must not use the calling application's working directory.
+pub fn scan_global_host_conflicts(gp: &GlobalHostPaths) -> Vec<DetectedConflict> {
+    scan_conflicts(gp, None)
+}
+
+fn scan_conflicts(gp: &GlobalHostPaths, ws: Option<&Path>) -> Vec<DetectedConflict> {
     let mut scan = ConflictScan {
-        non_builtin_repo: repo_primarily_non_builtin_lang(ws),
+        non_builtin_repo: ws.is_some_and(repo_primarily_non_builtin_lang),
         found: Vec::new(),
     };
-    for (scope, root) in [
-        ("global", gp.agy_config_dir.join("plugins")),
-        ("workspace", ws.join(".agents").join("plugins")),
-    ] {
+    for (scope, root) in std::iter::once(("global", gp.agy_config_dir.join("plugins")))
+        .chain(ws.map(|p| ("workspace", p.join(".agents/plugins"))))
+    {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
@@ -556,8 +565,10 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
         ),
         ("claude", "global", gp.claude_json_path.clone()),
         ("claude", "global", gp.claude_dir.join("mcp.json")),
-        ("claude", "workspace", ws.join(".mcp.json")),
-    ] {
+    ]
+    .into_iter()
+    .chain(ws.map(|p| ("claude", "workspace", p.join(".mcp.json"))))
+    {
         for (key, entry) in read_mcp_servers(&path) {
             if entry.get("disabled").and_then(Value::as_bool) != Some(true)
                 && let Some(fp) = json_server(&key, &entry)
@@ -567,11 +578,14 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
         }
     }
 
-    for (scope, path) in [
-        ("global", gp.claude_dir.join("settings.json")),
-        ("workspace", ws.join(".claude").join("settings.json")),
-        ("workspace", ws.join(".claude").join("settings.local.json")),
-    ] {
+    for (scope, path) in std::iter::once(("global", gp.claude_dir.join("settings.json"))).chain(
+        ws.into_iter().flat_map(|p| {
+            [
+                ("workspace", p.join(".claude/settings.json")),
+                ("workspace", p.join(".claude/settings.local.json")),
+            ]
+        }),
+    ) {
         if let Ok(bytes) = fs::read(&path)
             && let Ok(mut doc) = serde_json::from_slice(&bytes)
             && remove_rtk_hooks(&mut doc)
@@ -585,10 +599,9 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
         }
     }
 
-    for (scope, path) in [
-        ("global", gp.codex_dir.join("config.toml")),
-        ("workspace", ws.join(".codex").join("config.toml")),
-    ] {
+    for (scope, path) in std::iter::once(("global", gp.codex_dir.join("config.toml")))
+        .chain(ws.map(|p| ("workspace", p.join(".codex/config.toml"))))
+    {
         if let Ok(raw) = fs::read_to_string(&path)
             && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
             && let Some(table) = doc.get("mcp_servers").and_then(|v| v.as_table_like())
@@ -606,10 +619,12 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
             scan.dsh("global", &entry.path().join("cordis.patch.yml"));
         }
     }
-    scan.dsh("workspace", &ws.join(".dsh").join("olem.patch.yml"));
+    if let Some(root) = ws {
+        scan.dsh("workspace", &root.join(".dsh/olem.patch.yml"));
+    }
     scan.pi(
         &gp.pi_agent_dir.join("mcp.json"),
-        &ws.join(".pi").join("mcp.json"),
+        ws.map(|p| p.join(".pi/mcp.json")).as_deref(),
     );
     for (host, scope, path) in [
         (
@@ -618,14 +633,19 @@ pub fn scan_host_conflicts(gp: &GlobalHostPaths, ws: &Path) -> Vec<DetectedConfl
             gp.home_dir.join(".gemini").join("GEMINI.md"),
         ),
         ("claude", "global", gp.claude_dir.join("CLAUDE.md")),
-        ("claude", "workspace", ws.join("CLAUDE.md")),
         ("codex", "global", gp.codex_dir.join("AGENTS.md")),
-        ("codex", "workspace", ws.join("AGENTS.md")),
         ("dsh", "global", gp.dsh_dir.join("AGENTS.md")),
         ("pi", "global", gp.pi_agent_dir.join("AGENTS.md")),
         ("pi", "global", gp.pi_agent_dir.join("APPEND_SYSTEM.md")),
-        ("pi", "workspace", ws.join(".pi").join("APPEND_SYSTEM.md")),
-    ] {
+    ]
+    .into_iter()
+    .chain(ws.into_iter().flat_map(|p| {
+        [
+            ("claude", "workspace", p.join("CLAUDE.md")),
+            ("codex", "workspace", p.join("AGENTS.md")),
+            ("pi", "workspace", p.join(".pi/APPEND_SYSTEM.md")),
+        ]
+    })) {
         scan.rule(host, scope, &path);
     }
 

@@ -441,19 +441,26 @@ olem explore --spill-id spill-example --spill-query error --spill-offset 1 --spi
 ### 查看节省量与使用情况
 
 ```bash
-olem gain
-olem gain --discover --json
+olem gain                                  # 当前工作树
+olem gain --global --discover --json       # 所有已知项目及近 7 天调用占比
+olem doctor --global                       # 全局配置和各仓库守护进程
+olem gain --root ~/code/cart --discover    # 单个项目
+olem doctor --root ~/code/cart             # 检查这个项目的配置和运行状态
 ```
 
-`local_olem` 汇总当前工作树最近最多 50,000 条本地事件，涵盖独立验证、`apply` 后的自动验证和 `verify --local`。`total_saved_bytes` 保留原有的正向节省量，包含重复读取和日志折叠。`expanded_log_bytes` 记录变长的字节数，`spill_read_bytes` 统计通过 `olem explore` 或 `olem_explore` 补读的分块正文。重复读取会重复计数，空结果计一次、零字节。Code Mode 仅在脚本内部读取的分块不计入这项统计。
+`--global` 汇总当前用户使用过的项目。Olem 在用户缓存目录的 `projects/` 下按工作树记录 Git 项目根路径，非 Git 项目沿用 `workspaces/` 下的 `workspace.json`。不会扫描整个磁盘。旧版没有登记的 Git 项目，在新版中使用一次 Olem 或用 `olem gain --root` 读取已有统计后就能加入概览。
 
-`net_saved_bytes = total_saved_bytes - expanded_log_bytes - spill_read_bytes`，结果可以为负。`estimated.net_saved_tokens` 按每 4 字节约 1 个 Token 估算，金额也属于估算。宿主报告的 Token 用量单独列在 `measured`，范围是所扫描的宿主日志。
+Magpie 还会通过 `--global --projects-stdin` 传入资源库中的项目目录。其他客户端也可以从标准输入传入一个由绝对路径组成的 JSON 数组。这些额外目录只参与本次查询。`gain --root <路径> --discover` 也可以带上 `--projects-stdin`，用于区分父子目录中各自独立的非 Git 项目。`--root` 与 `--global` 不能同时使用。全局 JSON 的 `overview.projects` 提供项目明细，`overview.issues` 列出无法读取的目录和数据。没有统计库的项目显示零条事件，读取失败时该项目的节省量为 `null`，其余项目仍参与汇总。
 
-`--discover` 筛选最近 7 天内属于当前工作树的 Claude Code、Codex CLI 和 Pi 工具请求。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
+同一 Git 工作树的多个子目录只计一次。不同工作树独立统计，共享的守护进程只计一次。`local_olem` 对每个工作树取最近最多 50,000 条本地事件，涵盖独立验证、`apply` 后的自动验证和 `verify --local`。`total_saved_bytes` 保留原有的正向节省量，包含重复读取和日志折叠。`expanded_log_bytes` 记录变长的字节数，`spill_read_bytes` 统计通过 `olem explore` 或 `olem_explore` 补读的分块正文。重复读取会重复计数，空结果计一次、零字节。Code Mode 仅在脚本内部读取的分块不计入这项统计。
+
+`net_saved_bytes = total_saved_bytes - expanded_log_bytes - spill_read_bytes`，结果可以为负。`estimated.net_saved_tokens` 按每 4 字节约 1 个 Token 估算，金额也属于估算。全局先汇总字节再换算，结果和各项目分别取整后相加可能略有差异。宿主报告的 Token 用量单独列在 `measured`，范围是所扫描的宿主日志，不受项目筛选或 7 天窗口限制。
+
+`--discover` 筛选最近 7 天内 Claude Code、Codex CLI 和 Pi 的工具请求。默认只统计当前工作树。全局模式在同一轮日志扫描中把每个请求归到最近的已知项目根目录，遇到未登记的嵌套 Git 仓库时不会计入上级项目。`unmatched_workspace` 记录未匹配到已知项目的请求数。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
 
 `direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。当前源码也识别 Magpie 以 `olem` 为服务名转发的调用，包括 `olem__olem_explore` 和 `call_tool` 的内层参数。无法判断是否由 Hook 自动改写的测试命令列入 `possible_hook_rewrites`，不参与比例计算。没有可计算的样本时返回 `null`。
 
-`session_files` 只统计包含以上请求的会话文件，`cached_session_files` 是其中复用了统计结果的文件数。已有本地数据库时，Olem 会缓存各类别的计数，不保存工具参数或调用 ID。文件变化、统计时间范围内的请求发生变化或切换工作树后，会重新计算。此命令不会修改宿主配置。
+`session_files` 只统计包含以上请求的会话文件，`cached_session_files` 是其中复用了统计结果的文件数。全局统计缓存放在当前用户的 Olem 缓存目录 `overview/usage.db`，单项目仍使用已有的本地数据库。调用统计缓存只保存各类别计数，不保存工具参数或调用 ID。日志、统计时间范围或项目集合变化时会重新计算。此命令不会修改宿主配置。
 
 ---
 

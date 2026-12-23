@@ -1,4 +1,6 @@
 mod discover;
+mod global;
+pub use global::run_global_gain;
 
 use anyhow::{Context, Result};
 use discover::Discovery;
@@ -22,6 +24,7 @@ use std::time::UNIX_EPOCH;
 const CHECKPOINT_CONTEXT_OVERHEAD_TOKENS: u64 = 12_800;
 const CACHE_DROP_MIN_PREV_TOKENS: u64 = 4_096;
 const IDLE_TTL_SECS: i64 = 300;
+const EVENTS_PER_PROJECT: usize = 50_000;
 const BYTES_PER_TOKEN_ESTIMATE: u64 = 4;
 const DEFAULT_INPUT_USD_PER_MTOK: f64 = 3.0;
 const DEFAULT_CACHE_READ_USD_PER_MTOK: f64 = 0.30;
@@ -163,9 +166,12 @@ pub struct AgyDualLayerReport {
     pub layer2_enrichment: AgyLayer2Enrichment,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct GainReport {
-    pub worktree_root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overview: Option<global::Overview>,
     pub local_olem: LocalOlemGain,
     pub estimated: EstimatedLocalSavings,
     pub measured: Vec<MeasuredHostUsage>,
@@ -175,18 +181,21 @@ pub struct GainReport {
     discovery: Option<Discovery>,
 }
 
-pub async fn run_gain(opts: &GainOptions) -> Result<GainReport> {
+pub async fn run_gain(opts: &GainOptions, extra: Vec<PathBuf>) -> Result<GainReport> {
     let canon_root = olem_proto::normalize_canon_path(&opts.root);
     let repo = discover_repo(&canon_root);
     let db_path = repo.db_path();
 
     let store = match db_path.try_exists() {
-        Ok(true) => StoreHandle::open(&db_path).map(Some),
+        Ok(true) => StoreHandle::open(&db_path).map(|store| {
+            repo.remember_project();
+            Some(store)
+        }),
         Ok(false) => Ok(None),
         Err(error) => Err(error.into()),
     };
     let handle = store.as_ref().ok().and_then(Option::as_ref);
-    let report = compute_gain_report(&canon_root, opts, handle).await;
+    let report = compute_gain_report(&canon_root, opts, handle, extra).await;
     if let Some(s) = handle {
         s.shutdown().await;
     }
@@ -210,18 +219,23 @@ fn missing_telemetry(db: &Path, error: &anyhow::Error) -> MissingUsageReport {
     }
 }
 
-pub async fn compute_gain_report(
+async fn compute_gain_report(
     canon_root: &Path,
     opts: &GainOptions,
     store: Option<&StoreHandle>,
+    extra: Vec<PathBuf>,
 ) -> Result<GainReport> {
     // 1. Local Olem telemetry (100% traceable to `telemetry_events` rows in SQLite, scoped to this worktree)
     let repo = discover_repo(canon_root);
-    let mut discovery = if opts.discover {
-        let now = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_secs() as i64;
-        Some(Discovery::new(&repo, now))
+    let discovery = if opts.discover {
+        let now = now_secs()?;
+        Some(if repo.is_git_repo {
+            Discovery::new(&repo, now)
+        } else {
+            // Non-Git projects have no marker to distinguish registered subprojects.
+            let known = crate::projects::Projects::known(extra);
+            Discovery::project(&repo, &known.repos, now)
+        })
     } else {
         None
     };
@@ -242,7 +256,20 @@ pub async fn compute_gain_report(
         LocalOlemGain::default()
     };
 
-    // 2. Estimated local byte->token savings (explicitly labeled `Estimated`, never mixed into `Measured`)
+    let mut report = GainReport::new(local_olem, discovery);
+    report.worktree_root = Some(canon_root.to_owned());
+    report.missing = missing;
+    report.scan_hosts(opts, store).await?;
+    Ok(report)
+}
+
+fn now_secs() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs() as i64)
+}
+
+fn estimate(local_olem: &LocalOlemGain) -> EstimatedLocalSavings {
     let saved_tokens_dedup = local_olem
         .duplicate_read_saved_bytes
         .div_ceil(BYTES_PER_TOKEN_ESTIMATE);
@@ -256,7 +283,7 @@ pub async fn compute_gain_report(
     let net = local_olem.net_saved_bytes;
     let unit = i128::from(BYTES_PER_TOKEN_ESTIMATE);
     let net_saved_tokens = net.signum() * ((net.abs() + unit - 1) / unit);
-    let estimated = EstimatedLocalSavings {
+    EstimatedLocalSavings {
         provenance: MetricProvenance::Estimated,
         bytes_per_token: BYTES_PER_TOKEN_ESTIMATE,
         saved_tokens_duplicate_reads: saved_tokens_dedup,
@@ -270,98 +297,109 @@ pub async fn compute_gain_report(
         formula: format!(
             "gross sums ceil(bytes / {unit}) per category, net uses signed ceil(abs(gross_bytes - expanded_log_bytes - spill_read_bytes) / {unit}), ${DEFAULT_INPUT_USD_PER_MTOK:.2}/1M input tokens"
         ),
-    };
+    }
+}
 
-    // 3. Resolve host log directories (explicit flags override default home paths)
-    let home = olem_proto::user_home_dir();
-    let env_dir = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let home_path = |suffix: &str| home.as_ref().map(|base| base.join(suffix));
-    let claude_dir = opts
-        .claude_dir
-        .clone()
-        .or_else(|| {
-            env_dir("CLAUDE_CONFIG_DIR")
-                .map(|d| d.join("projects"))
+impl GainReport {
+    fn new(local_olem: LocalOlemGain, discovery: Option<Discovery>) -> Self {
+        Self {
+            estimated: estimate(&local_olem),
+            local_olem,
+            discovery,
+            worktree_root: None,
+            overview: None,
+            measured: Vec::new(),
+            missing: Vec::new(),
+            antigravity_dual_layer: AgyDualLayerReport::default(),
+        }
+    }
+
+    async fn scan_hosts(&mut self, opts: &GainOptions, store: Option<&StoreHandle>) -> Result<()> {
+        let discovery = &mut self.discovery;
+        let home = olem_proto::user_home_dir();
+        let env_dir = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let home_path = |suffix: &str| home.as_ref().map(|base| base.join(suffix));
+        let claude_dir = opts
+            .claude_dir
+            .clone()
+            .or_else(|| {
+                env_dir("CLAUDE_CONFIG_DIR")
+                    .map(|d| d.join("projects"))
+                    .filter(|p| p.exists())
+            })
+            .or_else(|| home_path(".claude/projects").filter(|p| p.exists()));
+        let sessions = |dir: PathBuf| {
+            let sub = dir.join("sessions");
+            if sub.exists() {
+                Some(sub)
+            } else {
+                dir.exists().then_some(dir)
+            }
+        };
+        let codex_dir = opts
+            .codex_dir
+            .clone()
+            .or_else(|| env_dir("CODEX_HOME").and_then(sessions))
+            .or_else(|| home_path(".codex").and_then(sessions));
+        let dsh_dir = opts
+            .dsh_dir
+            .clone()
+            .or_else(|| env_dir("DSH_HOME").filter(|p| p.exists()))
+            .or_else(|| home_path(".dsh").filter(|p| p.exists()));
+        let pi_dir = opts
+            .pi_dir
+            .clone()
+            .or_else(|| env_dir("PI_CODING_AGENT_DIR").filter(|p| p.exists()))
+            .or_else(|| home_path(".pi/agent").filter(|p| p.exists()));
+
+        let measured = &mut self.measured;
+        let missing = &mut self.missing;
+        let mut record = |(usage, gap): (MeasuredHostUsage, MissingUsageReport)| {
+            if usage.entries_measured > 0 || usage.files_scanned > 0 {
+                measured.push(usage);
+            }
+            if gap.files_without_usage > 0 || gap.entries_missing_cache_fields > 0 {
+                missing.push(gap);
+            }
+        };
+        if let Some(dir) = claude_dir {
+            record(parse_jsonl_logs(&dir, JsonlHost::Claude, store, discovery.as_mut()).await?);
+        }
+        if let Some(dir) = codex_dir {
+            record(parse_jsonl_logs(&dir, JsonlHost::Codex, store, discovery.as_mut()).await?);
+        }
+        if let Some(dir) = dsh_dir {
+            record(parse_dsh_logs_cached(&dir, store).await?);
+        }
+        if let Some(dir) = pi_dir {
+            let sessions = dir.join("sessions");
+            let root = if sessions.is_dir() { &sessions } else { &dir };
+            record(parse_jsonl_logs(root, JsonlHost::Pi, store, discovery.as_mut()).await?);
+        }
+        let agy_dirs = if let Some(dir) = &opts.agy_dir {
+            vec![dir.clone()]
+        } else if let Some(base) = env_dir("GEMINI_HOME").or_else(|| home_path(".gemini")) {
+            ["antigravity", "antigravity-cli", "antigravity-ide"]
+                .map(|sub| base.join(sub))
+                .into_iter()
                 .filter(|p| p.exists())
-        })
-        .or_else(|| home_path(".claude/projects").filter(|p| p.exists()));
-    let sessions = |dir: PathBuf| {
-        let sub = dir.join("sessions");
-        if sub.exists() {
-            Some(sub)
+                .collect()
         } else {
-            dir.exists().then_some(dir)
-        }
-    };
-    let codex_dir = opts
-        .codex_dir
-        .clone()
-        .or_else(|| env_dir("CODEX_HOME").and_then(sessions))
-        .or_else(|| home_path(".codex").and_then(sessions));
-    let dsh_dir = opts
-        .dsh_dir
-        .clone()
-        .or_else(|| env_dir("DSH_HOME").filter(|p| p.exists()))
-        .or_else(|| home_path(".dsh").filter(|p| p.exists()));
-    let pi_dir = opts
-        .pi_dir
-        .clone()
-        .or_else(|| env_dir("PI_CODING_AGENT_DIR").filter(|p| p.exists()))
-        .or_else(|| home_path(".pi/agent").filter(|p| p.exists()));
+            Vec::new()
+        };
+        let (agy_usage, agy_report) = parse_antigravity_dual_layer(&agy_dirs, store).await?;
+        record(agy_usage);
 
-    let mut measured = Vec::new();
-    let mut record = |(usage, gap): (MeasuredHostUsage, MissingUsageReport)| {
-        if usage.entries_measured > 0 || usage.files_scanned > 0 {
-            measured.push(usage);
+        if let Some(report) = discovery {
+            report.finish();
         }
-        if gap.files_without_usage > 0 || gap.entries_missing_cache_fields > 0 {
-            missing.push(gap);
-        }
-    };
-    if let Some(dir) = claude_dir {
-        record(parse_jsonl_logs(&dir, JsonlHost::Claude, store, discovery.as_mut()).await?);
+        self.antigravity_dual_layer = agy_report;
+        Ok(())
     }
-    if let Some(dir) = codex_dir {
-        record(parse_jsonl_logs(&dir, JsonlHost::Codex, store, discovery.as_mut()).await?);
-    }
-    if let Some(dir) = dsh_dir {
-        record(parse_dsh_logs_cached(&dir, store).await?);
-    }
-    if let Some(dir) = pi_dir {
-        let sessions = dir.join("sessions");
-        let root = if sessions.is_dir() { &sessions } else { &dir };
-        record(parse_jsonl_logs(root, JsonlHost::Pi, store, discovery.as_mut()).await?);
-    }
-    let agy_dirs = if let Some(dir) = &opts.agy_dir {
-        vec![dir.clone()]
-    } else if let Some(base) = env_dir("GEMINI_HOME").or_else(|| home_path(".gemini")) {
-        ["antigravity", "antigravity-cli", "antigravity-ide"]
-            .map(|sub| base.join(sub))
-            .into_iter()
-            .filter(|p| p.exists())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let (agy_usage, agy_report) = parse_antigravity_dual_layer(&agy_dirs, store).await?;
-    record(agy_usage);
-
-    if let Some(report) = &mut discovery {
-        report.finish();
-    }
-    Ok(GainReport {
-        discovery,
-        worktree_root: canon_root.to_string_lossy().to_string(),
-        local_olem,
-        estimated,
-        measured,
-        missing,
-        antigravity_dual_layer: agy_report,
-    })
 }
 
 async fn load_local_telemetry(
@@ -369,8 +407,18 @@ async fn load_local_telemetry(
     worktree_id: Option<&str>,
 ) -> Result<LocalOlemGain> {
     let by_tool = store
-        .load_telemetry_totals(worktree_id.map(str::to_owned), 50_000)
+        .load_telemetry_totals(worktree_id.map(str::to_owned), EVENTS_PER_PROJECT)
         .await?;
+    local_totals(
+        by_tool,
+        Some(store.db_path().to_string_lossy().into_owned()),
+    )
+}
+
+fn local_totals(
+    by_tool: BTreeMap<String, ToolTelemetryTotals>,
+    db_path: Option<String>,
+) -> Result<LocalOlemGain> {
     let mut total = ToolTelemetryTotals::default();
     let mut spill_reads = 0;
     let mut spill_read_bytes = 0;
@@ -387,7 +435,7 @@ async fn load_local_telemetry(
         .checked_add(total.saved_log_bytes)
         .context("telemetry_events total saved bytes overflow")?;
     Ok(LocalOlemGain {
-        db_path: Some(store.db_path().to_string_lossy().into_owned()),
+        db_path,
         event_count: total.events + spill_reads,
         duplicate_read_saved_bytes: total.saved_read_bytes,
         raw_log_bytes: total.raw_bytes,
@@ -1792,7 +1840,11 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 pub fn render_gain_terminal(report: &GainReport) -> String {
     let mut out = String::new();
-    out.push_str(&format!("Olem Gain Panel ({})\n", report.worktree_root));
+    if let Some(overview) = &report.overview {
+        overview.render(&mut out);
+    } else if let Some(root) = &report.worktree_root {
+        out.push_str(&format!("Olem Gain Panel ({})\n", root.display()));
+    }
     out.push_str("========================================================================\n");
     out.push_str(&format!(
         "[Local Olem Telemetry] events={} | db={}\n",
@@ -1992,7 +2044,7 @@ mod tests {
             pi_dir: None,
             json: true,
         };
-        let report = compute_gain_report(&root, &opts, Some(&store))
+        let report = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         store.shutdown().await;
@@ -2229,7 +2281,7 @@ mod tests {
         };
 
         // Pass 1: full initial scan
-        let r1 = compute_gain_report(&root, &opts, Some(&store))
+        let r1 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         let agy1 = &r1.antigravity_dual_layer;
@@ -2266,7 +2318,7 @@ mod tests {
         assert_eq!(agy_m1.cache_read_tokens, 280_000);
 
         // Pass 2 (unchanged files): hits persisted watermark with 0 incremental bytes read!
-        let r2 = compute_gain_report(&root, &opts, Some(&store))
+        let r2 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         assert_eq!(r2.antigravity_dual_layer.incremental_watermark_hits, 2);
@@ -2285,7 +2337,7 @@ mod tests {
             .unwrap();
             write!(f, r#"{{"step_index":9,"partial_unterminated":true"#).unwrap();
         }
-        let r3 = compute_gain_report(&root, &opts, Some(&store))
+        let r3 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         assert!(r3.antigravity_dual_layer.incremental_bytes_read > 0);
@@ -2376,7 +2428,7 @@ mod tests {
             pi_dir: Some(root.clone()),
             json: true,
         };
-        let report = compute_gain_report(&root, &opts, Some(&store))
+        let report = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         assert_eq!(
@@ -2420,7 +2472,7 @@ mod tests {
             pi_dir: Some(root.clone()),
             json: true,
         };
-        let report = compute_gain_report(&root, &opts, Some(&store))
+        let report = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         let gain = &report.local_olem;
@@ -2606,14 +2658,14 @@ mod tests {
                 .cache_read_tokens
         };
 
-        let r1 = compute_gain_report(&root, &opts, Some(&store))
+        let r1 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         assert_eq!(agy_cache_read(&r1), 5_000);
         assert_eq!(r1.antigravity_dual_layer.incremental_watermark_hits, 0);
 
         // Pass 2: unchanged -> exact watermark hit.
-        let r2 = compute_gain_report(&root, &opts, Some(&store))
+        let r2 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         assert_eq!(r2.antigravity_dual_layer.incremental_watermark_hits, 1);
@@ -2625,7 +2677,7 @@ mod tests {
         fs::write(&tmp, format!("{line_v2}\n{line_v2}\n")).unwrap();
         fs::rename(&tmp, &transcript).unwrap();
 
-        let r3 = compute_gain_report(&root, &opts, Some(&store))
+        let r3 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         assert_eq!(r3.antigravity_dual_layer.incremental_watermark_hits, 0);
@@ -2645,7 +2697,7 @@ mod tests {
             f.set_len(payload.len() as u64).unwrap();
         }
 
-        let r4 = compute_gain_report(&root, &opts, Some(&store))
+        let r4 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         assert_eq!(r4.antigravity_dual_layer.incremental_watermark_hits, 0);
@@ -2799,7 +2851,7 @@ mod tests {
             json: true,
         };
 
-        let r1 = compute_gain_report(&root, &opts, Some(&store))
+        let r1 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         let pi1 = r1
@@ -2830,7 +2882,7 @@ mod tests {
         );
         fs::write(&session_file, appended).unwrap();
 
-        let r2 = compute_gain_report(&root, &opts, Some(&store))
+        let r2 = compute_gain_report(&root, &opts, Some(&store), vec![])
             .await
             .unwrap();
         let pi2 = r2.measured.iter().find(|m| m.host == "pi").unwrap();

@@ -1665,26 +1665,8 @@ impl StoreHandle {
         worktree_id: Option<String>,
         limit: usize,
     ) -> Result<BTreeMap<String, ToolTelemetryTotals>> {
-        self.with_reader(move |c| {
-            let mut totals = BTreeMap::<String, ToolTelemetryTotals>::new();
-            read_telemetry(c, worktree_id, limit, |event| {
-                totals
-                    .entry(event.tool)
-                    .or_default()
-                    .add(&ToolTelemetryTotals {
-                        events: 1,
-                        saved_read_bytes: event.saved_read_bytes,
-                        raw_bytes: event.raw_bytes,
-                        folded_bytes: event.folded_bytes,
-                        saved_log_bytes: event.raw_bytes.saturating_sub(event.folded_bytes),
-                        expanded_log_bytes: event.folded_bytes.saturating_sub(event.raw_bytes),
-                        expanded_log_events: usize::from(event.folded_bytes > event.raw_bytes),
-                        redaction_count: event.redaction_count,
-                    })
-            })?;
-            Ok(totals)
-        })
-        .await
+        self.with_reader(move |c| telemetry_totals(c, worktree_id, limit))
+            .await
     }
 
     pub async fn save_log_watermark(&self, watermark: LogWatermark) -> Result<()> {
@@ -3215,6 +3197,48 @@ fn db_telemetry_record(
         detail
     ])?;
     Ok(())
+}
+
+/// An overview may visit many repositories. Do not start writers, migrate their
+/// schemas or create a store in an uninitialized project just to read totals.
+pub struct TelemetryReader(CachedConn);
+
+impl TelemetryReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        open_readonly_connection(path, OpenFlags::empty()).map(Self)
+    }
+
+    pub fn totals(
+        &self,
+        worktree_id: &str,
+        limit: usize,
+    ) -> Result<BTreeMap<String, ToolTelemetryTotals>> {
+        telemetry_totals(&self.0, Some(worktree_id.to_owned()), limit)
+    }
+}
+
+fn telemetry_totals(
+    conn: &CachedConn,
+    worktree_id: Option<String>,
+    limit: usize,
+) -> Result<BTreeMap<String, ToolTelemetryTotals>> {
+    let mut totals = BTreeMap::<String, ToolTelemetryTotals>::new();
+    read_telemetry(conn, worktree_id, limit, |event| {
+        totals
+            .entry(event.tool)
+            .or_default()
+            .add(&ToolTelemetryTotals {
+                events: 1,
+                saved_read_bytes: event.saved_read_bytes,
+                raw_bytes: event.raw_bytes,
+                folded_bytes: event.folded_bytes,
+                saved_log_bytes: event.raw_bytes.saturating_sub(event.folded_bytes),
+                expanded_log_bytes: event.folded_bytes.saturating_sub(event.raw_bytes),
+                expanded_log_events: usize::from(event.folded_bytes > event.raw_bytes),
+                redaction_count: event.redaction_count,
+            })
+    })?;
+    Ok(totals)
 }
 
 fn read_telemetry(

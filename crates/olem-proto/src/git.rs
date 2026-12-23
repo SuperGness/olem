@@ -727,7 +727,42 @@ pub fn gc_stale_non_git_workspaces_in(
     removed
 }
 
+/// The project path is also present in older non-Git `workspace.json` files.
+#[derive(Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub worktree_root: PathBuf,
+}
+
+/// Private Git worktree records. Non-Git projects already have `workspace.json`.
+pub fn project_index_dir() -> PathBuf {
+    olem_cache_root().join("projects")
+}
+
 impl RepoIdentity {
+    /// Record actual use, never a lookup by doctor or the global overview.
+    pub fn remember_project(&self) {
+        if !self.is_git_repo {
+            write_non_git_workspace_meta(&self.common_dir, &self.worktree_root, &self.repo_id);
+            return;
+        }
+        // Independent, atomic records keep concurrent clients from losing updates.
+        let file = project_index_dir().join(format!("{}.json", self.worktree_id));
+        if !file.is_file()
+            && let Err(error) = write_json_atomic(
+                &file,
+                &ProjectRecord {
+                    worktree_root: self.worktree_root.clone(),
+                },
+            )
+        {
+            crate::log_daemon_event(
+                "warn",
+                "project_index_write_failed",
+                &format!("path={} error={error}", file.display()),
+            );
+        }
+    }
+
     pub fn olem_data_dir(&self) -> PathBuf {
         self.common_dir.join("olem")
     }
@@ -793,8 +828,8 @@ impl RepoIdentity {
             }
             Err(err) => return Err(err),
         }
+        self.remember_project();
         if !self.is_git_repo {
-            write_non_git_workspace_meta(&self.common_dir, &self.worktree_root, &self.repo_id);
             static LAZY_GC_ONCE: OnceLock<()> = OnceLock::new();
             let base = self.common_dir.parent().map(Path::to_path_buf);
             let skip = self.repo_id[..16].to_string();

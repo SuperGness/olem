@@ -1,5 +1,6 @@
 mod doctor;
 mod gain;
+mod projects;
 mod setup_ui;
 #[cfg(test)]
 #[path = "../../test-support/git.rs"]
@@ -401,6 +402,8 @@ enum Commands {
     },
     /// Diagnose Olem binary PATH, MCP schema budget, host integrations, and repository daemon health.
     Doctor {
+        #[command(flatten)]
+        scope: projects::GlobalArgs,
         #[arg(long, default_value = ".")]
         root: PathBuf,
         #[arg(long, default_value_t = false)]
@@ -509,7 +512,9 @@ enum Commands {
     },
     /// Show local Olem telemetry savings and measured/estimated/missing host token & cache analytics.
     Gain {
-        /// Show this worktree's explicit Olem requests and possible alternatives in the last 7 days.
+        #[command(flatten)]
+        scope: projects::GlobalArgs,
+        /// Show explicit Olem requests and possible alternatives in the last 7 days.
         #[arg(long)]
         discover: bool,
         #[arg(long, default_value = ".")]
@@ -1906,7 +1911,10 @@ async fn async_main(command: Commands) -> Result<()> {
             let mut show_tee = owner.is_none() || timed_out || capture_truncated;
             if !stream_live && !combined.is_empty() {
                 let store = match olem_store::StoreHandle::open(repo.db_path()) {
-                    Ok(store) => Some(store),
+                    Ok(store) => {
+                        repo.remember_project();
+                        Some(store)
+                    }
                     Err(err) => {
                         notices.push_str(&format!(
                             "[olem exec] recovery and telemetry unavailable: {err:#}\n"
@@ -1995,10 +2003,16 @@ async fn async_main(command: Commands) -> Result<()> {
             }
         }
         Commands::Doctor {
+            scope,
             root,
             json: as_json,
         } => {
-            let report = doctor::run_doctor(&root, None).await?;
+            let extra = scope.extra_paths(false)?;
+            let report = if scope.global {
+                doctor::run_global_doctor(projects::Projects::known(extra)).await?
+            } else {
+                doctor::run_doctor(&root, None).await?
+            };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -2006,6 +2020,7 @@ async fn async_main(command: Commands) -> Result<()> {
             }
         }
         Commands::Gain {
+            scope,
             discover,
             root,
             claude_dir,
@@ -2025,7 +2040,12 @@ async fn async_main(command: Commands) -> Result<()> {
                 pi_dir,
                 json,
             };
-            let report = gain::run_gain(&opts).await?;
+            let extra = scope.extra_paths(discover)?;
+            let report = if scope.global {
+                gain::run_global_gain(&opts, projects::Projects::known(extra)).await?
+            } else {
+                gain::run_gain(&opts, extra).await?
+            };
             if opts.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
