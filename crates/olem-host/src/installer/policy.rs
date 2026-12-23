@@ -49,23 +49,20 @@ pub fn effective_installation(root: &Path, host: &str) -> Result<Option<(Install
 }
 
 fn codex_prefer_workflow(mode: OlemMode, global: bool) -> String {
-    let cwd = if global {
-        " Set `cwd` to the absolute workspace root on each call."
-    } else {
-        ""
-    };
+    let cwd = if global { CODEX_CWD_HINT } else { "" };
     let extra = match mode {
         OlemMode::Lite => "",
         OlemMode::Full => {
-            "\n- Use `olem_impact` before changing shared signatures or schemas and `olem_code_mode` for scripted queries (synchronous TypeScript)."
+            "\n- Use `olem_impact` to find callers and to assess shared API or schema changes before editing. Use `olem_code_mode` for scripted queries (sync TypeScript)."
         }
     };
     format!(
-        r#"Prefer Olem MCP tools over shell commands for supported repository work. Call listed tools directly. For deferred tools, use the host's tool search first.{cwd}
-- Start searches (`rg`), file reads (`cat`, `sed`) and Git inspection (`git diff`) with `olem_explore`. Batch `queries` (use `kind:"git"` for Git) and `read_files`.
-- Prefer `olem_apply` over `apply_patch`. Group related changes in `edits` and include the file's latest `rev` on each line-range edit.
-- Run tests and lint with `olem_verify`. Use `commands` only for independent checks like `cargo test` or `pytest`.{extra}
-Follow project instructions. Use native tools for independent checks or when Olem is unavailable or unsuitable."#
+        r#"{PREFER_REPO_GUIDANCE}{cwd}
+- For text and file searches, choose `olem_explore` over `exec_command`. {SEARCH_HINT}
+- `olem_explore` batches `read_files` (`Get-Content`, `cat`, `sed`) and `outline_paths`.
+- Prefer `olem_apply` over `apply_patch`. Batch `edits` with the latest file `rev` on each line-range edit.
+- Use `olem_verify` for tests and lint. Reserve `commands` for independent checks like `cargo test` or `pytest`.{extra}
+Call tools directly or use tool search if deferred. {PREFER_FALLBACK}"#
     )
 }
 

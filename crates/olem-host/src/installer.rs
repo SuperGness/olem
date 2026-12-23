@@ -272,6 +272,13 @@ fn agy_plugin_manifest_json() -> Result<String> {
     ))
 }
 
+const PREFER_REPO_GUIDANCE: &str =
+    "Prefer Olem for repo work, even after shell steps like `npm install`.";
+const STRICT_REPO_GUIDANCE: &str =
+    "Use Olem for all supported repo work, even after shell steps like `npm install`.";
+const PREFER_FALLBACK: &str = "Follow project instructions. Use native tools for independent checks or when Olem is unavailable or unsuitable.";
+const SEARCH_HINT: &str = r#"Batch `queries` for `rg` (`kind:"lexical"` or `kind:"regex"`), `rg --files` (`kind:"files"`) and `git diff` (`kind:"git"`)."#;
+const READ_HINT: &str = "Batch `read_files` (`Get-Content`, `cat`, `sed`) for missing ranges like `a.ts:1-80` and `outline_paths` for file structure.";
 const SHORT_EDIT_HINT: &str = "1-3L: `{path,target,replacement}` or `{path,blocks:[{target,replacement},...]}` (`rev` optional)";
 
 const VERIFY_GUIDANCE: &str = "Do not repeat rule commands in `commands` or `--cmd`. Use a snapshot by default. Report missing requires_files/requires_env. No automatic local retry. `olem verify --local` requires explicit user approval of trusted commands.";
@@ -280,24 +287,27 @@ const DSH_LOADING: &str = r#"Call available tools directly. If `mcp__olem__load_
 
 // 三个宿主都用 mcp__olem__ 前缀，但原生工具名称和按需加载方式不同。
 fn namespaced_workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bool) -> String {
-    let (label, read, edit, shell, loading) = match host {
+    let (label, search, read, edit, shell, loading) = match host {
         "claude" => (
             "",
-            "`Read`, `Grep`, `Glob`",
+            "`Grep`, `Glob`",
+            "`Read`",
             "`Edit`, `Write`",
             "Bash",
             "Call Olem tools directly when their schemas are available. If a tool is deferred, load its schema first with `ToolSearch` using the exact name, e.g. `select:mcp__olem__olem_explore`.",
         ),
         "pi" => (
             "Pi, ",
-            "`read`, `grep`, `find`",
+            "`grep`, `find`",
+            "`read`",
             "`edit`, `write`",
             "bash",
             "Call available tools directly. If Pi lists a deferred Olem tool, load it with `tool_search` when available. For codemode exposure, use Pi's `codemode`.",
         ),
         "dsh" => (
             "DeepSeek Harness, ",
-            "`read`, `grep`, `glob`",
+            "`grep`, `glob`",
+            "`read`",
             "`edit`, `write`",
             "bash",
             DSH_LOADING,
@@ -311,9 +321,10 @@ fn namespaced_workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bo
     } else {
         ""
     };
-    let (intro, edits, checks) = if rules == RulePolicy::Strict {
+    let (intro, notes, edits, checks) = if rules == RulePolicy::Strict {
         (
-            "Use Olem for all supported repository work instead of built-in file tools or shell commands. Use the `[olem L0 map]` to locate files.",
+            STRICT_REPO_GUIDANCE,
+            "Use the `[olem L0 map]` to locate files.",
             format!(
                 r#"{SHORT_EDIT_HINT}. For longer edits or whole functions use `{{path,start_line,end_line,rev,replacement}}`. Add `verify:"affected"` or `verify:"full"`. After `partially_committed`, fix only `failed_files`. After `verify PASSED`, use the receipt without repeating reads or diffs."#
             ),
@@ -321,7 +332,8 @@ fn namespaced_workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bo
         )
     } else {
         (
-            "Prefer Olem for each supported repository task. Follow project instructions. Use native tools for independent checks or when Olem is unavailable or unsuitable.",
+            PREFER_REPO_GUIDANCE,
+            PREFER_FALLBACK,
             "Use a unique `{path,target,replacement}` or include the latest file `rev` on each line-range edit.".to_owned(),
             "Use `commands` only for independent checks.",
         )
@@ -329,7 +341,7 @@ fn namespaced_workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bo
     let extra = match mode {
         OlemMode::Lite => "",
         OlemMode::Full => {
-            "\n- Before changing shared signatures or schemas, use `mcp__olem__olem_impact`. Reuse attached slices and review `Git Co-Changes` for schema changes. Use `mcp__olem__olem_code_mode` for scripted queries (synchronous TypeScript)."
+            "\n- Use `mcp__olem__olem_impact` to trace callers before changing shared APIs or schemas. Reuse attached slices and review `Git Co-Changes` for schema changes. Use `mcp__olem__olem_code_mode` for scripted queries (synchronous TypeScript)."
         }
     };
     let budget = if host == "dsh" {
@@ -340,9 +352,10 @@ fn namespaced_workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bo
     format!(
         r#"## Olem Workflow ({label}mode={mode_name}, v{version})
 
-{intro}
+{intro} {notes}
 {loading}{cwd}
-- {read} and `{shell}` inspection (`rg`, `cat`, `git diff`) → `mcp__olem__olem_explore`. Batch `queries` and `read_files`. Use `kind:"git"` for Git inspection.{budget} For `.env` use only safe keys and Git status from `[Redacted sensitive paths]`.
+- {search} and `{shell}` searches → `mcp__olem__olem_explore`. {SEARCH_HINT}{budget}
+- {read} → `mcp__olem__olem_explore`. {READ_HINT} For `.env` use only safe keys and Git status from `[Redacted sensitive paths]`.
 - {edit} and shell edits → `mcp__olem__olem_apply`. Batch related `edits`. New files use `{{path,create}}`. {edits}
 - `{shell}` tests and lint (`cargo test`, `pytest`) → `mcp__olem__olem_verify`. {checks}{extra}"#
     )
@@ -358,7 +371,7 @@ fn agy_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
     };
     let (intro, edits, checks, notes) = if rules == RulePolicy::Strict {
         (
-            "Use Olem for all supported repo work. Check this list again before editing or testing.",
+            STRICT_REPO_GUIDANCE,
             format!(
                 r#"{SHORT_EDIT_HINT}. For long edits or repeated text use `{{path,start_line,end_line,rev,replacement}}` from the latest slice. Add top-level `verify:"affected"` for related tests or `verify:"full"` for the whole suite. Reserve `best_effort:true` for independent edits."#
             ),
@@ -367,17 +380,17 @@ fn agy_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
         )
     } else {
         (
-            "Prefer Olem at each step, including edits and checks.",
+            PREFER_REPO_GUIDANCE,
             "Use a unique `{path,target,replacement}` or line ranges with `rev`.".to_owned(),
             "Use `commands` only for independent checks.",
-            "Follow project instructions. Use native tools, inspect the diff and run independent checks when needed.",
+            PREFER_FALLBACK,
         )
     };
     let (impact, batch) = if mode == OlemMode::Lite {
         ("", "")
     } else {
         (
-            "\n- Before changing a shared signature, export or schema, call `mcp_olem_olem_olem_impact` (`symbols`, `paths`). Skip this step for body-only fixes. Check dynamic uses before removal and review `Git Co-Changes` for schema changes.",
+            "\n- Before changing a shared signature, export or schema, trace callers with `mcp_olem_olem_olem_impact` (`symbols`, `paths`). Skip this step for body-only fixes. Check dynamic uses before removal and review `Git Co-Changes` for schema changes.",
             "\n- Optional scripted queries use `olem_code_mode` via `call_mcp_tool` (sync TypeScript).",
         )
     };
@@ -385,7 +398,8 @@ fn agy_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
         r#"## Olem Workflow (Antigravity, mode={mode_name}, v{version})
 
 {intro} Pass `toolSummary` and repo-relative paths.{cwd}
-- `read_file`, `grep` and `run_command` inspection (`rg`, `cat`, `git diff`) → `mcp_olem_olem_olem_explore`. Batch `queries` and missing `read_files` ranges (e.g. `a.ts:1-80`). Use `kind:"git"` for Git inspection.{impact}
+- `grep` and `run_command` searches → `mcp_olem_olem_olem_explore`. {SEARCH_HINT}
+- `read_file` → `mcp_olem_olem_olem_explore`. {READ_HINT}{impact}
 - `write_file` / `edit_file` → `mcp_olem_olem_olem_apply`. Batch related code, config and test changes in `edits`. New files use `{{path,create}}`. {edits}
 - `run_command` for tests, lint or project checks → `mcp_olem_olem_olem_verify`. {checks}{batch}
 
@@ -393,30 +407,28 @@ fn agy_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
     )
 }
 
+const CODEX_CWD_HINT: &str = " Set `cwd` to the absolute worktree root.";
+
 fn codex_strict_workflow(mode: OlemMode, global: bool) -> String {
-    let mode_name = mode.as_str();
-    let version = env!("CARGO_PKG_VERSION");
-    let cwd_kv = if global {
-        ",cwd:\"<workspace_root>\""
+    let (cwd_kv, cwd_hint) = if global {
+        (",cwd:\"<workspace_root>\"", CODEX_CWD_HINT)
     } else {
-        ""
+        ("", "")
     };
     let extra = if mode == OlemMode::Lite {
         String::new()
     } else {
         format!(
             r#"
-- Impact: `await tools.mcp__olem__olem_impact({{symbols:["sym"],paths:["path"]{cwd_kv}}})` for signature/schema changes only. Use attached slices.
+- Trace callers and assess shared API or schema changes with `await tools.mcp__olem__olem_impact({{symbols:["sym"],paths:["path"]{cwd_kv}}})`. Reuse attached slices.
 - Sync TS: `await tools.mcp__olem__olem_code_mode({{code:"return olem.outline(['a.rs'])"{cwd_kv}}})` (no await)"#
         )
     };
     format!(
-        r#"## Olem (Codex, mode={mode_name}, v{version})
-
-Call Olem directly for repo work. JS only if `tools` has keys matching `k=>k.startsWith("mcp__olem__")`. .env* via [Redacted sensitive paths].
-- Bugs/tests first `await tools.mcp__olem__olem_verify({{scope:"affected"{cwd_kv}}})` or "full". Reuse slices.
-- `await tools.mcp__olem__olem_explore({{queries:[{{kind:"regex",pattern:"foo",path:"pkg"}},{{kind:"lexical",pattern:"bar",path:"lib"}},{{kind:"git",args:"diff"}}],read_files:["a.rs:1-9"]{cwd_kv}}})`. Cite path:L.{extra}
-- `await tools.mcp__olem__olem_apply({{edits:[{{path:"a.rs",start_line:1,end_line:5,rev:"a1b2c3",replacement:"x\n"}}],verify:"affected"{cwd_kv}}})`. Skip retests on PASSED. {SHORT_EDIT_HINT}."#
+        r#"Call Olem directly for repo work, even after shell use.{cwd_hint} JS only if tool keys match `k=>k.startsWith("mcp__olem__")`. .env*: [Redacted sensitive paths].
+- `rg`/`rg --files`/`Get-Content` -> `await tools.mcp__olem__olem_explore({{queries:[{{kind:"regex",pattern:"foo",path:"pkg"}},{{kind:"lexical",pattern:"bar",path:"lib"}},{{kind:"files"}},{{kind:"git",args:"diff"}}],read_files:["a.rs:1-9"]{cwd_kv}}})`.{extra}
+- Bugs/tests: `await tools.mcp__olem__olem_verify({{scope:"affected"{cwd_kv}}})`. Reuse slices, cite path:L.
+- `await tools.mcp__olem__olem_apply({{edits:[{{path:"a.rs",start_line:1,end_line:5,rev:"a1b2c3",replacement:"x"}}],verify:"affected"{cwd_kv}}})`. No retest on PASSED. {SHORT_EDIT_HINT}."#
     )
 }
 

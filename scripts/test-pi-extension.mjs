@@ -410,9 +410,16 @@ test('legacy Pi upgrades distinguish generated MCP entries from an edited comman
   }
 });
 
-function checkPiAndDshWorkflow(text) {
+function checkPiAndDshWorkflow(text, fileSearch) {
+  assert.match(text, /after shell/);
   for (const [operation, tool, field] of [
     ['`read`', 'explore', 'read_files'],
+    ['`read`', 'explore', 'outline_paths'],
+    ['`grep`', 'explore', 'kind:"regex"'],
+    [fileSearch, 'explore', 'kind:"files"'],
+    ['`rg`', 'explore', 'kind:"lexical"'],
+    ['`rg --files`', 'explore', 'kind:"files"'],
+    ['`Get-Content`', 'explore', 'read_files'],
     ['git diff', 'explore', 'kind:"git"'],
     ['`edit`', 'apply', 'edits'],
     ['`write`', 'apply', '{path,create}'],
@@ -443,7 +450,7 @@ test('Pi maps native operations to the tools registered for this session', async
         assert.equal(text.includes('Prefer Olem'), rules === 'prefer');
         assert.equal(text.includes('mcp__olem__olem_impact'), mode === 'full');
         assert.equal(text.includes('mcp__olem__olem_code_mode'), mode === 'full');
-        checkPiAndDshWorkflow(text);
+        checkPiAndDshWorkflow(text, '`find`');
       }
       await client.emit('session_shutdown');
     }
@@ -491,8 +498,9 @@ test('DSH initialization uses the worktree policy and the connected server tool 
   assert.match(fixed, /mcp__olem__olem_impact/);
   assert.match(fixed, /mcp__olem__olem_code_mode/);
   for (const text of [strict, routed, fixed]) {
-    checkPiAndDshWorkflow(text);
+    checkPiAndDshWorkflow(text, '`glob`');
     assert.match(text, /mcp__olem__load_tools/);
+    assert.match(text, /7\.7 KB response limit/);
     assert.match(text, /tools.*\["olem_explore"\]/);
     assert.doesNotMatch(text, /ToolSearch|tool_search/);
   }

@@ -144,8 +144,15 @@ fn antigravity_rules_match_installed_tools_and_leave_hooks_alone() {
                 let direct = format!("mcp_olem_olem_{name}");
                 assert_eq!(md.contains(&direct), spec["eager"] == true, "{md}");
             }
+            assert!(md.contains("after shell") && md.contains("toolSummary"));
             for (native, tool, arg) in [
                 ("read_file", "olem_explore", "read_files"),
+                ("`grep`", "olem_explore", r#"kind:"regex""#),
+                ("`rg`", "olem_explore", r#"kind:"lexical""#),
+                ("`rg --files`", "olem_explore", r#"kind:"files""#),
+                ("`Get-Content`", "olem_explore", "read_files"),
+                ("`run_command`", "olem_explore", "queries"),
+                ("read_file", "olem_explore", "outline_paths"),
                 ("git diff", "olem_explore", r#"kind:"git""#),
                 ("write_file", "olem_apply", "{path,create}"),
                 ("edit_file", "olem_apply", "replacement"),

@@ -241,8 +241,29 @@ fn session_start_includes_only_the_short_query_hint() {
     }
 }
 
+fn check_mapping(text: &str, native: &str, tool: &str, arg: &str) {
+    assert!(
+        text.lines()
+            .any(|line| line.contains(native) && line.contains(tool) && line.contains(arg)),
+        "{native} -> {tool} ({arg}) missing in {text}"
+    );
+}
+
+fn check_shell_searches(text: &str, tool: &str) {
+    assert!(text.contains("after shell"), "{text}");
+    for (native, field) in [
+        ("`rg`", "queries"),
+        ("`rg`", r#"kind:"lexical""#),
+        ("`rg`", r#"kind:"regex""#),
+        ("`rg --files`", r#"kind:"files""#),
+        ("`Get-Content`", "read_files"),
+    ] {
+        check_mapping(text, native, tool, field);
+    }
+}
+
 #[test]
-fn codex_prefer_maps_native_operations_to_enabled_tools_at_session_start() {
+fn codex_maps_native_operations_to_enabled_tools_at_session_start() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     sample_repo(root);
@@ -265,35 +286,37 @@ fn codex_prefer_maps_native_operations_to_enabled_tools_at_session_start() {
     };
     for (config, global) in [(".test-home/.codex", true), (".codex", false)] {
         for mode in ["lite", "full"] {
-            let text = start(config, mode, "prefer");
+            let prefer = start(config, mode, "prefer");
+            let strict = start(config, mode, "strict");
+            for text in [&prefer, &strict] {
+                check_shell_searches(text, "olem_explore");
+                assert_eq!(text.contains("olem_impact"), mode == "full");
+                assert_eq!(text.contains("olem_code_mode"), mode == "full");
+                assert_eq!(text.contains("`cwd`"), global);
+                assert_eq!(text.contains("absolute"), global);
+                assert!(
+                    text.contains("Do not repeat rule commands in `commands`"),
+                    "{text}"
+                );
+            }
             for (native, tool, arg) in [
-                ("`rg`", "olem_explore", "queries"),
+                ("exec_command", "olem_explore", "queries"),
                 ("`cat`", "olem_explore", "read_files"),
                 ("git diff", "olem_explore", r#"kind:"git""#),
                 ("apply_patch", "olem_apply", "edits"),
                 ("cargo test", "olem_verify", "commands"),
             ] {
-                assert!(
-                    text.lines().any(|line| {
-                        line.contains(native) && line.contains(tool) && line.contains(arg)
-                    }),
-                    "{native} -> {tool} missing in {text}"
-                );
+                check_mapping(&prefer, native, tool, arg);
             }
-            assert_eq!(text.contains("olem_impact"), mode == "full");
-            assert_eq!(text.contains("olem_code_mode"), mode == "full");
-            assert_eq!(text.contains("`cwd`"), global);
-            assert!(text.contains("Prefer Olem") && text.contains("independent checks"));
-            assert!(text.contains("directly") && text.contains("tool search"));
-            assert!(
-                text.contains("Do not repeat rule commands in `commands`"),
-                "{text}"
-            );
+            assert!(prefer.contains("Prefer Olem") && prefer.contains("independent checks"));
+            assert!(prefer.contains("directly") && prefer.contains("tool search"));
+            assert_eq!(strict.contains(r#"cwd:"<workspace_root>""#), global);
         }
     }
     let off = start(".codex", "full", "off");
     assert!(off.contains("[olem L0 map]"));
     assert!(!off.contains("Prefer Olem") && !off.contains("olem_apply"));
+    assert!(!off.contains("rg --files") && !off.contains("Get-Content"));
 }
 
 #[test]
@@ -332,21 +355,19 @@ fn claude_session_start_guides_reads_edits_and_deferred_tool_loading() {
             );
             assert!(text.contains("select:mcp__olem__olem_explore"), "{text}");
             assert!(!text.contains("preloaded") && !text.contains("never `ToolSearch`"));
-            for (native, tool) in [
-                ("Read", "olem_explore"),
-                ("Grep", "olem_explore"),
-                ("git diff", "olem_explore"),
-                ("Edit", "olem_apply"),
-                ("Write", "olem_apply"),
-                ("Bash", "olem_verify"),
+            check_shell_searches(text, "mcp__olem__olem_explore");
+            for (native, tool, arg) in [
+                ("`Read`", "olem_explore", "read_files"),
+                ("`Grep`", "olem_explore", r#"kind:"regex""#),
+                ("`Glob`", "olem_explore", r#"kind:"files""#),
+                ("git diff", "olem_explore", r#"kind:"git""#),
+                ("`Edit`", "olem_apply", "edits"),
+                ("`Write`", "olem_apply", "{path,create}"),
+                ("`Bash`", "olem_verify", "pytest"),
             ] {
-                let name = format!("mcp__olem__{tool}");
-                assert!(
-                    text.lines()
-                        .any(|line| line.contains(native) && line.contains(&name)),
-                    "{native} -> {name} missing in {text}"
-                );
+                check_mapping(text, native, &format!("mcp__olem__{tool}"), arg);
             }
+            assert!(text.contains("outline_paths"));
             for tool in ["mcp__olem__olem_impact", "mcp__olem__olem_code_mode"] {
                 assert_eq!(text.contains(tool), mode == OlemMode::Full, "{text}");
             }

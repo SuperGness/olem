@@ -507,6 +507,8 @@ olem install --host codex --rules strict --dry-run
 ```
 
 - 新安装默认使用 `--rules prefer`，会提示模型优先用 Olem 查找、读取、编辑和验证代码。`strict` 要求模型在 Olem 支持的操作中使用它。两种模式都通过指引影响工具选择，无法保证调用次数。`off` 或 `--no-rules` 关闭工作流指引，保留工具说明、项目地图和本会话进度。`--mode` 单独控制工具集。
+- 五个宿主的 `prefer` 和 `strict` 指引都会提醒模型，在终端执行 `npm install` 等操作后，回到仓库搜索或读文件时继续使用 `olem_explore`。用 `lexical` 或 `regex` 搜文本，用 `files` 列文件，用 `read_files` 读源码，分别对应 `rg`、`rg --files` 和 `Get-Content` 等命令。
+- Codex 和 Claude Code 通过 `SessionStart` 接收指引。Olem 不会拦截或改写 Codex 的终端命令。
 - Claude Code 的安装器通过 `alwaysLoad` 请求预加载。如果 Claude Code 只列出了工具名，会话指引会提示它先用 `ToolSearch` 加载所需工具的参数定义。已加载的工具可以直接调用。
 - Pi 扩展默认以 `direct` 方式注册工具。若自定义配置启用了延迟加载，按需使用 `tool_search`。选用 `codemode` 时通过 Pi 的 `codemode` 调用。
 - Antigravity 插件将检索、编辑和验证工具设为直接可用。Full 模式还提供影响分析，并通过 `call_mcp_tool` 按需调用 `olem_code_mode`。
