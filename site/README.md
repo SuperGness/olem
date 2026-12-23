@@ -8,6 +8,7 @@ site/
 │   ├── index.html
 │   ├── styles.css       # 浅色 / 深色双主题
 │   ├── app.js           # 读取 data/bench.json 渲染全部图表，以及全站动效
+│   ├── assets/magpie/   # 官网插件预览图，更新截图时从仓库根目录 assets/magpie/ 复制到这里
 │   └── data/bench.json  # 由实测报告生成
 ├── scripts/parse-report.mjs
 └── wrangler.jsonc

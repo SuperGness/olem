@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Olem · 少读一半代码，照样改对</title>
-  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 与 Pi Coding Agent，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。">
+  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 与 Pi Coding Agent，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。也可通过 Magpie 插件管理接入、查看用量和检查配置。">
   <meta property="og:title" content="Olem · AI 编程工具的本地代码引擎">
   <meta property="og:description" content="4 个宿主、9 个场景、360 次运行的 A/B 实测：288 个指标格中 172 格显著更好、0 格更差，包括不利结果。">
   <meta name="theme-color" content="#06090e">
@@ -34,6 +34,7 @@
         <a href="#features">工具</a>
         <a href="#safety">安全</a>
         <a href="#hosts">宿主</a>
+        <a href="#magpie">Magpie</a>
         <a href="#install">安装</a>
         <a href="#method">方法</a>
       </nav>
@@ -509,13 +510,65 @@ args = ["mcp",
       </div>
     </section>
 
+    <!-- Magpie 插件 -->
+    <section class="section magpie" id="magpie" aria-labelledby="magpie-title">
+      <div class="wrap magpie-grid">
+        <div class="head">
+          <p class="tag" data-reveal="blur"><i></i><span data-scramble>PLUGIN</span><em>社区插件</em></p>
+          <h2 id="magpie-title" data-reveal="split">Olem for Magpie</h2>
+          <p class="lead" data-reveal="blur">在 Magpie 侧栏为 Claude Code、Codex、Antigravity、DeepSeek Harness 和 Pi 配置 Olem 的 MCP 直连。模型请求仍按原有设置转发。</p>
+          <dl class="magpie-features" data-reveal>
+            <div>
+              <dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></svg>宿主接入</dt>
+              <dd>选择编程助手，预览并确认配置变更。还没安装 Olem 时，可以直接从插件下载。</dd>
+            </div>
+            <div>
+              <dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20v-6m7 6V4m7 16V9"/></svg>用量分析</dt>
+              <dd>按项目估算节省的 Token，查看近 7 天直连占比。</dd>
+            </div>
+            <div>
+              <dt><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>健康检查</dt>
+              <dd>检查程序路径、宿主配置冲突和守护进程状态。</dd>
+            </div>
+          </dl>
+          <div class="magpie-actions" data-reveal>
+            <a class="magpie-open" href="https://usemagpie.ai/p/@olemer/magpie" target="_blank" rel="noopener">在 Magpie 中打开 <span aria-hidden="true">↗</span></a>
+            <a class="text-link" href="https://github.com/SuperGness/olem/tree/main/npm/magpie" target="_blank" rel="noopener">使用指南 <span aria-hidden="true">↗</span></a>
+          </div>
+          <div class="cmd-line magpie-command" data-reveal>
+            <span class="prompt" aria-hidden="true">$</span><code>magpie plugin add @olemer/magpie</code>
+            <button type="button" class="row-copy" data-copy="magpie plugin add @olemer/magpie" aria-label="复制 Magpie 插件安装命令" title="复制安装命令"><span class="cmd-icon" aria-hidden="true"></span></button>
+          </div>
+        </div>
+        <div class="magpie-preview" data-reveal>
+          <div class="magpie-tabs" role="tablist" aria-label="插件界面预览">
+            <button type="button" role="tab" id="magpie-hosts-tab" aria-selected="true" aria-controls="magpie-hosts">宿主接入</button>
+            <button type="button" role="tab" id="magpie-usage-tab" aria-selected="false" aria-controls="magpie-usage" tabindex="-1">用量分析</button>
+          </div>
+          <div role="tabpanel" id="magpie-hosts" aria-labelledby="magpie-hosts-tab">
+            <a href="/assets/magpie/hosts.png" target="_blank" rel="noopener">
+              <img src="/assets/magpie/hosts.png" width="1260" height="920" loading="lazy" decoding="async" alt="Magpie 侧栏中的 Olem 插件，列出五款编程助手的接入状态和管理入口">
+              <span>查看原图 <span aria-hidden="true">↗</span></span>
+            </a>
+          </div>
+          <div role="tabpanel" id="magpie-usage" aria-labelledby="magpie-usage-tab" hidden>
+            <a href="/assets/magpie/usage.png" target="_blank" rel="noopener">
+              <img src="/assets/magpie/usage.png" width="1200" height="890" loading="lazy" decoding="async" alt="示例项目的用量分析，展示净节省量、额外开销和近七天的直接调用占比">
+              <span>查看原图 <span aria-hidden="true">↗</span></span>
+            </a>
+            <p>截图使用演示项目数据。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- 安装 -->
     <section class="section band" id="install">
       <div class="wrap install-grid">
         <header class="head">
           <p class="tag" data-reveal="blur"><i></i><span data-scramble>INSTALL</span></p>
           <h2 data-reveal="split">安装</h2>
-          <p class="lead" data-reveal="blur">会下载对应平台的预编译程序，不需要 Rust 工具链。装好后自动接入本机已安装的宿主。</p>
+          <p class="lead" data-reveal="blur">会下载对应平台的预编译程序，不需要 Rust 工具链。装好后自动接入本机已安装的宿主。也可以<a href="#magpie">通过 Magpie 插件安装</a>。</p>
           <p class="install-label" data-reveal>装好之后</p>
           <div class="install-more" data-reveal>
             <button class="more-cmd" type="button" data-copy="olem doctor" aria-label="复制 olem doctor"><code>olem doctor</code><span>检查 PATH、Schema 大小、宿主配置和守护进程</span><span class="cmd-icon" aria-hidden="true"></span></button>
@@ -625,6 +678,7 @@ args = ["mcp",
         <nav class="foot-links" aria-label="页脚导航">
           <a href="https://github.com/SuperGness/olem" target="_blank" rel="noopener">GitHub</a>
           <a href="https://github.com/SuperGness/olem/issues" target="_blank" rel="noopener">反馈问题</a>
+          <a href="#magpie">Magpie 插件</a>
           <a href="#install">安装</a>
           <a href="#method">测试方法</a>
         </nav>

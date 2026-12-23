@@ -66,7 +66,9 @@ function initChrome() {
   initTheme();
   initNav();
   initQr();
+  $$("[data-copy] .cmd-icon:empty").forEach((n) => (n.innerHTML = ICON_COPY));
   $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy, b)));
+  initMagpie();
   initInstall();
   initPipeline();
   initFlow();
@@ -120,7 +122,7 @@ function initTheme() {
 function initNav() {
   const nav = $("#nav"), box = $(".nav-links"), ind = $(".nav-ind");
   const links = $$("a", box), sections = $$(".section[id]");
-  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "safety", hosts: "hosts", install: "install", method: "method" };
+  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "safety", hosts: "hosts", magpie: "magpie", install: "install", method: "method" };
   let active = null, hover = null;
   const place = () => {
     const a = hover || active;
@@ -362,6 +364,7 @@ const SECTION_CMDS = [
   ["#determinism", "确定性检查", "M1–M8 与扩展可靠性", "determinism micro queding"],
   ["#hosts", "支持的宿主", "Claude Code · Codex CLI · Antigravity · DSH · Pi", "hosts suzhu"],
   ["#arch", "代码结构", "九个 crate", "arch crate jiegou"],
+  ["#magpie", "Magpie 插件", "宿主接入 · 用量分析 · 健康检查", "magpie plugin chajian @olemer/magpie"],
   ["#install", "安装", "npm · curl · PowerShell · Homebrew · Cargo", "install anzhuang"],
   ["#mutation", "变异测试", "Lite 和 Full 的触发条件与配置", "mutation mutate verify bianyi 动态调用 核心目录"],
   ["#method", "测试方法", "被测对象与测试矩阵", "method fangfa"],
@@ -375,6 +378,7 @@ function initCmdk() {
   const cmds = [
     ...SECTION_CMDS.map(([hash, t, h, k]) => ({ g: "章节", ic: "#", t, h, k, run: () => go(hash) })),
     { g: "操作", ic: "$", t: "复制安装命令", h: "npx -y @olemer/cli setup", k: "copy install npx fuzhi", run: () => copy("npx -y @olemer/cli setup") },
+    { g: "操作", ic: "$", t: "复制 Magpie 插件安装命令", h: "magpie plugin add @olemer/magpie", k: "magpie plugin install chajian", run: () => copy("magpie plugin add @olemer/magpie") },
     { g: "操作", ic: "$", t: "复制 olem doctor", h: "检查安装结果", k: "copy doctor fuzhi", run: () => copy("olem doctor") },
     { g: "操作", ic: "◐", t: "切换明暗主题", h: "深色 / 浅色", k: "theme dark light zhuti", run: () => $("#theme-toggle").click() },
     { g: "操作", ic: "↻", t: "重放对比回放", h: "原生工具 vs 接入 Olem", k: "replay race chongfang", run: () => (go("#race-sec"), setTimeout(() => $("#race-replay")?.click(), 700)) },
@@ -392,7 +396,7 @@ function initCmdk() {
   };
   const match = (c, q) => {
     if (!q) return [];
-    const words = (c.h + " " + c.k).toLowerCase().split(/[\s·/]+/);
+    const words = (c.h + " " + c.k).toLowerCase().split(/[\s·]+/);
     if (!sub(c.t.toLowerCase(), q) && !words.some((w) => sub(w, q))) return null;
     const hits = [];
     let j = 0;
@@ -1096,12 +1100,22 @@ const roving = (items, pick) => items.forEach((b, i) => {
     pick(items[j]);
   });
 });
+function initMagpie() {
+  const tabs = $$(".magpie-tabs [role=tab]");
+  roving(tabs, (selected) => {
+    for (const tab of tabs) {
+      const active = tab === selected;
+      tab.setAttribute("aria-selected", active);
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
+    }
+  });
+}
 function initInstall() {
   const tabs = $$("#install-tabs [role=tab]"), modes = $$("#install-modes [role=radio]"), box = $("#install-cmds");
   const term = initTerm();
   const st = { tab: localStorage.getItem("olem-install-tab"), mode: "full" };
   if (!INSTALL[st.tab]) st.tab = "npm";
-  $$(".more-cmd .cmd-icon").forEach((n) => (n.innerHTML = ICON_COPY));
   const render = () => {
     const m = st.mode === "full" ? "" : st.mode;
     tabs.forEach((b) => { const on = b.dataset.tab === st.tab; b.setAttribute("aria-selected", on); b.tabIndex = on ? 0 : -1; });
