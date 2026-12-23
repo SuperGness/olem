@@ -1,12 +1,121 @@
 name: Desktop packages
+run-name: Olem ${{ inputs.tag || github.ref_name }}${{ inputs.request_id && format(' {0}', inputs.request_id) || '' }}
+
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Desktop tag (desktop-vX.Y.Z). Leave empty for Actions artifacts only."
+        type: string
+      prepare_release:
+        description: "Create a new desktop tag on main before building"
+        type: boolean
+        default: false
+      expected_sha:
+        description: "Full main commit SHA approved for a new desktop tag"
+        type: string
+      request_id:
+        description: "Release console request UUID (leave empty for manual runs)"
+        type: string
   push:
     tags: ['desktop-v*']
+
 permissions:
   contents: read
+
+concurrency:
+  group: desktop-${{ inputs.tag || github.event_name == 'push' && github.ref_name || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.event_name == 'push' && github.ref_name || '' }}
+
 jobs:
+  prepare:
+    name: Resolve desktop commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      upload: ${{ steps.validate.outputs.upload }}
+    steps:
+      - name: Validate desktop request
+        id: validate
+        env:
+          PREPARE_RELEASE: ${{ inputs.prepare_release }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          ADMIN_URL: ${{ vars.OLEM_RELEASE_ADMIN_URL }}
+          HAS_SECRET: ${{ secrets.OLEM_RELEASE_CALLBACK_SECRET != '' }}
+        run: |
+          if [[ -z "$RELEASE_TAG" && "$PREPARE_RELEASE" != true && -z "$REQUEST_ID" ]]; then
+            echo "::notice::No tag selected. Saving Actions artifacts only."
+            exit 0
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^desktop-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Desktop tag must use the format desktop-vX.Y.Z."
+            exit 1
+          fi
+          if [[ -n "$REQUEST_ID" && ! "$REQUEST_ID" =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]]; then
+            echo "::error::request_id must be a UUID."
+            exit 1
+          fi
+          if [[ "$PREPARE_RELEASE" == true ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main || ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$GITHUB_SHA" != "$EXPECTED_SHA" ]]; then
+              echo "::error::A new desktop tag requires main at the approved SHA."
+              exit 1
+            fi
+          fi
+          if [[ -z "$ADMIN_URL" && "$GITHUB_EVENT_NAME" == push ]]; then
+            echo "::notice::OLEM_RELEASE_ADMIN_URL is unset. Saving Actions artifacts only."
+          elif [[ -z "$ADMIN_URL" || "$HAS_SECRET" != true ]]; then
+            echo "::error::Configure OLEM_RELEASE_ADMIN_URL and OLEM_RELEASE_CALLBACK_SECRET before uploading packages."
+            exit 1
+          else
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ !inputs.prepare_release && env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
+          persist-credentials: ${{ inputs.prepare_release || false }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.prepare_release
+        with:
+          toolchain: '1.96.0'
+
+      - name: Create the desktop release commit and annotated tag
+        if: inputs.prepare_release
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          git switch -C main "$GITHUB_SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          node scripts/release.mjs --expect-main "$EXPECTED_SHA" "$RELEASE_TAG"
+
+      - name: Verify the desktop version and pin the commit
+        id: source
+        run: |
+          sha="$(git rev-parse HEAD)"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            if [[ "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" != "$sha" ||
+                  ( "$GITHUB_EVENT_NAME" == push && "$sha" != "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ) ]]; then
+              echo "::error::The desktop tag has moved."
+              exit 1
+            fi
+            version="$(python3 -c 'import tomllib; print(tomllib.load(open("crates/olem-desktop/Cargo.toml", "rb"))["package"]["version"])')"
+            if [[ "$RELEASE_TAG" != "desktop-v$version" ]]; then
+              echo "::error::The desktop tag does not match crates/olem-desktop/Cargo.toml."
+              exit 1
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   package:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -18,6 +127,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -34,8 +146,42 @@ jobs:
       - run: cargo test --locked -p olem-desktop
       - run: cargo test --locked -p olem-desktop --lib real_cli_import_and_all_global_hosts -- --ignored
       - run: python3 scripts/package-desktop.py ${{ matrix.target }}
+        env:
+          OLEM_RELEASE_ADMIN_URL: ${{ vars.OLEM_RELEASE_ADMIN_URL }}
       - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.target }}
           path: dist/desktop/*
           if-no-files-found: error
+
+  upload:
+    name: Upload desktop packages and create a draft
+    needs: [prepare, package]
+    if: needs.prepare.outputs.upload == 'true'
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+    steps:
+      # An existing tag can predate the upload script. Use the workflow's version.
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-*
+          path: dist/desktop
+          merge-multiple: true
+      - name: Check that the tag still points to the built commit
+        run: |
+          git fetch --depth=1 origin "refs/tags/${RELEASE_TAG}"
+          if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$SOURCE_SHA" ]]; then
+            echo "::error::The desktop tag has moved since the build."
+            exit 1
+          fi
+      - name: Verify and upload all four packages
+        env:
+          OLEM_RELEASE_ADMIN_URL: ${{ vars.OLEM_RELEASE_ADMIN_URL }}
+          OLEM_RELEASE_CALLBACK_SECRET: ${{ secrets.OLEM_RELEASE_CALLBACK_SECRET }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: node scripts/upload-desktop.mjs

@@ -5,10 +5,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const cargoManifest = new URL("../Cargo.toml", import.meta.url);
 const cargoLockfile = new URL("../Cargo.lock", import.meta.url);
 const stableVersion = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
-const usage = "Usage: node scripts/release.mjs <version> [remote-or-url]";
+const usage = `Usage: node scripts/release.mjs [--expect-main <sha>] <version> [remote-or-url]
+       node scripts/release.mjs --expect-main <sha> desktop-vX.Y.Z [remote-or-url]`;
 
 function run(command, args, output = "pipe") {
   const result = spawnSync(command, args, {
@@ -39,8 +39,15 @@ function release(args) {
     console.log(usage);
     return;
   }
+  const guarded = args[0] === "--expect-main";
+  const expectedSha = guarded ? args[1] : undefined;
+  if (guarded) {
+    if (!/^[0-9a-f]{40}$/.test(expectedSha)) throw new Error(usage);
+    args = args.slice(2);
+  }
   const [input, remote = "origin"] = args;
-  const version = input?.replace(/^v/, "") ?? "";
+  const desktop = guarded && input?.startsWith("desktop-v");
+  const version = desktop ? input.slice("desktop-v".length) : input?.replace(/^v/, "") ?? "";
   if (args.length > 2 || !stableVersion.test(version) || !remote) {
     throw new Error(usage);
   }
@@ -52,22 +59,35 @@ function release(args) {
     throw new Error("Commit or stash your changes before releasing.");
   }
 
+  if (guarded) {
+    const head = run("git", ["rev-parse", "HEAD"]);
+    const remoteHead = run("git", ["ls-remote", "--refs", "--", remote, "refs/heads/main"]).split("\t")[0];
+    if (head !== expectedSha || remoteHead !== expectedSha) {
+      throw new Error("main has changed. Check its current commit before requesting a new release.");
+    }
+  }
+
+  const manifestPath = desktop ? "crates/olem-desktop/Cargo.toml" : "Cargo.toml";
+  const cargoManifest = new URL(`../${manifestPath}`, import.meta.url);
+  const sectionName = desktop ? "[package]" : "[workspace.package]";
   const manifest = readFileSync(cargoManifest, "utf8");
-  const workspacePackage = manifest
-    .split(/(?=^\[)/m)
-    .find((section) => section.startsWith("[workspace.package]"));
+  const packageSection = manifest.split(/(?=^\[)/m).find((section) => section.startsWith(sectionName));
   const versionLine = /^([ \t]*version[ \t]*=[ \t]*")([^"\r\n]+)(")/m;
-  const currentVersion = workspacePackage?.match(versionLine)?.[2];
+  const currentVersion = packageSection?.match(versionLine)?.[2];
   if (!currentVersion || !stableVersion.test(currentVersion)) {
-    throw new Error("Expected an X.Y.Z version in Cargo.toml [workspace.package].");
+    throw new Error(`Expected an X.Y.Z version in ${manifestPath} ${sectionName}.`);
+  }
+  if (guarded && !desktop && version === currentVersion) {
+    throw new Error(`Choose a version newer than ${currentVersion}. To retry a release, use its existing tag.`);
   }
   if (compareVersions(version, currentVersion) < 0) {
     throw new Error(`The requested version ${version} is older than ${currentVersion}.`);
   }
 
-  const tag = `v${version}`;
+  const tag = desktop ? `desktop-v${version}` : `v${version}`;
   const tagRef = `refs/tags/${tag}`;
   const hasLocalTag = run("git", ["tag", "--list", tag]) === tag;
+  if (guarded && hasLocalTag) throw new Error(`Local tag ${tag} already exists. Retry with the existing tag.`);
   if (
     hasLocalTag &&
     (version !== currentVersion ||
@@ -87,10 +107,10 @@ function release(args) {
 
   if (version !== currentVersion) {
     const previousLockfile = readFileSync(cargoLockfile);
-    const updatedPackage = workspacePackage.replace(versionLine, (_line, prefix, _old, suffix) => {
+    const updatedPackage = packageSection.replace(versionLine, (_line, prefix, _old, suffix) => {
       return `${prefix}${version}${suffix}`;
     });
-    writeFileSync(cargoManifest, manifest.replace(workspacePackage, () => updatedPackage));
+    writeFileSync(cargoManifest, manifest.replace(packageSection, () => updatedPackage));
     try {
       run("cargo", ["metadata", "--format-version", "1"], "ignore");
     } catch (error) {
@@ -98,25 +118,35 @@ function release(args) {
       writeFileSync(cargoLockfile, previousLockfile);
       throw error;
     }
-    run("git", ["add", "--", "Cargo.toml", "Cargo.lock"], "inherit");
-    run("git", ["commit", "-m", `Release ${tag}`], "inherit");
+    run("git", ["add", "--", manifestPath, "Cargo.lock"], "inherit");
   } else {
     run("cargo", ["metadata", "--locked", "--format-version", "1"], "ignore");
+  }
+  if (version !== currentVersion || desktop) {
+    // Even the first Desktop tag needs a real main update for the atomic lease.
+    const flags = version === currentVersion ? ["--allow-empty"] : [];
+    run("git", ["commit", ...flags, "-m", `Release ${tag}`], "inherit");
   }
   if (!hasLocalTag) {
     run("git", ["tag", "-a", tag, "-m", `Release ${tag}`], "inherit");
   }
 
+  // main can move while Cargo runs, even to an ancestor of the approved commit.
+  const leases = guarded
+    ? [`--force-with-lease=refs/heads/main:${expectedSha}`, `--force-with-lease=${tagRef}:`]
+    : [];
   try {
     run(
       "git",
-      ["push", "--atomic", "--no-follow-tags", "--", remote, "HEAD:refs/heads/main", tagRef],
+      ["push", "--atomic", "--no-follow-tags", ...leases, "--", remote, "HEAD:refs/heads/main", tagRef],
       "inherit",
     );
   } catch (error) {
+    if (guarded) throw new Error(`${error.message} Check main and ${tag} on the remote before retrying.`);
     throw new Error(`${error.message} Fix the push error, then rerun the same release command.`);
   }
-  console.log(`Pushed ${tag}. GitHub Actions will build and publish it if all release checks pass.`);
+  console.log(desktop ? `Pushed ${tag}. The Desktop workflow will build packages for a draft.`
+    : `Pushed ${tag}. GitHub Actions will build and publish it if all release checks pass.`);
 }
 
 try {

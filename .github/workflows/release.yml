@@ -1,4 +1,5 @@
 name: Release
+run-name: Olem ${{ inputs.tag || github.ref_name }}${{ inputs.request_id && format(' {0}', inputs.request_id) || '' }}
 
 on:
   push:
@@ -7,8 +8,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag matching the Cargo version (e.g. v0.1.10)"
+        description: "Release tag (e.g. v0.1.10). Use an existing tag unless preparing a new release."
         required: true
+        type: string
+      prepare_release:
+        description: "Create a new release commit and tag on main before building"
+        type: boolean
+        default: false
+      expected_sha:
+        description: "Full main commit SHA approved for a new release"
+        type: string
+      request_id:
+        description: "Release console request UUID (leave empty for manual runs)"
         type: string
       notes_only:
         description: "Only regenerate & update GitHub Release notes (skip build, npm & Homebrew)"
@@ -39,21 +50,76 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  prepare:
+    name: Resolve release commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Validate release request
+        env:
+          PREPARE_RELEASE: ${{ inputs.prepare_release }}
+          NOTES_ONLY: ${{ inputs.notes_only }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag must use the format vX.Y.Z."
+            exit 1
+          fi
+          if [[ -n "$REQUEST_ID" && ! "$REQUEST_ID" =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]]; then
+            echo "::error::request_id must be a UUID."
+            exit 1
+          fi
+          if [[ "$PREPARE_RELEASE" == true ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main || "$NOTES_ONLY" == true || ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$GITHUB_SHA" != "$EXPECTED_SHA" ]]; then
+              echo "::error::A new release requires main at the approved SHA and notes_only disabled."
+              exit 1
+            fi
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.prepare_release && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
+          persist-credentials: ${{ inputs.prepare_release || false }}
+
+      - name: Install Rust toolchain for Cargo.lock
+        if: inputs.prepare_release
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      # GITHUB_TOKEN pushes do not trigger another tag workflow. Continue here.
+      - name: Create the release commit and annotated tag
+        if: inputs.prepare_release
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          git switch -C main "$GITHUB_SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          node scripts/release.mjs --expect-main "$EXPECTED_SHA" "$RELEASE_TAG"
+
+      - name: Record the commit behind the release tag
+        id: source
+        run: |
+          sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$sha" != "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ]]; then
+            echo "::error::The tag has moved since the push."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   release-notes:
+    needs: prepare
     name: Generate Release Notes
     runs-on: ubuntu-latest
     permissions:
       contents: read
       copilot-requests: write
     steps:
-      - name: Validate release tag
-        shell: bash
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Release tag must use the format vX.Y.Z."
-            exit 1
-          fi
-
       # Checkout the workflow's own commit with full history and tags so
       # workflow_dispatch (notes_only=true) can backfill historical tags using
       # the current release-notes script and prompt template.
@@ -69,7 +135,13 @@ jobs:
 
       - name: Collect git release context
         id: context
+        env:
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
         run: |
+          if [[ "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" != "$SOURCE_SHA" ]]; then
+            echo "::error::Release tag has moved."
+            exit 1
+          fi
           node scripts/release-notes.mjs collect \
             --tag "$RELEASE_TAG" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -124,6 +196,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare
     if: ${{ !inputs.notes_only }}
     permissions:
       contents: read
@@ -157,17 +230,9 @@ jobs:
             archive: zip
             bin: olem.exe
     steps:
-      - name: Validate release tag
-        shell: bash
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Release tag must use the format vX.Y.Z."
-            exit 1
-          fi
-
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -265,8 +330,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release, npm & Homebrew Tap
-    needs: [build, release-notes]
+    needs: [prepare, build, release-notes]
     if: ${{ !inputs.notes_only }}
+    outputs:
+      uploaded: ${{ steps.github-release.outcome == 'success' }}
     permissions:
       contents: write
       id-token: write
@@ -274,7 +341,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -306,7 +373,16 @@ jobs:
             --checksums dist/releases/SHA256SUMS \
             --out dist/releases/olem.rb
 
+      - name: Check that the release still points to the built commit
+        run: |
+          git fetch --depth=1 origin "refs/tags/${RELEASE_TAG}"
+          if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Release tag has moved since the build."
+            exit 1
+          fi
+
       - name: Create / Update GitHub Release
+        id: github-release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
@@ -395,3 +471,27 @@ jobs:
           gh release edit "$RELEASE_TAG" \
             --repo "${GITHUB_REPOSITORY}" \
             --notes-file dist/release-notes/release-notes.md
+
+  notify-admin:
+    name: Sync GitHub Release to the release console
+    needs: [prepare, publish, update-release-notes]
+    # One upstream job is skipped. npm or Homebrew can fail after GitHub succeeds.
+    if: >-
+      !cancelled() && vars.OLEM_RELEASE_ADMIN_URL != '' &&
+      (needs.publish.outputs.uploaded == 'true' || needs.update-release-notes.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      # Use the workflow's script even when an older release predates the integration.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Send signed release notification
+        env:
+          OLEM_RELEASE_ADMIN_URL: ${{ vars.OLEM_RELEASE_ADMIN_URL }}
+          OLEM_RELEASE_CALLBACK_SECRET: ${{ secrets.OLEM_RELEASE_CALLBACK_SECRET }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: node scripts/notify-release.mjs
