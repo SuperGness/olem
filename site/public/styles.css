@@ -176,7 +176,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .bar.is-scrolled { background: color-mix(in srgb, var(--bg) 72%, transparent); border-bottom-color: var(--line); backdrop-filter: saturate(1.5) blur(16px); -webkit-backdrop-filter: saturate(1.5) blur(16px); }
 .bar-inner { max-width: 1240px; height: 64px; margin: 0 auto; padding-inline: var(--gut); display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr); column-gap: 18px; align-items: center; }
 .brand { display: inline-flex; align-items: center; gap: 9px; color: var(--ink); text-decoration: none; font: 650 17px/1 var(--display); letter-spacing: -.01em; }
-.brand .mark { color: var(--acc); }
+.mark { display: block; flex-shrink: 0; width: 28px; height: 28px; background: center / contain no-repeat url('/assets/olem-blue.svg'); }
+[data-theme="light"] .mark { background-image: url('/assets/olem-blue-light.svg'); }
+.foot-top .mark { width: 26px; height: 26px; }
+.cmdk-brand .mark { width: 18px; height: 18px; }
 .nav-links { position: relative; display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: color-mix(in srgb, var(--surface) 70%, transparent); box-shadow: inset 0 0 0 1px var(--line); }
 .nav-links a { position: relative; padding: 6px 12px; border-radius: 999px; font-size: 13.5px; line-height: 1.4; color: var(--ink-3); text-decoration: none; transition: color .2s, background-color .2s; }
 .nav-links a:hover { color: var(--ink); }
@@ -1023,7 +1026,6 @@ kbd { display: inline-grid; place-items: center; min-width: 20px; height: 20px; 
 .cmdk-foot span { display: inline-flex; align-items: center; gap: 6px; }
 .cmdk-foot kbd { min-width: 18px; height: 18px; font-size: 10.5px; }
 .cmdk-brand { margin-left: auto; font: 500 11.5px var(--mono); letter-spacing: .08em; }
-.cmdk-brand i { width: 6px; height: 6px; background: var(--acc); box-shadow: 0 0 10px var(--glow); }
 
 /* ---------- Host-level paired stats (forest) ---------- */
 .forest { padding: 22px 24px 18px; overflow-x: auto; }

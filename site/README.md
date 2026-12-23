@@ -26,6 +26,12 @@ npm run deploy
 
 也可以在 Cloudflare 控制台里用 Git 集成部署：根目录设为 `site`，部署命令设为 `npx wrangler deploy`。
 
+## 更新图标
+
+官网页眉、页脚和快速跳转面板使用 `public/assets/olem-blue.svg`，浅色主题下自动改用 `public/assets/olem-blue-light.svg`。标签页使用 `public/favicon.svg`，兼容图标为 `public/favicon.ico`。Apple 主屏幕使用 `public/apple-touch-icon.png`。
+
+桌面端使用对应的两张 512 × 512 透明 PNG。打包时从 [olem.png](../assets/olem.png) 生成 macOS 和 Windows 应用图标。浅色界面使用 [olem-light.png](../assets/olem-light.png)。
+
 ## 更新实测数据
 
 新版报告沿用相同的 Markdown 章节与表格结构（`olem_eval_report_YYYYMMDD.md`）时，重新生成 JSON 即可，页面上的所有数字、图表和判定统计都会随之更新：
