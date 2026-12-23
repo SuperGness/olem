@@ -676,27 +676,66 @@ fn olem_dir_has_active_or_pending_tx(olem_dir: &Path) -> bool {
     false
 }
 
+// Directory iteration order is unspecified. Resume by name so a removed entry
+// or a new process cannot send every bounded scan back to the same prefix.
+fn workspace_gc_batch(
+    base_dir: &Path,
+    skip_repo_prefix: Option<&str>,
+    max_scan: usize,
+) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(base_dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if Some(name.as_str()) != skip_repo_prefix && entry.file_type()?.is_dir() {
+            names.push(name);
+        }
+    }
+    if names.len() > max_scan {
+        let cursor = base_dir.join(".gc-cursor");
+        names.sort_unstable();
+        match fs::read_to_string(&cursor) {
+            Ok(last) => {
+                let start = names.partition_point(|name| name <= &last);
+                names.rotate_left(start);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        names.truncate(max_scan);
+        write_bytes_atomic(&cursor, names[max_scan - 1].as_bytes())?;
+    }
+    Ok(names)
+}
+
 pub fn gc_stale_non_git_workspaces_in(
     base_dir: &Path,
     skip_repo_prefix: Option<&str>,
     max_scan: usize,
     max_age_secs: u64,
 ) -> usize {
-    let Ok(rd) = fs::read_dir(base_dir) else {
+    if max_scan == 0 {
         return 0;
+    }
+    let names = match workspace_gc_batch(base_dir, skip_repo_prefix, max_scan) {
+        Ok(names) => names,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::log_daemon_event(
+                    "warn",
+                    "workspace_gc_scan_failed",
+                    &format!("path={} error={e}", base_dir.display()),
+                );
+            }
+            return 0;
+        }
     };
     let now = current_unix_secs();
     let mut removed = 0usize;
-    for entry in rd.flatten().take(max_scan) {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if let Some(skip) = skip_repo_prefix
-            && path.file_name().and_then(|n| n.to_str()) == Some(skip)
-        {
-            continue;
-        }
+    for name in names {
+        let path = base_dir.join(name);
         let meta_path = path.join("workspace.json");
         let Ok(raw) = fs::read_to_string(&meta_path) else {
             continue;
@@ -717,10 +756,12 @@ pub fn gc_stale_non_git_workspaces_in(
         if olem_dir_has_active_or_pending_tx(&olem_dir) {
             continue;
         }
-        let missing_root = !meta.worktree_root.exists();
+        let Ok(root_exists) = meta.worktree_root.try_exists() else {
+            continue;
+        };
         let expired =
             max_age_secs > 0 && now.saturating_sub(meta.last_used_epoch_secs) > max_age_secs;
-        if (missing_root || expired) && fs::remove_dir_all(&path).is_ok() {
+        if (!root_exists || expired) && fs::remove_dir_all(&path).is_ok() {
             removed += 1;
         }
     }
@@ -2159,6 +2200,31 @@ mod tests {
         assert!(data_dir.is_dir());
         assert!(repo.common_dir.join("workspace.json").is_file());
         assert!(!svn_ws.join(".olem-data").exists());
+    }
+
+    #[test]
+    fn workspace_gc_advances_past_retained_entries_and_wraps_after_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("workspaces");
+        let live = tmp.path().join("live");
+        fs::create_dir(&live).unwrap();
+        fs::create_dir_all(base.join("a-no-record")).unwrap();
+        write_non_git_workspace_meta(&base.join("b-live"), &live, "b-live");
+        for name in ["c-current", "d-missing", "e-missing"] {
+            write_non_git_workspace_meta(&base.join(name), &tmp.path().join(name), name);
+        }
+        let collect = |limit| gc_stale_non_git_workspaces_in(&base, Some("c-current"), limit, 0);
+        assert_eq!(collect(0), 0);
+        assert_eq!(collect(2), 0);
+        assert_eq!(collect(2), 2);
+        assert!(!base.join("d-missing").exists());
+        assert!(!base.join("e-missing").exists());
+        fs::remove_dir(&live).unwrap();
+        assert_eq!(collect(1), 0);
+        assert_eq!(collect(1), 1);
+        assert!(!base.join("b-live").exists());
+        assert!(base.join("a-no-record").is_dir());
+        assert!(base.join("c-current/workspace.json").is_file());
     }
 
     #[test]
