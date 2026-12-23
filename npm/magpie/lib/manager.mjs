@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { createCli, RequestError, workspace } from './cli.mjs';
 import { readLibrary } from './library.mjs';
+import { checkSetup, migrate, planMigration } from './migration.mjs';
 
 const hosts = ['claude', 'codex', 'agy', 'dsh', 'pi'];
 const modes = ['lite', 'full'];
@@ -11,10 +12,10 @@ const displayMode = mode => mode === 'ultra' ? 'full' : mode;
 function command({ action, host, mode, rule, rewrite }) {
   // 升级只替换程序，不隐式重写其他宿主或 Magpie 管理的条目。
   if (action === 'update') return ['update', '--no-refresh'];
-  if (!['setup', 'uninstall'].includes(action) || !hosts.includes(host)) {
+  if (!['setup', 'migrate', 'uninstall'].includes(action) || !hosts.includes(host)) {
     throw new RequestError('请选择支持的宿主和操作。');
   }
-  const args = [action, '--host', host];
+  const args = [action === 'migrate' ? 'setup' : action, '--host', host];
   if (action === 'uninstall') return args;
   if (mode !== undefined) {
     if (!modes.includes(mode)) throw new RequestError('工具模式无效。');
@@ -47,15 +48,23 @@ export function createManager(directory, options = {}, cli = createCli(directory
     const assigned = assignments.filter(entry => entry.host === host);
     const owner = assigned.find(entry => !entry.project);
     if (owner) {
-      throw new RequestError(`Magpie 资源库正在为 ${host} 管理 ${owner.name}。请先取消该宿主的分配，避免重复注册或覆盖。`, 409);
+      throw new RequestError(`Magpie 资源库正在为 ${host} 管理 ${owner.name}。请在宿主接入中预览迁移，或先在资源库取消该宿主的分配。`, 409);
     }
     return assigned;
   }
 
   async function status(input) {
-    const root = await workspace(input.root ?? options.workspace);
+    let root;
+    let workspaceWarning;
+    try {
+      root = await workspace(input.root ?? options.workspace);
+    } catch (error) {
+      if (input.root !== undefined || !(error instanceof RequestError)) throw error;
+      workspaceWarning = `默认项目不可用，已切换到全局概览。${error.message}`;
+      root = '';
+    }
     const [library, exe] = await Promise.all([readLibrary(directory), cli.locate()]);
-    const doctor = exe ? await cli.doctor(exe, root) : null;
+    const doctor = exe ? await cli.doctor(exe, root, library.projects) : null;
     if (doctor && !Array.isArray(doctor.hosts)) throw new RequestError('Olem 诊断结果缺少宿主信息，请检查版本。', 502);
     // 已发布的 CLI 在 doctor 中省略全局模式。仅对已接入的宿主做一次批量预览，
     // 使用安装器解析出的实际设置，避免从项目规则推断全局配置。
@@ -78,34 +87,41 @@ export function createManager(directory, options = {}, cli = createCli(directory
     }
     // 选择的项目只属于发起请求的页面，其他窗口仍从各自的默认目录开始。
     const selected = root ? (doctor?.repository?.worktree_root || root) : '';
-    return { root: selected, library, exe, doctor };
+    return { root: selected, library, exe, doctor, workspaceWarning };
   }
 
   async function preview(input) {
     const args = command(input);
     const { action, host } = input;
     const root = action === 'setup' ? await workspace(input.root) : '';
-    const projects = action === 'update' ? [] : await checkOwner(host);
+    const migration = action === 'migrate' ? await planMigration(directory, input, cli.magpie) : null;
+    const projects = migration ? migration.projects : action === 'update' ? [] : await checkOwner(host);
     const installed = await cli.locate();
-    const download = !installed && action === 'setup' && input.download === true;
+    const download = !installed && args[0] === 'setup' && input.download === true;
     const exe = download ? await cli.download() : requireBinary(installed);
-    const report = await cli.change(exe, args, root, true);
+    const change = migration ? dryRun => cli.change(exe, args, root, dryRun, { migration: true }) :
+      dryRun => cli.change(exe, args, root, dryRun);
+    const report = await change(true);
     const result = { action, host, projects, report };
+    if (migration) {
+      checkSetup(report, host);
+      result.migration = migration.changes;
+    }
     if (action === 'update') {
       if (report.status !== 'dry_run') return result;
       if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(report.target_version)) throw new RequestError('升级目标版本无效。', 502);
       args.push('--version', report.target_version);
     } else {
       if (!report.dry_run || report.scope !== 'global') throw new RequestError('未收到全局变更预览。', 502);
-      if (action === 'setup') {
+      if (args[0] === 'setup') {
         const reports = report.reports.map(r => ({ ...r, mode: displayMode(r.mode) }));
         result.report = { ...report, reports };
       }
-      if (!report.reports.some(r => r.host === host && r.actions.length > 0)) return result;
+      if (!migration && !report.reports.some(r => r.host === host && r.actions.length > 0)) return result;
     }
     const id = randomUUID();
     // 页面按当前模式显示，确认时仍逐项核对 CLI 的原始预览。
-    pending = { ...result, report, id, root, args, installed, exe, expires: Date.now() + 300_000 };
+    pending = { action, host, projects, report, migration, id, change, installed, exe, expires: Date.now() + 300_000 };
     return { ...result, id };
   }
 
@@ -116,15 +132,15 @@ export function createManager(directory, options = {}, cli = createCli(directory
       throw new RequestError('预览已失效，请重新预览。', 409);
     }
     pending = undefined;
-    const { action, host, root, args, installed, exe, report } = plan;
-    if (action !== 'update' && !isDeepStrictEqual(plan.projects, await checkOwner(host))) {
+    const { action, host, change, installed, report } = plan;
+    if (!plan.migration && action !== 'update' && !isDeepStrictEqual(plan.projects, await checkOwner(host))) {
       throw new RequestError('资源库的项目分配已变化，请重新预览。', 409);
     }
-    if (installed !== await cli.locate() ||
-        !isDeepStrictEqual(report, await cli.change(exe, args, root, true))) {
+    if (installed !== await cli.locate() || !isDeepStrictEqual(report, await change(true))) {
       throw new RequestError('安装路径或变更计划已更新，请重新预览。', 409);
     }
-    const applied = await cli.change(exe, args, root, false);
+    if (plan.migration) return migrate(directory, cli, plan);
+    const applied = await change(false);
     if (action === 'update' && applied.status !== 'updated') {
       throw new RequestError(`升级未完成（${applied.status}），请刷新后检查版本。`, 409);
     }
@@ -136,8 +152,9 @@ export function createManager(directory, options = {}, cli = createCli(directory
     if (route === 'status') return status(input);
     if (route === 'usage') {
       const root = await workspace(input.root);
-      if (!root) throw new RequestError('请先选择项目。');
-      return cli.usage(requireBinary(await cli.locate()), root);
+      const exe = requireBinary(await cli.locate());
+      const { projects } = await readLibrary(directory);
+      return cli.usage(exe, root, projects);
     }
     if (route !== 'preview' && route !== 'confirm') throw new RequestError('接口不存在。', 404);
     if (busy) throw new RequestError('正在处理另一项变更，请稍后重试。', 409);

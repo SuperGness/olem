@@ -15,7 +15,23 @@ const launch = () => process.env.MAGPIE_TEST_BROWSER === 'webkit'
 
 const close = server => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
 
-async function open(t, { occupied = false, web = false, initial = {} } = {}) {
+const first = '/work/project <test>';
+const second = '/work/storefront';
+const availability = [
+  { root: first, daemon_running: false, daemon_up_to_date: true },
+  { root: second, daemon_running: true, daemon_pid: 123, daemon_version: '0.1.16', daemon_up_to_date: true },
+];
+const projectUsage = {
+  root: first, net_saved_tokens: -1, net_saved_bytes: -4, bytes_per_token: 4, missing: [],
+  event_count: 7, duplicate_read_saved_bytes: 10, log_saved_bytes: 0, spill_read_bytes: 14, expanded_log_bytes: 0, redaction_count: 0,
+  coverage: { codex: { direct_olem_calls: 0, direct_use_ratio: null, native_candidates: {}, possible_hook_rewrites: {} } },
+};
+const positive = {
+  ...projectUsage, root: second, net_saved_tokens: 1442, net_saved_bytes: 5768, event_count: 12, duplicate_read_saved_bytes: 5782,
+  coverage: { codex: { direct_olem_calls: 4, direct_use_ratio: 0.8, native_candidates: { read: 1 }, possible_hook_rewrites: {} } },
+};
+
+async function open(t, { occupied = false, web = false, initial = {}, mode = 'global', holdUsage } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'olem-page-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const browser = await launch();
@@ -27,32 +43,53 @@ async function open(t, { occupied = false, web = false, initial = {} } = {}) {
   const calls = [];
   let paired;
   let applied = false;
+  let migrated = false;
   let pendingAction;
   let retry = true;
   async function dispatch(route, input) {
     calls.push({ route, input });
     switch (route) {
       case 'status': return {
-        root: input.root || '', exe: '/fixture/olem',
-        library: { projects: ['/work/project <test>'], assignments: [{ name: 'olem', host: 'pi', shared: true }] },
-        doctor: {
-          version: '0.1.15', healthy: true, repository: { daemon_running: false }, schema: { passed: true },
-          hosts: [{ host: 'codex', detected: true, global_configured: applied, global_mode: applied ? 'lite' : undefined }],
+        root: input.root || '', exe: mode === 'missing' ? null : '/fixture/olem',
+        library: { projects: mode === 'empty' ? [] : [first, `${first}/src`], assignments: migrated ? [] : [{ name: 'olem', host: 'pi', shared: true }] },
+        doctor: mode === 'missing' ? null : {
+          version: '0.1.16', healthy: true, schema: { passed: true, full_bytes: 2921, max_budget_bytes: 6144 },
+          current_exe: '/fixture/olem', target_os: 'macos', target_arch: 'aarch64', in_path: true, path_exe: '/fixture/olem',
+          ...(input.root || mode === 'legacy' ? { repository: { daemon_running: false, worktree_root: input.root } } : {
+            overview: { projects: mode === 'empty' ? [] : availability, running_daemons: mode === 'empty' ? 0 : 1, issues: [] },
+          }),
+          hosts: [{ host: 'codex', detected: true, global_configured: applied, global_mode: applied ? 'lite' : undefined },
+            { host: 'pi', detected: true, global_configured: true, global_mode: 'full', global_policy: { rules: 'prefer', rewrite: false } }],
         },
       };
       case 'preview':
         pendingAction = input.action;
-        return { id: 'preview', ...input, projects: [{ project: '/work/cart', name: 'olem', shared: true }], report: {
+        return { id: 'preview', ...input, projects: [{ project: '/work/cart', name: 'olem', shared: true }],
+          ...(input.action === 'migrate' ? { migration: [
+            { name: 'olem', shared: true, remaining: ['claude'] },
+            { name: 'local <test>', shared: false, remaining: [] },
+          ] } : {}), report: {
           reports: [{ mode: input.mode, actions: [{ path: '/home/<sample>/config.toml', action: 'MCP' }] }],
         } };
       case 'confirm':
         if (retry) { retry = false; throw new RequestError('预览已失效，请重新预览。', 409); }
+        if (pendingAction === 'migrate') {
+          migrated = true;
+          return { report: { reports: [] }, backup: '/profile/olem-migrations/example.json' };
+        }
         applied = pendingAction === 'setup';
         return { report: { reports: applied ? [{ warnings: ["Staged permanent binary to '/home/bin/olem'. Add '/home/bin' to your shell PATH (e.g. …)"] }] : [] } };
-      case 'usage': return { net_saved_tokens: -1, net_saved_bytes: -4, bytes_per_token: 4, missing: [], measured: [],
-        event_count: 7, duplicate_read_saved_bytes: 10, log_saved_bytes: 0, spill_read_bytes: 14, expanded_log_bytes: 0,
-        coverage: { codex: { direct_olem_calls: 0, direct_use_ratio: null, native_candidates: {}, possible_hook_rewrites: {} } },
-      };
+      case 'usage': {
+        if (input.root) return input.root === second ? positive : projectUsage;
+        assert.notEqual(mode, 'legacy');
+        if (holdUsage) await holdUsage;
+        return {
+          ...positive, root: '', net_saved_tokens: 1441, net_saved_bytes: 5764, event_count: 19, duplicate_read_saved_bytes: 5792, spill_read_bytes: 28,
+          projects: mode === 'empty' ? [] : [projectUsage, positive],
+          issues: mode === 'empty' ? [{ kind: 'directory', root: '/work/moved <test>' }] : [],
+          measured: [{ host: 'codex', entries_measured: 1, input_tokens: 90, output_tokens: 40, cache_read_tokens: 30, cache_creation_tokens: 0 }],
+        };
+      }
       default: throw new Error(`unexpected route ${route}`);
     }
   }
@@ -127,7 +164,8 @@ async function open(t, { occupied = false, web = false, initial = {} } = {}) {
     await frame.locator('#retry').click();
   }
   try {
-    await frame.locator('[data-host=codex]').waitFor();
+    const ready = { missing: '[data-host=codex]', legacy: '#start' };
+    await frame.locator(holdUsage ? '.project-rows' : (ready[mode] || '.metrics')).waitFor();
   } catch (error) {
     t.diagnostic(`页面加载失败，配对状态 ${Boolean(paired)}。${errors.join(' ')} ${await frame.locator('body').innerText()}`);
     throw error;
@@ -157,13 +195,14 @@ test('an upgrade removes the old page key and external links use the Magpie wind
   assert.deepEqual(await page.evaluate(() => window.opened), [
     { url: 'https://olemer.com/' }, { url: 'https://github.com/SuperGness/olem' },
   ]);
+  await frame.locator('[data-tab=hosts]').click();
   assert.equal(await frame.locator('[data-host]').count(), 5);
   assert.deepEqual(errors, []);
 });
 
 test('an occupied port keeps the frame on the trusted entry until Olem starts', async t => {
   const { calls } = await open(t, { occupied: true });
-  assert.deepEqual(calls.map(c => c.route), ['status']);
+  assert.deepEqual(calls.map(c => c.route), ['status', 'usage']);
 });
 
 test('Magpie Web loads the management page and its API through the proxy', async t => {
@@ -171,7 +210,7 @@ test('Magpie Web loads the management page and its API through the proxy', async
   const url = new URL(page.frames()[1].url());
   assert.equal(url.pathname, '/_magpie/service/');
   assert.equal(url.hash, '');
-  assert.deepEqual(calls.map(c => c.route), ['status']);
+  assert.deepEqual(calls.map(c => c.route), ['status', 'usage']);
   assert.deepEqual(errors, []);
 });
 
@@ -179,6 +218,7 @@ test('sandboxed management, explicit preview, retry, project selection and compa
   const { page, frame, calls, errors } = await open(t);
   assert.equal(await frame.locator('html').getAttribute('data-theme'), 'dark');
   const click = selector => frame.locator(selector).click();
+  await click('[data-tab=hosts]');
   await click('[data-host=pi]');
   await frame.getByText(/共享路由可能/).waitFor();
   await click('#dismiss');
@@ -211,7 +251,8 @@ test('sandboxed management, explicit preview, retry, project selection and compa
   assert.equal(await frame.getByText('已接入', { exact: true }).count(), 0);
   await page.setViewportSize({ width: 370, height: 800 });
   await click('[data-tab=usage]');
-  await click('#start');
+  await click('#project');
+  assert.deepEqual(await frame.locator('#folders option').allTextContents(), ['全部项目', first, second]);
   await frame.locator('#folders').selectOption({ index: 1 });
   await frame.locator('[name=path]').press('Enter');
   await frame.getByText('暂无样本').waitFor();
@@ -221,5 +262,119 @@ test('sandboxed management, explicit preview, retry, project selection and compa
     await click(`[data-tab=${tab}]`);
     assert.equal(await frame.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth), true, tab);
   }
+  assert.deepEqual(errors, []);
+});
+
+test('migration in Magpie Web can be declined, previewed, refreshed after failure, and confirmed once', async t => {
+  const { page, frame, calls, errors } = await open(t, { web: true });
+  await page.setViewportSize({ width: 360, height: 760 });
+  await frame.locator('[data-tab=hosts]').click();
+  const click = name => frame.getByRole('button', { name, exact: true }).click();
+  await click('Pi 迁移');
+  assert.equal(await frame.locator('#unlink').count(), 0);
+  await click('保留资源库管理');
+  assert.deepEqual(calls.map(c => c.route), ['status', 'usage']);
+  await click('Pi 迁移');
+  await frame.locator('[name=rewrite]').selectOption('true');
+  await click('预览迁移');
+  await frame.locator('.migration').waitFor();
+  assert.match(await frame.locator('.migration').innerText(), /保留 Claude Code 的全局分配[\s\S]*local <test>[\s\S]*最后一个全局分配/);
+  assert.equal(await frame.locator('.migration test').count(), 0);
+  assert.match(await frame.locator('dialog').innerText(), /Magpie 还在 \/work\/cart 分配了 olem/);
+  assert.equal(await frame.locator('dialog').evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.deepEqual(calls.at(-1).input, { action: 'migrate', host: 'pi', mode: 'full', rule: 'prefer', rewrite: true, download: false, root: '' });
+  await click('上一步');
+  assert.equal(await frame.locator('[name=rewrite]').inputValue(), 'true');
+  await click('预览迁移');
+  assert.ok(calls.every(c => c.route !== 'confirm'));
+  await click('确认迁移');
+  await frame.getByText('预览已失效，请重新预览。').waitFor();
+  await frame.locator('dialog').getByRole('button', { name: '刷新状态' }).click();
+  await click('Pi 迁移');
+  await click('预览迁移');
+  await click('确认迁移');
+  await frame.locator('dialog').waitFor({ state: 'hidden' });
+  assert.deepEqual(calls.filter(c => c.route === 'confirm').map(c => c.input), [{ id: 'preview' }, { id: 'preview' }]);
+  assert.match(await frame.locator('#notice').innerText(), /已迁移至 Olem 插件管理[\s\S]*olem-migrations\/example.json/);
+  await click('Pi 管理');
+  assert.equal(await frame.locator('#unlink').count(), 1);
+  assert.deepEqual(errors, []);
+});
+
+test('global overview opens without a folder and filters the current snapshot without rescanning', async t => {
+  const { page, frame, calls, errors } = await open(t);
+  assert.deepEqual(calls, [{ route: 'status', input: {} }, { route: 'usage', input: { root: '' } }]);
+  assert.equal(await frame.locator('#project-name').innerText(), '全局概览');
+  assert.match(await frame.locator('#project-dir').innerText(), /2 个项目 · 1 个守护进程运行中/);
+  assert.equal(await frame.locator('.metric b').first().innerText(), '1,441');
+  assert.deepEqual(await frame.locator('.project-title b').allTextContents(), ['storefront', 'project <test>']);
+  assert.equal(await frame.locator('.project-row test').count(), 0);
+  assert.match(await frame.locator('#view').innerText(), /未缓存输入 90/);
+  for (const width of [820, 610, 375, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    assert.equal(await frame.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth), true, `${width}px`);
+  }
+  await frame.locator('.project-row').first().press('Enter');
+  await frame.getByText('项目净节省').waitFor();
+  assert.equal(await frame.locator('#project-name').innerText(), 'storefront');
+  assert.equal(await frame.locator('.metric b').first().innerText(), '1,442');
+  assert.doesNotMatch(await frame.locator('#view').innerText(), /未缓存输入/);
+  await frame.locator('#all-projects').click();
+  await frame.getByText('全局净节省').waitFor();
+  assert.equal(calls.filter(c => c.route === 'usage').length, 1);
+  await frame.locator('[data-tab=health]').click();
+  await frame.getByText('项目状态', { exact: true }).waitFor();
+  assert.match(await frame.locator('.project-rows').innerText(), /PID 123/);
+  await frame.locator('[data-tab=usage]').click();
+  await frame.locator('#reload').click();
+  await frame.locator('#reload:not(:disabled)').waitFor();
+  await frame.getByText('全局净节省').waitFor();
+  assert.equal(calls.filter(c => c.route === 'usage').length, 2);
+  assert.deepEqual(errors, []);
+});
+
+test('switching project while the initial scan runs reuses that scan and keeps the selected view', async t => {
+  let release;
+  const holdUsage = new Promise(resolve => { release = resolve; });
+  const { frame, calls, errors } = await open(t, { holdUsage });
+  try {
+    await frame.locator('.project-row').first().click();
+    await frame.locator('#all-projects').waitFor();
+    assert.equal(await frame.locator('#project-name').innerText(), 'project <test>');
+  } finally { release(); }
+  await frame.getByText('项目净节省').waitFor();
+  assert.equal(await frame.locator('.metric b').first().innerText(), '-1');
+  assert.deepEqual(calls.filter(c => c.route === 'usage'), [{ route: 'usage', input: { root: '' } }]);
+  assert.deepEqual(errors, []);
+});
+
+test('an empty overview retains host totals and explains skipped projects', async t => {
+  const { frame, errors } = await open(t, { mode: 'empty' });
+  await frame.getByText(/还没有已知项目/).waitFor();
+  assert.equal(await frame.locator('.metric b').first().innerText(), '—');
+  await frame.locator('summary').click();
+  assert.match(await frame.locator('.project-warnings').innerText(), /moved <test>.*无法访问/);
+  assert.match(await frame.locator('#view').innerText(), /未缓存输入 90/);
+  assert.deepEqual(errors, []);
+});
+
+test('old binaries offer project statistics without inventing a global total', async t => {
+  const { frame, calls, errors } = await open(t, { mode: 'legacy' });
+  assert.deepEqual(calls.map(c => c.route), ['status']);
+  await frame.getByText(/尚不支持全局统计/).waitFor();
+  await frame.locator('#start').click();
+  await frame.locator('#folders').selectOption({ index: 1 });
+  await frame.locator('[name=path]').press('Enter');
+  await frame.getByText('项目净节省').waitFor();
+  assert.deepEqual(calls.at(-1), { route: 'usage', input: { root: first } });
+  await frame.locator('#all-projects').click();
+  await frame.getByText(/尚不支持全局统计/).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test('first install remains reachable without starting a usage scan or a download', async t => {
+  const { frame, calls, errors } = await open(t, { mode: 'missing' });
+  assert.deepEqual(calls.map(c => c.route), ['status']);
+  assert.equal(await frame.locator('[data-host]').count(), 5);
   assert.deepEqual(errors, []);
 });

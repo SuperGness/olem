@@ -61,19 +61,29 @@ export async function findBinary(binary, env = process.env) {
 }
 
 // execFile 分开传递所有参数。Bun 和 Node 均直接运行程序，无需 shell。
-async function run(program, args, cwd, env, timeout) {
+async function run(program, args, cwd, env, timeout, input) {
   try {
     const operation = execute(program, args, { cwd, env, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
-    operation.child.stdin?.end();
-    return (await operation).stdout;
+    const stdin = operation.child.stdin;
+    if (input === undefined) {
+      stdin?.end();
+      return (await operation).stdout;
+    }
+    // 用标准输入传递项目列表，避免 Windows 的命令行长度限制。
+    const sent = new Promise((resolve, reject) => {
+      stdin.once('error', reject);
+      stdin.end(input, resolve);
+    });
+    const [result] = await Promise.all([operation, sent]);
+    return result.stdout;
   } catch (error) {
     const hint = error.killed ? '命令执行超时' : error.stderr?.trim() || error.code || error.message;
     throw new RequestError(`${args[0]} 执行失败。${String(hint).slice(-2000)}`, 502);
   }
 }
 
-async function json(program, args, cwd, env, timeout = 60_000) {
-  const text = await run(program, [...args, '--json'], cwd, env, timeout);
+async function json(program, args, cwd, env, timeout = 60_000, input) {
+  const text = await run(program, [...args, '--json'], cwd, env, timeout, input);
   try {
     return JSON.parse(text);
   } catch {
@@ -81,8 +91,62 @@ async function json(program, args, cwd, env, timeout = 60_000) {
   }
 }
 
+const supportsOverview = help => help.includes('--global') && help.includes('--projects-stdin');
+
+// 项目路径来自 Magpie 资源库。统计只返回汇总字段，不转发样本、日志路径或数据库信息。
+function metrics(local) {
+  const { event_count, duplicate_read_saved_bytes, log_saved_bytes, expanded_log_bytes,
+    spill_read_bytes, net_saved_bytes, redaction_count } = local;
+  return { event_count, duplicate_read_saved_bytes, log_saved_bytes, expanded_log_bytes,
+    spill_read_bytes, net_saved_bytes, redaction_count };
+}
+
+function projectIssues(overview) {
+  if (!Array.isArray(overview?.projects) || !Array.isArray(overview.issues)) {
+    throw new RequestError('Olem 未返回完整的全局概览，请检查 CLI 版本。', 502);
+  }
+  return overview.issues.map(({ kind, worktree_root }) => ({ kind, root: worktree_root }));
+}
+
+// 只调用启动本插件的 Magpie。show 的输出和命令错误可能带有服务凭据，均不转发给页面。
+function createMagpie(directory, env) {
+  async function library(args, timeout) {
+    const exe = env.MAGPIE_EXE;
+    if (!exe || !isAbsolute(exe)) {
+      throw new RequestError('未找到当前 Magpie 的命令行程序。请更新 Magpie，或在资源库中手动取消此宿主的分配后再接入。', 409);
+    }
+    try {
+      return await run(exe, ['library', ...args], directory, env, timeout);
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      const operation = args[1] === 'agents' ? `更新 ${args[2]} 的分配` : '读取资源库';
+      throw new RequestError(`Magpie 无法${operation}。请检查宿主是否已安装、资源库配置和 Magpie 版本。`, 502);
+    }
+  }
+  return {
+    async unavailable() {
+      // 资源库会保留已卸载宿主的分配，但 agents 命令拒绝为这类宿主恢复分配。
+      const status = (await library([], 20_000)).replace(/\x1b\[[\d;]*m/g, '');
+      return [...status.matchAll(/(?:→ |, )([^\s,]+) \(not installed here\)/g)].map(match => match[1]);
+    },
+    async show(name) {
+      const output = await library(['mcp', 'show', name], 20_000);
+      try { return JSON.parse(output); }
+      catch { throw new RequestError('无法核对资源库条目，请更新 Magpie 或手动取消此宿主的分配。', 409); }
+    },
+    async assign(name, agents) {
+      const result = await library(['mcp', 'agents', name, agents.join(',') || 'none'], 0);
+      // Magpie 先保存分配再同步宿主。同步出错时也可能返回退出码 0。
+      if (/^\s*!/m.test(result.replace(/\x1b\[[\d;]*m/g, ''))) {
+        throw new RequestError(`Magpie 同步 ${name} 时报告错误，请检查资源库中的同步状态。`, 409);
+      }
+    },
+  };
+}
+
 export function createCli(directory, options, env = process.env) {
   return {
+    magpie: createMagpie(directory, env),
     locate: () => findBinary(options.binary, env),
     async download() {
       if (!process.versions.bun) throw new RequestError('请从 Magpie 的 Bun 宿主中安装 Olem。');
@@ -93,29 +157,52 @@ export function createCli(directory, options, env = process.env) {
       if (!report.current_exe || !isAbsolute(report.current_exe)) throw new RequestError('下载后未找到 Olem 可执行文件。', 502);
       return report.current_exe;
     },
-    doctor: (exe, root) => json(exe, ['doctor', '--root', root || directory], directory, env),
-    async usage(exe, root) {
+    async doctor(exe, root, projects = []) {
+      if (root) return json(exe, ['doctor', '--root', root], directory, env);
+      const help = await run(exe, ['doctor', '--help'], directory, env, 10_000);
+      if (!supportsOverview(help)) return json(exe, ['doctor', '--root', directory], directory, env);
+      const report = await json(exe, ['doctor', '--global', '--projects-stdin'], directory, env, 60_000, JSON.stringify(projects));
+      const issues = projectIssues(report.overview);
+      report.overview = {
+        running_daemons: report.overview.running_daemons,
+        projects: report.overview.projects.map(({ worktree_root, daemon_running, daemon_version, daemon_pid, daemon_up_to_date, daemon_error }) =>
+          ({ root: worktree_root, daemon_running, daemon_version, daemon_pid, daemon_up_to_date, daemon_error: Boolean(daemon_error) })),
+        issues,
+      };
+      return report;
+    },
+    async usage(exe, root, projects = []) {
       const help = await run(exe, ['gain', '--help'], directory, env, 10_000);
-      const args = ['gain', '--root', root];
+      const global = supportsOverview(help);
+      if (!root && !global) {
+        throw new RequestError('当前 CLI 尚不支持全局统计。请检查更新，或筛选单个项目查看。', 409);
+      }
+      const args = root ? ['gain', '--root', root] : ['gain', '--global'];
       if (help.includes('--discover')) args.push('--discover');
-      const data = await json(exe, args, directory, env, 180_000);
-      // 不向页面提供会话样本、模型调用明细、日志路径和数据库位置。
-      const { event_count, duplicate_read_saved_bytes, log_saved_bytes, expanded_log_bytes,
-        spill_read_bytes, net_saved_bytes, redaction_count } = data.local_olem;
+      if (global) args.push('--projects-stdin');
+      const data = await json(exe, args, directory, env, 180_000, global ? JSON.stringify(projects) : undefined);
       const { bytes_per_token, net_saved_tokens } = data.estimated;
-      return {
-        root: data.worktree_root, event_count, duplicate_read_saved_bytes, log_saved_bytes,
-        expanded_log_bytes, spill_read_bytes, net_saved_bytes, redaction_count, bytes_per_token, net_saved_tokens,
-        coverage: data.discovery?.hosts,
+      const result = {
+        root: data.worktree_root || '', ...metrics(data.local_olem), bytes_per_token, net_saved_tokens,
+        coverage: data.discovery?.hosts, supportsOverview: global,
         measured: data.measured.map(({ host, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, entries_measured }) =>
           ({ host, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, entries_measured })),
         missing: data.missing.map(({ host }) => host),
       };
+      if (!root) {
+        result.issues = projectIssues(data.overview);
+        result.projects = data.overview.projects.map(({ worktree_root, local_olem, net_saved_tokens, coverage }) => ({
+          root: worktree_root, ...(local_olem && metrics(local_olem)), net_saved_tokens, bytes_per_token, coverage,
+          missing: local_olem ? [] : ['olem'],
+        }));
+      }
+      return result;
     },
-    change(exe, args, root, dryRun) {
+    change(exe, args, root, dryRun, { migration = false } = {}) {
       const argv = dryRun ? [...args, '--dry-run'] : args;
       // 不因页面关闭或等待超时而中断正在提交的配置事务。
-      return json(exe, argv, args[0] === 'setup' && root ? root : directory, env, dryRun ? 90_000 : 0);
+      const settings = migration ? { ...env, OLEM_NO_PATH_UPDATE: '1' } : env;
+      return json(exe, argv, args[0] === 'setup' && root ? root : directory, settings, dryRun ? 90_000 : 0);
     },
   };
 }

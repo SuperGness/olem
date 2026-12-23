@@ -21,7 +21,7 @@ NAME = '@olemer/magpie'
 REGISTRY = 'https://registry.npmjs.org/@olemer%2fmagpie'
 FILES = {
     'LICENSE', 'README.md', 'package.json', 'index.mjs',
-    'lib/cli.mjs', 'lib/library.mjs', 'lib/manager.mjs', 'lib/server.mjs',
+    'lib/cli.mjs', 'lib/library.mjs', 'lib/manager.mjs', 'lib/migration.mjs', 'lib/server.mjs',
     'page/boot.js', 'page/icon.svg', 'page/index.html',
     'ui/app.js', 'ui/index.html', 'ui/style.css',
 }

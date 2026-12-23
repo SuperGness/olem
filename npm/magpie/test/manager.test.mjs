@@ -72,11 +72,34 @@ test('invalid inputs never reach an executable', async t => {
   for (const change of [{ host: 'codex,pi' }, { host: 'codex' }, { action: 'exec' }, { mode: '--all' }, { mode: 'ultra' }, { rule: 'unknown' }, { rewrite: 1 }, { root: 'relative/path' }]) {
     await assert.rejects(run('preview', { ...setup, ...change }), { status: 400 });
   }
-  await assert.rejects(run('usage', {}), /选择项目/);
+  await assert.rejects(run('usage', { root: 'relative/path' }), /绝对路径/);
   await assert.rejects(run('run', { command: 'status' }), { status: 404 });
   await assert.rejects(findBinary('relative-olem'), /绝对路径/);
   await assert.rejects(workspace(process.execPath), /文件夹/);
   assert.deepEqual(calls, []);
+});
+
+test('global queries take project hints from the library, never the browser', async t => {
+  const { dir, cli, library, run } = await fixture(t, {
+    doctor: async (exe, root, projects) => ({ hosts: [], root, projects }),
+    usage: async (exe, root, projects) => ({ root, projects }),
+  });
+  const root = await workspace(dir);
+  await library({ projects: [{ dir: root }] });
+  const input = { projects: ['/somewhere/else'] };
+  assert.deepEqual((await run('status', input)).doctor, { root: '', hosts: [], projects: [root] });
+  assert.deepEqual(await run('usage', input), { root: '', projects: [root] });
+  assert.deepEqual(await run('usage', { root }), { root, projects: [root] });
+  const preset = createManager(dir, { workspace: root }, cli);
+  assert.equal((await preset('status', {})).root, root);
+  assert.equal((await preset('status', { root: '' })).root, '');
+  const moved = createManager(dir, { workspace: join(root, 'gone') }, cli);
+  const fallback = await moved('status', {});
+  assert.equal(fallback.root, '');
+  assert.match(fallback.workspaceWarning, /默认项目不可用/);
+  await assert.rejects(moved('status', { root: join(root, 'gone') }), /无法打开/);
+  await library({ projects: [] });
+  assert.deepEqual(await run('usage', {}), { root: '', projects: [] });
 });
 
 test('opening the page never downloads a binary and first install uses the prepared native CLI', async t => {

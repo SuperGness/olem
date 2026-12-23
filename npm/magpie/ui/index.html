@@ -10,8 +10,7 @@
 <body>
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
-    <symbol id="repo" viewBox="0 0 24 24"><path d="M5 19V5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1 0-4h12M9 3v8l2.5-2 2.5 2V3"/></symbol>
-    <symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="github" viewBox="0 0 24 24"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.1.79-.25.79-.56v-2.17c-3.2.7-3.87-1.37-3.87-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></symbol>
     <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 5v6h-6M4 19v-6h6M5 8a8 8 0 0 1 14-1l1 4M4 13l1 4a8 8 0 0 0 14-1"/></symbol>
     <symbol id="folder" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></symbol>
     <symbol id="plug" viewBox="0 0 24 24"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></symbol>
@@ -23,38 +22,37 @@
     <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
   </svg>
   <main>
-    <header>
-      <img src="icon.svg" width="36" height="36" alt="">
-      <h1>Olem</h1><span id="version" class="tag" title="Olem CLI 版本"></span>
-      <div class="actions">
-        <button id="upgrade" hidden><svg><use href="#update"/></svg>检查更新</button>
-        <button id="reload" class="square" aria-label="刷新状态" title="刷新状态"><svg><use href="#refresh"/></svg></button>
+    <section class="hero">
+      <header>
+        <span class="logo"><img src="icon.svg" width="28" height="28" alt=""></span>
+        <div class="title">
+          <div class="title-line"><h1>Olem</h1><span id="version" class="tag" title="Olem CLI 版本"></span></div>
+          <p class="tagline">编程助手的 MCP 接入、健康检查与 Token 用量</p>
+        </div>
+        <div class="actions">
+          <a class="icon-link" href="https://olemer.com/" target="_blank" rel="noopener noreferrer" aria-label="Olem 官网" title="Olem 官网 · olemer.com"><svg aria-hidden="true"><use href="#globe"/></svg></a>
+          <a class="icon-link" href="https://github.com/SuperGness/olem" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub 仓库 · SuperGness/olem"><svg class="solid" aria-hidden="true"><use href="#github"/></svg></a>
+          <span class="divider" aria-hidden="true"></span>
+          <button id="upgrade" hidden aria-label="检查更新" title="检查更新"><svg aria-hidden="true"><use href="#update"/></svg><span class="label">检查更新</span></button>
+          <button id="reload" class="square" aria-label="刷新状态" title="刷新状态"><svg aria-hidden="true"><use href="#refresh"/></svg></button>
+        </div>
+      </header>
+      <p role="status" id="link-help" hidden></p>
+      <div class="scope">
+        <button id="project" class="project" aria-haspopup="dialog">
+          <svg><use href="#folder"/></svg><span id="project-name">全局概览</span>
+          <span id="project-dir"></span><span id="project-label">筛选项目</span><svg><use href="#chevron"/></svg>
+        </button>
+        <button id="all-projects" hidden>返回全局</button>
       </div>
-    </header>
-    <button id="project" class="project">
-      <svg><use href="#folder"/></svg><span id="project-name">选择项目</span>
-      <span id="project-dir"></span><span id="project-label">选择文件夹</span><svg><use href="#chevron"/></svg>
-    </button>
+    </section>
     <nav aria-label="Olem 功能">
-      <button data-tab="hosts" aria-current="page"><svg><use href="#plug"/></svg>宿主接入</button>
-      <button data-tab="usage"><svg><use href="#bars"/></svg>用量分析</button>
+      <button data-tab="usage" aria-current="page"><svg><use href="#bars"/></svg>用量分析</button>
+      <button data-tab="hosts"><svg><use href="#plug"/></svg>宿主接入</button>
       <button data-tab="health"><svg><use href="#pulse"/></svg>健康检查<span id="issues" hidden></span></button>
     </nav>
     <div id="notice" role="status" hidden></div>
     <div id="view" aria-live="polite"><p class="empty">正在读取 Olem 配置…</p></div>
-    <section class="resources" aria-label="了解 Olem">
-      <a href="https://olemer.com/" target="_blank" rel="noopener noreferrer">
-        <svg aria-hidden="true"><use href="#globe"/></svg>
-        <span><b>Olem 官网</b> <small>olemer.com</small><span>查看安装指南、工具演示和交互式 A/B 实测。</span></span>
-        <svg aria-hidden="true"><use href="#external"/></svg>
-      </a>
-      <a href="https://github.com/SuperGness/olem" target="_blank" rel="noopener noreferrer">
-        <svg aria-hidden="true"><use href="#repo"/></svg>
-        <span><b>GitHub 仓库</b> <small>SuperGness/olem</small><span>阅读引擎和插件源码，查看版本更新或反馈问题。</span></span>
-        <svg aria-hidden="true"><use href="#external"/></svg>
-      </a>
-      <p role="status" id="link-help" hidden></p>
-    </section>
   </main>
   <dialog aria-labelledby="dialog-title">
     <header><h2 id="dialog-title"></h2><button class="square" id="dismiss" aria-label="关闭"><svg><use href="#close"/></svg></button></header>
