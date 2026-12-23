@@ -10,8 +10,8 @@ use crate::grammars::parse_tree;
 use crate::outline::{declaration_line, gdscript_symbol_kind, gdscript_symbol_name};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, first_line_header,
-    join_source_path, read_config, relative_source_path, walk_method_body,
+    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, cached_lookup,
+    first_line_header, join_source_path, read_config, relative_source_path, walk_method_body,
 };
 
 pub const GDSCRIPT_SEMANTIC_ANALYZER_VERSION: &str = "gd-sem-v3";
@@ -810,7 +810,8 @@ fn resolve<'a>(
     let method_in_file = |file: &str, class: &str, name: &str| {
         own_method(file, class, name).or_else(|| top_level(file, name))
     };
-    let inherited = |file: &str, class: &str, name: &str| {
+    let sites = scripts.iter().map(|script| script.calls.len()).sum();
+    let mut inherited = cached_lookup(sites, |(file, class, name)| {
         let mut next = bases.get(&(file, class));
         let mut seen = HashSet::new();
         while let Some(&(path, owner)) = next {
@@ -823,21 +824,21 @@ fn resolve<'a>(
             next = bases.get(&(path, owner));
         }
         None
-    };
+    });
     for (script, aliases) in scripts.into_iter().zip(script_aliases) {
         let file = script.rel.as_str();
         for call in &script.calls {
             let name = call.method.as_str();
             let class = call.enclosing_class.as_deref().unwrap_or(primary[file].0);
             let resolved = match call.receiver.as_deref() {
-                Some("super") => inherited(file, class, name).map(|(owner, method)| {
+                Some("super") => inherited((file, class, name)).map(|(owner, method)| {
                     (method.site(), format!("gd_super_call:{owner}.{name}"))
                 }),
                 None | Some("self") => {
                     let local = |d: &GdDef| format!("gd_local_call:{}", d.symbol);
                     if let Some(d) = own_method(file, class, name) {
                         Some((d.site(), local(d)))
-                    } else if let Some((owner, d)) = inherited(file, class, name) {
+                    } else if let Some((owner, d)) = inherited((file, class, name)) {
                         Some((d.site(), format!("gd_inherited_call:{owner}.{name}")))
                     } else if call.receiver.is_none() {
                         top_level(file, name).map(|d| (d.site(), local(d)))
@@ -856,7 +857,7 @@ fn resolve<'a>(
                     };
                     if let Some((owner, method)) = method_in_file(path, ty, name)
                         .map(|m| (ty, m))
-                        .or_else(|| inherited(path, ty, name))
+                        .or_else(|| inherited((path, ty, name)))
                     {
                         Some((method.site(), format!("gd_method_call:{owner}.{name}")))
                     } else if matches!(name, "new" | "instantiate") {

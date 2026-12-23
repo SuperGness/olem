@@ -9,8 +9,9 @@ use crate::candidate_calls::CandidateSources;
 use crate::grammars::parse_tree;
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, find_in_hierarchy,
-    first_line_header, optional_file, read_config, relative_source_path,
+    LocalBindings, ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage,
+    cached_lookup, find_in_hierarchy, first_line_header, optional_file, read_config,
+    relative_source_path,
 };
 
 pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v5";
@@ -140,7 +141,7 @@ enum PhpReceiver {
     Result(usize),
 }
 
-type Locals = HashMap<String, PhpReceiver>;
+type Locals = LocalBindings<PhpReceiver>;
 
 #[derive(Debug, Clone, Copy)]
 enum Dispatch {
@@ -638,7 +639,7 @@ impl<'s> PhpFileParser<'s> {
 
     fn parse(&mut self, root: Node<'_>) {
         let mut top = PhpBody::new(0, None, "<file>");
-        let mut locals = Locals::new();
+        let mut locals = Locals::default();
         let mut c = root.walk();
         for child in root.named_children(&mut c) {
             if child.kind() != "namespace_definition" {
@@ -652,7 +653,7 @@ impl<'s> PhpFileParser<'s> {
             });
             let mut context = PhpBody::new(scope, None, "<file>");
             if let Some(block) = child.child_by_field_name("body") {
-                let mut nested = Locals::new();
+                let mut nested = Locals::default();
                 let mut cursor = block.walk();
                 for stmt in block.named_children(&mut cursor) {
                     self.top_level(stmt, &mut context, &mut nested);
@@ -661,7 +662,7 @@ impl<'s> PhpFileParser<'s> {
             } else {
                 self.finish_body(top);
                 top = context;
-                locals.clear();
+                locals = Locals::default();
             }
         }
         self.finish_body(top);
@@ -884,7 +885,7 @@ impl<'s> PhpFileParser<'s> {
         let results = self.types(node, "return_type");
         body.record_types(node, &results, "php_return_type");
         self.attributes(node, &mut body);
-        let mut locals = Locals::new();
+        let mut locals = Locals::default();
         self.parameters(node, &doc, &mut body, &mut locals, properties);
         if let Some(block) = node.child_by_field_name("body") {
             self.walk(block, &mut body, &mut locals);
@@ -936,9 +937,9 @@ impl<'s> PhpFileParser<'s> {
                 {
                     props.insert(name.into(), receiver_types.clone());
                 }
-                locals.insert(name.into(), PhpReceiver::Types(receiver_types));
+                locals.bind(name, Some(PhpReceiver::Types(receiver_types)));
             } else {
-                locals.remove(name);
+                locals.bind(name, None);
             }
         }
     }
@@ -983,7 +984,7 @@ impl<'s> PhpFileParser<'s> {
     fn forget_bound_variables(&self, node: Node<'_>, locals: &mut Locals) {
         crate::outline::walk_preorder(node, |child, _| {
             if child.kind() == "variable_name" {
-                locals.remove(self.text(child).trim_start_matches('$'));
+                locals.bind(self.text(child).trim_start_matches('$'), None);
                 return false;
             }
             true
@@ -1009,10 +1010,10 @@ impl<'s> PhpFileParser<'s> {
         }
         let mut value = self.walk(node, body, locals);
         for (call, object) in chain.into_iter().rev() {
-            value = (|| {
-                let name = call
-                    .child_by_field_name("name")
-                    .filter(|n| n.kind() == "name")?;
+            let method = call
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "name");
+            value = method.map(|name| {
                 let result = body.record(
                     call,
                     PhpUse::Method(
@@ -1021,10 +1022,14 @@ impl<'s> PhpFileParser<'s> {
                         Dispatch::Instance,
                     ),
                 );
-                Some(self.service_token(call, self.text(name)).unwrap_or(result))
-            })();
+                self.service_token(call, self.text(name)).unwrap_or(result)
+            });
+            // 方法名已经处理过，再把它当常量检查会从语法树根部重新查找父节点。
             let mut cursor = call.walk();
-            for child in call.named_children(&mut cursor).filter(|n| *n != object) {
+            for child in call
+                .named_children(&mut cursor)
+                .filter(|n| *n != object && Some(*n) != method)
+            {
                 self.walk(child, body, locals);
             }
         }
@@ -1129,11 +1134,9 @@ impl<'s> PhpFileParser<'s> {
             }
             "expression_statement" => {
                 let doc = extract_preceding_phpdoc(node, self.source);
-                locals.extend(
-                    doc.named_vars
-                        .into_iter()
-                        .map(|(v, ty)| (v, PhpReceiver::Types(ty))),
-                );
+                for (name, ty) in doc.named_vars {
+                    locals.bind(&name, Some(PhpReceiver::Types(ty)));
+                }
             }
             "assignment_expression" | "reference_assignment_expression" => {
                 if let (Some(left), Some(right)) = (
@@ -1144,11 +1147,7 @@ impl<'s> PhpFileParser<'s> {
                     if left.kind() == "variable_name" {
                         let name = self.text(left).trim_start_matches('$');
                         if !name.is_empty() && name != "this" {
-                            if let Some(binding) = value.as_ref() {
-                                locals.insert(name.into(), binding.clone());
-                            } else {
-                                locals.remove(name);
-                            }
+                            locals.bind(name, value.clone());
                         }
                     } else {
                         if left.kind() == "list_literal" {
@@ -1178,25 +1177,26 @@ impl<'s> PhpFileParser<'s> {
                 return None;
             }
             "catch_clause" | "anonymous_function" | "arrow_function" => {
-                let mut inner = locals.clone();
-                if node.kind() == "catch_clause" {
-                    let types = self.types(node, "type");
-                    body.record_types(node, &types, "php_catch_type");
-                    if let Some(name) = self.name(node)
-                        && !types.is_empty()
-                    {
-                        inner.insert(
-                            name.trim_start_matches('$').into(),
-                            PhpReceiver::Types(types),
-                        );
+                locals.nested(|inner| {
+                    if node.kind() == "catch_clause" {
+                        let types = self.types(node, "type");
+                        body.record_types(node, &types, "php_catch_type");
+                        if let Some(name) = self.name(node)
+                            && !types.is_empty()
+                        {
+                            inner.bind(
+                                name.trim_start_matches('$'),
+                                Some(PhpReceiver::Types(types)),
+                            );
+                        }
+                    } else {
+                        let doc = extract_preceding_phpdoc(node, self.source);
+                        self.parameters(node, &doc, body, inner, None);
                     }
-                } else {
-                    let doc = extract_preceding_phpdoc(node, self.source);
-                    self.parameters(node, &doc, body, &mut inner, None);
-                }
-                if let Some(block) = node.child_by_field_name("body") {
-                    self.walk(block, body, &mut inner);
-                }
+                    if let Some(block) = node.child_by_field_name("body") {
+                        self.walk(block, body, inner);
+                    }
+                });
                 return None;
             }
             "binary_expression" => {
@@ -1215,7 +1215,7 @@ impl<'s> PhpFileParser<'s> {
                     result = Some(PhpReceiver::Types(vec![name.into()]));
                 }
             }
-            "variable_name" => result = self.variable(node, locals),
+            "variable_name" => return self.variable(node, locals),
             "member_access_expression" | "nullsafe_member_access_expression" => {
                 if let Some(obj) = node.child_by_field_name("object")
                     && self.text(obj) == "$this"
@@ -1579,7 +1579,12 @@ fn resolve(
             .get(&name.to_ascii_lowercase())
             .map(Vec::as_slice)
     };
-    let find_member = |owner: &str, name: &str, method: bool| {
+    let sites = parsed
+        .iter()
+        .flat_map(|file| &file.bodies)
+        .map(|body| body.uses.len())
+        .sum();
+    let mut find_member = cached_lookup(sites, |(owner, name, method): (&str, &str, bool)| {
         let lower = method.then(|| name.to_ascii_lowercase());
         find_in_hierarchy(owner, parents, |name_in_tree| {
             let ty = pick_type(name_in_tree)?;
@@ -1590,19 +1595,21 @@ fn resolve(
             };
             Some((ty, member?))
         })
-    };
-    let find_prop_type_on_type = |owner: &str, prop: &str| {
+    });
+    let mut find_prop = cached_lookup(sites, |(owner, prop): (&str, &str)| {
         find_in_hierarchy(owner, parents, |name_in_tree| {
             let ty = pick_type(name_in_tree)?;
-            let raw = ty.properties.get(prop)?;
-            let file = files_by_rel[ty.file.as_str()];
-            Some(
-                raw.iter()
-                    .filter_map(|raw| resolve_type(file, ty.scope_idx, Some(&ty.fqn), raw))
-                    .collect::<Vec<_>>(),
-            )
+            Some((ty, ty.properties.get(prop)?))
         })
-        .unwrap_or_default()
+    });
+    let mut find_prop_type_on_type = |owner, prop| {
+        let Some((ty, raw)) = find_prop((owner, prop)) else {
+            return Vec::new();
+        };
+        let file = files_by_rel[ty.file.as_str()];
+        raw.iter()
+            .filter_map(|raw| resolve_type(file, ty.scope_idx, Some(&ty.fqn), raw))
+            .collect()
     };
 
     let resolve_func = |pf: &ParsedPhpFile, scope_idx: usize, raw: &str| -> Option<&PhpFuncInfo> {
@@ -1745,7 +1752,7 @@ fn resolve(
                         || matches!(receiver, PhpReceiver::Types(raw) if raw.len() > 1);
                     let mut result_types = Vec::new();
                     for ty in receiver_types {
-                        let Some((owner, method)) = find_member(&ty.fqn, name, true) else {
+                        let Some((owner, method)) = find_member((&ty.fqn, name, true)) else {
                             continue;
                         };
                         for raw in &method.return_types {
@@ -1821,7 +1828,7 @@ fn resolve(
                     }
                     PhpUse::Member(scope, name) => {
                         let Some(ty) = class(scope) else { continue };
-                        if let Some((owner, value)) = find_member(&ty.fqn, name, false) {
+                        if let Some((owner, value)) = find_member((&ty.fqn, name, false)) {
                             graph.link(
                                 origin,
                                 (&owner.file, &value.qualified_symbol, value.line),
@@ -1839,7 +1846,7 @@ fn resolve(
                     }
                     PhpUse::New(raw) => {
                         let Some(ty) = class(raw) else { continue };
-                        let target = find_member(&ty.fqn, "__construct", true)
+                        let target = find_member((&ty.fqn, "__construct", true))
                             .map(|(owner, method)| {
                                 (
                                     owner.file.as_str(),
@@ -1994,6 +2001,49 @@ function invoke() { (/* factory */ make())->send(); }
             .collect();
         calls.sort();
         assert_eq!(calls, ["Pipe::send", "make"]);
+    }
+
+    #[test]
+    fn closures_and_catch_blocks_shadow_receivers_without_changing_the_outer_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "owner.php",
+                "<?php class First { function hit($x = null) {} }\n\
+                 class Second extends Exception { function hit() {} }\nfunction arg() {}",
+            ),
+            (
+                "client.php",
+                r#"<?php
+function run(First $p) {
+    $a = fn() => fn() => $p->hit(arg());
+    $b = fn($p) => $p->hit();
+    $c = function(Second $p) { $p->hit(); $p = unknown(); $p->hit(); };
+    $d = function() use ($p) { $p = null; $p->hit(); };
+    try { arg(); } catch (Second $p) { $p->hit(); }
+    $p?->hit();
+}
+"#,
+            ),
+        ];
+        let result = crate::resolve_candidate_calls(dir.path(), &files, &[]).unwrap();
+        let mut calls: Vec<_> = result
+            .edges
+            .iter()
+            .map(|e| (e.from_line, e.to_symbol.as_str()))
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                (3, "First::hit"),
+                (3, "arg"),
+                (5, "Second::hit"),
+                (7, "Second::hit"),
+                (7, "arg"),
+                (8, "First::hit"),
+            ]
+        );
     }
 
     #[test]

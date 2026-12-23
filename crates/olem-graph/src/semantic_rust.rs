@@ -5,6 +5,7 @@ use olem_proto::{
     SemanticIndexSnapshot, symbol_tail_name,
 };
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -19,8 +20,8 @@ use crate::grammars::parse_tree;
 use crate::scip_wire::ScipOverlay;
 use crate::search::{WalkedFileEntry, collect_walk_files_cached};
 use crate::semantic_common::{
-    CompilerStamps, ResolutionScope, SemanticParsedFileCache, analyzer_config, compiler_stamps,
-    join_source_path, normalize_sig, report_invalid_stamp, semantic_root,
+    CompilerStamps, LocalBindings, ResolutionScope, SemanticParsedFileCache, analyzer_config,
+    compiler_stamps, join_source_path, normalize_sig, report_invalid_stamp, semantic_root,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1038,7 +1039,7 @@ impl<'a> RustFileAst<'a> {
                 file_module,
                 None,
                 None,
-                &mut HashMap::new(),
+                &mut LocalBindings::default(),
             );
         }
         file.imports.shrink_to_fit();
@@ -1355,7 +1356,7 @@ fn infer_rust_expr_type(
     source: &str,
     cur_mod: &str,
     owner: Option<&str>,
-    local_types: &HashMap<String, String>,
+    local_types: &LocalBindings<String>,
     struct_fields: &RustFields,
     depth: usize,
 ) -> Option<String> {
@@ -1514,17 +1515,8 @@ fn infer_rust_expr_type(
     }
 }
 
-// Rust macro bodies are token trees. Reparse only macros whose arguments are
-// Rust expressions, keeping their byte offsets for local imports and call sites.
-fn macro_argument_tree(
-    node: Node<'_>,
-    source: &str,
-) -> Option<(tree_sitter::Tree, usize, tree_sitter::Point)> {
-    let name = source[node.child_by_field_name("macro")?.byte_range()]
-        .rsplit("::")
-        .next()?
-        .trim();
-    if !matches!(
+fn expression_macro(name: &str) -> bool {
+    matches!(
         name,
         "assert"
             | "assert_eq"
@@ -1547,14 +1539,42 @@ fn macro_argument_tree(
             | "unreachable"
             | "unimplemented"
             | "todo"
-    ) {
+    )
+}
+
+// Rust macro bodies are token trees. Reparse only macros whose arguments are
+// Rust expressions, keeping their byte offsets for local imports and call sites.
+fn macro_argument_tree(
+    node: Node<'_>,
+    source: &str,
+) -> Option<(tree_sitter::Tree, usize, tree_sitter::Point)> {
+    let mut name = source[node.child_by_field_name("macro")?.byte_range()]
+        .rsplit("::")
+        .next()?
+        .trim();
+    if !expression_macro(name) {
         return None;
     }
-    let args = node
+    let mut args = node
         .named_children(&mut node.walk())
         .find(|child| child.kind() == "token_tree")?;
     if args.has_error() {
         return None;
+    }
+    // 只有一个宏调用作为参数时，可沿现成的 token_tree 直接找到内层参数。
+    // matches! 的第二个参数是模式，仍需按下方规则单独解析。
+    while name != "matches"
+        && matches!(args.child_count(), 5 | 6)
+        && let Some(inner) = args.child(1).filter(|n| n.kind() == "identifier")
+        && args.child(2)?.kind() == "!"
+        && let Some(tokens) = args.child(3).filter(|n| n.kind() == "token_tree")
+        && (args.child_count() == 5 || args.child(4)?.kind() == ",")
+    {
+        name = &source[inner.byte_range()];
+        if !expression_macro(name) {
+            return None;
+        }
+        args = tokens;
     }
     let body = &source[args.start_byte() + 1..args.end_byte() - 1];
     if !body.contains('(') {
@@ -1594,7 +1614,7 @@ impl RustFileAst<'_> {
         module: &str,
         owner: Option<&str>,
         current_fn: Option<&str>,
-        locals: &mut HashMap<String, String>,
+        locals: &mut LocalBindings<String>,
     ) {
         if self.exclude_test(node) {
             return;
@@ -1604,13 +1624,15 @@ impl RustFileAst<'_> {
         match node.kind() {
             "macro_invocation" => {
                 if let Some((tree, start, position)) = macro_argument_tree(node, source) {
-                    self.collect_calls(
-                        tree.root_node_with_offset(start, position),
-                        module,
-                        owner,
-                        current_fn,
-                        &mut locals.clone(),
-                    );
+                    locals.nested(|inner| {
+                        self.collect_calls(
+                            tree.root_node_with_offset(start, position),
+                            module,
+                            owner,
+                            current_fn,
+                            inner,
+                        );
+                    });
                 }
                 return;
             }
@@ -1619,7 +1641,7 @@ impl RustFileAst<'_> {
                     && let Some(body) = node.child_by_field_name("body")
                 {
                     let sub = format!("{module}::{}", source[name.byte_range()].trim());
-                    self.collect_calls(body, &sub, None, None, &mut HashMap::new());
+                    self.collect_calls(body, &sub, None, None, &mut LocalBindings::default());
                 }
                 return;
             }
@@ -1632,7 +1654,7 @@ impl RustFileAst<'_> {
                     .map(|n| source[n.byte_range()].trim())
                     .unwrap_or("<fn>");
                 let full = owner.map(|o| format!("{o}::{name}"));
-                let mut args = HashMap::new();
+                let mut args = LocalBindings::default();
                 if let Some(params) = node.child_by_field_name("parameters") {
                     let mut cursor = params.walk();
                     for param in params.named_children(&mut cursor) {
@@ -1642,7 +1664,7 @@ impl RustFileAst<'_> {
                             && let Some(ty) = param.child_by_field_name("type")
                             && let Some(ty) = clean_rust_type_expr(&source[ty.byte_range()], owner)
                         {
-                            args.insert(ident.to_owned(), ty);
+                            args.bind(ident, Some(ty));
                         }
                     }
                 }
@@ -1675,7 +1697,7 @@ impl RustFileAst<'_> {
                                 )
                             })
                         });
-                    binding = ty.map(|ty| (ident.to_owned(), ty));
+                    binding = ty.map(|ty| (ident, ty));
                 }
             }
             "call_expression" => {
@@ -1724,7 +1746,7 @@ impl RustFileAst<'_> {
         }
         // A shadowing initializer still sees the previous binding.
         if let Some((name, ty)) = binding {
-            locals.insert(name, ty);
+            locals.bind(name, Some(ty));
         }
     }
 }
@@ -2672,25 +2694,39 @@ fn resolve_rust_links(
             );
         }
 
-        // Calls arrive in source order. Advance through local imports once and
-        // discard ended scopes. Nested functions override outer aliases.
+        // collect_calls visits nodes in source order. Function spans nest or are
+        // disjoint, so the innermost active imports always expire first.
         locals.sort_by_key(|&((start, end), _, _)| (start, std::cmp::Reverse(end)));
         let mut locals = locals.into_iter().peekable();
         let mut active = Vec::new();
+        let mut scope_mod = None;
+        let mut scope = Cow::Borrowed(&empty);
         for call in &extracted.calls {
             let caller_fn = call.caller_fn.as_str();
             let call_mod = call.call_mod.as_str();
             let callee = call.callee.as_str();
             let is_method = call.is_method;
-            while let Some(entry) = locals.next_if(|&((start, _), _, _)| start <= call.call_byte) {
-                active.push(entry);
+            while let Some(&(end, _, _)) = active.last()
+                && end < call.call_byte
+            {
+                active.pop();
+                scope_mod = None;
             }
-            active.retain(|&((_, end), _, _)| end >= call.call_byte);
-            let mut scope =
-                std::borrow::Cow::Borrowed(modules.get(&(file_idx, call_mod)).unwrap_or(&empty));
-            for &(_, imp, target) in &active {
-                if imp.scope_mod == call_mod {
-                    scope.to_mut().add(imp, target);
+            while let Some(((_, end), imp, target)) =
+                locals.next_if(|&((start, _), _, _)| start <= call.call_byte)
+            {
+                if end >= call.call_byte {
+                    active.push((end, imp, target));
+                    scope_mod = None;
+                }
+            }
+            if scope_mod != Some(call_mod) {
+                scope_mod = Some(call_mod);
+                scope = Cow::Borrowed(modules.get(&(file_idx, call_mod)).unwrap_or(&empty));
+                for &(_, imp, target) in &active {
+                    if imp.scope_mod == call_mod {
+                        scope.to_mut().add(imp, target);
+                    }
                 }
             }
             let alias_map = &scope.aliases;
@@ -3429,6 +3465,55 @@ fn real(s: Box<Snapshot>) { Snapshot::collect(); s.len(); s.consume(); }
     }
 
     #[test]
+    fn nested_expression_macros_keep_offsets_and_skip_opaque_arguments() {
+        let source = format!(
+            "fn run() {{\n    {}\n    read(){};\n    dbg!(custom!(hidden()));\n    dbg!(dbg!(a()), b());\n}}",
+            "dbg!(".repeat(64),
+            ",)".repeat(64),
+        );
+        let ast = RustFileAst::parse("src/lib.rs", "crate", &source, ResolutionScope::Candidates);
+        let calls: Vec<_> = ast
+            .calls
+            .iter()
+            .map(|call| (call.callee.as_str(), call.line, call.call_byte))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("read", 3, source.find("read()").unwrap()),
+                ("a", 5, source.find("a()").unwrap()),
+                ("b", 5, source.find("b()").unwrap()),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_macro_bindings_are_local_to_their_arguments() {
+        let source = r#"fn run(value: Outer) {
+    dbg!({
+        let value: Inner = make(value.first());
+        dbg!(value.second());
+    });
+    value.last();
+}"#;
+        let ast = RustFileAst::parse("src/lib.rs", "crate", source, ResolutionScope::Candidates);
+        let methods: Vec<_> = ast
+            .calls
+            .iter()
+            .filter(|call| call.is_method)
+            .map(|call| (call.callee.as_str(), call.receiver_type.as_deref()))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                ("first", Some("Outer")),
+                ("second", Some("Inner")),
+                ("last", Some("Outer")),
+            ]
+        );
+    }
+
+    #[test]
     fn macro_calls_keep_source_positions_and_skip_non_expressions() {
         let source = r#"fn smoke(value: Sample) {
     std::assert_eq!(
@@ -3526,6 +3611,58 @@ fn real(s: Box<Snapshot>) { Snapshot::collect(); s.len(); s.consume(); }
         assert_caller(&delta.edges, 6);
         let full = index_rust_worktree_inner(root, "probe", &tracker).unwrap();
         assert_eq!(delta.edges, full.edges);
+    }
+
+    #[test]
+    fn calls_reuse_imports_only_within_the_same_function_scope_and_module() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='scope'\nversion='0.1.0'\n",
+        );
+        for module in ["a", "b"] {
+            write_file(root.join(format!("src/{module}.rs")), "pub fn pick() {}\n");
+        }
+        write_file(
+            root.join("src/lib.rs"),
+            r#"mod a;
+mod b;
+use crate::a::pick as choose;
+fn skipped() { use crate::a::*; }
+fn local() {
+    use crate::b::*;
+    extern crate self as root;
+    pick();
+    dbg!(pick());
+    root::a::pick();
+}
+fn sibling() { use crate::a::*; pick(); }
+fn before() { choose(); }
+mod child { use crate::b::pick as choose; fn here() { choose(); } }
+fn after() { choose(); }
+"#,
+        );
+        let graph =
+            index_rust_worktree_inner(root, "scope", &RustWorkspaceTracker::default()).unwrap();
+        let calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.from_line, e.to_file.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (8, "src/b.rs"),
+                (9, "src/b.rs"),
+                (10, "src/a.rs"),
+                (12, "src/a.rs"),
+                (13, "src/a.rs"),
+                (14, "src/b.rs"),
+                (15, "src/a.rs"),
+            ]
+        );
     }
 
     #[test]

@@ -316,6 +316,10 @@ fn walk_py_body<'tree, 's>(
     };
     let mut nested = Vec::new();
     crate::outline::walk_preorder(root, |node, depth| {
+        // lambda 表达式和开头的匿名关键字同名，起始位置也相同。只有表达式创建作用域。
+        if !node.is_named() {
+            return false;
+        }
         if let Some(bindings) = &mut calls.bindings {
             while nested.last().is_some_and(|(level, _)| *level >= depth) {
                 nested.pop();
@@ -340,6 +344,7 @@ fn walk_py_body<'tree, 's>(
                 | "dictionary_comprehension"
                 | "generator_expression" => {
                     let id = node.start_byte() + 1;
+                    debug_assert!(scope < id, "父作用域 {scope} 应先于子作用域 {id}");
                     bindings.parents.insert(id, scope);
                     nested.push((depth, id));
                     if node.kind() == "lambda" {
@@ -404,7 +409,7 @@ fn walk_py_body<'tree, 's>(
             }
             _ => {}
         }
-        node.is_named()
+        true
     });
 }
 

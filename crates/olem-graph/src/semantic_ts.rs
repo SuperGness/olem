@@ -1328,14 +1328,20 @@ fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize
     result
 }
 
-fn owner_is_dynamic(owner: &str, facts: &TsTypeFacts, depth: usize) -> bool {
+fn owner_is_dynamic<'a>(
+    owner: &'a str,
+    facts: &'a TsTypeFacts,
+    depth: usize,
+    seen: &mut HashSet<(&'a str, usize)>,
+) -> bool {
     if depth > 8 || owner == "@dynamic" {
         return owner == "@dynamic";
     }
     facts.aliases.get(owner).is_some_and(|types| {
-        types
-            .iter()
-            .any(|ty| owner_is_dynamic(ty, facts, depth + 1))
+        seen.insert((owner, depth))
+            && types
+                .iter()
+                .any(|ty| owner_is_dynamic(ty, facts, depth + 1, seen))
     })
 }
 
@@ -1398,7 +1404,11 @@ fn di_call_types(
 }
 
 fn unresolved_member_detail(owners: &[String], facts: &TsTypeFacts) -> Option<&'static str> {
-    if owners.iter().any(|owner| owner_is_dynamic(owner, facts, 0)) {
+    let mut seen = HashSet::new();
+    if owners
+        .iter()
+        .any(|owner| owner_is_dynamic(owner, facts, 0, &mut seen))
+    {
         Some("unresolved:unknown_receiver_type")
     } else if owners.iter().any(|owner| {
         owner.starts_with("@member:") || owner.starts_with("@property:") || owner.starts_with("@di")
@@ -3021,6 +3031,31 @@ struct TypeResolver<'a> {
     members: HashMap<(&'a str, &'a str, &'a str), Vec<&'a TsMethod>>,
 }
 
+// 同一次查找中，多条路径可能汇合到同一个类型。保留第二条路径用于判断
+// 继承方法是否有歧义。深度不同的路径可继续向上查找的层数不同，需分别处理。
+struct TypeMatches<'a, T> {
+    paths: HashMap<(&'a str, &'a str, usize), u8>,
+    items: Vec<T>,
+}
+
+impl<'a, T> TypeMatches<'a, T> {
+    fn new() -> Self {
+        Self {
+            paths: HashMap::new(),
+            items: Vec::new(),
+        }
+    }
+
+    fn visit(&mut self, file: &'a str, name: &'a str, depth: usize) -> bool {
+        let count = self.paths.entry((file, name, depth)).or_default();
+        if *count == 2 {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
 impl<'a> TypeResolver<'a> {
     fn member_methods(
         &self,
@@ -3029,21 +3064,25 @@ impl<'a> TypeResolver<'a> {
         member: &str,
         resolve: &mut impl FnMut(&str, &str, &str) -> Option<TsExportOrigin>,
         depth: usize,
-        out: &mut Vec<(String, &'a TsMethod)>,
+        out: &mut TypeMatches<'a, (String, &'a TsMethod)>,
     ) -> bool {
         if depth > 16 {
             return true;
         }
         if let Some(methods) = self.members.get(&(path, owner, member)) {
-            out.extend(methods.iter().map(|&method| (path.to_owned(), method)));
+            out.items
+                .extend(methods.iter().map(|&method| (path.to_owned(), method)));
             return false;
         }
-        let mut uncertain = self.files[path].type_facts.mixed.contains(owner);
-        if let Some(bases) = self.files[path].type_facts.bases.get(owner) {
+        let (&path, file) = self.files.get_key_value(path).unwrap();
+        let mut uncertain = file.type_facts.mixed.contains(owner);
+        if let Some((owner, bases)) = file.type_facts.bases.get_key_value(owner)
+            && out.visit(path, owner, depth)
+        {
             for base in bases {
-                let mut parents = Vec::new();
+                let mut parents = TypeMatches::new();
                 self.expand(path, base, resolve, depth + 1, &mut parents);
-                for (file, name) in parents {
+                for (file, name) in parents.items {
                     uncertain |= self.member_methods(&file, &name, member, resolve, depth + 1, out);
                 }
             }
@@ -3051,7 +3090,13 @@ impl<'a> TypeResolver<'a> {
         uncertain
     }
 
-    fn external_type(&self, path: &str, name: &str, depth: usize) -> bool {
+    fn external_type<'b>(
+        &'b self,
+        path: &str,
+        name: &'b str,
+        depth: usize,
+        memo: &mut HashMap<(&'b str, usize), bool>,
+    ) -> bool {
         if depth > 16 {
             return false;
         }
@@ -3079,19 +3124,24 @@ impl<'a> TypeResolver<'a> {
         {
             return rest
                 .rsplit_once(':')
-                .is_some_and(|(owner, _)| self.external_type(path, owner, depth + 1));
+                .is_some_and(|(owner, _)| self.external_type(path, owner, depth + 1, memo));
         }
         if let Some(rest) = name
             .strip_prefix("@di:")
             .or_else(|| name.strip_prefix("@di-string:"))
         {
-            return self.external_type(path, rest, depth + 1);
+            return self.external_type(path, rest, depth + 1, memo);
         }
         if let Some(alias) = file.type_facts.aliases.get(name) {
-            return !alias.is_empty()
+            if let Some(&known) = memo.get(&(name, depth)) {
+                return known;
+            }
+            let external = !alias.is_empty()
                 && alias
                     .iter()
-                    .all(|ty| self.external_type(path, ty, depth + 1));
+                    .all(|ty| self.external_type(path, ty, depth + 1, memo));
+            memo.insert((name, depth), external);
+            return external;
         }
         let local = name.split('.').next().unwrap_or(name);
         file.imports.iter().any(|clause| {
@@ -3108,23 +3158,27 @@ impl<'a> TypeResolver<'a> {
         name: &str,
         resolve: &mut impl FnMut(&str, &str, &str) -> Option<TsExportOrigin>,
         depth: usize,
-        out: &mut Vec<(String, String)>,
+        out: &mut TypeMatches<'a, (String, String)>,
     ) {
         if depth > 16 {
             return;
         }
-        let file = self.files[path];
-        let mut next = |file: &str, ty: &str| self.expand(file, ty, resolve, depth + 1, out);
+        let (&path, file) = self.files.get_key_value(path).unwrap();
         if let Some((base, _)) = generic_instance(name) {
-            next(path, base);
+            self.expand(path, base, resolve, depth + 1, out);
         } else if let Some(token) = name.strip_prefix("@di:") {
             self.expand(path, token, resolve, depth + 1, out);
-        } else if let Some(alias) = file.type_facts.aliases.get(name) {
-            for ty in alias {
-                next(path, ty);
+        } else if let Some((name, alias)) = file.type_facts.aliases.get_key_value(name) {
+            if out.visit(path, name, depth) {
+                for ty in alias {
+                    self.expand(path, ty, resolve, depth + 1, out);
+                }
             }
-        } else if file.type_facts.types.contains_key(name) {
-            out.push((path.into(), name.into()));
+        } else if let Some((name, _)) = file.type_facts.types.get_key_value(name) {
+            // 链式调用的多种返回类型可能在每一层重复汇合。
+            if out.visit(path, name, depth) {
+                out.items.push((path.into(), name.clone()));
+            }
         } else if let Some(rest) = name.strip_prefix("@factory:") {
             let (index, imported) = rest.split_once(':').unwrap();
             let clause = &file.imports[index.parse::<usize>().unwrap()];
@@ -3144,12 +3198,12 @@ impl<'a> TypeResolver<'a> {
             .or_else(|| name.strip_prefix("@property:"))
         {
             let (receiver, member) = rest.rsplit_once(':').unwrap();
-            let mut owners = Vec::new();
+            let mut owners = TypeMatches::new();
             self.expand(path, receiver, resolve, depth + 1, &mut owners);
-            for (file, owner) in owners {
+            for (file, owner) in owners.items {
                 let instance = generic_instance(receiver);
                 let property = name.starts_with("@property:");
-                let mut methods = Vec::new();
+                let mut methods = TypeMatches::new();
                 if !property
                     && self.member_methods(&file, &owner, member, resolve, depth + 1, &mut methods)
                 {
@@ -3181,7 +3235,7 @@ impl<'a> TypeResolver<'a> {
                         }
                     }
                 } else {
-                    for (method_file, method) in methods {
+                    for (method_file, method) in methods.items {
                         for ty in &method.return_types {
                             expand_type(&method_file, ty);
                         }
@@ -3576,10 +3630,11 @@ fn resolve_ts_files(
                         continue;
                     }
                     let declared_alternatives = owners.len();
-                    let mut resolved = Vec::new();
+                    let mut matches = TypeMatches::new();
                     for owner in owners {
-                        types.expand(rel, owner, &mut resolve, 0, &mut resolved);
+                        types.expand(rel, owner, &mut resolve, 0, &mut matches);
                     }
+                    let mut resolved = matches.items;
                     resolved.sort_unstable();
                     resolved.dedup();
                     let mut ambiguous = declared_alternatives > 1
@@ -3589,7 +3644,7 @@ fn resolve_ts_files(
                             .any(|owner| owner.contains("@di:") || owner.contains("@di-string:"));
                     let mut targets = Vec::new();
                     for (owner_file, owner_type) in resolved {
-                        let mut methods = Vec::new();
+                        let mut methods = TypeMatches::new();
                         ambiguous |= types.member_methods(
                             &owner_file,
                             &owner_type,
@@ -3598,9 +3653,9 @@ fn resolve_ts_files(
                             0,
                             &mut methods,
                         );
-                        if !methods.is_empty() {
-                            ambiguous |= methods.len() > 1;
-                            for (method_file, method) in methods {
+                        if !methods.items.is_empty() {
+                            ambiguous |= methods.items.len() > 1;
+                            for (method_file, method) in methods.items {
                                 targets.push((
                                     method_file,
                                     format!("{}.{member}", method.owner),
@@ -3612,12 +3667,13 @@ fn resolve_ts_files(
                     }
                     targets.sort();
                     targets.dedup();
+                    let mut external = HashMap::new();
                     if targets.is_empty()
                         && *report_unresolved
                         && (owners.is_empty()
                             || !owners
                                 .iter()
-                                .all(|owner| types.external_type(rel, owner, 0)))
+                                .all(|owner| types.external_type(rel, owner, 0, &mut external)))
                     {
                         let detail = unresolved_member_detail(owners, &file.type_facts).unwrap_or(
                             if owners.is_empty() {
@@ -4092,6 +4148,85 @@ function stringToken() { container.get('PaymentService').pay(); }
         assert_eq!(string_edge.kind, EdgeKind::References);
         assert_eq!(string_edge.source, EdgeSource::SyntaxInferred);
         assert_eq!(string_edge.detail, "unresolved:dynamic_dispatch");
+    }
+
+    #[test]
+    fn chained_union_returns_keep_each_type_without_enumerating_every_path() {
+        let file = parse_ts_file(
+            GrammarId::from_path(Path::new("nodes.ts")),
+            "class A { next(): A | B | C { return this; } }
+             class B { next(): A | B | C { return this; } }
+             class C { next(): A | B | C { return this; } }",
+            ResolutionScope::Candidates,
+        );
+        let types = TypeResolver {
+            files: HashMap::from([("nodes.ts", &file)]),
+            modules: HashMap::new(),
+            members: file
+                .type_facts
+                .methods
+                .iter()
+                .map(|m| (("nodes.ts", m.owner.as_str(), m.name.as_str()), vec![m]))
+                .collect(),
+        };
+        let chain = format!("{}A{}", "@member:".repeat(8), ":next".repeat(8));
+        let mut matches = TypeMatches::new();
+        types.expand("nodes.ts", &chain, &mut |_, _, _| None, 0, &mut matches);
+        assert!(matches.items.len() <= 6);
+        let names: HashSet<_> = matches.items.iter().map(|(_, ty)| ty.as_str()).collect();
+        assert_eq!(names, HashSet::from(["A", "B", "C"]));
+    }
+
+    #[test]
+    fn converging_aliases_and_bases_preserve_distinct_call_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = "export class Service { pay() {} }";
+        let mut source =
+            String::from("import {Service} from './service';\nimport {External} from 'library';\n");
+        let mut aliases = "Service".to_owned();
+        let mut bases = "Service".to_owned();
+        let mut external = "External".to_owned();
+        for level in 0..10 {
+            for i in 0..3 {
+                source.push_str(&format!(
+                    "type A{level}_{i} = {aliases};\ninterface I{level}_{i} extends {bases} {{}}\ntype E{level}_{i} = {external};\n"
+                ));
+            }
+            aliases = format!("A{level}_0 | A{level}_1 | A{level}_2");
+            bases = format!("I{level}_0, I{level}_1, I{level}_2");
+            external = format!("E{level}_0 | E{level}_1 | E{level}_2");
+        }
+        source.push_str(
+            "export function direct(x: A9_0) { x.pay(); }\n\
+             export function inherited(x: I9_0) { x.pay(); }\n\
+             export function outside(x: E9_0) { x.pay(); }\n",
+        );
+        write_file(dir.path().join("service.ts"), service);
+        write_file(dir.path().join("client.ts"), &source);
+        let graph = index_typescript_worktree(dir.path(), "shared-paths").unwrap();
+        let mut calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.from_symbol.as_str(), e.to_symbol.as_str(), e.source))
+            .collect();
+        calls.sort_by_key(|e| e.0);
+        assert_eq!(
+            calls,
+            [
+                ("direct", "Service.pay", EdgeSource::SyntaxInferred),
+                ("inherited", "Service.pay", EdgeSource::DynamicCandidate),
+            ]
+        );
+        assert!(!graph.edges.iter().any(|e| e.from_symbol == "outside"));
+        let candidates = crate::resolve_candidate_calls(
+            dir.path(),
+            &[("service.ts", service), ("client.ts", &source)],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(candidates.edges.len(), 1);
+        assert_eq!(candidates.edges[0].from_symbol, "direct");
     }
 
     #[test]

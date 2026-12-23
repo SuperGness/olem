@@ -388,6 +388,22 @@ pub(crate) fn normalize_sig(raw: &str, max_bytes: usize) -> String {
     out
 }
 
+// 同一次分析内复用成员查找结果，包括查不到的成员。通配导入和联合类型
+// 可能让一次调用查询多个类，因此缓存大小以调用点数量为限。
+pub(crate) fn cached_lookup<K: Copy + Eq + std::hash::Hash, V: Copy>(
+    sites: usize,
+    find: impl Fn(K) -> V,
+) -> impl FnMut(K) -> V {
+    let mut cache = HashMap::new();
+    move |key| {
+        if cache.len() < sites {
+            *cache.entry(key).or_insert_with(|| find(key))
+        } else {
+            cache.get(&key).copied().unwrap_or_else(|| find(key))
+        }
+    }
+}
+
 /// Prefer direct members, then visit the nearest parents in declaration order.
 /// A cycle in an incomplete source tree must not prevent other branches from resolving.
 pub(crate) fn find_in_hierarchy<'a, T>(
@@ -412,6 +428,51 @@ pub(crate) fn find_in_hierarchy<'a, T>(
         }
     }
     None
+}
+
+// PHP 闭包和 Rust 宏参数可读取外层变量。每层只保存首次改写前的值，
+// 这样读取变量时无需逐层查找，离开作用域时也只需恢复本层的改动。
+pub(crate) struct LocalBindings<T> {
+    values: HashMap<String, T>,
+    saved: Option<HashMap<String, Option<T>>>,
+}
+
+impl<T> Default for LocalBindings<T> {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+            saved: None,
+        }
+    }
+}
+
+impl<T> LocalBindings<T> {
+    pub fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
+        let parent = self.saved.replace(HashMap::new());
+        visit(self);
+        let changes = std::mem::replace(&mut self.saved, parent).unwrap();
+        for (name, old) in changes {
+            if let Some(value) = old {
+                self.values.insert(name, value);
+            } else {
+                self.values.remove(&name);
+            }
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&T> {
+        self.values.get(name)
+    }
+
+    pub fn bind(&mut self, name: &str, value: Option<T>) {
+        let old = match value {
+            Some(value) => self.values.insert(name.into(), value),
+            None => self.values.remove(name),
+        };
+        if let Some(saved) = &mut self.saved {
+            saved.entry(name.into()).or_insert(old);
+        }
+    }
 }
 
 // Only parameters and locals vary by method. Nested blocks may shadow both.
@@ -855,6 +916,44 @@ mod tests {
     use super::*;
     use crate::test_project::write_file;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn repeated_lookups_reuse_misses_and_still_resolve_after_the_cache_fills() {
+        let visits = std::cell::Cell::new(0);
+        let mut lookup = cached_lookup(2, |name| {
+            visits.set(visits.get() + 1);
+            (name != "missing").then_some(name)
+        });
+        for _ in 0..4 {
+            assert_eq!(lookup("missing"), None);
+            assert_eq!(lookup("first"), Some("first"));
+        }
+        assert_eq!(visits.get(), 2);
+        assert_eq!(lookup("second"), Some("second"));
+        assert_eq!(lookup("first"), Some("first"));
+        assert_eq!(visits.get(), 3);
+    }
+
+    #[test]
+    fn nested_bindings_restore_the_first_value_even_after_repeated_writes() {
+        let mut locals = LocalBindings::default();
+        locals.bind("x", Some(1));
+        locals.nested(|outer| {
+            outer.bind("x", Some(2));
+            outer.bind("y", Some(3));
+            outer.nested(|inner| {
+                inner.bind("x", None);
+                assert_eq!(inner.get("x"), None);
+                inner.bind("x", Some(4));
+                inner.bind("y", None);
+            });
+            assert_eq!(outer.get("x"), Some(&2));
+            assert_eq!(outer.get("y"), Some(&3));
+            outer.bind("x", None);
+        });
+        assert_eq!(locals.get("x"), Some(&1));
+        assert_eq!(locals.get("y"), None);
+    }
 
     #[test]
     fn index_after_stamp_probe_includes_files_written_in_between() {

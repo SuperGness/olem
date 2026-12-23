@@ -10,7 +10,7 @@ use crate::grammars::parse_tree;
 use crate::outline::{c_declarator_name, c_parameter_list};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
-    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, field,
+    ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, cached_lookup, field,
     find_in_hierarchy, first_line_header, relative_source_path, walk_method_body,
 };
 
@@ -184,7 +184,16 @@ fn collect_cpp_calls(
                     let Some(member) = func.child_by_field_name("field") else {
                         return;
                     };
-                    (member, field(func, "argument", source))
+                    // 这里只能按变量或字段名查类型。链式调用的返回值无法按名称解析，
+                    // 仍由遍历器继续访问内部调用和各层的参数。
+                    let receiver = func.child_by_field_name("argument");
+                    if receiver.is_some_and(|node| node.kind() == "call_expression") {
+                        return;
+                    }
+                    let receiver = receiver
+                        .map(|node| source[node.byte_range()].trim())
+                        .filter(|s| !s.is_empty());
+                    (member, receiver)
                 }
                 _ => return,
             };
@@ -560,58 +569,65 @@ fn resolve(
                 );
             }
         }
+        let lookup = |symbol: &str| {
+            let decl = *sym_defs.get(symbol)?;
+            if scope == ResolutionScope::Candidates
+                && (!decl.is_definition || ambiguous.contains(symbol) || !visible.contains(symbol))
+            {
+                return None;
+            }
+            Some(decl)
+        };
+        // 头文件可见性取决于调用所在文件，不能跨文件复用查找结果。
+        let mut member = cached_lookup(pf.calls.len(), |(owner, name)| {
+            find_in_hierarchy(owner, parents, |class| {
+                let method = base_methods.get(&(class, name))?;
+                lookup(&method.symbol)
+            })
+        });
+        let mut field_type = cached_lookup(pf.calls.len(), |(owner, name): (&str, &str)| {
+            find_in_hierarchy(owner, parents, |class| {
+                classes_by_name
+                    .get(class)?
+                    .fields
+                    .get(name)
+                    .map(String::as_str)
+            })
+        });
         for call in &pf.calls {
-            let lookup = |symbol: &str, kind: &str| {
-                let decl = *sym_defs.get(symbol)?;
-                if scope == ResolutionScope::Candidates
-                    && (!decl.is_definition
-                        || ambiguous.contains(symbol)
-                        || !visible.contains(symbol))
-                {
-                    return None;
-                }
-                Some((decl, format!("{kind}:{symbol}")))
-            };
-            let member = |owner: &str, kind: &str| {
-                find_in_hierarchy(owner, parents, |class| {
-                    let method = base_methods.get(&(class, call.callee.as_str()))?;
-                    lookup(&method.symbol, kind)
-                })
-            };
+            let callee = call.callee.as_str();
             let owner = call.enclosing_class.as_deref();
             let target_def = if let Some(recv) = call.receiver_var.as_deref() {
                 let rc = recv.trim_start_matches("this->").trim();
                 let ty = if rc == "this" {
                     owner
                 } else {
-                    call.resolved_receiver_type.as_deref().or_else(|| {
-                        find_in_hierarchy(owner?, parents, |class| {
-                            classes_by_name
-                                .get(class)?
-                                .fields
-                                .get(rc)
-                                .map(String::as_str)
-                        })
-                    })
+                    call.resolved_receiver_type
+                        .as_deref()
+                        .or_else(|| field_type((owner?, rc)))
                 };
-                ty.and_then(|cls| member(cls, "cpp_member_call"))
+                ty.and_then(|cls| member((cls, callee)))
+                    .map(|decl| (decl, "cpp_member_call"))
             } else {
-                let callee = call.callee.as_str();
                 let normalized = callee
                     .rsplit_once("::")
                     .filter(|_| scope == ResolutionScope::Worktree)
                     .map(|(p, t)| format!("{}::{t}", p.rsplit("::").next().unwrap()));
                 owner
-                    .and_then(|cls| member(cls, "cpp_this_call"))
-                    .or_else(|| lookup(normalized.as_deref().unwrap_or(callee), "cpp_call"))
+                    .and_then(|cls| member((cls, callee)))
+                    .map(|decl| (decl, "cpp_this_call"))
                     .or_else(|| {
-                        if scope == ResolutionScope::Candidates {
-                            return None;
-                        }
-                        lookup(callee.rsplit("::").next().unwrap(), "cpp_call")
+                        lookup(normalized.as_deref().unwrap_or(callee))
+                            .or_else(|| {
+                                if scope == ResolutionScope::Candidates {
+                                    return None;
+                                }
+                                lookup(callee.rsplit("::").next().unwrap())
+                            })
+                            .map(|decl| (decl, "cpp_call"))
                     })
             };
-            if let Some((td, detail)) = target_def
+            if let Some((td, kind)) = target_def
                 && !(td.file == pf.rel && td.symbol == call.from_symbol)
             {
                 graph.link(
@@ -619,10 +635,51 @@ fn resolve(
                     (&td.file, &td.symbol, td.line),
                     EdgeKind::Calls,
                     EdgeSource::SyntaxInferred,
-                    detail,
+                    format!("{kind}:{}", td.symbol),
                 );
             }
         }
     }
     Ok(graph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_inherited_calls_respect_each_callers_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("api.hpp", "struct A { void run() {} }; struct B : A {};"),
+            ("a.cpp", "void first(B &b) { b.run(); }"),
+            (
+                "b.cpp",
+                "#include \"api.hpp\"\nvoid use(B &b) { b.run();\n b.run(); }",
+            ),
+            ("c.cpp", "void last(B &b) { b.run(); }"),
+        ];
+        let result = crate::resolve_candidate_calls(dir.path(), &files, &[]).unwrap();
+        let calls: Vec<_> = result
+            .edges
+            .iter()
+            .map(|e| (e.from_file.as_str(), e.from_line, e.to_symbol.as_str()))
+            .collect();
+        assert_eq!(calls, [("b.cpp", 2, "A::run"), ("b.cpp", 3, "A::run")]);
+    }
+
+    #[test]
+    fn method_chains_retain_the_receiver_and_nested_argument_calls_once() {
+        let source = format!(
+            "void use(Pipe &p) {{ p.next(first()){}.done(last()); }}",
+            ".next(1)".repeat(128)
+        );
+        let file = parse_cpp_file("client.cpp", &source);
+        let names: Vec<_> = file.calls.iter().map(|call| call.callee.as_str()).collect();
+        assert_eq!(names, ["next", "first", "last"]);
+        assert_eq!(
+            file.calls[0].resolved_receiver_type.as_deref(),
+            Some("Pipe")
+        );
+    }
 }

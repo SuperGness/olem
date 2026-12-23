@@ -76,6 +76,34 @@ fn python_uses_only_supplied_text_and_resolves_imported_aliases() {
 }
 
 #[test]
+fn python_lambdas_resolve_outer_names_and_respect_shadowing() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_calls(
+        dir.path(),
+        &[
+            ("owner.py", "def identity(x): return x\n"),
+            ("builtin.py", "convert = lambda x: float(x)\n"),
+            (
+                "module.py",
+                "from owner import identity\nconvert = lambda x: identity(x)\n",
+            ),
+            (
+                "nested.py",
+                "from owner import identity\ndef make():\n    alias = identity\n    return lambda x: lambda: alias(x)\n",
+            ),
+            (
+                "shadow.py",
+                "from owner import identity\nmake = lambda identity: lambda x: identity(x)\n",
+            ),
+        ],
+        &[
+            ("module.py", "owner.py", "identity"),
+            ("nested.py", "owner.py", "identity"),
+        ],
+    );
+}
+
+#[test]
 fn python_resolves_only_bound_and_invoked_callables() {
     let dir = tempfile::tempdir().unwrap();
     assert_calls(
