@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 #[path = "../../test-support/process.rs"]
 mod isolated;
 use isolated::{rerun_with_env, run_process, test_process};
@@ -1638,15 +1641,12 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
         let dir = tempdir().unwrap();
         let tool_dir = dir.path().join("bin");
         fs::create_dir_all(&tool_dir).unwrap();
-        // Keep the writable temporary directory separate from the protected worktree.
-        let trace_dir = dir.path().join("tmp");
-        fs::create_dir(&trace_dir).unwrap();
-        let trace = trace_dir.join("cargo_trace.txt");
         let wrapper = tool_dir.join("cargo");
         fs::write(
             &wrapper,
             concat!(
                 "#!/bin/sh\n",
+                "OLEM_TEST_CARGO_TRACE=\"$TMPDIR/cargo_trace.txt\"\n",
                 "if [ \"$1\" = metadata ]; then\n",
                 "  if [ \"$PWD\" = \"$OLEM_TEST_WORKTREE\" ]; then\n",
                 "    printf 'metadata:worktree\\n' >> \"$OLEM_TEST_CARGO_TRACE\"\n",
@@ -1676,15 +1676,13 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
                 .env("OLEM_E2E_CARGO_DIR", dir.path())
                 .env("PATH", format!("{}:{orig_path}", tool_dir.display()))
                 .env("OLEM_TEST_CARGO_BIN", real_cargo)
-                .env("TMPDIR", trace_dir)
-                .env("OLEM_TEST_CARGO_TRACE", trace)
                 .env("OLEM_TEST_WORKTREE", canon_root),
         )
         .await;
         return;
     };
     let root = dir.join("meta-probe-repo");
-    let trace = dir.join("tmp/cargo_trace.txt");
+    let trace = std::env::temp_dir().join("cargo_trace.txt");
     let engine = OlemEngine::open(&root).unwrap();
     let sock = dir.join("meta-probe.sock");
     let srv_handle = start_daemon(engine.clone(), &sock, 20).await;
@@ -1695,7 +1693,7 @@ async fn apply_retry_after_snapshot_change_skips_worktree_metadata_probe() {
     let first = DaemonClient::apply_two_phase(&sock, &root, req.clone())
         .await
         .unwrap();
-    assert_eq!(first.verify_status, VerifyStatus::Passed);
+    assert_eq!(first.verify_status, VerifyStatus::Passed, "{first:?}");
 
     // Modify test content -> snapshot ID diverges -> MUST skip `metadata:worktree`!
     fs::write(

@@ -1,3 +1,5 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
 #[path = "../../test-support/git.rs"]
 mod test_git;
 

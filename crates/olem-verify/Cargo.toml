@@ -24,4 +24,5 @@ tokio.workspace = true
 tree-sitter.workspace = true
 
 [dev-dependencies]
+ctor.workspace = true
 tempfile.workspace = true

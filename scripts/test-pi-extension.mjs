@@ -15,6 +15,10 @@ import {
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
+import { testCacheEnv } from './test-cache.mjs';
+
+// The installed extension also spawns hooks directly from the Node test process.
+Object.assign(process.env, testCacheEnv());
 
 const binary = resolve(
   process.env.OLEM_TEST_BINARY || 'target/debug/olem' + (process.platform === 'win32' ? '.exe' : ''),

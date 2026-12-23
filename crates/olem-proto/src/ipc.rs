@@ -1205,14 +1205,8 @@ mod tests {
 
     #[tokio::test]
     async fn send_daemon_sync_cancellable_aborts_blocked_read_promptly_on_cancel_flag() {
-        let endpoint = std::env::temp_dir().join(format!(
-            "olem-ipc-cancel-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("ipc.sock");
         let mut listener = IpcListener::bind(&endpoint).unwrap();
         let server = tokio::spawn(async move {
             // Accept connection and intentionally withhold response to simulate a stalled daemon scan.

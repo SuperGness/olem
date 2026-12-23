@@ -4,6 +4,7 @@ import {spawn} from 'node:child_process';
 import {existsSync, mkdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {createInterface} from 'node:readline';
+import {testCacheEnv} from './test-cache.mjs';
 
 const usage = `用法:
   node scripts/bench-mcp-ab.mjs [选项] <旧 olem> <新 olem> <仓库> <次数> 'olem_explore={...}' ...
@@ -45,6 +46,7 @@ const protectedPaths = [repoA, ...(repoB ? [repoB] : [])];
 if (scorePath) assertOutsideRepos(scorePath, protectedPaths);
 if (reportPath) assertOutsideRepos(reportPath, protectedPaths);
 const initialSeed = seed;
+const env = {...process.env, ...testCacheEnv()};
 
 function parseSeed(value) {
   if (!/^\d+$/.test(value)) throw new Error(`--seed 必须是非负整数: ${value}`);
@@ -106,9 +108,10 @@ async function measure(bin, call) {
   if (cold) rmSync(join(repo, '.git', 'olem'), {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
   const mcpArgs = ['mcp', '--direct', '--host', 'claude', '--root', repo];
   const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+  const options = {cwd: repo, env, stdio: ['pipe', 'pipe', 'ignore']};
   const child = isWinBatch
-    ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', bin, ...mcpArgs], {cwd: repo, stdio: ['pipe', 'pipe', 'ignore']})
-    : spawn(bin, mcpArgs, {cwd: repo, stdio: ['pipe', 'pipe', 'ignore']});
+    ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', bin, ...mcpArgs], options)
+    : spawn(bin, mcpArgs, options);
   let spawnError;
   child.on('error', error => { spawnError = error; });
   const exited = new Promise(resolveExit => child.on('close', (code, signal) => resolveExit({code, signal})));

@@ -3,6 +3,9 @@ mod gain;
 mod projects;
 mod setup_ui;
 #[cfg(test)]
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+#[cfg(test)]
 #[path = "../../test-support/git.rs"]
 mod test_git;
 mod update;

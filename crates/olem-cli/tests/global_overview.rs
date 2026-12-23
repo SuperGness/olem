@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 use olem_proto::{discover_repo, normalize_canon_path};
 use serde_json::{Value, json};
 use std::fs;
@@ -5,6 +8,58 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn test_caches_override_user_paths_and_are_removed_at_exit() {
+    const PROBE: &str = "OLEM_TEST_CACHE_PROBE";
+    if let Some(dir) = std::env::var_os(PROBE) {
+        let dir = PathBuf::from(dir);
+        let cache = olem_proto::olem_cache_root();
+        assert_ne!(cache, dir.join("user-cache"));
+        assert_eq!(
+            olem_proto::non_git_workspaces_root(),
+            cache.join("workspaces")
+        );
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let git = discover_repo(&repo);
+        git.remember_project();
+        let index = cache.join(format!("projects/{}.json", git.worktree_id));
+        assert!(index.is_file());
+
+        let cli = env!("CARGO_BIN_EXE_olem");
+        let output = Command::new(cli)
+            .args(["exec", "--root"])
+            .arg(&dir)
+            .args(["--", cli, "--version"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let workspace = discover_repo(&dir).common_dir;
+        assert!(workspace.starts_with(cache.join("workspaces")));
+        assert!(workspace.join("workspace.json").is_file());
+        fs::write(dir.join("cache-path"), cache.to_str().unwrap()).unwrap();
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_caches_override_user_paths_and_are_removed_at_exit",
+        ])
+        .env(PROBE, dir)
+        .env("OLEM_CACHE_DIR", dir.join("user-cache"))
+        .env("OLEM_WORKSPACE_DATA_DIR", dir.join("user-workspaces"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let cache = fs::read_to_string(dir.join("cache-path")).unwrap();
+    assert!(!Path::new(&cache).exists());
+    assert!(!dir.join("user-cache").exists());
+    assert!(!dir.join("user-workspaces").exists());
+}
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_olem"));

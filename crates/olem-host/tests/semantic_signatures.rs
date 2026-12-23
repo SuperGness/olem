@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 use olem_graph::invalidate_walk_cache_for_root;
 use olem_host::OlemEngine;
 use olem_proto::ImpactRequest;

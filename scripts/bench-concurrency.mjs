@@ -16,6 +16,7 @@ import { join, resolve, dirname } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { once } from 'node:events';
+import { testCacheEnv } from './test-cache.mjs';
 
 const win = process.platform === 'win32';
 const string = { type: 'string' },
@@ -57,7 +58,7 @@ if (
   throw new Error('Invalid worker count, duration, rounds or timeout');
 if (!existsSync(binary)) throw new Error('Missing Olem binary: ' + binary);
 const root = mkdtempSync(join(tmpdir(), 'olem-concurrency-'));
-const env = { ...process.env, HOME: root, USERPROFILE: root };
+const env = { ...process.env, ...testCacheEnv(root), HOME: root, USERPROFILE: root };
 const git = (...args) => execFileSync('git', args, { env, windowsHide: true });
 function fixture(cwd) {
   if (opts.repo) git('clone', '-q', '--local', '--no-hardlinks', resolve(opts.repo), cwd);

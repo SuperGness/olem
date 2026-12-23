@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::process::Command;

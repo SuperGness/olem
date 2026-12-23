@@ -1,3 +1,5 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
 #[path = "../../test-support/project.rs"]
 mod test_project;
 use test_project::write_file;

@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 use olem_host::{DaemonClient, DaemonServer, DaemonSessionClient, OlemEngine};
 use olem_proto::{
     DaemonRequest, DaemonResponse, ExploreRequest, ExploreResponse, ExploreResultItem,

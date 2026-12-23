@@ -33,5 +33,6 @@ build-bin = "olem-cli:olem"
 test-threads = 1
 
 [dev-dependencies]
+ctor.workspace = true
 rquickjs.workspace = true
 tempfile.workspace = true

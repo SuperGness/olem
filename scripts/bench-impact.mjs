@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
+import { testCacheEnv } from './test-cache.mjs';
 
 const { positionals: binaries, values } = parseArgs({
   allowPositionals: true,
@@ -65,7 +66,7 @@ function median(samples) {
 
 async function measure(binary, home) {
   const repo = join(home, 'repo');
-  const env = { ...process.env, HOME: home, USERPROFILE: home, OLEM_SIDECAR_DISABLE: '1' };
+  const env = { ...process.env, ...testCacheEnv(home), HOME: home, USERPROFILE: home, OLEM_SIDECAR_DISABLE: '1' };
   // A Git hook can pass its own index and working tree to child processes.
   for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key];
   delete env.OLEM_SCIP_PATH;

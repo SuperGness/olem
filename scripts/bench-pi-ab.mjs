@@ -4,6 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { testCacheEnv } from './test-cache.mjs';
 
 const usage = `Usage: node scripts/bench-pi-ab.mjs [options]
   --pi=<path>              Pi executable (default pi on PATH)
@@ -279,6 +280,7 @@ async function prepareGroup(group, sample) {
         rewrite ? '--rewrite' : '--no-rewrite',
       ];
       const install = await runProcess(opts.olem, ['install', ...flags], cwd, '', opts.timeoutMs, {
+        ...testCacheEnv(sample),
         PI_CODING_AGENT_DIR: agentDir,
       });
       if (!install.ok)
@@ -291,6 +293,7 @@ async function runSample(group, item, round) {
   const sample = mkdtempSync(join(runRoot, group + '-'));
   const { cwd, agentDir } = await prepareGroup(group, sample);
   const env = {
+    ...testCacheEnv(sample),
     PI_CODING_AGENT_DIR: agentDir,
     PI_OFFLINE: '1',
     PI_BENCH_GROUP: group,

@@ -8,6 +8,10 @@ pub mod mcp;
 pub mod session;
 
 #[cfg(test)]
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
+#[cfg(test)]
 #[path = "../../test-support/project.rs"]
 mod test_project;
 

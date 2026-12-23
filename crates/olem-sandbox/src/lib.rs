@@ -1,5 +1,8 @@
 pub mod allocator;
 pub mod supervisor;
+#[cfg(test)]
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
 pub mod transpile;
 pub mod worker;
 

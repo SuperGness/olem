@@ -46,4 +46,5 @@ tokio.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+ctor.workspace = true
 tempfile.workspace = true

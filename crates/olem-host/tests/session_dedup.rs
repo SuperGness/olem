@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 use olem_host::{OlemEngine, mcp::render_explore_mcp_text};
 use olem_proto::{
     ApplyRequest, EditStatus, ExploreRequest, ExploreResponse, ExploreResultItem, FileEdit,

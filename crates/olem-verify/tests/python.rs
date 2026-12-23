@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 use olem_proto::{VerifiedCoverage, VerifyRequest, VerifyResponse, VerifyScope};
 use olem_verify::run_verify;
 use std::fs;

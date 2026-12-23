@@ -3,6 +3,9 @@ pub mod mutation;
 mod python;
 mod rules;
 #[cfg(test)]
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+#[cfg(test)]
 #[path = "../../test-support/git.rs"]
 mod test_git;
 

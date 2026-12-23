@@ -22,4 +22,5 @@ tiktoken = { version = "~5.1.1", default-features = false, features = ["vocab-o2
 windows-sys.workspace = true
 
 [dev-dependencies]
+ctor.workspace = true
 tempfile.workspace = true

@@ -1,3 +1,6 @@
+#[path = "../../test-support/cache.rs"]
+mod test_cache;
+
 #[path = "../../test-support/process.rs"]
 mod isolated;
 use isolated::rerun_with_env;

@@ -22,6 +22,7 @@ import { once } from "node:events";
 import { text } from "node:stream/consumers";
 import { REPO_ROOT, releaseOptions } from "./release-options.mjs";
 import { waitForNpmTarball } from "./npm-availability.mjs";
+import { testCacheEnv } from "./test-cache.mjs";
 import platform from "../npm/olem/scripts/platform.cjs";
 import installBinary from "../npm/olem/scripts/install-binary.cjs";
 
@@ -250,7 +251,7 @@ async function main() {
       const staged = await stagePlatformPackage(host, smokeOpts, binSource);
       const mainDir = stageMainPackage(smokeOpts, new Set([host.key]));
 
-      const env = { ...process.env };
+      const env = { ...process.env, ...testCacheEnv(tmpOut) };
       delete env.OLEM_BINARY_PATH;
       const verOut = execFileSync(
         process.execPath,

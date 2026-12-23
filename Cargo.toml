@@ -26,6 +26,7 @@ anyhow = "1.0"
 ast-grep-core = "0.51"
 blake3 = "1.8"
 clap = { version = "4.5", features = ["derive"] }
+ctor = { version = "0.10", default-features = false, features = ["dtor"] }
 encoding_rs = "0.8"
 grep-matcher = "0.1"
 grep-regex = "0.1"
