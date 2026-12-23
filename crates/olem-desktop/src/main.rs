@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod desktop_update;
+mod releases;
 #[cfg(test)]
 #[path = "../../test-support/cache.rs"]
 mod test_cache;

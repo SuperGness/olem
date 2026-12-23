@@ -1,84 +1,134 @@
 use super::*;
+use crate::release_api::{RELEASES_PER_PAGE, Request as ReleaseRequest};
+use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
-struct Asset {
-    name: String,
+#[serde(rename_all = "camelCase")]
+struct PublishedRelease {
+    version: String,
+    tag: String,
+    targets: Vec<String>,
+    #[serde(with = "chrono::serde::ts_seconds")]
+    published_at: DateTime<Utc>,
+    release_notes: String,
 }
 
 #[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    published_at: Option<String>,
-    assets: Vec<Asset>,
+struct ReleasePage {
+    items: Vec<PublishedRelease>,
+    total: usize,
+    offset: usize,
+    limit: usize,
 }
 
-pub(super) fn catalog(
-    triple: &str,
-    fetch: impl Fn(usize) -> Result<Vec<u8>>,
-) -> Result<Vec<Release>> {
-    let mut releases = BTreeMap::new();
-    let ext = if triple.contains("windows") {
-        "zip"
-    } else {
-        "tar.gz"
-    };
-    for number in 1.. {
-        let response =
-            fetch(number).with_context(|| format!("无法读取 GitHub Releases 第 {number} 页"))?;
-        let page: Vec<GitHubRelease> =
-            serde_json::from_slice(&response).context("GitHub 返回的版本列表格式无效")?;
-        let last = page.len() < 100;
-        for entry in page {
-            let Ok(version) = SemVer::parse(&entry.tag_name) else {
-                continue;
-            };
-            if entry.draft || version.tag() != entry.tag_name {
-                continue;
+impl PublishedRelease {
+    fn for_platform(self, target: &str) -> Result<(SemVer, Release)> {
+        let version = SemVer::parse(&self.version).context("发布服务返回的 CLI 版本号无效")?;
+        ensure!(
+            version.pre.is_none()
+                && version.to_string() == self.version
+                && version.tag() == self.tag,
+            "发布服务返回的正式版版本号或标签无效"
+        );
+        ensure!(
+            self.targets.iter().any(|t| t == target),
+            "v{version} 没有适用于本机且包含校验文件的安装包"
+        );
+        let release = Release {
+            version: self.version,
+            prerelease: false,
+            published_at: Some(self.published_at.to_rfc3339()),
+            notes: Some(self.release_notes),
+        };
+        Ok((version, release))
+    }
+}
+
+impl Release {
+    pub fn lookup(version: &SemVer) -> Result<Self> {
+        let raw = ReleaseRequest::CliVersion(version).get()?;
+        Self::from_response(&raw, version, update::release_triple()?)
+    }
+
+    pub(super) fn from_response(raw: &[u8], version: &SemVer, target: &str) -> Result<Self> {
+        let entry: PublishedRelease =
+            serde_json::from_slice(raw).context("发布服务返回的 CLI 版本信息格式无效")?;
+        let (actual, release) = entry.for_platform(target)?;
+        ensure!(actual == *version, "发布服务返回的版本号与查询不符");
+        Ok(release)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseCatalog {
+    pub entries: Vec<Release>,
+    pub next_offset: Option<usize>,
+}
+
+impl Default for ReleaseCatalog {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_offset: Some(0),
+        }
+    }
+}
+
+impl ReleaseCatalog {
+    pub fn latest_stable(&self) -> Option<&Release> {
+        self.entries.iter().find(|r| !r.prerelease)
+    }
+
+    pub fn load(self, count: usize) -> Result<Self> {
+        let target = update::release_triple()?;
+        self.load_with(count, target, |offset| {
+            ReleaseRequest::CliVersions { target, offset }.get()
+        })
+    }
+
+    pub(super) fn load_with(
+        self,
+        count: usize,
+        target: &str,
+        fetch: impl Fn(usize) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let mut releases = BTreeMap::new();
+        for entry in self.entries {
+            releases.insert(SemVer::parse(&entry.version)?, entry);
+        }
+        let mut next_offset = self.next_offset;
+        // 翻页期间可能有新版本发布。按版本号去重，按服务端返回的条数推进偏移量。
+        for _ in 0..3 {
+            let Some(offset) = next_offset else { break };
+            if releases.len() >= count {
+                break;
             }
-            let archive = format!("olem-{}-{triple}.{ext}", entry.tag_name);
-            let digest = format!("{archive}.sha256");
-            if entry.assets.iter().any(|a| a.name == archive)
-                && entry.assets.iter().any(|a| a.name == digest)
-            {
-                let release = Release {
-                    version: version.to_string(),
-                    prerelease: entry.prerelease || version.pre.is_some(),
-                    published_at: entry.published_at,
-                };
+            let raw = fetch(offset)
+                .with_context(|| format!("无法读取 CLI 版本列表（offset={offset}）"))?;
+            let page: ReleasePage =
+                serde_json::from_slice(&raw).context("发布服务返回的 CLI 版本列表格式无效")?;
+            ensure!(
+                page.offset == offset
+                    && page.limit == RELEASES_PER_PAGE
+                    && page.items.len() <= page.limit,
+                "发布服务返回的分页信息与查询不符"
+            );
+            let end = offset + page.items.len();
+            next_offset = (end < page.total && end > offset).then_some(end);
+            for entry in page.items {
+                let (version, release) = entry.for_platform(target)?;
                 releases.insert(version, release);
             }
         }
-        if last {
-            break;
-        }
+        Ok(Self {
+            entries: releases.into_values().rev().collect(),
+            next_offset,
+        })
     }
-    Ok(releases.into_values().rev().collect())
 }
 
 impl Manager {
-    pub fn releases(&self) -> Result<Vec<Release>> {
-        catalog(update::release_triple()?, update::official_releases_page)
-    }
-
-    pub fn check_update(&self) -> Result<Option<Release>> {
-        let active = self
-            .configuration()?
-            .active
-            .as_deref()
-            .map(SemVer::parse)
-            .transpose()?;
-        for release in self.releases()? {
-            let version = SemVer::parse(&release.version)?;
-            if !release.prerelease && active.as_ref().is_none_or(|current| &version > current) {
-                return Ok(Some(release));
-            }
-        }
-        Ok(None)
-    }
-
     pub fn preview_download(&self, version: &str) -> Result<Preview> {
         if let Some(hint) = self.configuration()?.update_hint {
             bail!("请通过原安装工具更新程序。{hint}");

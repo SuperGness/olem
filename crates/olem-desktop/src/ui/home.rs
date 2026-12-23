@@ -35,10 +35,9 @@ impl Desktop {
     fn status(&mut self, ui: &mut Ui<'_>, t: Palette) {
         let state = &self.state;
         let scanning = self.busy.is_some() && state.active.is_none();
-        let upgrade = self.releases.as_ref().and_then(|list| {
+        let upgrade = self.updates.latest().and_then(|latest| {
             let current = SemVer::parse(state.active.as_deref()?).ok()?;
-            let latest = list.iter().find(|r| !r.prerelease)?;
-            (SemVer::parse(&latest.version).ok()? > current).then(|| latest.version.clone())
+            (SemVer::parse(&latest.version).ok()? > current).then_some(&latest.version)
         });
         let version = match &state.active {
             Some(v) => format!("v{v}"),

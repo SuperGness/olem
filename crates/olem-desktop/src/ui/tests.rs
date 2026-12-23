@@ -2,7 +2,7 @@ use super::*;
 use chrono::Days;
 use cpui::{App, Context, Offscreen, TitleBarInsets};
 use olem_desktop::{
-    manager::{Host, Program, Release, Settings},
+    manager::{Host, Program, Release, ReleaseCatalog, Settings},
     usage::{LocalOlemGain, Snapshot},
 };
 use std::sync::Arc;
@@ -113,11 +113,16 @@ fn populate(d: &mut Desktop) {
         path: d.state.binary.clone(),
         source: "GitHub Releases".into(),
     });
-    d.releases = Some(vec![Release {
-        version: "0.1.16".into(),
-        prerelease: false,
-        published_at: None,
-    }]);
+    d.updates.limit = olem_desktop::release_api::RELEASES_PER_PAGE;
+    d.updates.catalog = Some(ReleaseCatalog {
+        entries: vec![Release {
+            version: "0.1.16".into(),
+            prerelease: false,
+            published_at: None,
+            notes: None,
+        }],
+        next_offset: None,
+    });
     for (id, name, version) in [
         ("claude", "Claude Code", "2.1.346"),
         ("codex", "Codex CLI", "0.177.4"),
@@ -472,12 +477,13 @@ fn actions_report_progress_without_moving_the_page() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
     populate(&mut app.0);
-    app.0.releases.as_mut().unwrap().insert(
+    app.0.updates.catalog.as_mut().unwrap().entries.insert(
         0,
         Release {
             version: "0.1.17".into(),
             prerelease: false,
             published_at: None,
+            notes: None,
         },
     );
     let mut ctx = Context::new(Theme::light());
@@ -505,12 +511,6 @@ fn actions_report_progress_without_moving_the_page() {
         ("HostsConnect", Page::Hosts, connect("pi"), apply),
         ("HostsReconnect", Page::Hosts, connect("codex"), apply),
         ("HostsUnlink", Page::Hosts, Action::Host("agy", None), apply),
-        (
-            "VersionsReleases",
-            Page::Versions,
-            Action::Releases,
-            "正在读取官方版本列表",
-        ),
         (
             "VersionsDownload",
             Page::Versions,
@@ -552,6 +552,26 @@ fn actions_report_progress_without_moving_the_page() {
         ms += 2000;
     }
 
+    app.0.page = Page::Versions;
+    frame(&mut app, ms, "VersionsReleases");
+    let (idle, before) = frame(&mut app, ms, "VersionsReleases");
+    assert!(!idle.repaint && before.iter().any(|&v| v != before[0]));
+    app.0.updates.pending = Some(crate::releases::Request::Check);
+    app.0.updates.progress = Progress::Running;
+    let (busy, during) = frame(&mut app, ms + 100, "VersionsReleasesBusy");
+    assert!(busy.repaint && before == during);
+    app.0.updates.pending = None;
+    let (done, after) = frame(&mut app, ms + 200, "VersionsReleasesDone");
+    let until = Duration::from_millis(ms + 1200);
+    assert_eq!(app.0.updates.progress, Progress::Done(until));
+    assert_eq!(done.wake, Some(start + until));
+    assert!(before == after);
+    let (_, restored) = frame(&mut app, ms + 1200, "VersionsReleases");
+    assert_eq!(app.0.updates.progress, Progress::Idle);
+    assert!(before == restored);
+    ms += 2000;
+
+    app.0.page = Page::Health;
     app.0.busy = Some(apply);
     app.0.progress = Progress::Running;
     frame(&mut app, ms, "HealthDiagnostics");
@@ -567,6 +587,148 @@ fn actions_report_progress_without_moving_the_page() {
     assert!(Action::Import(path("a")).same(&Action::Import(path("b"))));
     assert!(!Action::Use(path("a")).same(&Action::Use(path("b"))));
 }
+#[test]
+fn versions_show_five_filter_by_tag_and_open_notes_without_installing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.updates.catalog = Some(ReleaseCatalog {
+        entries: (11..=18).rev().map(|n| Release {
+            version: if n == 18 { "0.1.18-rc.1".into() } else { format!("0.1.{n}") },
+            prerelease: n == 18,
+            published_at: Some(format!("2026-12-{:02}T00:00:00Z", n + 6)),
+            notes: (n == 17).then(|| "改进版本管理\n\n支持按版本号查询和查看更新说明。\n\n问题修复\n\n优化网络不可用时的提示。".into()),
+        }).collect(),
+        next_offset: None,
+    });
+    app.0.updates.checked_at = Some(chrono::Utc::now());
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 2.).unwrap();
+    let labels = |ctx: &Context| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let center = |ctx: &Context, label: &str| {
+        let tree = ctx.accessibility();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap_or_else(|| panic!("没有找到 {label}"));
+        let rect = node.bounds().unwrap();
+        (
+            (rect.x0 + rect.x1) as f32 / 2.,
+            (rect.y0 + rect.y1) as f32 / 2.,
+        )
+    };
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    assert!(labels(&ctx).iter().any(|s| s == "可升级 v0.1.17"));
+    save(&target, "HomeUpgrade", 1440, 1600);
+    app.0.page = Page::Versions;
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "OfficialVersions", 1440, 1600);
+    let list = labels(&ctx);
+    assert_eq!(list.iter().filter(|s| s.starts_with("查看 v")).count(), 5);
+    assert!(list.iter().any(|s| s == "加载更多"));
+    assert!(!list.iter().any(|s| s == "v0.1.12"));
+    let at = center(&ctx, "查看 v0.1.17 更新内容");
+    click(&mut ctx, &mut target, &mut app, at);
+    let (release, display) = app.0.updates.notes.as_ref().unwrap();
+    assert_eq!(release.version, "0.1.17");
+    assert_eq!(release.notes.as_ref(), Some(display));
+    assert!(app.0.job.is_none() && app.0.dialog.is_none());
+    let start = std::time::Instant::now();
+    for frame in 1..=16 {
+        ctx.input.time = Some(start + Duration::from_millis(frame * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "ReleaseNotes", 1440, 1600);
+    assert!(labels(&ctx).iter().any(|s| s.contains("改进版本管理")));
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.keys.clear();
+    assert_eq!(app.0.page, Page::Versions);
+    assert!(app.0.updates.notes.is_none());
+    ctx.input.time = Some(start + Duration::from_secs(1));
+    ctx.frame(&mut target, &mut app);
+    let at = center(&ctx, "搜索版本号");
+    click(&mut ctx, &mut target, &mut app, at);
+    ctx.input.text = "v0.1.12".into();
+    ctx.frame(&mut target, &mut app);
+    ctx.input.text.clear();
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.0.updates.query, "v0.1.12");
+    let list = labels(&ctx);
+    assert!(list.iter().any(|s| s == "查看 v0.1.12 更新内容"));
+    assert!(!list.iter().any(|s| s == "最新稳定版"));
+    assert!(app.0.updates.pending.is_none());
+    save(&target, "VersionSearch", 1440, 1600);
+    app.0.updates.query.clear();
+    ctx.set_system_dark(true);
+    let mut small = Offscreen::new(640., 800., 2.).unwrap();
+    for frame in 1..=20 {
+        ctx.input.time = Some(start + Duration::from_millis(1000 + frame * 20));
+        ctx.frame(&mut small, &mut app);
+    }
+    save(&small, "VersionsDark", 1280, 1600);
+}
+
+#[test]
+#[ignore = "reads the public release service without downloading any binaries"]
+fn published_release_notes_render() -> anyhow::Result<()> {
+    use olem_cli::update::SemVer;
+    use olem_desktop::release_api::RELEASES_PER_PAGE;
+    let tmp = tempfile::tempdir()?;
+    let mut app = Harness(Desktop::new(tmp.path().into())?);
+    populate(&mut app.0);
+    let catalog = ReleaseCatalog::default().load(RELEASES_PER_PAGE)?;
+    let stable = catalog.latest_stable().unwrap();
+    let by_tag = Release::lookup(&SemVer::parse(&stable.version)?)?;
+    assert_eq!(stable, &by_tag);
+    assert!(!by_tag.notes.as_deref().unwrap().trim().is_empty());
+    app.0.updates.catalog = Some(catalog);
+    app.0.updates.checked_at = Some(chrono::Utc::now());
+    app.0.page = Page::Versions;
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 2.)?;
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "OfficialLive", 1440, 1600);
+    let tree = ctx.accessibility();
+    let label = format!("查看 v{} 更新内容", by_tag.version);
+    let (_, button) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label.as_str()))
+        .unwrap();
+    let b = button.bounds().unwrap();
+    click(
+        &mut ctx,
+        &mut target,
+        &mut app,
+        ((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.),
+    );
+    let start = std::time::Instant::now();
+    for frame in 1..=16 {
+        ctx.input.time = Some(start + Duration::from_millis(frame * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+    let (opened, _) = app.0.updates.notes.as_ref().unwrap();
+    assert_eq!(opened, &by_tag);
+    save(&target, "ReleaseNotesLive", 1440, 1600);
+    Ok(())
+}
+
 #[test]
 fn host_settings_edit_a_draft_until_saved() {
     use olem_desktop::manager::{OlemMode, RulePolicy};
@@ -652,6 +814,58 @@ fn export_preserves_filter_dates_and_missing_values() {
     )));
     assert!(!s.contains("工作树"));
     assert_eq!(s.lines().count(), 6);
+}
+
+#[test]
+fn preferences_show_desktop_update_states_separately_from_cli() {
+    use crate::desktop_update::{DesktopUpdate, tests::sample};
+    use std::sync::mpsc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.page = Page::Preferences;
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 2.).unwrap();
+    let mut render = |app: &mut Harness, name: &str, expected: &str, download: bool| {
+        for _ in 0..2 {
+            ctx.frame(&mut target, app);
+        }
+        save(&target, name, 1440, 1600);
+        let tree = ctx.accessibility();
+        let labels: Vec<_> = tree
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .collect();
+        assert!(labels.contains(&"检查客户端更新"));
+        assert_eq!(labels.contains(&"下载安装包"), download);
+        assert!(
+            labels.iter().any(|label| label.contains(expected)),
+            "{labels:?}"
+        );
+        assert!(app.0.updates.pending.is_none() && app.0.job.is_none());
+    };
+    render(&mut app, "DesktopIdle", env!("CARGO_PKG_VERSION"), false);
+    assert!(matches!(app.0.desktop_update, DesktopUpdate::Idle));
+    let (tx, rx) = mpsc::channel();
+    app.0.desktop_update = DesktopUpdate::Checking(rx);
+    assert!(!app.0.receive());
+    render(&mut app, "DesktopChecking", "正在检查客户端更新", false);
+    tx.send(Err(anyhow::anyhow!("无法连接更新服务"))).unwrap();
+    assert!(app.0.receive());
+    render(&mut app, "DesktopFailed", "无法连接更新服务", false);
+    let (tx, rx) = mpsc::channel();
+    app.0.desktop_update = DesktopUpdate::Checking(rx);
+    tx.send(Ok(None)).unwrap();
+    assert!(app.0.receive());
+    render(&mut app, "DesktopCurrent", "当前已是最新版本", false);
+    let (tx, rx) = mpsc::channel();
+    app.0.desktop_update = DesktopUpdate::Checking(rx);
+    tx.send(Ok(Some(sample()))).unwrap();
+    assert!(app.0.receive());
+    render(&mut app, "DesktopAvailable", "改进了宿主版本的显示。", true);
 }
 
 #[test]

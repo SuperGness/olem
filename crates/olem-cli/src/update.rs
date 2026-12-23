@@ -585,7 +585,7 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
 
     // 2. Fallback: GitHub REST API (supports GITHUB_TOKEN / GH_TOKEN securely via curl stdin config).
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let body = fetch_release(&api_url, None).with_context(|| match redirect_err {
+    let body = fetch_release(&api_url, Fetch::Latest).with_context(|| match redirect_err {
         Some(ref re) if !re.is_empty() => {
             format!("failed to resolve latest release for {repo} (redirect check: {re})")
         }
@@ -607,8 +607,18 @@ fn dev_null_path() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+enum Fetch<'a> {
+    Latest,
+    Asset(&'a Path),
+}
+
 /// API responses go to stdout. Release assets stream directly to a temporary file.
-fn fetch_release(url: &str, dest: Option<&Path>) -> Result<Vec<u8>> {
+fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
+    let dest = match request {
+        Fetch::Asset(path) => Some(path),
+        Fetch::Latest => None,
+    };
+    let accept = "application/vnd.github+json";
     let timeout = if dest.is_some() { "180" } else { "30" };
     let mut cmd;
     let mut token = None;
@@ -625,7 +635,7 @@ fn fetch_release(url: &str, dest: Option<&Path>) -> Result<Vec<u8>> {
         if let Some(path) = dest {
             cmd.args(["3", "--retry-delay", "1", "-o"]).arg(path);
         } else {
-            cmd.args(["2", "-H", "Accept: application/vnd.github+json"]);
+            cmd.args(["2", "-H", &format!("Accept: {accept}")]);
         }
         cmd.args([
             "-H",
@@ -646,7 +656,7 @@ fn fetch_release(url: &str, dest: Option<&Path>) -> Result<Vec<u8>> {
             if let Some(path) = dest {
                 cmd.args(["--tries=3", "-O"]).arg(path);
             } else {
-                cmd.args(["-O", "-", "--header=Accept: application/vnd.github+json"]);
+                cmd.args(["-O", "-", &format!("--header=Accept: {accept}")]);
             }
             cmd.arg(url);
         }
@@ -671,9 +681,7 @@ fn fetch_release(url: &str, dest: Option<&Path>) -> Result<Vec<u8>> {
                     path.to_string_lossy().replace('\'', "''")
                 ));
             } else {
-                script.push_str(&format!(
-                    "$h['Accept'] = 'application/vnd.github+json'; ({request}).Content"
-                ));
+                script.push_str(&format!("$h['Accept'] = '{accept}'; ({request}).Content"));
             }
             cmd = Command::new("powershell");
             cmd.args(["-NoProfile", "-Command", &script]);
@@ -709,14 +717,6 @@ fn fetch_release(url: &str, dest: Option<&Path>) -> Result<Vec<u8>> {
     }
     header.context("failed to supply GitHub authorization to curl")?;
     Ok(output.stdout)
-}
-
-/// Fetch one page from the official repository. Never send GitHub credentials to a caller-supplied URL.
-pub fn official_releases_page(page: usize) -> Result<Vec<u8>> {
-    fetch_release(
-        &format!("https://api.github.com/repos/{DEFAULT_REPO}/releases?per_page=100&page={page}"),
-        None,
-    )
 }
 
 fn find_tar_bin() -> Option<PathBuf> {
@@ -1067,8 +1067,8 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
         if !opts.json {
             eprintln!("[olem-update] Downloading {name} ({repo})...");
         }
-        fetch_release(&url, Some(&file))?;
-        fetch_release(&sha_url, Some(&sha))?;
+        fetch_release(&url, Fetch::Asset(&file))?;
+        fetch_release(&sha_url, Fetch::Asset(&sha))?;
         (file, Some(sha), Some(target))
     };
 

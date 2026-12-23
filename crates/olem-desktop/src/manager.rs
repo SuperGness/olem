@@ -9,6 +9,7 @@ mod plan;
 #[cfg(test)]
 mod tests;
 mod versions;
+pub use versions::ReleaseCatalog;
 
 use anyhow::{Context, Result, bail, ensure};
 pub use conflicts::ConflictPreview;
@@ -34,11 +35,12 @@ pub struct Program {
     pub source: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub version: String,
     pub prerelease: bool,
     pub published_at: Option<String>,
+    pub notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

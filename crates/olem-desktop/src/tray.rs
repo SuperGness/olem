@@ -1,5 +1,6 @@
 use crate::{
-    app::{Action, Desktop, Page},
+    app::{Desktop, Page},
+    releases::Request,
     ui::number,
 };
 use cpui::{App, AppControl, Locale, Options, Ui, Window};
@@ -60,7 +61,7 @@ impl Client {
                 .disabled(true),
             )
             .separator()
-            .item(TrayItem::new("update", "检查 CLI 更新").disabled(d.busy.is_some()))
+            .item(TrayItem::new("update", "检查 CLI 更新").disabled(d.updates.pending.is_some()))
             .item(TrayItem::new("prefs", "偏好设置"))
             .separator()
             .item(TrayItem::new("quit", "退出 Olem Desktop"))
@@ -100,8 +101,8 @@ impl App for Client {
                     TrayEvent::Menu(id) if id == "quit" => self.desktop.quit = true,
                     TrayEvent::Menu(id) if id == "prefs" => self.desktop.page = Page::Preferences,
                     TrayEvent::Menu(id) if id == "update" => {
-                        self.desktop.page = Page::Versions;
-                        self.desktop.run(Action::Releases)
+                        self.desktop.navigate(Page::Versions);
+                        self.desktop.updates.request(Request::Check)
                     }
                     _ => (),
                 }

@@ -105,39 +105,97 @@ fn desktop_host_versions_come_from_the_application_bundle() {
         assert!(app.path.starts_with(&apps));
     }
 }
-#[test]
-fn paginated_releases_only_include_cli_archives_with_matching_checksums() {
-    let triple = "x86_64-pc-windows-msvc";
-    let release = |tag: &str| {
-        let file = format!("olem-{tag}-{triple}.zip");
-        json!({"tag_name": tag, "draft": false, "prerelease": false,
-            "assets": [{"name":file}, {"name":format!("{file}.sha256")}]})
-    };
-    let mut first = vec![release("magpie-v1.2.3"); 100];
-    first[0] = release("v0.1.2");
-    first[1] = release("v0.1.10");
-    first[2] = release("v0.1.11");
-    first[2]["draft"] = true.into();
-    first[3] = release("v0.1.12");
-    first[3]["assets"].as_array_mut().unwrap().pop();
-    first[4] = release("v0.1.13");
-    first[4]["assets"][0]["name"] = "olem-v0.1.13-aarch64-apple-darwin.tar.gz".into();
-    let releases = versions::catalog(triple, |page| {
-        Ok(match page {
-            1 => serde_json::to_vec(&first)?,
-            2 => serde_json::to_vec(&[release("v0.1.3"), release("v0.2.0-rc.1")])?,
-            _ => panic!("unexpected page"),
-        })
+
+fn cli_release(version: &str, target: &str) -> serde_json::Value {
+    json!({
+        "version": version, "tag": format!("v{version}"), "targets": [target],
+        "publishedAt": 1797959242, "releaseNotes": "## 改进\n\n- 修复旧版升级问题",
+        "releaseUrl": "https://example.org/not-a-download-source"
     })
-    .unwrap();
-    assert!(releases[0].prerelease);
+}
+
+#[test]
+fn cli_list_and_lookup_share_notes_date_and_platform_checks() -> Result<()> {
+    let target = "x86_64-pc-windows-msvc";
+    let release = cli_release("0.1.10", target);
+    let page = json!({
+        "items": [cli_release("0.1.2", target), release],
+        "offset": 0, "limit": 5, "total": 2
+    });
+    let catalog = ReleaseCatalog::default().load_with(5, target, |offset| {
+        assert_eq!(offset, 0);
+        Ok(serde_json::to_vec(&page)?)
+    })?;
+    assert_eq!(catalog.next_offset, None);
+    let latest = catalog.latest_stable().unwrap();
+    assert_eq!(latest.version, "0.1.10");
     assert_eq!(
-        releases
-            .iter()
-            .map(|r| r.version.as_str())
-            .collect::<Vec<_>>(),
-        ["0.2.0-rc.1", "0.1.10", "0.1.3", "0.1.2"]
+        latest.notes.as_deref(),
+        Some("## 改进\n\n- 修复旧版升级问题")
     );
+    let date = chrono::DateTime::parse_from_rfc3339(latest.published_at.as_ref().unwrap())?;
+    assert_eq!(date.timestamp(), 1797959242);
+    let version = SemVer::parse("v0.1.10")?;
+    let raw = serde_json::to_vec(&release)?;
+    assert_eq!(&Release::from_response(&raw, &version, target)?, latest);
+    assert!(Release::from_response(&raw, &SemVer::parse("0.1.2")?, target).is_err());
+    assert!(Release::from_response(&raw, &version, "aarch64-apple-darwin").is_err());
+    for (field, value) in [
+        ("tag", json!("magpie-v0.1.10")),
+        ("targets", json!([])),
+        ("publishedAt", json!("invalid")),
+        ("releaseNotes", json!(null)),
+    ] {
+        let mut bad = page.clone();
+        bad["items"][1][field] = value;
+        let result =
+            ReleaseCatalog::default().load_with(5, target, |_| Ok(serde_json::to_vec(&bad)?));
+        assert!(result.is_err(), "{field}");
+    }
+    let rc = cli_release("0.2.0-rc.1", target);
+    let candidate = SemVer::parse("0.2.0-rc.1")?;
+    assert!(Release::from_response(&serde_json::to_vec(&rc)?, &candidate, target).is_err());
+    Ok(())
+}
+
+#[test]
+fn releases_stop_after_five_and_resume_without_repeating_pages() -> Result<()> {
+    let target = "aarch64-apple-darwin";
+    let page = |offset, total, versions: &[u32]| {
+        let items: Vec<_> = versions
+            .iter()
+            .map(|n| cli_release(&format!("0.1.{n}"), target))
+            .collect();
+        serde_json::to_vec(&json!({"items":items, "offset":offset, "limit":5, "total":total}))
+            .unwrap()
+    };
+    let first = ReleaseCatalog::default().load_with(5, target, |offset| {
+        assert_eq!(offset, 0);
+        Ok(page(0, 10, &[10, 9, 8, 7, 6]))
+    })?;
+    assert_eq!(first.entries.len(), 5);
+    assert_eq!(first.next_offset, Some(5));
+    let more = first.load_with(10, target, |offset| {
+        Ok(match offset {
+            5 => page(5, 11, &[6, 5, 4, 3, 2]),
+            10 => page(10, 11, &[1]),
+            _ => panic!("不应查询偏移量 {offset}"),
+        })
+    })?;
+    assert_eq!(more.entries.len(), 10);
+    assert_eq!(more.entries[5].version, "0.1.5");
+    assert_eq!(more.next_offset, None);
+    let empty = ReleaseCatalog::default().load_with(5, target, |_| Ok(page(0, 0, &[])))?;
+    assert!(empty.entries.is_empty() && empty.next_offset.is_none());
+    assert!(
+        ReleaseCatalog::default()
+            .load_with(5, target, |_| Ok(page(5, 6, &[1])))
+            .is_err()
+    );
+    let complete =
+        ReleaseCatalog::default().load_with(5, target, |_| Ok(page(0, 5, &[5, 4, 3, 2, 1])))?;
+    assert_eq!(complete.next_offset, None);
+    Ok(())
 }
 
 #[test]
@@ -487,7 +545,9 @@ fn incompatible_switch_requires_fresh_confirmation_and_validation_rolls_back() {
 #[ignore = "downloads and verifies two official CLI releases"]
 fn published_release_roundtrip() -> Result<()> {
     let (_tmp, manager) = fixture();
-    let versions = manager.releases()?;
+    let versions = ReleaseCatalog::default()
+        .load(crate::release_api::RELEASES_PER_PAGE)?
+        .entries;
     let stable = versions
         .iter()
         .filter(|v| !v.prerelease)

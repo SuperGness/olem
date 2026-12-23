@@ -1,5 +1,5 @@
 use super::*;
-use olem_cli::update::SemVer;
+use crate::desktop_update::DesktopUpdate;
 use olem_desktop::manager::{Host, OlemMode, RulePolicy};
 
 fn file_size(bytes: u64) -> String {
@@ -179,15 +179,7 @@ impl Desktop {
                         .description("可以检查更新并安装官方版本，或选择已有的可执行文件。")
                         .children(|ui| {
                             ui.row().gap(10).children(|ui| {
-                                if ui
-                                    .button("检查更新")
-                                    .icon(Icon::Download)
-                                    .primary()
-                                    .act(&fb, &Action::Releases)
-                                    .clicked()
-                                {
-                                    action = Some(Action::Releases);
-                                }
+                                versions::check_button(ui, &mut self.updates);
                                 if ui
                                     .button("选择本机程序")
                                     .icon(Icon::Folder)
@@ -249,129 +241,9 @@ impl Desktop {
                 }
             });
         }
-        card(ui, t, |ui| {
-            card_header(
-                ui,
-                "官方版本",
-                Some("GitHub Releases · 下载后核对 SHA-256 与版本号"),
-                |_| {},
-            );
-            let Some(releases) = &self.releases else {
-                ui.column().w_fill().h(180).children(|ui| {
-                    ui.empty("尚未获取版本列表")
-                        .icon(Icon::Download)
-                        .description("获取适用于本机的稳定版和预发布版。")
-                        .children(|ui| {
-                            if ui
-                                .button("检查更新")
-                                .icon(Icon::Download)
-                                .primary()
-                                .small()
-                                .act(&fb, &Action::Releases)
-                                .clicked()
-                            {
-                                action = Some(Action::Releases);
-                            }
-                        });
-                });
-                return;
-            };
-            if releases.is_empty() {
-                note(ui, "未找到适用于本机且包含校验文件的官方版本。");
-                return;
-            }
-            let current = active.and_then(|v| SemVer::parse(v).ok());
-            let latest = releases.iter().find(|r| !r.prerelease);
-            ui.column().w_fill().gap(0).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .h(34)
-                    .px(12)
-                    .gap(12)
-                    .items_center()
-                    .rounded(8)
-                    .bg(t.nav.alpha(0.6))
-                    .children(|ui| {
-                        ui.text("版本").w(120).text_size(12.).muted();
-                        ui.text("类型").w(110).text_size(12.).muted();
-                        ui.text("发布日期").w_fill().text_size(12.).muted();
-                        ui.text("操作")
-                            .w(140)
-                            .text_align(Align::End)
-                            .text_size(12.)
-                            .muted();
-                    });
-                for (i, r) in releases.iter().enumerate() {
-                    if i > 0 {
-                        ui.separator();
-                    }
-                    ui.row()
-                        .w_fill()
-                        .h(48)
-                        .px(12)
-                        .gap(12)
-                        .items_center()
-                        .children(|ui| {
-                            ui.text(format!("v{}", r.version))
-                                .font_semibold()
-                                .tabular_nums(true)
-                                .w(120);
-                            ui.row().w(110).items_center().children(|ui| {
-                                tag(
-                                    ui,
-                                    if r.prerelease {
-                                        "预发布"
-                                    } else if Some(r) == latest {
-                                        "最新稳定版"
-                                    } else {
-                                        "稳定版"
-                                    },
-                                    if r.prerelease { t.purple } else { t.accent },
-                                );
-                            });
-                            ui.text(
-                                r.published_at
-                                    .as_ref()
-                                    .and_then(|s| s.get(..10))
-                                    .unwrap_or("—"),
-                            )
-                            .w_fill()
-                            .tabular_nums(true)
-                            .muted();
-                            ui.row().w(140).justify_end().items_center().children(|ui| {
-                                if active == Some(&r.version) {
-                                    tag(ui, "当前使用", t.accent);
-                                } else if !managed {
-                                    let is_upgrade = current.as_ref().is_some_and(|v| {
-                                        SemVer::parse(&r.version).is_ok_and(|new| new > *v)
-                                    });
-                                    let label = if current.is_none() {
-                                        "安装"
-                                    } else if is_upgrade {
-                                        "升级"
-                                    } else {
-                                        "切换到此版本"
-                                    };
-                                    let download = Action::Download(r.version.clone());
-                                    let btn = ui
-                                        .button(label)
-                                        .icon(Icon::Download)
-                                        .small()
-                                        .act(&fb, &download);
-                                    let clicked = if current.is_none() || is_upgrade {
-                                        btn.primary().clicked()
-                                    } else {
-                                        btn.outline().clicked()
-                                    };
-                                    if clicked {
-                                        action = Some(download);
-                                    }
-                                }
-                            });
-                        });
-                }
-            });
-        });
+        if let Some(download) = versions::official(ui, t, &mut self.updates, state, &fb) {
+            action = Some(download);
+        }
         if !state.installed.is_empty() {
             card(ui, t, |ui| {
                 card_header(
@@ -655,7 +527,7 @@ impl Desktop {
                     ui.text(stay_label).font_medium();
                     note(
                         ui,
-                        "常驻期间每 5 分钟更新一次本机用量。完全退出后停止扫描，不影响默认版本和宿主接入。",
+                        "常驻期间每 5 分钟更新本机用量，每小时检查 CLI 更新。完全退出后停止检查。",
                     );
                 },
                 |ui| {
@@ -769,40 +641,110 @@ impl Desktop {
             }
         });
         section_label(ui, "关于", t);
-        let mut open_docs = false;
-        card_flush(ui, t, |ui| {
-            ui.row()
-                .w_fill()
-                .px(20)
-                .py(16)
-                .gap(16)
-                .items_center()
-                .children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            charts::logo(ui, 24.);
-                            ui.text("Olem Desktop").font_semibold().text_size(15.);
-                            tag(ui, concat!("v", env!("CARGO_PKG_VERSION")), t.accent);
-                        });
-                        note(ui, "本机 Olem 用量统计、宿主接入与版本管理");
+        card_flush(ui, t, |ui| self.about(ui, t));
+    }
+
+    fn about(&mut self, ui: &mut Ui<'_>, t: Palette) {
+        let checking = matches!(self.desktop_update, DesktopUpdate::Checking(_));
+        ui.row()
+            .w_fill()
+            .px(20)
+            .py(16)
+            .gap(8)
+            .items_center()
+            .children(|ui| {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        charts::logo(ui, 24.);
+                        ui.text("Olem Desktop").font_semibold().text_size(15.);
+                        tag(ui, concat!("v", env!("CARGO_PKG_VERSION")), t.accent);
                     });
-                    if ui
-                        .button("使用文档")
-                        .icon(Icon::ExternalLink)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        open_docs = true;
-                    }
-                    if ui.button("退出客户端").outline().small().clicked() {
-                        self.quit = true;
-                        ui.waker().wake();
+                    match &self.desktop_update {
+                        DesktopUpdate::Idle => note(ui, "本机 Olem 用量统计、宿主接入与版本管理"),
+                        DesktopUpdate::Checking(_) => note(ui, "正在检查客户端更新…"),
+                        DesktopUpdate::Current => note(ui, "当前已是最新版本"),
+                        DesktopUpdate::Failed(_) => note(ui, "检查失败，请重试。"),
+                        DesktopUpdate::Available(release) => {
+                            ui.text(format!("可更新至 v{}", release.version))
+                                .text_size(13.)
+                                .text_color(t.accent);
+                        }
                     }
                 });
+                if ui
+                    .button("检查客户端更新")
+                    .outline()
+                    .small()
+                    .loading(checking)
+                    .disabled(checking)
+                    .clicked()
+                {
+                    self.desktop_update.request(ui.waker());
+                }
+                if ui
+                    .button("使用文档")
+                    .icon(Icon::ExternalLink)
+                    .ghost()
+                    .small()
+                    .clicked()
+                    && let Err(e) = open_browser("https://github.com/SuperGness/olem#readme")
+                {
+                    self.error(format!("打开文档失败。{e}"));
+                }
+                if ui.button("退出客户端").outline().small().clicked() {
+                    self.quit = true;
+                    ui.waker().wake();
+                }
+            });
+        if let DesktopUpdate::Failed(message) = &self.desktop_update {
+            ui.column().w_fill().px(20).pb(16).children(|ui| {
+                ui.text(message)
+                    .w_fill()
+                    .text_color(t.danger)
+                    .text_size(13.)
+                    .selectable();
+            });
+        }
+        let DesktopUpdate::Available(release) = &self.desktop_update else {
+            return;
+        };
+        let asset = &release.asset;
+        let date = release.published_at.with_timezone(&chrono::Local);
+        let mut download = false;
+        ui.separator();
+        ui.column().w_fill().px(20).py(16).gap(10).children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text("更新说明").font_medium();
+                note(
+                    ui,
+                    format!("{} · {}", date.format("%Y-%m-%d"), file_size(asset.size)),
+                );
+                if ui.button("复制 SHA-256").small().ghost().clicked() {
+                    ui.copy_text(&asset.sha256);
+                    ui.toast("已复制 SHA-256").success();
+                }
+                download = ui
+                    .button("下载安装包")
+                    .icon(Icon::Download)
+                    .small()
+                    .primary()
+                    .tooltip(format!("在浏览器中下载 {}", asset.file_name))
+                    .clicked();
+            });
+            let notes = release.release_notes.trim();
+            if notes.is_empty() {
+                note(ui, "此版本未提供更新说明。");
+            } else {
+                ui.text(notes)
+                    .w_fill()
+                    .text_color(t.body)
+                    .text_size(13.5)
+                    .line_height(22)
+                    .selectable();
+            }
         });
-        if open_docs && let Err(e) = docs() {
-            self.error(format!("打开文档失败。{e}"));
+        if download && let Err(e) = open_browser(&asset.url) {
+            self.error(format!("无法在浏览器中打开下载链接。{e}"));
         }
     }
     pub(super) fn dialogs(&mut self, ui: &mut Ui<'_>, t: Palette) {

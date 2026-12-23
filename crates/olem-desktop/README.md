@@ -20,6 +20,18 @@ Olem Desktop 使用 Rust 和 CPUI，支持 macOS 和 Windows。主窗口跟随�
 
 点击 `运行诊断` 还会核对新终端使用的 CLI，并检查已知项目的守护进程。旧版 CLI 无需支持 `doctor --global`。已经不存在的历史项目目录汇总显示，可复制清单。偏好设置中指定的目录无法访问时会单独提示。
 
+## 检查客户端更新
+
+打开 `偏好设置`，在 `关于` 中点击 `检查客户端更新`。客户端会通过系统自带的 curl 向发布服务查询当前版本和平台对应的更新。检查失败后可以再次点击。此操作与 CLI 更新相互独立。
+
+有新版本时可查看发布日期、安装包大小和更新说明。点击 `下载安装包` 后，默认浏览器会打开适用于本机的下载链接。可点击 `复制 SHA-256` 自行核对文件。下载后按首次安装步骤手动更新，客户端不会自动安装或运行下载的文件。
+
+## 检查 CLI 更新
+
+客户端启动时读取上次检查结果。首次使用或距离上次成功检查已满 1 小时，客户端会在后台向发布服务查询适用于本机的 CLI 正式版和更新日志。运行期间每小时检查一次，关闭窗口后常驻时也会检查。网络不可用或请求受限时保留上次结果，版本管理页会显示错误。点击 `检查更新` 或在托盘选择 `检查 CLI 更新` 可立即联网检查。
+
+首页只提示适用于本机的较新稳定版。自动检查仅读取发布信息。点击版本卡片可查看最近 5 个正式版。点击 `加载更多` 继续查看较早的版本。输入版本号可筛选已获取的结果。查找尚未加载的版本时，输入完整版本号（例如 `v0.1.9` 或 `0.1.9`），按回车或点击查询按钮。点击每个版本号后的文档图标可阅读并复制更新说明。
+
 ## 本机版本与全局配置
 
 客户端从 PATH、常用安装目录和现有全局直连配置中寻找 Olem。识别后直接使用现有文件。扫描不会复制程序、改写宿主或修改 PATH。已有多处安装时可选择使用哪一处，客户端不会自行删除其他安装。已有全局直连可在版本页同步到当前路径。Magpie 管理的接入只读，项目配置保持不变。
@@ -38,6 +50,7 @@ Olem Desktop 使用 Rust 和 CPUI，支持 macOS 和 Windows。主窗口跟随�
 | `versions/<版本>/` | 旧客户端留下的副本，可在版本页清理 |
 | `selection.json` | 用户选择的程序和可回退的上一个版本 |
 | `preferences.json` | 常驻设置和补充扫描目录 |
+| `cli-releases.json` | 上次成功检查的时间、本机平台、近期 CLI 版本和更新说明 |
 | `history.sqlite3` | 本机每日汇总、覆盖状态、同步进度和清理范围 |
 
 ## 统计口径
@@ -68,4 +81,8 @@ cargo clippy --locked -p olem-desktop --all-targets --no-deps -- -D warnings
 
 在 Apple Silicon 上执行 `python3 scripts/package-desktop.py aarch64-apple-darwin`，在 Windows x64 上执行 `python scripts/package-desktop.py x86_64-pc-windows-msvc`。产物和 SHA-256 文件写入 `dist/desktop/`。
 
-桌面版本由本包的 `Cargo.toml` 单独管理。[打包工作流](../../.github/workflows/desktop.yml) 可手动运行，也可通过匹配版本的 `desktop-v*` 标签触发。工作流构建 macOS 的 Apple Silicon 和 Intel 包、Windows 的 x64 和 ARM64 包，只保存构建产物。macOS 默认使用本地临时签名。Developer ID 签名、公证、Windows 代码签名和对外发布需另行完成。
+桌面版本由本包的 `Cargo.toml` 单独管理。[打包工作流](../../.github/workflows/desktop.yml) 可手动运行，也可通过匹配版本的 `desktop-v*` 标签触发。工作流构建 macOS 的 Apple Silicon 和 Intel 包、Windows 的 x64 和 ARM64 包。macOS 默认使用本地临时签名。Developer ID 签名、公证和 Windows 代码签名需另行完成。
+
+客户端默认使用 `https://release.olemer.com`。自定义构建可在编译时用 `OLEM_RELEASE_ADMIN_URL` 指定其他 HTTPS 根地址，留空时使用默认地址。原有 `workers.dev` 接口继续为旧客户端提供服务。
+
+桌面客户端通过 `/api/public/projects/olem-desktop/updates/check` 检查自身更新。CLI 列表使用 `/api/public/projects/olem/versions?target=<平台>&limit=5&offset=<偏移量>`，指定版本使用 `/api/public/projects/olem/versions/<版本号>`。查询无需凭据，CLI 安装包和 SHA-256 校验文件仍从 `SuperGness/olem` 的 GitHub Releases 下载。

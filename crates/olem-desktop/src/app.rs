@@ -1,8 +1,9 @@
+use crate::{desktop_update::DesktopUpdate, releases::Updates};
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, NaiveDate};
 use cpui::{Date, Waker};
 use olem_desktop::{
-    manager::{ConflictPreview, Manager, Preview, Release, Settings, State},
+    manager::{ConflictPreview, Manager, Preview, Settings, State},
     usage::{DateRange, History, Report, Snapshot},
 };
 use serde::{Deserialize, Serialize};
@@ -94,7 +95,6 @@ pub enum Progress {
 #[derive(Clone, PartialEq)]
 pub enum Action {
     Scan,
-    Releases,
     Download(String),
     Use(PathBuf),
     Import(PathBuf),
@@ -110,7 +110,6 @@ impl Action {
     fn label(&self) -> &'static str {
         match self {
             Self::Scan => "正在检测本机程序和全局配置",
-            Self::Releases => "正在读取官方版本列表",
             Self::Download(..) => "正在下载并校验程序",
             Self::Use(_) | Self::Import(_) => "正在核对本机程序与宿主配置",
             Self::Remove(_) => "正在删除副本",
@@ -135,7 +134,6 @@ impl Action {
                     m.preview_conflict(host, plugin)?,
                 )));
             }
-            Self::Releases => return Ok(Outcome::Releases(m.releases()?)),
             Self::Remove(v) => {
                 m.remove(&v)?;
                 return Ok(Outcome::Done(format!("已删除 v{v} 的托管副本")));
@@ -187,7 +185,6 @@ enum Outcome {
     Done(String),
     Preview(Box<Preview>),
     Conflict(Box<ConflictPreview>),
-    Releases(Vec<Release>),
 }
 struct Response {
     result: Result<Outcome>,
@@ -325,7 +322,8 @@ pub struct Desktop {
     pub dialog: Option<Confirmation>,
     pub opened: bool,
     pub editing: Option<(&'static str, Settings)>,
-    pub releases: Option<Vec<Release>>,
+    pub updates: Updates,
+    pub desktop_update: DesktopUpdate,
     pub history_bytes: Option<std::io::Result<u64>>,
     pub export: Option<String>,
     pub quit: bool,
@@ -369,7 +367,8 @@ impl Desktop {
             dialog: None,
             opened: false,
             editing: None,
-            releases: None,
+            updates: Updates::default(),
+            desktop_update: DesktopUpdate::Idle,
             history_bytes: None,
             export: None,
             quit: false,
@@ -388,6 +387,7 @@ impl Desktop {
         self.answers = answers;
         self.requests = Some(send);
         self.waker = Some(waker.clone());
+        self.updates.start(self.root.clone(), waker.clone());
         thread::spawn(move || history_worker(path, requests, out, waker));
         self.run(Action::Scan);
         // 启动时的首次检测不显示完成标记。
@@ -507,7 +507,8 @@ impl Desktop {
         self.opened = false
     }
     pub fn receive(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.updates.receive();
+        changed |= self.desktop_update.receive();
         while let Ok(a) = self.answers.try_recv() {
             if a.id != self.query {
                 continue;
@@ -541,7 +542,6 @@ impl Desktop {
                 }
                 Ok(Outcome::Preview(p)) => self.confirm(Confirmation::Plan(p)),
                 Ok(Outcome::Conflict(p)) => self.confirm(Confirmation::Conflict(p)),
-                Ok(Outcome::Releases(list)) => self.releases = Some(list),
                 Err(e) => self.error(format!("{e:#}")),
             }
             match res.state {

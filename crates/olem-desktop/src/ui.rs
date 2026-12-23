@@ -5,6 +5,7 @@ mod management;
 mod reports;
 #[cfg(test)]
 mod tests;
+mod versions;
 
 use crate::app::{Action, Confirmation, Desktop, Page, Period, Progress};
 use cpui::{
@@ -258,16 +259,14 @@ pub fn number(n: Option<impl ToString>) -> String {
     }
     out
 }
-fn docs() -> std::io::Result<()> {
+fn open_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
-    let mut cmd = std::process::Command::new("open");
+    let mut cmd = std::process::Command::new("/usr/bin/open");
     #[cfg(windows)]
     let mut cmd = std::process::Command::new("explorer.exe");
     #[cfg(not(any(windows, target_os = "macos")))]
     let mut cmd = std::process::Command::new("xdg-open");
-    cmd.arg("https://github.com/SuperGness/olem#readme")
-        .spawn()
-        .map(|_| ())
+    cmd.arg(url).spawn().map(|_| ())
 }
 fn theme(dark: bool) -> Theme {
     let t = Palette::new(dark);
@@ -330,6 +329,9 @@ impl Act for Element<'_, '_, Button> {
 }
 impl Desktop {
     pub(super) fn navigate(&mut self, p: Page) {
+        if p == Page::Versions {
+            self.updates.query.clear();
+        }
         self.page = p;
         self.editing = None;
     }
@@ -350,21 +352,32 @@ impl Desktop {
     }
     fn settle(&mut self, ui: &mut Ui<'_>) {
         let syncing = self.syncing() && self.job == Some(Action::Scan);
-        if self.progress == Progress::Running && self.busy.is_none() && !syncing {
-            // 等待确认或出错时不显示完成标记。
-            let unfinished = self.dialog.is_some() || matches!(self.notice, Some((true, _)));
-            self.progress = if unfinished {
-                Progress::Idle
-            } else {
-                Progress::Done(ui.elapsed() + Duration::from_secs(1))
-            };
-        }
-        if let Progress::Done(until) = self.progress {
-            match until.checked_sub(ui.elapsed()) {
-                Some(left) if !left.is_zero() => ui.request_repaint_after(left),
-                _ => self.progress = Progress::Idle,
+        let mut settle = |progress: &mut Progress, running: bool, unfinished: bool| {
+            if *progress == Progress::Running && !running {
+                // 等待确认或出错时不显示完成标记。
+                *progress = if unfinished {
+                    Progress::Idle
+                } else {
+                    Progress::Done(ui.elapsed() + Duration::from_secs(1))
+                };
             }
-        }
+            if let Progress::Done(until) = *progress {
+                match until.checked_sub(ui.elapsed()) {
+                    Some(left) if !left.is_zero() => ui.request_repaint_after(left),
+                    _ => *progress = Progress::Idle,
+                }
+            }
+        };
+        settle(
+            &mut self.progress,
+            self.busy.is_some() || syncing,
+            self.dialog.is_some() || matches!(self.notice, Some((true, _))),
+        );
+        settle(
+            &mut self.updates.progress,
+            self.updates.pending.is_some(),
+            self.updates.error.is_some(),
+        );
     }
     fn refresh(&mut self) {
         if self.page == Page::Preferences || self.busy.is_some() || self.syncing() {
@@ -376,6 +389,9 @@ impl Desktop {
         }
     }
     fn shortcuts(&mut self, ui: &mut Ui<'_>) {
+        if self.updates.notes.is_some() {
+            return;
+        }
         const PAGES: [(char, Page); 5] = [
             ('1', Page::Home),
             ('2', Page::Usage),
@@ -442,6 +458,7 @@ impl Desktop {
             });
         });
         self.dialogs(ui, t);
+        versions::notes_dialog(ui, t, &mut self.updates);
         self.save(old);
     }
 
@@ -519,15 +536,7 @@ impl Desktop {
                             FileDialog::open_file().title("选择可信的 Olem 可执行文件"),
                         );
                     }
-                    if ui
-                        .button("检查更新")
-                        .icon(Icon::Download)
-                        .primary()
-                        .act(&fb, &Action::Releases)
-                        .clicked()
-                    {
-                        self.run(Action::Releases);
-                    }
+                    versions::check_button(ui, &mut self.updates);
                 }
                 if self.page == Page::Health
                     && ui
