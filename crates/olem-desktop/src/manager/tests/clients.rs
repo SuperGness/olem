@@ -268,12 +268,7 @@ fn builtins_reject_path_overrides_and_respect_magpie_assignments() -> Result<()>
 #[test]
 #[ignore = "requires cargo build -p olem-cli --bin olem"]
 fn real_cli_exposes_supported_managed_hosts() -> Result<()> {
-    let binary = std::env::current_exe()?
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(EXE);
+    let binary = cli_path(&std::env::current_exe()?);
     let (_tmp, manager) = fixture();
     let paths = &manager.paths;
     let config = paths.home_dir.join("new-client/global.toml");

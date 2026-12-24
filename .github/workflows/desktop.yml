@@ -28,6 +28,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  RUSTUP_TOOLCHAIN: '1.96.0'
   RELEASE_TAG: ${{ inputs.tag || github.event_name == 'push' && github.ref_name || '' }}
 
 jobs:
@@ -84,7 +85,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: inputs.prepare_release
         with:
-          toolchain: '1.96.0'
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - name: Create the desktop release commit and annotated tag
         if: inputs.prepare_release
@@ -132,6 +133,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - uses: actions/setup-python@v6
         with:

@@ -18,6 +18,17 @@ fn fixture() -> (tempfile::TempDir, Manager) {
     (tmp, manager)
 }
 
+#[test]
+fn manager_lock_excludes_other_windows_until_released() -> Result<()> {
+    let (_tmp, manager) = fixture();
+    let lock = manager.lock()?;
+    let error = manager.lock().err().expect("另一个窗口不能同时取得管理锁");
+    assert!(error.to_string().contains("另一个窗口"));
+    drop(lock);
+    let _next = manager.lock()?;
+    Ok(())
+}
+
 fn write(path: &Path, data: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, data).unwrap();
@@ -619,18 +630,32 @@ fn published_release_roundtrip() -> Result<()> {
     Ok(())
 }
 
+fn cli_path(test_exe: &Path) -> PathBuf {
+    // Cargo 1.96 将测试放在 deps 下，1.100 则放在 build/<包名>/<哈希>/out 下。
+    let profile = test_exe
+        .ancestors()
+        .find(|dir| dir.ends_with("deps") || dir.ends_with("build"))
+        .and_then(Path::parent)
+        .unwrap_or_else(|| panic!("无法从测试程序路径确定构建目录：{}", test_exe.display()));
+    profile.join(EXE)
+}
+
+#[test]
+fn cli_path_uses_the_same_profile_in_both_cargo_layouts() {
+    let profile = Path::new("target/aarch64-apple-darwin/debug");
+    for test in [
+        "deps/olem_desktop-abc",
+        "build/olem-desktop/abc/out/olem_desktop-abc",
+    ] {
+        assert_eq!(cli_path(&profile.join(test)), profile.join(EXE));
+    }
+}
+
 #[test]
 #[ignore = "requires the current CLI and OLEM_TEST_LEGACY_CLI pointing at the CLI built from tag v0.1.1"]
 fn real_legacy_cli_keeps_compatible_hosts() -> Result<()> {
     let (_tmp, manager) = fixture();
-    let current = discovery::program(
-        &std::env::current_exe()?
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(EXE),
-    )?;
+    let current = discovery::program(&cli_path(&std::env::current_exe()?))?;
     let legacy = discovery::program(&PathBuf::from(
         std::env::var_os("OLEM_TEST_LEGACY_CLI").context("需要指定早期版本路径")?,
     ))?;
@@ -680,13 +705,7 @@ fn real_legacy_cli_keeps_compatible_hosts() -> Result<()> {
 #[ignore = "requires cargo build -p olem-cli --bin olem"]
 fn real_cli_import_and_all_global_hosts() {
     let (_tmp, manager) = fixture();
-    let binary = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(EXE);
+    let binary = cli_path(&std::env::current_exe().unwrap());
     assert!(
         binary.is_file(),
         "build the CLI before this test: {}",

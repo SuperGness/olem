@@ -252,17 +252,9 @@ impl Manager {
             .join(EXE))
     }
 
-    fn lock(&self) -> Result<File> {
-        fs::create_dir_all(&self.root)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.root.join("manager.lock"))?;
-        lock.try_lock()
-            .context("另一个窗口正在管理 Olem，请稍后重试")?;
-        Ok(lock)
+    fn lock(&self) -> Result<olem_proto::LeaderLock> {
+        olem_proto::try_lock_file(&self.root.join("manager.lock"))?
+            .context("另一个窗口正在管理 Olem，请稍后重试")
     }
 
     fn selection(&self) -> Result<Selection> {
