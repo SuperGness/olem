@@ -362,12 +362,15 @@ fn read_mcp_servers(path: &Path) -> Map<String, Value> {
     }
 }
 
+// Antigravity 仍会加载 plugins 下的隐藏目录，包括旧版留下的 .agy-fast.olem-disabled。
+fn plugin_basename(name: &str) -> &str {
+    let name = name.strip_prefix('.').unwrap_or(name);
+    name.strip_suffix(".olem-disabled").unwrap_or(name)
+}
+
 fn plugin_fingerprint(dir: &Path, name: &str) -> Option<&'static Fingerprint> {
-    if name.starts_with('.')
-        || name.eq_ignore_ascii_case("olem")
-        || name.ends_with(".olem-disabled")
-        || !dir.join("plugin.json").is_file()
-    {
+    let name = plugin_basename(name);
+    if name.eq_ignore_ascii_case("olem") || !dir.join("plugin.json").is_file() {
         return None;
     }
     let mut hint = name.to_owned();
@@ -875,9 +878,15 @@ pub fn prepare_hard_conflicts(conflicts: &[DetectedConflict]) -> Result<Conflict
                 if plugin_fingerprint(path, name).is_none_or(|fp| fp.plugin_id != c.plugin_id) {
                     continue;
                 }
-                let mut backup = path.with_file_name(format!(".{name}.olem-disabled"));
-                if backup.try_exists()? || backup.is_symlink() {
-                    backup = path.with_file_name(format!(
+                // 备份放在 plugins 旁边。同一次预览可能还包含同名插件的旧备份。
+                let plugins = path.parent().unwrap();
+                let name = plugin_basename(name);
+                let mut backup = plugins.with_file_name(format!(".{name}.olem-disabled"));
+                if backup.try_exists()?
+                    || backup.is_symlink()
+                    || moves.iter().any(|(_, dest)| dest == &backup)
+                {
+                    backup = plugins.with_file_name(format!(
                         ".{}.olem-disabled",
                         olem_proto::next_unique_id(name)
                     ));
@@ -984,7 +993,7 @@ mod tests {
         let gp = GlobalHostPaths::under_home(dir.path());
         let plugins = gp.agy_config_dir.join("plugins");
         let plugin = plugins.join("agy-fast");
-        let previous = plugins.join(".agy-fast.olem-disabled");
+        let previous = gp.agy_config_dir.join(".agy-fast.olem-disabled");
         fs::create_dir_all(&plugin).unwrap();
         fs::write(plugin.join("plugin.json"), "{}").unwrap();
         fs::create_dir_all(&previous).unwrap();
@@ -995,15 +1004,44 @@ mod tests {
             fs::read_to_string(previous.join("custom")).unwrap(),
             "preserve"
         );
-        assert!(
-            actions[0]
-                .backup_path
-                .as_ref()
-                .unwrap()
-                .join("plugin.json")
-                .exists()
-        );
+        let backup = actions[0].backup_path.as_ref().unwrap();
+        assert_eq!(backup.parent(), Some(gp.agy_config_dir.as_path()));
+        assert!(backup.join("plugin.json").exists());
         assert!(!plugin.exists());
+    }
+
+    #[test]
+    fn antigravity_moves_hidden_and_reinstalled_plugins_out_of_the_scan_directory() {
+        let dir = tempdir().unwrap();
+        let gp = GlobalHostPaths::under_home(dir.path());
+        let workspace = dir.path().join("project");
+        let plugins = gp.agy_config_dir.join("plugins");
+        let previous = plugins.join(".agy-fast.olem-disabled");
+        let installed = plugins.join("agy-fast");
+        let local = workspace.join(".agents/plugins/.agy-fast-1234.olem-disabled");
+        for path in [&previous, &installed, &local] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("plugin.json"), r#"{"name":"agy-fast"}"#).unwrap();
+            let marker = path.file_name().unwrap().as_encoded_bytes();
+            fs::write(path.join("custom"), marker).unwrap();
+        }
+        assert_eq!(scan_global_host_conflicts(&gp).len(), 2);
+        let conflicts = scan_host_conflicts(&gp, &workspace);
+        assert_eq!(conflicts.len(), 3);
+        let plan = prepare_hard_conflicts(&conflicts).unwrap();
+        assert_eq!(plan.actions().len(), 3);
+        for action in plan.actions() {
+            let dest = action.backup_path.as_ref().unwrap();
+            assert_eq!(dest.parent(), action.config_path.ancestors().nth(2));
+            assert!(action.config_path.is_dir() && !dest.exists());
+        }
+        for action in plan.apply().unwrap() {
+            let backup = action.backup_path.unwrap();
+            assert!(backup.join("plugin.json").is_file());
+            let marker = action.config_path.file_name().unwrap().as_encoded_bytes();
+            assert_eq!(fs::read(backup.join("custom")).unwrap(), marker);
+        }
+        assert!(scan_host_conflicts(&gp, &workspace).is_empty());
     }
 
     #[test]
@@ -1098,11 +1136,11 @@ mod tests {
         let actions = disable_hard_conflicts(&conflicts, false).unwrap();
         assert!(actions.len() >= 6);
         assert!(!agy_fast.exists());
+        assert!(gp.agy_config_dir.join(".agy-fast.olem-disabled").is_dir());
         assert!(
-            gp.agy_config_dir
-                .join("plugins")
-                .join(".agy-fast.olem-disabled")
-                .is_dir()
+            !gp.agy_config_dir
+                .join("plugins/.agy-fast.olem-disabled")
+                .exists()
         );
 
         let claude_after: Value =

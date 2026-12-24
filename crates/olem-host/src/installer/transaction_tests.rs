@@ -154,6 +154,7 @@ fn antigravity_rules_match_installed_tools_and_leave_hooks_alone() {
                 ("`run_command`", "olem_explore", "queries"),
                 ("read_file", "olem_explore", "outline_paths"),
                 ("git diff", "olem_explore", r#"kind:"git""#),
+                ("svn diff", "olem_explore", r#"kind:"svn""#),
                 ("write_file", "olem_apply", "{path,create}"),
                 ("edit_file", "olem_apply", "replacement"),
                 ("run_command", "olem_verify", "commands"),

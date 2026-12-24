@@ -32,6 +32,7 @@ encoding_rs = "0.8"
 grep-matcher = "0.1"
 grep-regex = "0.1"
 ignore = "0.4"
+jsonc-parser = { version = "0.34.2", features = ["serde_json"] }
 libc = "0.2"
 memchr = "2.7"
 rayon = "1.10"

@@ -1,5 +1,6 @@
 mod gain;
-use olem_cli::{doctor, projects, statistics::standalone_bash_command, update};
+mod integrations;
+use olem_cli::{doctor, migration, projects, statistics::standalone_bash_command, update};
 mod setup_ui;
 #[cfg(test)]
 #[path = "../../test-support/cache.rs"]
@@ -18,9 +19,8 @@ use olem_graph::{build_l0_map_fast, compute_worktree_l0_stamp};
 use olem_host::{
     ConflictSeverity, DaemonClient, DaemonServer, GlobalHostPaths, InstallOptions, OlemEngine,
     detect_host_statuses, detect_workspace_host_statuses, disable_hard_conflicts,
-    ensure_permanent_global_binary, find_olem_in_path, install_agy, install_claude, install_codex,
-    install_dsh, install_dsh_with_profile, install_pi, is_ephemeral_exec_path,
-    run_stdio_mcp_global_with_options, run_stdio_mcp_with_options, scan_host_conflicts,
+    find_olem_in_path, install_agy, install_claude, install_codex, install_dsh,
+    install_dsh_with_profile, install_pi, run_stdio_mcp_with_options, scan_host_conflicts,
     uninstall_agy, uninstall_agy_global, uninstall_claude, uninstall_claude_global,
     uninstall_codex, uninstall_codex_global, uninstall_dsh_global, uninstall_pi,
     uninstall_pi_global,
@@ -89,11 +89,20 @@ enum HookEvent {
     PreCompact,
 }
 
+fn mcp_host_choices() -> impl TypedValueParser<Value = HostKind> {
+    choices(
+        ["auto"]
+            .into_iter()
+            .chain(HOSTS)
+            .chain(["codebuddy", "kimi", "qoder", "custom"]),
+    )
+}
+
 fn hook_host(name: &str) -> Result<HostKind, ChoiceError> {
-    if name == "antigravity" {
-        Ok(HostKind::Agy)
-    } else {
-        parse_choice(name)
+    match name {
+        "antigravity" => Ok(HostKind::Agy),
+        "custom" => Err(serde::de::Error::custom("custom supports MCP only")),
+        _ => parse_choice(name),
     }
 }
 
@@ -113,40 +122,8 @@ struct PolicyArgs {
     no_rewrite: bool,
 }
 
-fn select_hosts(
-    hosts: Vec<HostKind>,
-    all: bool,
-    statuses: &[olem_host::DetectedHostInfo],
-    interactive: bool,
-    action: setup_ui::PromptActionMode,
-    subtitle: &str,
-) -> Result<Option<Vec<HostKind>>> {
-    if !hosts.is_empty() {
-        let mut selected = Vec::new();
-        for host in hosts {
-            if !selected.contains(&host) {
-                selected.push(host);
-            }
-        }
-        return Ok(Some(selected));
-    }
-    let ids = if interactive && !all {
-        match setup_ui::prompt_host_selection(statuses, subtitle, action)? {
-            setup_ui::PromptOutcome::Cancelled => return Ok(None),
-            setup_ui::PromptOutcome::Confirmed(ids) => ids,
-        }
-    } else {
-        statuses
-            .iter()
-            .filter(|h| all || action.preselect(h))
-            .map(|h| h.id)
-            .collect()
-    };
-    let selected = ids
-        .into_iter()
-        .map(parse_choice)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(selected))
+fn setup_hosts() -> impl TypedValueParser<Value = HostKind> {
+    choices(HOSTS.into_iter().chain(installer::clients::PRODUCTS))
 }
 
 impl PolicyArgs {
@@ -183,23 +160,7 @@ impl PolicyArgs {
         let mut policy = if let Some(saved) = saved {
             saved.policy
         } else if let Some(previous) = previous {
-            // 单独注册 MCP 不代表用户已启用 Bash 改写。
-            let rewrite = match host {
-                HostKind::Claude => installer::has_claude_bash_hook(dir, claude_mcp)?,
-                HostKind::Pi => installer::is_managed_pi_extension(&dir.join("extensions/olem.ts")),
-                _ => false,
-            };
-            let standalone = matches!(host, HostKind::Claude | HostKind::Pi)
-                && !rewrite
-                && previous.configured_version.is_none();
-            InstallPolicy {
-                rules: if standalone {
-                    RulePolicy::Prefer
-                } else {
-                    RulePolicy::Strict
-                },
-                rewrite,
-            }
+            installer::legacy_policy(host, dir, claude_mcp, previous.configured_version.is_some())?
         } else {
             InstallPolicy::default()
         };
@@ -247,8 +208,12 @@ enum Commands {
         direct: bool,
         #[arg(long, value_parser = installed_mode_choices(), default_value = "full")]
         mode: OlemMode,
-        #[arg(long, value_parser = choices::<HostKind>(["auto"].into_iter().chain(HOSTS)), default_value = "auto")]
+        /// CodeBuddy, Kimi, Qoder and custom clients require --global.
+        #[arg(long, value_parser = mcp_host_choices(), default_value = "auto")]
         host: HostKind,
+        /// Provide workflow guidance at initialize for CodeBuddy, Kimi or Qoder without hooks.
+        #[arg(long, requires = "global", value_parser = choices::<RulePolicy>(["strict", "prefer", "off"]))]
+        rules: Option<RulePolicy>,
     },
     /// Query status of the repository daemon (or a committed apply operation via `--op`).
     Status {
@@ -277,6 +242,12 @@ enum Commands {
         host: HostKind,
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Tool set for CodeBuddy, Kimi or Qoder SessionStart (default full).
+        #[arg(long, value_parser = choices::<OlemMode>(MODES))]
+        mode: Option<OlemMode>,
+        /// Workflow guidance for CodeBuddy, Kimi or Qoder SessionStart (default prefer).
+        #[arg(long, value_parser = choices::<RulePolicy>(["strict", "prefer", "off"]))]
+        rules: Option<RulePolicy>,
     },
     /// Background index & L0 cache prewarmer spawned asynchronously on cold repositories.
     Prewarm {
@@ -378,14 +349,27 @@ enum Commands {
         #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         var: Option<String>,
     },
+    /// Migrate outdated global Olem integrations without enabling new hosts.
+    Migrate {
+        /// Show which hosts would migrate without changing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Global onboarding: detects installed AI coding tools and lets you interactively select which hosts to configure.
     Setup {
-        /// Specific hosts to configure globally (comma-separated: agy,claude,codex,dsh,pi). Skips interactive prompt.
-        #[arg(long, value_parser = choices::<HostKind>(HOSTS), value_delimiter = ',')]
+        /// Configure specific hosts globally, separated by commas.
+        #[arg(long, value_parser = setup_hosts(), value_delimiter = ',')]
         host: Vec<HostKind>,
-        /// Configure all supported hosts (agy,claude,codex,dsh,pi) without prompting.
+        #[command(flatten)]
+        managed: integrations::ManagedArgs,
+        #[command(flatten)]
+        other: integrations::OtherArgs,
+        /// Configure every built-in host with a known global location.
         #[arg(long, default_value_t = false)]
         all: bool,
+        /// Invoked by the updater on the newly installed binary.
+        #[arg(long, hide = true, conflicts_with_all = ["host", "all", "custom", "print"])]
+        refresh_managed: bool,
         /// Non-interactive mode: auto-configure all detected hosts without prompting.
         #[arg(short = 'y', long, default_value_t = false)]
         yes: bool,
@@ -418,8 +402,13 @@ enum Commands {
     },
     /// Install Olem MCP config & managed rules into a host directory or globally (`--global`).
     Install {
-        #[arg(long, value_parser = choices::<HostKind>(HOSTS), default_value = "claude")]
+        #[arg(long, value_parser = setup_hosts(), default_value = "claude")]
         host: HostKind,
+        #[command(flatten)]
+        managed: integrations::ManagedArgs,
+        /// Return the installation plan as JSON.
+        #[arg(long)]
+        json: bool,
         /// Target repository directory for workspace-scoped install (defaults to `.` when `--global` is omitted).
         #[arg(long)]
         target_dir: Option<PathBuf>,
@@ -445,9 +434,18 @@ enum Commands {
     },
     /// Uninstall Olem managed entries from hosts (interactive selector when `--host` is omitted) while preserving user customizations.
     Uninstall {
-        /// Specific host(s) to uninstall (comma-separated: agy,claude,codex,dsh,pi). Opens interactive selector when omitted in a terminal.
-        #[arg(long, value_parser = choices::<HostKind>(HOSTS), value_delimiter = ',')]
+        /// Specific hosts to uninstall, separated by commas.
+        #[arg(long, value_parser = setup_hosts(), value_delimiter = ',')]
         host: Vec<HostKind>,
+        /// Remove a registered custom MCP host by ID.
+        #[arg(long, conflicts_with_all = ["host", "all", "target_dir", "dsh_profile", "dsh_home"])]
+        custom: Option<String>,
+        /// Remove the custom registration without changing the host's file.
+        #[arg(long, requires = "custom")]
+        forget: bool,
+        /// Remove registered CodeBuddy, Kimi, Qoder and custom MCP configurations.
+        #[arg(long, requires = "global", conflicts_with_all = ["all", "host", "custom", "target_dir", "dsh_profile", "dsh_home"])]
+        managed_only: bool,
         /// Uninstall from all supported hosts without prompting.
         #[arg(long, default_value_t = false)]
         all: bool,
@@ -589,6 +587,23 @@ fn main() -> Result<()> {
     olem_sandbox::mark_current_exe_as_worker_host();
     let cli = Cli::parse();
     let command = cli.command;
+    match &command {
+        Commands::Mcp {
+            root, global, host, ..
+        } => {
+            let workspace = (!global).then(|| {
+                discover_repo_fast(root.as_deref().unwrap_or(Path::new("."))).worktree_root
+            });
+            migration::on_start(workspace.as_deref().map(|root| (root, *host)));
+        }
+        Commands::Explore { .. }
+        | Commands::Apply { .. }
+        | Commands::Verify { .. }
+        | Commands::Status { .. }
+        | Commands::Exec { .. }
+        | Commands::ExecSlice { .. } => migration::on_start(None),
+        _ => {}
+    }
     if is_sync_command(&command) {
         return run_sync_command(command);
     }
@@ -616,6 +631,7 @@ fn is_sync_command(command: &Commands) -> bool {
         command,
         Commands::Hook { .. }
             | Commands::ExecSlice { .. }
+            | Commands::Migrate { .. }
             | Commands::Setup { .. }
             | Commands::Install { .. }
             | Commands::Uninstall { .. }
@@ -633,10 +649,14 @@ fn uses_current_thread_runtime(command: &Commands) -> bool {
 
 fn run_sync_command(command: Commands) -> Result<()> {
     match command {
-        Commands::Hook { event, host, root } => {
-            run_sync_hook(event, host, root.as_deref())?;
-            Ok(())
-        }
+        Commands::Migrate { dry_run } => migration::migrate(None, dry_run),
+        Commands::Hook {
+            event,
+            host,
+            root,
+            mode,
+            rules,
+        } => run_sync_hook(event, host, root.as_deref(), mode, rules),
         Commands::ExecSlice {
             root,
             path,
@@ -656,6 +676,9 @@ fn run_sync_command(command: Commands) -> Result<()> {
         }
         Commands::Setup {
             host,
+            managed,
+            mut other,
+            refresh_managed,
             all,
             yes,
             mode,
@@ -667,48 +690,61 @@ fn run_sync_command(command: Commands) -> Result<()> {
             dry_run,
             json: as_json,
         } => {
-            let bin = match binary {
-                Some(b) => b,
-                None => std::env::current_exe().context("cannot determine current olem binary")?,
-            };
+            let olem_mode = mode.unwrap_or_default();
+            anyhow::ensure!(
+                other.custom.is_some() || other.config.is_none(),
+                "--config requires --custom"
+            );
+            if let Some(what) = other.print {
+                return other.print_content(what, binary.as_deref(), olem_mode, &policy);
+            }
+            anyhow::ensure!(
+                other.custom.is_some() || (other.format.is_none() && other.mcp_path.is_none()),
+                "--format and --mcp-path require --custom or --print mcp"
+            );
+            managed.validate(&host, other.custom.as_deref(), all, &policy)?;
             let gpaths = global_paths(dsh_home)?;
-            let olem_mode: OlemMode = mode.unwrap_or_default();
             let host_statuses = detect_host_statuses(&gpaths);
-
-            let interactive = !yes && !as_json && setup_ui::is_interactive_setup_terminal();
-            let Some(selected_hosts) = select_hosts(
-                host,
+            let interactive = !yes
+                && !as_json
+                && !refresh_managed
+                && !all
+                && host.is_empty()
+                && other.custom.is_none()
+                && setup_ui::is_interactive_setup_terminal();
+            let request = integrations::Request {
+                hosts: host,
+                custom: other.custom.as_deref(),
                 all,
-                &host_statuses,
+                managed_only: refresh_managed,
                 interactive,
-                setup_ui::PromptActionMode::Install,
-                olem_mode.as_str(),
-            )?
+                action: setup_ui::PromptActionMode::Install,
+            };
+            let Some(mut selection) =
+                request.select(Some(&gpaths), &host_statuses, olem_mode.as_str())?
             else {
                 return Ok(());
             };
-            if selected_hosts.is_empty() {
+            if selection.other {
+                if !setup_ui::prompt_other(&mut other)? {
+                    return Ok(());
+                }
+                if let Some(what) = other.print {
+                    return other.print_content(what, binary.as_deref(), olem_mode, &policy);
+                }
+                if let Some(key) = &other.custom {
+                    selection.ids.push(installer::managed::custom_id(key)?);
+                }
+            }
+            let selected_hosts = &selection.hosts;
+            if !as_json {
+                for note in &selection.notes {
+                    eprintln!("  [note] {note}");
+                }
+            }
+            if selected_hosts.is_empty() && selection.ids.is_empty() {
                 if interactive {
-                    if is_ephemeral_exec_path(&bin) || find_olem_in_path().is_none() {
-                        let (resolved, act, warnings) =
-                            ensure_permanent_global_binary(&bin, &gpaths, dry_run)?;
-                        if act.is_some() {
-                            println!(
-                                "Staged Olem v{} binary at {}",
-                                env!("CARGO_PKG_VERSION"),
-                                resolved.display()
-                            );
-                        }
-                        for w in warnings {
-                            eprintln!("  [note] {w}");
-                        }
-                    }
-                    let prefix = if cfg!(windows) && find_olem_in_path().is_none() {
-                        "Open a new terminal (CMD / PowerShell), then run"
-                    } else {
-                        "Run"
-                    };
-                    println!("{prefix} `olem setup` anytime to configure AI coding hosts.");
+                    println!("Run `olem setup` anytime to configure AI coding hosts.");
                 } else {
                     if as_json {
                         println!(
@@ -721,23 +757,29 @@ fn run_sync_command(command: Commands) -> Result<()> {
                                 "detected_hosts": [],
                                 "reports": [],
                                 "skipped": true,
-                                "message": "No supported AI coding hosts detected. Pass --host agy,claude,codex,dsh,pi or --all to configure explicitly.",
+                                "notes": selection.notes,
+                                "message": "No supported AI coding hosts detected. Choose --host, --custom, or --all.",
                             }))?
                         );
                     } else {
                         println!(
-                            "No supported AI coding tools were detected on this machine (checked: agy, claude, codex, dsh, pi)."
+                            "No supported AI coding tools with a known configuration file were detected."
                         );
                         println!(
-                            "Run `olem setup` in an interactive terminal to select tools, or pass `--host agy,claude,codex,dsh,pi` / `--all`."
+                            "Run `olem setup` interactively, or choose --host, --custom or --all."
                         );
                     }
                 }
                 return Ok(());
             }
 
+            let bin = match binary {
+                Some(b) => b,
+                None => std::env::current_exe().context("cannot determine current olem binary")?,
+            };
+            let changes = selection.changes(&managed, &other, &policy, mode)?;
             let mut planned = Vec::new();
-            for &host in &selected_hosts {
+            for &host in selected_hosts {
                 let (mode, policy) = policy.resolve(
                     host,
                     &gpaths.config_dir(host.as_str()),
@@ -747,11 +789,12 @@ fn run_sync_command(command: Commands) -> Result<()> {
                 )?;
                 planned.push((host, mode, policy));
             }
-            let setup = installer::GlobalSetup::prepare(&gpaths, &bin, dry_run)?;
+            let (setup, plan) = selection.prepare(&gpaths, &bin, dry_run, &changes)?;
             let mut reports = Vec::new();
             for (host, mode, policy) in planned {
                 reports.push(setup.install(host, mode, policy, dsh_profile.as_deref())?);
             }
+            integrations::finish(plan.as_ref(), &mut reports, dry_run, Some(&setup))?;
             let modes_consistent = reports.iter().all(|r| r.mode == reports[0].mode);
             let mode_label = if modes_consistent {
                 reports
@@ -761,14 +804,18 @@ fn run_sync_command(command: Commands) -> Result<()> {
                 "mixed"
             };
 
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let detected_hard_conflicts: Vec<_> = scan_host_conflicts(&gpaths, &cwd)
-                .into_iter()
-                .filter(|c| {
-                    c.severity == ConflictSeverity::HardConflict
-                        && selected_hosts.iter().any(|h| h.as_str() == c.host)
-                })
-                .collect();
+            let detected_hard_conflicts = if selected_hosts.is_empty() {
+                Vec::new()
+            } else {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                scan_host_conflicts(&gpaths, &cwd)
+                    .into_iter()
+                    .filter(|c| {
+                        c.severity == ConflictSeverity::HardConflict
+                            && selected_hosts.iter().any(|h| h.as_str() == c.host)
+                    })
+                    .collect()
+            };
             let conflict_actions = if disable_conflicts {
                 disable_hard_conflicts(&detected_hard_conflicts, dry_run)?
             } else if !yes
@@ -785,15 +832,19 @@ fn run_sync_command(command: Commands) -> Result<()> {
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "scope": "global",
-                        "mode": mode_label,
-                        "dry_run": dry_run,
-                        "reports": reports,
-                        "detected_hard_conflicts": detected_hard_conflicts,
-                        "conflict_actions": conflict_actions,
-                    }))?
+                    serde_json::to_string_pretty(&integrations::report_json(
+                        json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "scope": "global",
+                            "mode": mode_label,
+                            "dry_run": dry_run,
+                            "reports": reports,
+                            "detected_hard_conflicts": detected_hard_conflicts,
+                            "conflict_actions": conflict_actions,
+                            "notes": selection.notes,
+                        }),
+                        plan.as_ref()
+                    ))?
                 );
             } else {
                 println!(
@@ -806,7 +857,11 @@ fn run_sync_command(command: Commands) -> Result<()> {
                 for rep in &reports {
                     println!("  [OK] {} ({} file action(s))", rep.host, rep.actions.len());
                     for act in &rep.actions {
-                        println!("       - {}", act.path.display());
+                        if selection.ids.contains(&rep.host) {
+                            println!("       - {} ({})", act.path.display(), act.action);
+                        } else {
+                            println!("       - {}", act.path.display());
+                        }
                     }
                     for w in &rep.warnings {
                         if printed_warnings.insert(w.clone()) {
@@ -876,6 +931,8 @@ fn run_sync_command(command: Commands) -> Result<()> {
         }
         Commands::Install {
             host,
+            managed,
+            json,
             target_dir,
             global,
             repo_root,
@@ -886,6 +943,30 @@ fn run_sync_command(command: Commands) -> Result<()> {
             dsh_home,
             dry_run,
         } => {
+            if integrations::product(host) {
+                anyhow::ensure!(
+                    global && target_dir.is_none() && repo_root.is_none(),
+                    "{} requires --global without --target-dir or --repo-root",
+                    host.as_str()
+                );
+                return run_sync_command(Commands::Setup {
+                    host: vec![host],
+                    managed,
+                    other: Default::default(),
+                    all: false,
+                    yes: true,
+                    refresh_managed: false,
+                    mode,
+                    policy,
+                    binary,
+                    dsh_profile,
+                    dsh_home,
+                    disable_conflicts: false,
+                    dry_run,
+                    json,
+                });
+            }
+            managed.validate(&[host], None, false, &policy)?;
             let bin = match binary {
                 Some(b) => b,
                 None => std::env::current_exe().context("cannot determine current olem binary")?,
@@ -936,6 +1017,9 @@ fn run_sync_command(command: Commands) -> Result<()> {
                         None => install_dsh(&opts)?,
                     },
                     HostKind::Pi => install_pi(&opts)?,
+                    HostKind::CodeBuddy | HostKind::Kimi | HostKind::Qoder | HostKind::Custom => {
+                        anyhow::bail!("{} only supports global setup", host.as_str())
+                    }
                     HostKind::Auto => anyhow::bail!("installation requires an explicit host"),
                 };
                 if !dry_run {
@@ -955,6 +1039,9 @@ fn run_sync_command(command: Commands) -> Result<()> {
         }
         Commands::Uninstall {
             host,
+            custom,
+            forget,
+            managed_only,
             all,
             yes,
             target_dir,
@@ -964,6 +1051,10 @@ fn run_sync_command(command: Commands) -> Result<()> {
             dry_run,
             json: as_json,
         } => {
+            anyhow::ensure!(
+                target_dir.is_none() || !host.iter().copied().any(integrations::product),
+                "CodeBuddy, Kimi and Qoder require --global without --target-dir"
+            );
             let global_paths = (global || target_dir.is_none())
                 .then(|| global_paths(dsh_home.clone()))
                 .transpose()?;
@@ -973,19 +1064,25 @@ fn run_sync_command(command: Commands) -> Result<()> {
                 None => ("workspace", detect_workspace_host_statuses(ws)),
             };
 
-            let interactive = !yes && !as_json && setup_ui::is_interactive_setup_terminal();
-            let Some(selected_hosts) = select_hosts(
-                host,
+            let interactive =
+                !yes && !as_json && !managed_only && setup_ui::is_interactive_setup_terminal();
+            let request = integrations::Request {
+                hosts: host,
+                custom: custom.as_deref(),
                 all,
-                &host_statuses,
+                managed_only,
                 interactive,
-                setup_ui::PromptActionMode::Uninstall,
+                action: setup_ui::PromptActionMode::Uninstall,
+            };
+            let Some(selection) = request.select(
+                global_paths.as_ref(),
+                &host_statuses,
                 &format!("scope={scope}"),
             )?
             else {
                 return Ok(());
             };
-            if selected_hosts.is_empty() {
+            if selection.hosts.is_empty() && selection.ids.is_empty() {
                 if !interactive {
                     if as_json {
                         println!(
@@ -1009,8 +1106,17 @@ fn run_sync_command(command: Commands) -> Result<()> {
                 return Ok(());
             }
 
+            let changes: Vec<_> = selection
+                .ids
+                .iter()
+                .map(|id| installer::managed::Operation::Remove {
+                    id: id.clone(),
+                    forget,
+                })
+                .collect();
+            let plan = selection.plan(Path::new(""), &changes)?;
             let mut reports = Vec::new();
-            for host in selected_hosts {
+            for host in selection.hosts {
                 let report = match (host, &global_paths) {
                     (HostKind::Claude, Some(paths)) => uninstall_claude_global(paths, dry_run)?,
                     (HostKind::Codex, Some(paths)) => uninstall_codex_global(paths, dry_run)?,
@@ -1023,6 +1129,12 @@ fn run_sync_command(command: Commands) -> Result<()> {
                     (HostKind::Codex, None) => uninstall_codex(ws, dry_run)?,
                     (HostKind::Agy, None) => uninstall_agy(ws, dry_run)?,
                     (HostKind::Pi, None) => uninstall_pi(ws, dry_run)?,
+                    (
+                        HostKind::CodeBuddy | HostKind::Kimi | HostKind::Qoder | HostKind::Custom,
+                        _,
+                    ) => {
+                        anyhow::bail!("{} only supports global setup", host.as_str())
+                    }
                     (HostKind::Auto, _) => {
                         anyhow::bail!("uninstallation requires an explicit host")
                     }
@@ -1041,15 +1153,19 @@ fn run_sync_command(command: Commands) -> Result<()> {
                 reports.push(report);
             }
 
+            integrations::finish(plan.as_ref(), &mut reports, dry_run, None)?;
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "scope": scope,
-                        "dry_run": dry_run,
-                        "reports": reports,
-                    }))?
+                    serde_json::to_string_pretty(&integrations::report_json(
+                        json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "scope": scope,
+                            "dry_run": dry_run,
+                            "reports": reports,
+                        }),
+                        plan.as_ref()
+                    ))?
                 );
             } else {
                 println!(
@@ -1059,6 +1175,9 @@ fn run_sync_command(command: Commands) -> Result<()> {
                     dry_run
                 );
                 for rep in &reports {
+                    for note in &rep.warnings {
+                        eprintln!("  [note] {note}");
+                    }
                     if rep.actions.is_empty() {
                         println!("  [--] {} (no Olem entries found)", rep.host);
                     } else {
@@ -1102,7 +1221,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
                 check_only: check,
                 force,
                 no_refresh,
-                mode_override: mode.map(|m| m.as_str().to_string()),
+                mode_override: mode,
                 dry_run,
                 json: as_json,
             };
@@ -1438,6 +1557,7 @@ async fn async_main(command: Commands) -> Result<()> {
             direct,
             mode,
             host,
+            rules,
         } => {
             let exe = std::env::current_exe().ok();
             if global {
@@ -1448,13 +1568,14 @@ async fn async_main(command: Commands) -> Result<()> {
                         false,
                     ),
                 };
-                run_stdio_mcp_global_with_options(
+                olem_host::mcp::run_stdio_mcp_global_with_rules(
                     &default_dir,
                     explicit_default_root,
                     direct,
                     exe.as_deref(),
                     mode,
                     host,
+                    rules,
                 )
                 .await?;
             } else {
@@ -1599,6 +1720,7 @@ async fn async_main(command: Commands) -> Result<()> {
         }
         Commands::Hook { .. }
         | Commands::ExecSlice { .. }
+        | Commands::Migrate { .. }
         | Commands::Setup { .. }
         | Commands::Install { .. }
         | Commands::Uninstall { .. }
@@ -2359,6 +2481,9 @@ fn hook_context(host: HostKind, event: &str, message: String, restart: bool) -> 
     if host == HostKind::Agy {
         return json!({"injectSteps": [{"systemMessage": {"systemMessage": message}}]});
     }
+    if host == HostKind::Kimi {
+        return json!({"hookSpecificOutput": {"additionalContext": message}});
+    }
     let mut output = json!({"hookSpecificOutput": {
         "hookEventName": event,
         "additionalContext": message,
@@ -2396,9 +2521,25 @@ fn hook_bash(host: HostKind, root: &Path, payload: &Value) -> Result<Option<Valu
     ))
 }
 
-fn run_sync_hook(event: HookEvent, mut host: HostKind, explicit_root: Option<&Path>) -> Result<()> {
+fn run_sync_hook(
+    event: HookEvent,
+    mut host: HostKind,
+    explicit_root: Option<&Path>,
+    mode: Option<OlemMode>,
+    rules: Option<RulePolicy>,
+) -> Result<()> {
     use HookEvent::*;
 
+    let unbound = matches!(host, HostKind::CodeBuddy | HostKind::Kimi | HostKind::Qoder);
+    anyhow::ensure!(
+        !unbound || matches!(event, SessionStart | PreCompact),
+        "--host {} only supports session-start and pre-compact",
+        host.as_str()
+    );
+    anyhow::ensure!(
+        (mode.is_none() && rules.is_none()) || (unbound && event == SessionStart),
+        "hook --mode and --rules require session-start with --host codebuddy, kimi or qoder"
+    );
     let payload = match hook_payload() {
         Ok(value) => value,
         Err(error) => {
@@ -2407,6 +2548,52 @@ fn run_sync_hook(event: HookEvent, mut host: HostKind, explicit_root: Option<&Pa
             return Ok(());
         }
     };
+    if unbound {
+        // These hook session IDs have no verified counterpart on MCP tool calls.
+        // PreCompact has no saved reads to reset. Resume must never look up a digest.
+        if event == PreCompact {
+            println!("{{}}");
+            return Ok(());
+        }
+        if let Some(name) = payload.get("hook_event_name") {
+            anyhow::ensure!(name == "SessionStart", "expected a SessionStart payload");
+        }
+        let root = explicit_root
+            .map(Path::to_owned)
+            .or_else(|| {
+                payload["cwd"]
+                    .as_str()
+                    .and_then(olem_proto::parse_file_uri_or_path)
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let probe = discover_repo_fast(&root);
+        let (mut rendered, pending) = if explicit_root.is_none()
+            && !probe.is_git_repo
+            && (olem_proto::is_user_home_dir(&probe.worktree_root)
+                || probe.worktree_root.parent().is_none())
+        {
+            (String::new(), None)
+        } else {
+            let (mut map, _, pending) = read_or_build_l0_with_deferred_prewarm(&root);
+            map.push('\n');
+            map.push_str(olem_host::mcp::EXPLORE_QUERY_HINT);
+            (map, pending)
+        };
+        let guidance = installer::workflow(
+            host.as_str(),
+            mode.unwrap_or_default(),
+            rules.unwrap_or(RulePolicy::Prefer),
+            true,
+        );
+        if !guidance.is_empty() {
+            if !rendered.is_empty() {
+                rendered.push('\n');
+            }
+            rendered.push_str(&guidance);
+        }
+        migration::on_start(None);
+        return emit_session_start(host, rendered, false, pending);
+    }
     if host == HostKind::Auto {
         host = if ["workspacePaths", "lastUserInput", "invocationNum"]
             .iter()
@@ -2523,6 +2710,7 @@ fn run_sync_hook(event: HookEvent, mut host: HostKind, explicit_root: Option<&Pa
     if explicit_root.is_none() {
         let probe = discover_repo_fast(&target_root);
         if !probe.is_git_repo && olem_proto::is_user_home_dir(&probe.worktree_root) {
+            migration::on_start(None);
             println!("{{}}");
             return Ok(());
         }
@@ -2532,6 +2720,7 @@ fn run_sync_hook(event: HookEvent, mut host: HostKind, explicit_root: Option<&Pa
     // Otherwise run < 6 ms fast scan, flush JSON to stdout, and spawn detached `olem prewarm`.
     let (mut rendered, repo_fast, pending_prewarm) =
         read_or_build_l0_with_deferred_prewarm(&target_root);
+    migration::on_start(Some((&repo_fast.worktree_root, host)));
     // Some hosts expose the tool schema but omit MCP initialize.instructions.
     rendered.push('\n');
     rendered.push_str(olem_host::mcp::EXPLORE_QUERY_HINT);
@@ -2577,6 +2766,19 @@ fn run_sync_hook(event: HookEvent, mut host: HostKind, explicit_root: Option<&Pa
         }
     }
 
+    emit_session_start(host, rendered, restart_mcp, pending_prewarm)
+}
+
+fn emit_session_start(
+    host: HostKind,
+    rendered: String,
+    restart_mcp: bool,
+    pending_prewarm: Option<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    if rendered.is_empty() {
+        println!("{{}}");
+        return Ok(());
+    }
     println!(
         "{}",
         hook_context(host, "SessionStart", rendered, restart_mcp)
@@ -3320,6 +3522,9 @@ mod tests {
             },
             Commands::Setup {
                 host: vec![],
+                managed: Default::default(),
+                other: Default::default(),
+                refresh_managed: false,
                 all: false,
                 yes: false,
                 mode: Some(OlemMode::Full),
@@ -3333,6 +3538,8 @@ mod tests {
             },
             Commands::Install {
                 host: HostKind::Claude,
+                managed: Default::default(),
+                json: false,
                 target_dir: None,
                 global: false,
                 repo_root: None,
@@ -3345,6 +3552,9 @@ mod tests {
             },
             Commands::Uninstall {
                 host: vec![HostKind::Claude],
+                custom: None,
+                forget: false,
+                managed_only: false,
                 all: false,
                 yes: false,
                 target_dir: None,

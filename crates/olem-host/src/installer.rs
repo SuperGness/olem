@@ -7,12 +7,17 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+pub mod clients;
 #[cfg(test)]
 mod hook_tests;
 mod hooks;
+pub mod managed;
+pub mod mcp_config;
+pub mod migration;
 mod policy;
 pub use policy::{
-    Installation, effective_installation, installation, workflow, workspace_config_dir,
+    Installation, effective_installation, installation, legacy_policy, workflow,
+    workspace_config_dir,
 };
 mod transaction;
 #[cfg(test)]
@@ -100,14 +105,14 @@ pub struct InstallOptions {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePlanAction {
     pub path: PathBuf,
     pub action: String,
     pub applied: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallReport {
     pub host: String,
     pub mode: OlemMode,
@@ -227,10 +232,13 @@ pub fn extract_managed_block_mode(content: &str) -> Option<String> {
     heading_mode(managed_heading(content)?)
 }
 
-fn installed_mode(value: &str) -> Option<&'static str> {
+fn parse_mode(value: &str) -> Result<OlemMode> {
     use serde::de::value::{Error, StrDeserializer};
-    let mode = OlemMode::deserialize(StrDeserializer::<Error>::new(value)).ok()?;
-    Some(mode.as_str())
+    OlemMode::deserialize(StrDeserializer::<Error>::new(value)).context("invalid Olem MCP mode")
+}
+
+fn installed_mode(value: &str) -> Option<&'static str> {
+    parse_mode(value).ok().map(|mode| mode.as_str())
 }
 
 fn heading_mode(h: &str) -> Option<String> {
@@ -259,14 +267,14 @@ fn agy_plugin_manifest_json() -> Result<String> {
             "name": "olem",
             "displayName": "Olem",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Cross-host AI coding acceleration & deterministic verification engine: AST/lexical batched exploration, 2-hop impact & Git co-change analysis, syntax-gated atomic edits, and isolated CoW snapshot verification.",
+            "description": "Cross-host AI coding acceleration & deterministic verification engine: AST/lexical batched exploration, 2-hop impact & Git/SVN co-change analysis, syntax-gated atomic edits, and isolated CoW snapshot verification.",
             "logo": "assets/logo.svg",
             "author": { "name": "SuperGness", "url": "https://github.com/SuperGness" },
             "homepage": "https://github.com/SuperGness/olem",
             "repository": "https://github.com/SuperGness/olem",
             "suggestedPrompts": [
                 "Explore this repository's core modules and trace callers before refactoring",
-                "Analyze cross-file impact and historical Git co-changes for a target symbol",
+                "Analyze cross-file impact and historical Git or SVN co-changes for a target symbol",
                 "Apply multi-file AST-gated edits and verify affected tests in an isolated snapshot"
             ]
         }))?
@@ -278,7 +286,7 @@ const PREFER_REPO_GUIDANCE: &str =
 const STRICT_REPO_GUIDANCE: &str =
     "Use Olem for all supported repo work, even after shell steps like `npm install`.";
 const PREFER_FALLBACK: &str = "Follow project instructions. Use native tools for independent checks or when Olem is unavailable or unsuitable.";
-const SEARCH_HINT: &str = r#"Batch `queries` for `rg` (`kind:"lexical"` or `kind:"regex"`), `rg --files` (`kind:"files"`) and `git diff` (`kind:"git"`)."#;
+const SEARCH_HINT: &str = r#"Batch `queries` for `rg` (`kind:"lexical"` or `kind:"regex"`), `rg --files` (`kind:"files"`), `git diff` (`kind:"git"`) or `svn diff` (`kind:"svn"`)."#;
 const READ_HINT: &str = "Batch `read_files` (`Get-Content`, `cat`, `sed`) for missing ranges like `a.ts:1-80` and `outline_paths` for file structure.";
 const SHORT_EDIT_HINT: &str = "1-3L: `{path,target,replacement}` or `{path,blocks:[{target,replacement},...]}` (`rev` optional)";
 
@@ -342,7 +350,7 @@ fn namespaced_workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bo
     let extra = match mode {
         OlemMode::Lite => "",
         OlemMode::Full => {
-            "\n- Use `mcp__olem__olem_impact` to trace callers before changing shared APIs or schemas. Reuse attached slices and review `Git Co-Changes` for schema changes. Use `mcp__olem__olem_code_mode` for scripted queries (synchronous TypeScript)."
+            "\n- Use `mcp__olem__olem_impact` to trace callers before changing shared APIs or schemas. Reuse attached slices and review Git or SVN co-changes for schema changes. Use `mcp__olem__olem_code_mode` for scripted queries (synchronous TypeScript)."
         }
     };
     let budget = if host == "dsh" {
@@ -391,7 +399,7 @@ fn agy_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
         ("", "")
     } else {
         (
-            "\n- Before changing a shared signature, export or schema, trace callers with `mcp_olem_olem_olem_impact` (`symbols`, `paths`). Skip this step for body-only fixes. Check dynamic uses before removal and review `Git Co-Changes` for schema changes.",
+            "\n- Before changing a shared signature, export or schema, trace callers with `mcp_olem_olem_olem_impact` (`symbols`, `paths`). Skip this step for body-only fixes. Check dynamic uses before removal and review Git or SVN co-changes for schema changes.",
             "\n- Optional scripted queries use `olem_code_mode` via `call_mcp_tool` (sync TypeScript).",
         )
     };
@@ -1675,6 +1683,15 @@ impl<'a> GlobalSetup<'a> {
         })
     }
 
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    pub fn include_staging(&self, report: &mut InstallReport) {
+        report.actions.extend(self.staged.iter().cloned());
+        report.warnings.extend(self.warnings.iter().cloned());
+    }
+
     pub fn install(
         &self,
         host: HostKind,
@@ -1683,10 +1700,9 @@ impl<'a> GlobalSetup<'a> {
         profile: Option<&str>,
     ) -> Result<InstallReport> {
         let paths = self.paths;
-        let cmd = &self.command;
+        let cmd = self.command();
         let mut result = HostPlan::new(host.as_str(), mode, self.dry_run);
-        result.report.actions.extend(self.staged.iter().cloned());
-        result.report.warnings.clone_from(&self.warnings);
+        self.include_staging(&mut result.report);
         match host {
             HostKind::Claude => install_claude_core(
                 &paths.claude_dir,
@@ -1709,6 +1725,12 @@ impl<'a> GlobalSetup<'a> {
             HostKind::Agy => install_agy_core(paths.config_dir("agy"), cmd, None, policy, result),
             HostKind::Pi => install_pi_core(&paths.pi_agent_dir, cmd, None, policy, result),
             HostKind::Dsh => install_dsh_profiles(paths, cmd, policy, profile, result),
+            HostKind::CodeBuddy | HostKind::Kimi | HostKind::Qoder | HostKind::Custom => {
+                anyhow::bail!(
+                    "{} requires a global client or a custom MCP target",
+                    host.as_str()
+                )
+            }
             HostKind::Auto => anyhow::bail!("global installation requires an explicit host"),
         }
     }
@@ -1756,13 +1778,12 @@ fn install_claude_core(
         }
         warnings.push("Olem Bash rewriting is disabled. Native output, including .env reads, is not automatically redacted.".into());
     }
-    let previous_mcp = json_child(&mut root_obj, "mcpServers", &mcp_file.path)?.insert(
-        "olem".into(),
-        json!({ "command": olem_cmd, "args": mcp_args, "alwaysLoad": true }),
-    );
-    let previous_cmd = previous_mcp
-        .as_ref()
-        .and_then(|mcp| mcp["command"].as_str());
+    let servers = json_child(&mut root_obj, "mcpServers", &mcp_file.path)?;
+    let service = json_child(servers, "olem", &mcp_file.path)?;
+    let previous_cmd = service.insert("command".into(), json!(olem_cmd));
+    service.insert("args".into(), json!(mcp_args));
+    service.insert("alwaysLoad".into(), json!(true));
+    let previous_cmd = previous_cmd.as_ref().and_then(Value::as_str);
     plan.write_json(
         mcp_file,
         &root_obj,
@@ -1923,6 +1944,10 @@ pub fn codex_config_has_olem(path: &Path) -> bool {
 
 pub fn codex_toml_extract_olem_cmd_args(raw: &str) -> Option<(String, Vec<String>)> {
     let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
+    codex_cmd_args(&doc)
+}
+
+fn codex_cmd_args(doc: &toml_edit::DocumentMut) -> Option<(String, Vec<String>)> {
     let olem = doc.get("mcp_servers")?.get("olem")?;
     let cmd = olem.get("command")?.as_str()?.to_string();
     let args = olem
@@ -2001,7 +2026,16 @@ impl HostPlan {
             )
         })?;
         let action = if let Some(server) = server {
-            servers.insert("olem", toml_edit::Item::Table(server));
+            if let Some(existing) = servers
+                .get_mut("olem")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                for (key, value) in server {
+                    existing.insert(&key, value);
+                }
+            } else {
+                servers.insert("olem", toml_edit::Item::Table(server));
+            }
             format!(
                 "upsert [mcp_servers.olem] in config.toml (mode={})",
                 self.report.mode.as_str()
@@ -2106,13 +2140,26 @@ fn install_agy_core(
         .iter()
         .map(|t| ((*t).to_string(), json!({ "eager": *t != "olem_code_mode" })))
         .collect();
-    let mcp_val = json!({ "mcpServers": { "olem": { "command": olem_cmd, "args": mcp_args, "tools": Value::Object(tools_map) } } });
-    let hooks_val = json!({
-        "olem-l0-map": {
-            "SessionStart": [{ "type": "command", "command": format_shell_hook_cmd(olem_cmd, "hook session-start --host agy"), "timeout": 5 }],
-            "PreInvocation": [{ "type": "command", "command": format_shell_hook_cmd(olem_cmd, "hook pre-invocation --host agy"), "timeout": 5 }]
-        }
-    });
+    let mcp_file = ConfigFile::read(mcp_path)?;
+    let mut mcp = read_json_object_or_empty(&mcp_file)?;
+    let servers = json_child(&mut mcp, "mcpServers", &mcp_file.path)?;
+    let service = json_child(servers, "olem", &mcp_file.path)?;
+    service.insert("command".into(), json!(olem_cmd));
+    service.insert("args".into(), json!(mcp_args));
+    service.insert("tools".into(), Value::Object(tools_map));
+    let hooks_file = ConfigFile::read(hooks_path)?;
+    let mut hooks = read_json_object_or_empty(&hooks_file)?;
+    let events = json_child(&mut hooks, "olem-l0-map", &hooks_file.path)?;
+    for (event, name) in [
+        ("SessionStart", "session-start"),
+        ("PreInvocation", "pre-invocation"),
+    ] {
+        let command = format_shell_hook_cmd(olem_cmd, &format!("hook {name} --host agy"));
+        events.insert(
+            event.into(),
+            json!([{ "type": "command", "command": command, "timeout": 5 }]),
+        );
+    }
     for (path, content, action) in [
         (
             manifest_path,
@@ -2124,19 +2171,19 @@ fn install_agy_core(
             OLEM_LOGO_SVG.to_string(),
             "write Antigravity assets/logo.svg".to_string(),
         ),
-        (
-            mcp_path,
-            format!("{}\n", serde_json::to_string_pretty(&mcp_val)?),
-            format!("write Antigravity mcp_config.json (mode={})", mode.as_str()),
-        ),
-        (
-            hooks_path,
-            format!("{}\n", serde_json::to_string_pretty(&hooks_val)?),
-            "write Antigravity hooks.json (SessionStart + PreInvocation)".to_string(),
-        ),
     ] {
         plan.write(ConfigFile::read(path)?, content, action)?;
     }
+    plan.write_json(
+        mcp_file,
+        &mcp,
+        format!("write Antigravity mcp_config.json (mode={})", mode.as_str()),
+    )?;
+    plan.write_json(
+        hooks_file,
+        &hooks,
+        "write Antigravity hooks.json (SessionStart + PreInvocation)",
+    )?;
     plan.save_installation(&plugin_dir, policy)?;
     plan_agy_rules(&mut plan, rules_path, policy.rules, is_global)?;
     plan.finish()

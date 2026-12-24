@@ -10,6 +10,7 @@ doctest = false
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+jsonc-parser.workspace = true
 olem-edit.workspace = true
 olem-firewall.workspace = true
 olem-graph.workspace = true

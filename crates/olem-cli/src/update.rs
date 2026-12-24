@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
-use olem_host::installer::install_checked_binary;
+use olem_host::installer::{install_checked_binary, managed::Inventory, migration};
 use olem_host::{GlobalHostPaths, detect_host_statuses, find_executable_in_path};
-use olem_proto::TempDirGuard;
+use olem_proto::{OlemMode, TempDirGuard};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::fmt;
@@ -22,7 +22,7 @@ pub struct UpdateOptions {
     pub check_only: bool,
     pub force: bool,
     pub no_refresh: bool,
-    pub mode_override: Option<String>,
+    pub mode_override: Option<OlemMode>,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -80,8 +80,8 @@ impl InstallOrigin {
     pub fn upgrade_hint(self) -> Option<&'static str> {
         match self {
             Self::Standalone => None,
-            Self::Homebrew => Some("brew upgrade olem && olem setup --yes"),
-            Self::Npm => Some("npm install -g @olemer/cli@latest && olem setup --yes"),
+            Self::Homebrew => Some("brew upgrade olem"),
+            Self::Npm => Some("npm install -g @olemer/cli@latest"),
             Self::Npx => Some("npx -y @olemer/cli@latest setup"),
             Self::CargoDevBuild => Some("cargo build --release -p olem-cli"),
         }
@@ -879,6 +879,35 @@ fn verify_staged_binary(staged_bin: &Path, expected: Option<&SemVer>) -> Result<
     Ok(parsed)
 }
 
+fn refresh_error(binary: &Path, args: &[&str], dry_run: bool) -> Option<String> {
+    if dry_run {
+        return None;
+    }
+    let mut cmd = Command::new(binary);
+    olem_proto::configure_no_window_std(&mut cmd, false);
+    if let Some(dir) = binary.parent() {
+        cmd.env("OLEM_INSTALL_DIR", dir);
+    }
+    match cmd
+        .arg("setup")
+        .args(args)
+        .arg("--binary")
+        .arg(binary)
+        .output()
+    {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Some(if stderr.trim().is_empty() {
+                format!("exit status {:?}", out.status.code())
+            } else {
+                stderr.trim().to_owned()
+            })
+        }
+        Err(err) => Some(err.to_string()),
+    }
+}
+
 fn refresh_configured_hosts(report: &mut UpdateReport, binary: &Path, opts: &UpdateOptions) {
     if opts.no_refresh {
         return;
@@ -892,45 +921,59 @@ fn refresh_configured_hosts(report: &mut UpdateReport, binary: &Path, opts: &Upd
             return;
         }
     };
-    for host in detect_host_statuses(&paths)
-        .into_iter()
-        .filter(|h| h.configured)
-    {
-        let mode = opts
-            .mode_override
-            .clone()
-            .or(host.configured_mode)
-            .unwrap_or_else(|| "full".into());
-        let error = if opts.dry_run {
-            None
-        } else {
-            let mut cmd = Command::new(binary);
-            olem_proto::configure_no_window_std(&mut cmd, false);
-            if let Some(dir) = binary.parent() {
-                cmd.env("OLEM_INSTALL_DIR", dir);
-            }
-            match cmd
-                .args(["setup", "--host", host.id, "--mode", &mode, "--binary"])
-                .arg(binary)
-                .output()
-            {
-                Ok(out) if out.status.success() => None,
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    Some(if stderr.trim().is_empty() {
-                        format!("exit status {:?}", out.status.code())
-                    } else {
-                        stderr.trim().to_owned()
-                    })
-                }
-                Err(err) => Some(err.to_string()),
+    // The replacement binary supplies the templates. Limit setup to the same
+    // managed installations and DSH profiles as a package-manager migration.
+    for host in migration::HOSTS {
+        let item = match migration::Candidate::detect(&paths, None, host, binary, None) {
+            Ok(Some(item)) => item,
+            Ok(None) => continue,
+            Err(err) => {
+                report.notes.push(format!("{}: {err:#}", host.as_str()));
+                continue;
             }
         };
+        let mode = opts.mode_override.unwrap_or(item.mode).as_str().to_owned();
+        let args = ["--host", host.as_str(), "--mode", &mode];
+        let error = if item.dsh_profiles.is_empty() {
+            refresh_error(binary, &args, opts.dry_run)
+        } else {
+            item.dsh_profiles.iter().find_map(|name| {
+                let mut args = args.to_vec();
+                args.extend(["--dsh-profile", name]);
+                refresh_error(binary, &args, opts.dry_run)
+            })
+        };
         report.refreshed_hosts.push(HostRefreshOutcome {
-            host: host.id.to_owned(),
+            host: host.as_str().to_owned(),
             mode,
             refreshed: !opts.dry_run && error.is_none(),
             error,
+        });
+    }
+    let inventory = match Inventory::load(&paths) {
+        Ok(inventory) => inventory,
+        Err(err) => {
+            report.notes.push(format!(
+                "Could not check global host registrations: {err:#}"
+            ));
+            return;
+        }
+    };
+    if inventory.targets().is_empty() {
+        return;
+    }
+    // The new binary owns the updated templates. Refresh all registered owners together.
+    let mut args = vec!["--refresh-managed", "--json"];
+    if let Some(mode) = opts.mode_override {
+        args.extend(["--mode", mode.as_str()]);
+    }
+    let error = refresh_error(binary, &args, opts.dry_run);
+    for (id, target) in inventory.targets() {
+        report.refreshed_hosts.push(HostRefreshOutcome {
+            host: id.clone(),
+            mode: opts.mode_override.unwrap_or(target.mode).as_str().into(),
+            refreshed: !opts.dry_run && error.is_none(),
+            error: error.clone(),
         });
     }
 }
@@ -947,6 +990,18 @@ fn outdated_host_notes(gpaths: &GlobalHostPaths, cur_ver: &str) -> Vec<String> {
                 h.id
             ));
         }
+    }
+    match Inventory::load(gpaths) {
+        Ok(inventory) => {
+            for (id, target) in inventory.targets() {
+                if target.version != cur_ver {
+                    notes.push(format!("Host {id} was configured with Olem v{} (binary is v{cur_ver}). Run `olem setup` to refresh it.", target.version));
+                }
+            }
+        }
+        Err(err) => notes.push(format!(
+            "Could not check global host registrations: {err:#}"
+        )),
     }
     notes
 }
@@ -1032,7 +1087,12 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
                         binary.display()
                     ));
                 }
-            } else {
+            }
+            if !opts.check_only && !opts.no_refresh && !opts.dry_run {
+                let migration = crate::migration::run(&binary, None, opts.mode_override, false)?;
+                report.refreshed_hosts = migration.refreshed;
+                report.notes.extend(migration.issues);
+            } else if !managed {
                 report.notes = match GlobalHostPaths::from_env() {
                     Ok(paths) => outdated_host_notes(&paths, &report.current_version),
                     Err(err) => vec![format!("Could not check host configuration: {err:#}")],
@@ -1120,6 +1180,9 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
         report
             .notes
             .push(format!("Verified local archive {}", archive.display()));
+        if opts.dry_run && !opts.check_only {
+            refresh_configured_hosts(&mut report, &binary, opts);
+        }
     } else {
         refresh_configured_hosts(&mut report, &binary, opts);
         report.notes.push("Running MCP sessions and daemons will auto-retire and pick up the new binary on next use.".into());
@@ -1211,24 +1274,24 @@ pub fn render_update_terminal(r: &UpdateReport) -> String {
             if let Some(ref sha) = r.sha256 {
                 out.push_str(&format!("  SHA-256: {sha}\n"));
             }
-            if !r.refreshed_hosts.is_empty() {
-                out.push_str("  Refreshed configured host(s):\n");
-                for h in &r.refreshed_hosts {
-                    if h.refreshed {
-                        out.push_str(&format!("    [OK] {} (mode={})\n", h.host, h.mode));
-                    } else {
-                        out.push_str(&format!(
-                            "    [WARN] {} (mode={}): {}\n",
-                            h.host,
-                            h.mode,
-                            h.error.as_deref().unwrap_or("failed")
-                        ));
-                    }
-                }
-            }
         }
         other => {
             out.push_str(&format!("Olem update status: {other}\n"));
+        }
+    }
+    if r.status != "dry_run" && !r.refreshed_hosts.is_empty() {
+        out.push_str("  Refreshed configured host(s):\n");
+        for h in &r.refreshed_hosts {
+            if h.refreshed {
+                out.push_str(&format!("    [OK] {} (mode={})\n", h.host, h.mode));
+            } else {
+                out.push_str(&format!(
+                    "    [WARN] {} (mode={}): {}\n",
+                    h.host,
+                    h.mode,
+                    h.error.as_deref().unwrap_or("failed")
+                ));
+            }
         }
     }
     for note in &r.notes {

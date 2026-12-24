@@ -49,7 +49,7 @@ verify FAILED: `cargo test --lib` exit=101 (0.5s)
 
 ## 设计定位
 
-Olem 使用 Rust 2024 开发，通过一个原生可执行文件为 Claude Code、Codex CLI、Google Antigravity、DeepSeek Harness (`dsh`) 和 Pi Coding Agent 提供 5 个 MCP 工具。各个宿主共用本地索引，项目代码和验证日志都在本机处理。
+Olem 使用 Rust 2024 开发，通过一个原生可执行文件提供 5 个 MCP 工具。内置支持 Claude Code、Codex CLI、Google Antigravity、DeepSeek Harness (`dsh`)、Pi Coding Agent、CodeBuddy、Kimi Code 和 Qoder。其他支持 stdio MCP 的宿主也可[手动接入](#其他宿主)。各个宿主共用本地索引，项目代码和验证日志都在本机处理。
 
 | 核心环节 | 工程机制 | 确定性收益 |
 | :--- | :--- | :--- |
@@ -520,7 +520,7 @@ Cargo 工作区包含以下 9 个核心 crate 和独立的 `olem-desktop` 桌面
 | `olem-edit` | 原子事务编辑 | 符号级 / 行范围 / 容错块替换、落盘前 Tree-sitter 语法门禁、`fsync` 预写事务日志与崩溃三态恢复 |
 | `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、变异测试 |
 | `olem-sandbox` | TS 编排沙箱 | 基于 Tree-sitter 的 TS 类型擦除转译、独立进程 QuickJS 运行时、双层内存配额（`64 MB` / `128 MB`）与两级超时回收 |
-| `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、五宿主事务化安装器与冲突扫描 |
+| `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、全局和仓库级接入、配置备份与冲突扫描 |
 | `olem-cli` | 统一命令行入口 | Daemon / MCP / Hook / CLI 直调调度、交互式 `setup` 向导、`doctor` 健康诊断与 `gain` 双层遥测面板 |
 
 ---
@@ -539,6 +539,54 @@ Cargo 工作区包含以下 9 个核心 crate 和独立的 `olem-desktop` 桌面
 
 Claude、Codex 和 Antigravity 在缺少可靠会话 ID 时，仍可在同一 MCP 连接内省略重复读取的源码，但不会保存或恢复私有进度。压缩通知会使同一仓库、同一宿主的匿名连接重新读取正文。请勿在全局配置中固定 `OLEM_SESSION_ID`。
 
+### CodeBuddy、Kimi Code 和 Qoder
+
+每款宿主只有一个全局接入入口。Olem Desktop 的 `宿主接入` 页面上方显示已接入的宿主，下方列出未接入的宿主。未检测到的内置宿主排在末尾，安装后刷新即可设置和接入。命令行可用 `olem setup --host` 直接指定宿主。同一产品的工具模式、规则和移除操作对所有使用这份通用配置的客户端生效。
+
+```bash
+olem setup --host codebuddy
+olem setup --host kimi
+olem setup --host qoder --dry-run
+olem setup --host qoder
+olem doctor --global --json
+olem uninstall --global --host qoder
+```
+
+| 宿主 | 通用 MCP 文件 | 会话启动钩子 |
+| --- | --- | --- |
+| CodeBuddy | `~/.codebuddy/mcp.json` | `~/.codebuddy/settings.json` |
+| Kimi Code | `~/.kimi-code/mcp.json` | `~/.kimi-code/config.toml` |
+| Qoder | `~/.qoder/settings.json` | 同一文件 |
+
+Windows 上表中的 `~` 对应 `%USERPROFILE%`，可以在 PowerShell 直接运行上面的接入命令。Kimi Code 支持用 `KIMI_CODE_HOME` 指定共用目录。
+
+Olem 不单独接入 CodeBuddy CLI 或 Qoder 的 JetBrains 插件，也不会修改它们的专属配置。已使用通用文件的客户端会读取同一份更改。CodeBuddy CLI 可能优先读取新建的 `mcp.json`，请留意旧配置中的服务是否仍然可见。
+
+默认启用完整工具、`SessionStart` 钩子、`prefer` 工作流规则和 `skills/olem/SKILL.md`。可分别指定 `--mode lite`、`--hooks off`、`--rules strict` 或 `--rules off`、`--skills off`。关闭钩子后，规则通过 MCP 初始化响应传递。重连客户端并按提示授权钩子。新宿主暂不支持命令改写。缺少可靠会话标识时，Olem 每次返回完整的读取结果，不跨请求恢复私有进度。
+
+`olem setup --host codebuddy,kimi,qoder` 一次接入三款宿主。`olem setup --yes` 只接入检测到的目标，`--all` 包含所有路径明确的内置宿主。两者都不会自动接管同名服务。
+
+### 其他宿主
+
+只想手动粘贴时，选择 `复制配置`，或用下面的命令分别生成 MCP 配置、工作流规则和技能文件内容。生成操作不会写入宿主文件或登记接入。
+
+```bash
+olem setup --print mcp --format jsonc --mode lite
+olem setup --print rules
+olem setup --print skill
+```
+
+如果希望 Olem 跟随版本更新维护启动命令，选择 `添加自定义宿主`。自定义宿主仅管理全局 MCP，支持 JSON、JSONC 和 TOML。服务使用字符串 `command` 和字符串数组 `args`。`--mcp-path` 用 JSON Pointer 指定服务列表，`/tools/mcpServers` 代表 `tools` 下的 `mcpServers`，无需追加 `olem`。省略时会查找 `mcpServers`、`mcp_servers` 或 `servers`，有多处匹配时需指定位置。
+
+```bash
+olem setup --custom my-editor --name 'My Editor' --config "$HOME/.myeditor/settings.json" --format json --mcp-path /tools/mcpServers --dry-run
+olem setup --custom my-editor --name 'My Editor' --config "$HOME/.myeditor/settings.json" --format json --mcp-path /tools/mcpServers
+olem setup --custom my-editor --mode lite
+olem uninstall --global --custom my-editor
+```
+
+CodeBuddy、Kimi Code、Qoder 和自定义宿主的接入记录保存在 Olem 用户配置目录的 `hosts.json`。已有手写的 `olem` 服务时，先检查内容，明确加上 `--adopt` 才会备份并接管，移除时恢复原条目。受管内容被外部修改后，Olem 会提示检查，保留文件。只想删除记录时，在卸载命令末尾添加 `--forget`。`olem uninstall --global --all` 也包含已登记的自定义宿主。
+
 ### 工作流规则与命令改写
 
 ```bash
@@ -548,7 +596,7 @@ olem install --host codex --rules strict --dry-run
 ```
 
 - 新安装默认使用 `--rules prefer`，会提示模型优先用 Olem 查找、读取、编辑和验证代码。`strict` 要求模型在 Olem 支持的操作中使用它。两种模式都通过指引影响工具选择，无法保证调用次数。`off` 或 `--no-rules` 关闭工作流指引，保留工具说明、项目地图和本会话进度。`--mode` 单独控制工具集。
-- 五个宿主的 `prefer` 和 `strict` 指引都会提醒模型，在终端执行 `npm install` 等操作后，回到仓库搜索或读文件时继续使用 `olem_explore`。用 `lexical` 或 `regex` 搜文本，用 `files` 列文件，用 `read_files` 读源码，分别对应 `rg`、`rg --files` 和 `Get-Content` 等命令。
+- 内置宿主的 `prefer` 和 `strict` 指引都会提醒模型，在终端执行 `npm install` 等操作后，回到仓库搜索或读文件时继续使用 `olem_explore`。用 `lexical` 或 `regex` 搜文本，用 `files` 列文件，用 `read_files` 读源码，分别对应 `rg`、`rg --files` 和 `Get-Content` 等命令。
 - Codex 和 Claude Code 通过 `SessionStart` 接收指引。Olem 不会拦截或改写 Codex 的终端命令。
 - Claude Code 的安装器通过 `alwaysLoad` 请求预加载。如果 Claude Code 只列出了工具名，会话指引会提示它先用 `ToolSearch` 加载所需工具的参数定义。已加载的工具可以直接调用。
 - Pi 扩展默认以 `direct` 方式注册工具。若自定义配置启用了延迟加载，按需使用 `tool_search`。选用 `codemode` 时通过 Pi 的 `codemode` 调用。
@@ -556,11 +604,17 @@ olem install --host codex --rules strict --dry-run
 - DeepSeek Harness 从仓库子目录启动时，Olem 优先读取仓库根目录的 `.dsh/olem-install.json`。工作流通过 MCP 初始化响应的 `instructions` 传递，客户端需要支持这个字段。`@deepseek-ai/dsh-mcp-client` 的 `0.0.1-rc.1` 会忽略它，`0.3.0-rc.4` 支持读取它。仅当客户端列出 `mcp__olem__load_tools` 且目标工具尚未加载时，才用 `{"tools":["olem_explore"]}` 这样的原始工具名加载。
 - `prefer` 和 `strict` 都要求 AI 报告缺失的文件或环境变量。只有用户明确授权可信命令后，AI 才能使用 `olem verify --local`。不得自动改用终端重试。
 - Pi 和 Claude 新安装默认关闭命令改写。启用 `--rewrite` 后，独立测试和检查命令仍在原 Shell 目录执行，管道、重定向和组合命令保留原样。未改写的原生命令输出不经过 Olem 自动脱敏，读取 `.env` 时需自行保护敏感信息。
-- 每个宿主在相应配置目录的 `olem-install.json` 保存选择。省略选项会保留已有配置。完整的旧安装首次迁移沿用原有强规则，Pi 和 Claude 保留已启用的改写。如果之前只注册了 Pi 或 Claude 的静态 MCP 服务，首次安装默认使用 `prefer` 并关闭改写。希望关闭两项时请明确传入 `--no-rules --no-rewrite`。
+- Claude、Codex、Antigravity、DeepSeek Harness 和 Pi 在相应配置目录的 `olem-install.json` 保存选择。省略选项会保留已有配置。完整的旧安装首次迁移沿用原有强规则，Pi 和 Claude 保留已启用的改写。如果之前只注册了 Pi 或 Claude 的静态 MCP 服务，首次安装默认使用 `prefer` 并关闭改写。希望关闭两项时请明确传入 `--no-rules --no-rewrite`。
 - 如果能看到工具名却没有收到工作流指引，运行 `olem doctor` 检查安装文件。它还会核对 Claude 和 Codex 的会话钩子，合并各组触发条件，检查是否覆盖启动、恢复和压缩。Codex 的钩子信任状态请在 `/hooks` 中确认。
-- `olem update` 刷新全局接入。仓库级请在对应项目执行 `olem install --host <宿主>`，重启宿主后用 `olem doctor` 检查配置。迁移会清理可识别的旧规则块，不再向共享的 `AGENTS.md`、`CLAUDE.md` 或 Pi 的 `APPEND_SYSTEM.md` 追加工作流。Pi 的自定义静态 MCP 配置优先于扩展，可能阻止会话绑定。
+- 迁移会移除 `AGENTS.md`、`CLAUDE.md` 和 Pi 的 `APPEND_SYSTEM.md` 中属于当前宿主的旧版 Olem 规则块，保留其余内容。Codex 用户可在 `.codex/olem-install.json` 查看配置版本。Pi 的自定义静态 MCP 配置优先于扩展，可能阻止会话绑定。
 
-详见[多会话隔离与宿主接入](docs/multi-agent-session-design.md)和[并发及 Pi 对照测试](docs/benchmark.md)。
+### 升级后的自动迁移
+
+`olem update`、Homebrew、npm 全局安装和官方脚本原地升级时会检查已接入的宿主。桌面端切换 CLI 版本时会在预览中列出配置变更。通过 Cargo、手动替换程序或禁用安装脚本的方式升级后，新版 Olem 在启动 MCP、处理 `SessionStart` 或运行 `olem explore` 等日常命令时补做检查。项目级配置在对应项目启动宿主时迁移，不遍历其他仓库。
+
+自动迁移保留工具模式、规则和命令改写选项，跳过未接入的宿主、其他程序管理的同名服务和较新版本写入的配置。`olem doctor`、`--version`、`update --check` 和预览不会触发迁移。`update --no-refresh` 或安装脚本的 `--no-setup` 跳过本次配置更新，后续正常启动时仍会检查。迁移失败时会报告原因，修复后可运行 `olem migrate` 重试全局配置。
+
+详见[全局宿主接入验收记录](docs/global-host-validation.md)、[多会话隔离与宿主接入](docs/multi-agent-session-design.md)和[并发及 Pi 对照测试](docs/benchmark.md)。
 
 ---
 
@@ -600,6 +654,7 @@ olem setup --host pi,claude --mode full      # 为指定宿主配置用户级全
 olem install --host claude --target-dir .     # 仅接入当前仓库（适合写入版本库供团队共享），支持 --dry-run
 olem uninstall --host claude                  # 从指定宿主无损移除 Olem 条目，完整保留用户原有配置
 olem update                                   # 校验 SHA-256 自升级二进制，并刷新已接入的全局配置
+olem migrate --dry-run                        # 预览需要迁移的全局配置，不写文件
 ```
 
 如果 `olem doctor` 提示 Codex 缺少 `SessionStart` 或 `PreCompact`，全局安装可重新运行 `olem setup --host codex`，仓库级安装可在仓库根目录运行 `olem install --host codex`。安装器会保留 `config.toml` 中已有的 Hook 和信任设置，在 `hooks.json` 中补齐缺失的命令。请在 Codex CLI 中用 `/hooks` 审核新增或变更的命令。
@@ -628,6 +683,7 @@ olem update                                   # 校验 SHA-256 自升级二进�
 | `olem setup` / `install` / `uninstall` | 宿主接入生命周期管理（支持 `--host`、`--all`、`--yes`、`--global`、`--target-dir`、`--mode`、`--dry-run`） |
 | `olem doctor` | 诊断二进制签名、Schema 字节预算、宿主接入一致性及守护进程协议版本（支持 `--json`） |
 | `olem update` | SHA-256 校验与原子替换自升级（支持 `--check`、`--version`、`--no-refresh`） |
+| `olem migrate` | 检查并迁移已接入的全局宿主配置，支持 `--dry-run` |
 | `olem mcp` | 启动 stdio MCP 服务（`--global` 启用跨仓库动态路由，`--direct` 启用进程内直连模式） |
 | `olem daemon` / `status` / `stop` | 启动、查看或优雅停止仓库级共享守护进程 |
 | `olem explore` / `apply` / `verify` | 在终端或自动化脚本中直接调用批量检索、原子事务编辑与快照隔离验证 |

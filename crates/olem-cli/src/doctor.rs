@@ -24,8 +24,23 @@ pub struct SchemaHealth {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ManagedHealth {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct HostHealth {
     pub host: String,
+    #[serde(flatten)]
+    pub managed: Option<ManagedHealth>,
     pub detected: bool,
     pub global_configured: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -545,6 +560,7 @@ fn host_report(ws: Option<&Path>, gpaths: Option<GlobalHostPaths>) -> Result<Doc
         };
         hosts.push(HostHealth {
             host: id.into(),
+            managed: None,
             detected,
             global_configured: global_cfg,
             global_mode: info.configured_mode,
@@ -558,6 +574,55 @@ fn host_report(ws: Option<&Path>, gpaths: Option<GlobalHostPaths>) -> Result<Doc
         });
     }
 
+    if ws.is_none() {
+        let inventory = installer::managed::Inventory::load(&gp)?;
+        for status in inventory.statuses() {
+            let target = status.target.as_ref();
+            let built_in = target.filter(|_| !status.id.starts_with("custom:"));
+            let policy = built_in.map(|t| olem_host::InstallPolicy {
+                rules: t.rules,
+                rewrite: false,
+            });
+            let mut advisories = status.issues;
+            if let Some(t) = target {
+                if t.version != cur_ver {
+                    advisories.push(format!(
+                        "Configured with Olem v{}. Refresh using `olem setup`.",
+                        t.version
+                    ));
+                }
+                if t.binary.is_absolute() && !t.binary.is_file() {
+                    advisories.push(format!("Olem executable missing at {}", t.binary.display()));
+                }
+            }
+            let healthy = advisories.is_empty();
+            if status.detected
+                && let Some(note) = status.note
+            {
+                advisories.push(note);
+            }
+            hosts.push(HostHealth {
+                host: status.id,
+                managed: Some(ManagedHealth {
+                    name: status.name,
+                    config: target.map(|t| t.location.file.clone()),
+                    hooks: built_in.map(|t| t.hooks),
+                    skills: built_in.map(|t| t.skills),
+                    shared_with: status.siblings,
+                }),
+                detected: status.detected,
+                global_configured: target.is_some(),
+                global_mode: target.map(|t| t.mode.as_str().to_owned()),
+                global_policy: policy,
+                workspace_configured: false,
+                rules_version: built_in.map(|t| t.version.clone()),
+                policy,
+                rules_up_to_date: healthy,
+                conflicts: Vec::new(),
+                advisories,
+            });
+        }
+    }
     let hard_conflict_tokens: usize = hosts
         .iter()
         .flat_map(|h| h.conflicts.iter())
@@ -658,7 +723,19 @@ pub fn render_doctor_terminal(r: &DoctorReport) -> String {
         } else {
             "not detected"
         };
-        out.push_str(&format!("  - {:<7}: {status}\n", h.host));
+        let name = h
+            .managed
+            .as_ref()
+            .map_or(h.host.as_str(), |c| c.name.as_str());
+        out.push_str(&format!("  - {name:<7}: {status}\n"));
+        if let Some(managed) = &h.managed
+            && !managed.shared_with.is_empty()
+        {
+            out.push_str(&format!(
+                "      shared with {}\n",
+                managed.shared_with.join(", ")
+            ));
+        }
         if let Some(policy) = h.policy {
             out.push_str(&format!(
                 "      rules={}, rewrite={}\n",

@@ -50,6 +50,11 @@ pub enum HostKind {
     Agy,
     Dsh,
     Pi,
+    #[serde(rename = "codebuddy")]
+    CodeBuddy,
+    Kimi,
+    Qoder,
+    Custom,
     #[default]
     Auto,
 }
@@ -62,6 +67,10 @@ impl HostKind {
             Self::Agy => "agy",
             Self::Dsh => "dsh",
             Self::Pi => "pi",
+            Self::CodeBuddy => "codebuddy",
+            Self::Kimi => "kimi",
+            Self::Qoder => "qoder",
+            Self::Custom => "custom",
             Self::Auto => "auto",
         }
     }
@@ -73,7 +82,7 @@ impl HostKind {
             Self::Codex => Some(CODEX_TOTAL_INLINE_CAP_BYTES),
             Self::Claude => Some(CLAUDE_TOTAL_INLINE_CAP_BYTES),
             Self::Pi => Some(PI_TOTAL_INLINE_CAP_BYTES),
-            Self::Auto => None,
+            Self::CodeBuddy | Self::Kimi | Self::Qoder | Self::Custom | Self::Auto => None,
         }
     }
 }

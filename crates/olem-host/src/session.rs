@@ -21,6 +21,7 @@ pub fn host_session_id(host: HostKind) -> Option<String> {
         HostKind::Agy => &["ANTIGRAVITY_CONVERSATION_ID"],
         HostKind::Codex => &["CODEX_THREAD_ID", "CODEX_SESSION_ID"],
         HostKind::Auto | HostKind::Dsh => &[],
+        HostKind::CodeBuddy | HostKind::Kimi | HostKind::Qoder | HostKind::Custom => return None,
     };
     std::iter::once("OLEM_SESSION_ID")
         .chain(names.iter().copied())

@@ -4368,17 +4368,25 @@ struct SessionRevision {
     view: olem_proto::ChangeSnapshot,
 }
 
+fn global_only_host(host: HostKind) -> bool {
+    matches!(
+        host,
+        HostKind::CodeBuddy | HostKind::Kimi | HostKind::Qoder | HostKind::Custom
+    )
+}
+
 #[derive(Clone)]
 pub struct OlemMcpServer {
     backend: ExecutionBackend,
     session_id: String,
     mode: OlemMode,
     host: HostKind,
+    workflow_rules: crate::RulePolicy,
     tools: Arc<[McpToolDef]>,
     in_flight: Arc<AtomicUsize>,
     host_id: Option<String>,
     read_tracker: Arc<Lock<ReadTracker>>,
-    revisions: Arc<Lock<Vec<SessionRevision>>>,
+    revisions: Option<Arc<Lock<Vec<SessionRevision>>>>,
     started_at_secs: u64,
     l0_checked_roots: Arc<Lock<HashSet<(PathBuf, CallIdentity)>>>,
     followup_batch1_calls: Arc<AtomicU64>,
@@ -4417,11 +4425,13 @@ impl OlemMcpServer {
             session_id,
             mode,
             host,
+            workflow_rules: crate::RulePolicy::Off,
             tools: tool_definitions_with_options(mode, sidecar, dynamic).into(),
             in_flight,
             host_id: None,
             read_tracker: Arc::default(),
-            revisions: Arc::default(),
+            // Do not retain a previous_revision baseline on shared client connections.
+            revisions: (!global_only_host(host)).then(Arc::default),
             started_at_secs: now_unix_secs(),
             l0_checked_roots: Arc::default(),
             followup_batch1_calls: Arc::default(),
@@ -4754,6 +4764,11 @@ impl OlemMcpServer {
 
     async fn tool_context(&self, root: &Path, identity: &CallIdentity, name: &str) -> ToolContext {
         let host = self.host;
+        // A shared MCP process (e.g. Kimi) can serve unrelated sessions. Hook IDs
+        // alone cannot establish which session owns a particular tool call.
+        if global_only_host(host) {
+            return ToolContext::reads_only(ReadContext::Unbound);
+        }
         if name == "olem_code_mode"
             || (identity.id.is_none() && matches!(host, HostKind::Auto | HostKind::Dsh))
         {
@@ -4997,13 +5012,16 @@ impl OlemMcpServer {
             }
             "olem_code_mode" => {
                 let mut req: CodeModeRequest = serde_json::from_value(args_val).map_err(invalid)?;
-                req.previous_revisions = self
-                    .revisions
-                    .lock()
-                    .iter()
-                    .filter(|entry| entry.root == effective_root)
-                    .map(|entry| entry.view.clone())
-                    .collect();
+                req.previous_revisions = if let Some(revisions) = &self.revisions {
+                    revisions
+                        .lock()
+                        .iter()
+                        .filter(|entry| entry.root == effective_root)
+                        .map(|entry| entry.view.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let user_max_bytes = req.max_output_bytes;
                 req.host_envelope_cap = host_cap;
                 if user_max_bytes.is_none_or(|u| u <= olem_sandbox::worker::MAX_OUTPUT_BYTES) {
@@ -5024,10 +5042,13 @@ impl OlemMcpServer {
                 };
                 let pending = std::mem::take(&mut resp.revisions);
                 let result = serialize_code_mode_bounded(resp, user_max_bytes, host_cap)?;
-                if !pending.is_empty() && !result.1 {
+                if let Some(revisions) = &self.revisions
+                    && !pending.is_empty()
+                    && !result.1
+                {
                     let sent: olem_proto::CodeModeResponse = serde_json::from_str(&result.0)?;
                     if !sent.truncated && sent.status == olem_proto::CodeModeStatus::Ok {
-                        let mut history = self.revisions.lock();
+                        let mut history = revisions.lock();
                         for view in pending
                             .into_iter()
                             .filter(|v| sent.output.contains(&v.revision))
@@ -5063,6 +5084,15 @@ impl OlemMcpServer {
 
     pub fn build_instructions(&self) -> String {
         let mut instructions = format!("{}\n{EXPLORE_QUERY_HINT}", self.base_instructions());
+        if self.workflow_rules != crate::RulePolicy::Off {
+            instructions.push('\n');
+            instructions.push_str(&crate::installer::workflow(
+                self.host.as_str(),
+                self.mode,
+                self.workflow_rules,
+                self.is_dynamic(),
+            ));
+        }
         if self.host == HostKind::Dsh {
             let repo = olem_proto::discover_repo_fast(self.bound_root());
             match crate::installer::effective_installation(&repo.worktree_root, "dsh") {
@@ -5300,6 +5330,11 @@ pub async fn run_stdio_mcp_with_options(
     mode: OlemMode,
     host: HostKind,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !global_only_host(host),
+        "--host {} requires --global",
+        host.as_str()
+    );
     let repo = olem_proto::discover_repo(root);
     let exe_watch = olem_bin
         .map(Path::to_path_buf)
@@ -5369,6 +5404,32 @@ pub async fn run_stdio_mcp_global_with_options(
     mode: OlemMode,
     host: HostKind,
 ) -> Result<()> {
+    run_stdio_mcp_global_with_rules(
+        default_root,
+        explicit_default_root,
+        direct,
+        olem_bin,
+        mode,
+        host,
+        None,
+    )
+    .await
+}
+
+/// Global clients without a SessionStart hook can request workflow guidance at initialize.
+pub async fn run_stdio_mcp_global_with_rules(
+    default_root: &Path,
+    explicit_default_root: bool,
+    direct: bool,
+    olem_bin: Option<&Path>,
+    mode: OlemMode,
+    host: HostKind,
+    rules: Option<crate::RulePolicy>,
+) -> Result<()> {
+    anyhow::ensure!(
+        rules.is_none() || matches!(host, HostKind::CodeBuddy | HostKind::Kimi | HostKind::Qoder),
+        "mcp --rules requires --host codebuddy, kimi or qoder"
+    );
     let exe_watch = olem_bin
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_exe().ok());
@@ -5378,17 +5439,17 @@ pub async fn run_stdio_mcp_global_with_options(
     if daemon_bin.is_none() && mode != OlemMode::Lite {
         olem_sandbox::spawn_worker_warmup_background();
     }
-    let srv = Arc::new(
-        OlemMcpServer::via_dynamic_daemon(
-            default_root.to_path_buf(),
-            daemon_bin,
-            next_mcp_session_id(),
-            Some(std::process::id()),
-            mode,
-            host,
-        )
-        .with_explicit_default_root(explicit_default_root),
-    );
+    let mut server = OlemMcpServer::via_dynamic_daemon(
+        default_root.to_path_buf(),
+        daemon_bin,
+        next_mcp_session_id(),
+        Some(std::process::id()),
+        mode,
+        host,
+    )
+    .with_explicit_default_root(explicit_default_root);
+    server.workflow_rules = rules.unwrap_or(crate::RulePolicy::Off);
+    let srv = Arc::new(server);
     let router_ref = match &srv.backend {
         ExecutionBackend::DynamicDaemon(r) => Some(r.clone()),
         _ => None,
@@ -6724,6 +6785,30 @@ export function outer(c:any){dynamic(c);}"#,
             .await;
             assert_eq!(result["changed"], count, "{result}");
         }
+    }
+
+    #[tokio::test]
+    async fn unbound_clients_keep_progress_and_change_baselines_private() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let engine = OlemEngine::open(root).unwrap();
+        for host in [
+            HostKind::CodeBuddy,
+            HostKind::Kimi,
+            HostKind::Qoder,
+            HostKind::Custom,
+        ] {
+            let srv = OlemMcpServer::direct_with_options(engine.clone(), OlemMode::Full, host);
+            let identity = srv.call_identity(&json!({"threadId":"A", "session_id":"A"}));
+            assert!(identity.id.is_none());
+            assert!(srv.revisions.is_none());
+            for name in ["olem_apply", "olem_verify", "olem_impact", "olem_code_mode"] {
+                let context = srv.tool_context(root, &identity, name).await;
+                assert_eq!(context.reads, ReadContext::Unbound);
+                assert!(context.progress.is_none());
+            }
+        }
+        assert!(OlemMcpServer::direct(engine).revisions.is_some());
     }
 
     #[tokio::test]

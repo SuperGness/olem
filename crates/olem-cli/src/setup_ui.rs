@@ -61,7 +61,7 @@ pub fn prompt_conflict_selection(conflicts: &[DetectedConflict]) -> Result<Vec<D
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptOutcome {
     /// User confirmed selection (may be empty if all unchecked).
-    Confirmed(Vec<&'static str>),
+    Confirmed(Vec<String>),
     /// User cancelled via Esc / q / Ctrl+C.
     Cancelled,
 }
@@ -86,16 +86,41 @@ pub enum PromptActionMode {
     Uninstall,
 }
 
+#[derive(Clone, Debug)]
+pub struct HostRow {
+    pub id: String,
+    pub display_name: String,
+    pub detected: bool,
+    pub configured: bool,
+    pub configured_version: Option<String>,
+    pub signals: Vec<String>,
+    pub manual: bool,
+}
+
+impl From<DetectedHostInfo> for HostRow {
+    fn from(host: DetectedHostInfo) -> Self {
+        Self {
+            id: host.id.to_owned(),
+            display_name: host.display_name.to_owned(),
+            detected: host.detected,
+            configured: host.configured,
+            configured_version: host.configured_version,
+            signals: host.signals,
+            manual: false,
+        }
+    }
+}
+
 impl PromptActionMode {
-    pub fn preselect(self, host: &DetectedHostInfo) -> bool {
+    pub fn preselect(self, host: &HostRow) -> bool {
         match self {
-            Self::Install => host.detected,
+            Self::Install => host.detected && !host.manual,
             Self::Uninstall => host.configured,
         }
     }
 }
 
-fn configured_label(host: &DetectedHostInfo) -> String {
+fn configured_label(host: &HostRow) -> String {
     match &host.configured_version {
         Some(version) => format!("configured v{version}"),
         None => "configured".into(),
@@ -104,7 +129,7 @@ fn configured_label(host: &DetectedHostInfo) -> String {
 
 #[derive(Debug, Clone)]
 pub struct HostCheckboxState {
-    pub hosts: Vec<DetectedHostInfo>,
+    pub hosts: Vec<HostRow>,
     pub checked: Vec<bool>,
     pub cursor: usize,
     pub action_mode: PromptActionMode,
@@ -116,7 +141,8 @@ impl HostCheckboxState {
         Self::with_mode(hosts, PromptActionMode::Install)
     }
 
-    pub fn with_mode(hosts: Vec<DetectedHostInfo>, action_mode: PromptActionMode) -> Self {
+    pub fn with_mode(hosts: Vec<impl Into<HostRow>>, action_mode: PromptActionMode) -> Self {
+        let hosts: Vec<_> = hosts.into_iter().map(Into::into).collect();
         let checked: Vec<_> = hosts.iter().map(|h| action_mode.preselect(h)).collect();
         let cursor = checked.iter().position(|&c| c).unwrap_or(0);
         Self {
@@ -143,8 +169,14 @@ impl HostCheckboxState {
                 }
             }
             KeyAction::ToggleAll => {
-                let check = self.checked.contains(&false);
-                self.checked.fill(check);
+                let check = self
+                    .hosts
+                    .iter()
+                    .zip(&self.checked)
+                    .any(|(host, checked)| !host.manual && !checked);
+                for (host, value) in self.hosts.iter().zip(&mut self.checked) {
+                    *value = check && !host.manual;
+                }
             }
             KeyAction::SelectDetected => {
                 for (value, host) in self.checked.iter_mut().zip(&self.hosts) {
@@ -156,19 +188,21 @@ impl HostCheckboxState {
         None
     }
 
-    fn selected(&self) -> impl Iterator<Item = &DetectedHostInfo> {
+    fn selected(&self) -> impl Iterator<Item = &HostRow> {
         self.hosts
             .iter()
             .zip(&self.checked)
             .filter_map(|(host, checked)| checked.then_some(host))
     }
 
-    pub fn selected_ids(&self) -> Vec<&'static str> {
-        self.selected().map(|host| host.id).collect()
+    pub fn selected_ids(&self) -> Vec<String> {
+        self.selected().map(|host| host.id.clone()).collect()
     }
 
-    pub fn selected_display_names(&self) -> Vec<&'static str> {
-        self.selected().map(|host| host.display_name).collect()
+    pub fn selected_display_names(&self) -> Vec<&str> {
+        self.selected()
+            .map(|host| host.display_name.as_str())
+            .collect()
     }
 
     pub fn selected_count(&self) -> usize {
@@ -250,7 +284,9 @@ impl HostCheckboxState {
             let mut meta_parts = Vec::new();
             let signals = || host.signals[..host.signals.len().min(2)].join(", ");
             if self.action_mode == PromptActionMode::Install {
-                meta_parts.push(if !host.detected {
+                meta_parts.push(if host.manual {
+                    format!("{dim}{}{reset}", signals())
+                } else if !host.detected {
                     format!("{dim}not detected{reset}")
                 } else if host.signals.is_empty() {
                     format!("{green}detected{reset}")
@@ -478,7 +514,9 @@ fn prompt_numbered_fallback<R: BufRead, W: Write>(
             let mark = if checked { "x" } else { " " };
             let status = match state.action_mode {
                 PromptActionMode::Install => {
-                    let mut status = if !host.detected {
+                    let mut status = if host.manual {
+                        host.signals.join(", ")
+                    } else if !host.detected {
                         "not detected".to_string()
                     } else if host.signals.is_empty() {
                         "detected".to_string()
@@ -525,13 +563,61 @@ fn prompt_numbered_fallback<R: BufRead, W: Write>(
     }
 }
 
+fn field(label: &str) -> Result<String> {
+    print!("{label} ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    #[cfg(unix)]
+    let mut reader: Box<dyn BufRead> = if io::stdin().is_terminal() {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(io::BufReader::new(std::fs::File::open("/dev/tty")?))
+    };
+    #[cfg(not(unix))]
+    let mut reader = io::stdin().lock();
+    anyhow::ensure!(
+        reader.read_line(&mut line)? > 0,
+        "Setup cancelled. No host files were modified."
+    );
+    Ok(line.trim().to_owned())
+}
+
+pub fn prompt_other(other: &mut crate::integrations::OtherArgs) -> Result<bool> {
+    use crate::integrations::Print;
+    let choice = field(
+        "Other host: manage MCP [manage], or print only [mcp/rules/skill] without installing any selections. Enter to cancel:",
+    )?;
+    match choice.as_str() {
+        "" | "q" => return Ok(false),
+        "rules" => other.print = Some(Print::Rules),
+        "skill" => other.print = Some(Print::Skill),
+        "mcp" => other.print = Some(Print::Mcp),
+        "manage" => {
+            other.custom = Some(field("Custom host ID:")?);
+            let name = field("Display name (Enter to use the ID):")?;
+            other.name = (!name.is_empty()).then_some(name);
+            other.config = Some(field("Custom host global MCP file (absolute path):")?.into());
+        }
+        _ => anyhow::bail!("Choose manage, mcp, rules or skill."),
+    }
+    if matches!(choice.as_str(), "mcp" | "manage") {
+        let format = field("Format [json/jsonc/toml] (Enter for automatic):")?;
+        if !format.is_empty() {
+            other.format = Some(crate::parse_choice(&format)?);
+        }
+        let pointer = field("MCP path, e.g. /tools/mcpServers (Enter for automatic):")?;
+        other.mcp_path = (!pointer.is_empty()).then_some(pointer);
+    }
+    Ok(true)
+}
+
 pub fn prompt_host_selection(
-    hosts: &[DetectedHostInfo],
+    hosts: Vec<HostRow>,
     subtitle: &str,
     action_mode: PromptActionMode,
 ) -> Result<PromptOutcome> {
     let version = env!("CARGO_PKG_VERSION");
-    let mut state = HostCheckboxState::with_mode(hosts.to_vec(), action_mode);
+    let mut state = HostCheckboxState::with_mode(hosts, action_mode);
     #[cfg(any(unix, windows))]
     if std::env::var("TERM").as_deref() != Ok("dumb")
         && let Some(outcome) =
@@ -975,7 +1061,10 @@ mod tests {
         // Confirm returns selected IDs
         assert_eq!(
             st.apply(KeyAction::Confirm),
-            Some(PromptOutcome::Confirmed(vec!["agy", "claude"]))
+            Some(PromptOutcome::Confirmed(vec![
+                "agy".into(),
+                "claude".into()
+            ]))
         );
     }
 
@@ -993,7 +1082,10 @@ mod tests {
 
         assert_eq!(
             parse_numbered_command("", &mut st),
-            Some(PromptOutcome::Confirmed(vec!["agy", "claude"]))
+            Some(PromptOutcome::Confirmed(vec![
+                "agy".into(),
+                "claude".into()
+            ]))
         );
         assert_eq!(
             parse_numbered_command("q", &mut st),
@@ -1021,7 +1113,10 @@ mod tests {
         let mut out = Vec::new();
         let outcome =
             prompt_numbered_fallback(&mut input, &mut out, &mut st, "0.1.5", "full").unwrap();
-        assert_eq!(outcome, PromptOutcome::Confirmed(vec!["claude", "codex"]));
+        assert_eq!(
+            outcome,
+            PromptOutcome::Confirmed(vec!["claude".into(), "codex".into()])
+        );
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("Selected tools: Claude Code, Codex CLI"));
     }

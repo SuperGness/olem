@@ -274,6 +274,37 @@ impl ConfigTransaction {
         Ok(())
     }
 
+    /// Keep a private pre-adoption copy separate from the rolling .olem.bak.
+    pub(super) fn stage_original(
+        &mut self,
+        source: &Path,
+        bytes: &[u8],
+        dest: &Path,
+    ) -> Result<()> {
+        let source = ConfigFile::read(source.to_owned())?;
+        let contents = source
+            .snapshot
+            .contents
+            .context("the adopted file disappeared")?;
+        ensure!(
+            contents.bytes == bytes,
+            "{} changed since preview",
+            source.path.display()
+        );
+        let file = ConfigFile::read(dest.to_owned())?;
+        ensure!(
+            !file.exists() && file.snapshot.symlink.is_none(),
+            "backup already exists at {}",
+            dest.display()
+        );
+        self.updates.push(FileUpdate {
+            file,
+            updated: Some(contents.bytes),
+            permissions: Some(contents.permissions),
+        });
+        Ok(())
+    }
+
     pub fn commit_then<T>(self, finish: impl FnOnce() -> Result<T>) -> Result<T> {
         let mut applied = Vec::new();
         let mut created_dirs = Vec::new();

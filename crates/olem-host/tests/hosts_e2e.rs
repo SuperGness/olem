@@ -894,6 +894,37 @@ async fn precompact_resets_active_reads_when_the_sessions_directory_becomes_read
 }
 
 #[test]
+fn gc_manual_limit_trims_incremental_cache_even_after_recent_maintenance() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    sample_repo(root);
+    let cache = root.join(".test-home/cache");
+    let debug = cache.join("verify/demo/debug");
+    let unit = debug.join("incremental/lib");
+    let deps = debug.join("deps");
+    for path in [&unit, &deps] {
+        fs::create_dir_all(path).unwrap();
+        fs::File::create(path.join("artifact"))
+            .unwrap()
+            .set_len(600 * 1024)
+            .unwrap();
+    }
+    fs::write(cache.join("last-verify-gc"), []).unwrap();
+    let out = isolated_command(root)
+        .args(["gc", "--max-cache-mb", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let verify = &report["verify_cache"];
+    assert_eq!(verify["removed_incremental_dirs"], 1);
+    assert_eq!(verify["removed_dirs"], 0);
+    assert_eq!(verify["remaining_bytes"], 600 * 1024);
+    assert!(!unit.exists());
+    assert!(deps.join("artifact").is_file());
+}
+
+#[test]
 fn gc_preserves_successful_results_when_session_storage_is_unavailable() {
     let dir = tempdir().unwrap();
     let root = dir.path();

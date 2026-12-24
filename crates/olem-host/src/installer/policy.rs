@@ -66,11 +66,37 @@ Call tools directly or use tool search if deferred. {PREFER_FALLBACK}"#
     )
 }
 
+// Use the names advertised by tools/list. Each client handles its own MCP namespace.
+fn generic_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
+    let (intro, fallback) = if rules == RulePolicy::Strict {
+        (
+            STRICT_REPO_GUIDANCE,
+            "Use native tools only for unsupported work. Respect denials and report unavailable tools.",
+        )
+    } else {
+        (PREFER_REPO_GUIDANCE, PREFER_FALLBACK)
+    };
+    let cwd = if global { CODEX_CWD_HINT } else { "" };
+    let extra = match mode {
+        OlemMode::Lite => "",
+        OlemMode::Full => {
+            "\n- Trace callers with `olem_impact` before changing shared APIs or schemas. Use `olem_code_mode` for scripted queries (synchronous TypeScript)."
+        }
+    };
+    format!(
+        r#"{intro}{cwd} {fallback}
+- Search and read with `olem_explore`. {SEARCH_HINT} {READ_HINT}
+- Batch related `edits` with `olem_apply`. {SHORT_EDIT_HINT}. For line ranges include the latest file `rev` on every edit. New files use `{{path,create}}`.
+- Run tests and lint with `olem_verify`. Reserve `commands` for independent checks. Reuse successful verification results while inputs are unchanged.{extra}"#
+    )
+}
+
 pub fn workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bool) -> String {
     let mut guidance = match (host, rules) {
         (_, RulePolicy::Off) => return String::new(),
         ("agy", _) => agy_workflow(mode, rules, global),
         ("claude" | "pi" | "dsh", _) => namespaced_workflow(host, mode, rules, global),
+        ("codebuddy" | "kimi" | "qoder" | "custom", _) => generic_workflow(mode, rules, global),
         ("codex", RulePolicy::Prefer) => codex_prefer_workflow(mode, global),
         ("codex", RulePolicy::Strict) => codex_strict_workflow(mode, global),
         _ => unreachable!("unknown host {host}"),
@@ -214,6 +240,29 @@ pub(super) fn owns_heading(h: &str, host: &str) -> bool {
 pub(super) fn managed_skill(text: &str) -> bool {
     text.lines().any(|line| {
         line.starts_with("# Olem Skill (mode=") || line.starts_with("# Olem CLI Fallback (mode=")
+    })
+}
+
+pub fn legacy_policy(
+    host: HostKind,
+    dir: &Path,
+    claude_mcp: &Path,
+    has_rules: bool,
+) -> Result<InstallPolicy> {
+    // 单独注册 MCP 不代表用户已启用 Bash 改写。
+    let rewrite = match host {
+        HostKind::Claude => has_claude_bash_hook(dir, claude_mcp)?,
+        HostKind::Pi => is_managed_pi_extension(&dir.join("extensions/olem.ts")),
+        _ => false,
+    };
+    let standalone = matches!(host, HostKind::Claude | HostKind::Pi) && !rewrite && !has_rules;
+    Ok(InstallPolicy {
+        rules: if standalone {
+            RulePolicy::Prefer
+        } else {
+            RulePolicy::Strict
+        },
+        rewrite,
     })
 }
 
