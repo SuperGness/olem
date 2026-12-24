@@ -289,18 +289,13 @@ static FILE_TREES: LazyLock<FileCache<tree_sitter::Tree, (FileStamp, GrammarId)>
         )
     });
 
-fn build_line_ends(bytes: &[u8]) -> Arc<[u32]> {
-    if bytes.is_empty() {
-        return Arc::from(&[][..]);
-    }
+fn build_line_ends(bytes: &[u8]) -> Vec<u32> {
     let mut ends = Vec::with_capacity((bytes.len() / 40 + 2).min(4096));
-    for i in memchr::memchr_iter(b'\n', bytes) {
-        ends.push(i as u32);
-    }
-    if *bytes.last().unwrap() != b'\n' {
+    ends.extend(memchr::memchr_iter(b'\n', bytes).map(|i| i as u32));
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         ends.push(bytes.len() as u32);
     }
-    Arc::from(ends)
+    ends
 }
 
 fn load_cached_parsed_tree(
@@ -322,7 +317,7 @@ fn load_cached_parsed_tree(
     Some(tree)
 }
 
-type SearchEntryTriple = (Arc<str>, Arc<[u32]>, Option<FileStamp>);
+type SearchEntry = (Arc<str>, Option<Arc<[u32]>>, Option<FileStamp>);
 type TextMatcherCacheKey = (String, bool, bool, bool);
 
 pub(crate) const MAX_SEARCHABLE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -453,9 +448,7 @@ pub(crate) fn is_large_file_known_binary_head(abs_path: &Path, stamp: Option<Fil
     false
 }
 
-fn load_cached_search_entry_with_stamp(
-    abs_path: &Path,
-) -> std::io::Result<Option<SearchEntryTriple>> {
+fn load_cached_search_entry_with_stamp(abs_path: &Path) -> std::io::Result<Option<SearchEntry>> {
     let meta = std::fs::metadata(abs_path)?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -470,7 +463,7 @@ fn load_cached_search_entry_with_stamp(
     let stamp = file_stamp_from_meta(abs_path, &meta);
     if let Some(entry) = stamp.and_then(|s| TEXT_FILES.get(abs_path, s)) {
         return Ok(match entry {
-            CachedFileContent::Text(text, ends) => Some((text, ends, stamp)),
+            CachedFileContent::Text(text, ends) => Some((text, Some(ends), stamp)),
             CachedFileContent::Binary => {
                 olem_proto::record_disk_skip_binary();
                 None
@@ -508,19 +501,19 @@ fn load_cached_search_entry_with_stamp(
         record_binary(abs_path, stamp);
         return Ok(None);
     };
-    let ends = build_line_ends(text.as_bytes());
     let text: Arc<str> = Arc::from(text);
-    let byte_len = text.len() + std::mem::size_of_val(&*ends);
-    if let Some(st) = stamp
-        && opened.len() <= FILE_CACHE_MAX_FILE_BYTES
-        && byte_len <= FILE_CACHE_MAX_BYTES_PER_SHARD
-    {
-        TEXT_FILES.insert(
-            abs_path,
-            st,
-            CachedFileContent::Text(Arc::clone(&text), Arc::clone(&ends)),
-            byte_len,
-        );
+    let ends = (opened.len() <= FILE_CACHE_MAX_FILE_BYTES)
+        .then(|| Arc::<[u32]>::from(build_line_ends(text.as_bytes())));
+    if let (Some(st), Some(ends)) = (stamp, &ends) {
+        let byte_len = text.len() + std::mem::size_of_val(&**ends);
+        if byte_len <= FILE_CACHE_MAX_BYTES_PER_SHARD {
+            TEXT_FILES.insert(
+                abs_path,
+                st,
+                CachedFileContent::Text(Arc::clone(&text), Arc::clone(ends)),
+                byte_len,
+            );
+        }
     }
     Ok(Some((text, ends, stamp)))
 }
@@ -1087,6 +1080,84 @@ fn compile_text_matcher(
     Ok(compiled)
 }
 
+/// Scan a large file once without storing every line boundary. Only displayed
+/// matches need a line number. Keep the indexed path for complex regexes.
+fn unindexed_text_hits(query: &CompiledQuery, text: &str) -> PerQueryFileHits {
+    let bytes = text.as_bytes();
+    if let CompiledMatcher::Text {
+        matcher,
+        search_whole_file,
+        ..
+    } = &query.matcher
+        && (!search_whole_file || matches_newlines(matcher))
+    {
+        return text_hits(query, text, &build_line_ends(bytes));
+    }
+    let mut hits = PerQueryFileHits::default();
+    let mut cursor = 0;
+    let mut line = 0;
+    while cursor < bytes.len() {
+        let found = match &query.matcher {
+            CompiledMatcher::PlainLiteral(finder) => finder.find(&bytes[cursor..]),
+            CompiledMatcher::Text { matcher, .. } => {
+                matcher.find(&bytes[cursor..]).unwrap().map(|m| m.start())
+            }
+            CompiledMatcher::Ast(_) => unreachable!(),
+        };
+        let Some(offset) = found else { break };
+        let pos = cursor + offset;
+        if pos == bytes.len() && bytes.ends_with(b"\n") {
+            break;
+        }
+        hits.count += 1;
+        let end = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i);
+        if query.output_mode == SearchOutputMode::Content && hits.count <= query.max_results {
+            let skipped = &bytes[cursor..pos];
+            line += memchr::memchr_iter(b'\n', skipped).count();
+            let start = memchr::memrchr(b'\n', skipped).map_or(cursor, |i| cursor + i + 1);
+            hits.spans
+                .push(text_span(query, text, line, start, end, pos));
+            line += 1;
+        }
+        cursor = end + 1;
+    }
+    hits
+}
+
+fn matches_newlines(matcher: &RegexMatcher) -> bool {
+    matcher.line_terminator().is_none()
+        && !matcher
+            .non_matching_bytes()
+            .is_some_and(|b| b.contains(b'\n'))
+}
+
+fn text_span(
+    query: &CompiledQuery,
+    text: &str,
+    line: usize,
+    start: usize,
+    end: usize,
+    pos: usize,
+) -> InlineMatchSpan {
+    let raw = &text[start..end];
+    let raw = match query.matcher {
+        CompiledMatcher::Text {
+            search_whole_file: true,
+            ..
+        } => raw.trim_end_matches('\r'),
+        CompiledMatcher::Text { .. } if end == text.len() => raw,
+        _ => raw.strip_suffix('\r').unwrap_or(raw),
+    };
+    // Byte-mode regexes can start inside a UTF-8 character.
+    let prefix = &raw[..raw.floor_char_boundary((pos - start).min(raw.len()))];
+    InlineMatchSpan {
+        line: (line + 1) as u32,
+        col: (prefix.chars().count() + 1) as u32,
+        start: start as u32,
+        end: (start + raw.len()) as u32,
+    }
+}
+
 /// The line index is shared by literal and regex searches. Count once per
 /// matching line and jump directly to the next line, even in minified files.
 fn text_hits(query: &CompiledQuery, text: &str, ends: &[u32]) -> PerQueryFileHits {
@@ -1103,23 +1174,8 @@ fn text_hits(query: &CompiledQuery, text: &str, ends: &[u32]) -> PerQueryFileHit
             ends[line - 1] as usize + 1
         };
         let end = ends[line] as usize;
-        let raw = &text[start..end];
-        let raw = match query.matcher {
-            CompiledMatcher::Text {
-                search_whole_file: true,
-                ..
-            } => raw.trim_end_matches('\r'),
-            CompiledMatcher::Text { .. } if end == text.len() => raw,
-            _ => raw.strip_suffix('\r').unwrap_or(raw),
-        };
-        // Byte-mode regexes can start inside a UTF-8 character.
-        let prefix = &raw[..raw.floor_char_boundary((pos - start).min(raw.len()))];
-        hits.spans.push(InlineMatchSpan {
-            line: (line + 1) as u32,
-            col: (prefix.chars().count() + 1) as u32,
-            start: start as u32,
-            end: (start + raw.len()) as u32,
-        });
+        hits.spans
+            .push(text_span(query, text, line, start, end, pos));
     };
     if let CompiledMatcher::Text {
         matcher,
@@ -1140,8 +1196,7 @@ fn text_hits(query: &CompiledQuery, text: &str, ends: &[u32]) -> PerQueryFileHit
         }
         return hits;
     }
-    let multiline = matches!(&query.matcher, CompiledMatcher::Text { matcher, .. }
-        if matcher.line_terminator().is_none() && !matcher.non_matching_bytes().is_some_and(|b| b.contains(b'\n')));
+    let multiline = matches!(&query.matcher, CompiledMatcher::Text { matcher, .. } if matches_newlines(matcher));
     let mut cursor = 0;
     let mut line = 0;
     let mut previous_end = None;
@@ -2791,41 +2846,127 @@ struct ScannedFile<'a> {
     found: Vec<(usize, PerQueryFileHits)>,
 }
 
-fn scan_file<'a>(
-    file: &'a WalkedFileEntry,
-    mask: u64,
-    queries: &[CompiledQuery],
-    results: &[QueryResults],
-    load: impl FnOnce() -> Result<Option<SearchEntryTriple>>,
-) -> Result<Option<ScannedFile<'a>>> {
-    let slot = builtin_slot(file.grammar);
-    let mut applicable = queries
-        .iter()
-        .enumerate()
-        .filter_map(|(qi, q)| {
+/// One test per distinct AST literal in a query group. A miss rules out
+/// every dependent query, using the same bit positions as the trigram scan.
+struct FileQueries<'q> {
+    queries: &'q [CompiledQuery<'q>],
+    literals: Vec<(memchr::memmem::Finder<'q>, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct EligibleQuery<'a> {
+    index: usize,
+    query: &'a CompiledQuery<'a>,
+    ast: Option<(&'a Pattern, &'a [String])>,
+}
+
+impl<'q> FileQueries<'q> {
+    fn new(queries: &'q [CompiledQuery<'q>]) -> Self {
+        let mut uses = HashMap::<&str, u64>::new();
+        for (i, q) in queries.iter().take(64).enumerate() {
+            if let CompiledMatcher::Ast(m) = &q.matcher {
+                for literal in &m.required_literals {
+                    *uses.entry(literal).or_default() |= 1 << i;
+                }
+            }
+        }
+        let mut terms: Vec<_> = uses.into_iter().collect();
+        terms.sort_unstable_by_key(|(term, used)| {
+            std::cmp::Reverse((used.count_ones(), term.len()))
+        });
+        let literals = terms
+            .into_iter()
+            .map(|(term, used)| (memchr::memmem::Finder::new(term), used))
+            .collect();
+        Self { queries, literals }
+    }
+
+    fn eligible<'a>(
+        &'a self,
+        grammar: GrammarId,
+        mask: u64,
+        results: &'a [QueryResults],
+    ) -> impl Iterator<Item = EligibleQuery<'a>> + Clone {
+        let slot = builtin_slot(grammar);
+        self.queries.iter().enumerate().filter_map(move |(qi, q)| {
             if results[qi].truncated || (qi < 64 && mask & (1u64 << qi) == 0) {
                 return None;
             }
             let pattern = match &q.matcher {
-                CompiledMatcher::Ast(m) => {
-                    Some((m.patterns_by_slot[slot?].as_ref()?, &m.required_literals))
-                }
+                CompiledMatcher::Ast(m) => Some((
+                    m.patterns_by_slot[slot?].as_ref()?,
+                    m.required_literals.as_slice(),
+                )),
                 _ => None,
             };
-            Some((qi, q, pattern))
+            Some(EligibleQuery {
+                index: qi,
+                query: q,
+                ast: pattern,
+            })
         })
-        .peekable();
+    }
+
+    fn filter_ast(&self, text: &str, mut mask: u64) -> u64 {
+        for (finder, used) in &self.literals {
+            if mask == 0 {
+                break;
+            }
+            if mask & used != 0 && finder.find(text.as_bytes()).is_none() {
+                mask &= !used;
+            }
+        }
+        mask
+    }
+}
+
+fn scan_file<'a>(
+    file: &'a WalkedFileEntry,
+    mask: u64,
+    plan: &FileQueries<'_>,
+    results: &[QueryResults],
+    load: impl FnOnce() -> Result<Option<SearchEntry>>,
+) -> Result<Option<ScannedFile<'a>>> {
+    let mut applicable = plan.eligible(file.grammar, mask, results).peekable();
     if applicable.peek().is_none() {
         return Ok(None);
     }
-    let Some((text, ends, stamp)) = load()? else {
+    let Some((text, cached_ends, stamp)) = load()? else {
         return Ok(None);
+    };
+    // Only repeated text scans amortize a temporary line index. AST matches
+    // already report source positions from the syntax tree.
+    let batch_ends = (cached_ends.is_none()
+        && applicable
+            .clone()
+            .filter(|q| q.ast.is_none())
+            .nth(1)
+            .is_some())
+    .then(|| build_line_ends(text.as_bytes()));
+    let ends = cached_ends.as_deref().or(batch_ends.as_deref());
+    let ast_candidates = if plan.literals.is_empty() {
+        mask
+    } else {
+        let eligible = applicable
+            .clone()
+            .take_while(|q| q.index < 64)
+            .filter(|q| q.ast.is_some())
+            .fold(0, |bits, q| bits | (1u64 << q.index));
+        plan.filter_ast(&text, eligible)
     };
     let ast = std::cell::OnceCell::new();
     let mut found = Vec::new();
-    for (qi, q, pattern) in applicable {
+    for EligibleQuery {
+        index: qi,
+        query: q,
+        ast: pattern,
+    } in applicable
+    {
         let hits = if let Some((pattern, literals)) = pattern {
-            if !literals.iter().all(|lit| text.contains(lit)) {
+            // Queries beyond the candidate mask still need the exact same prefilter.
+            if (qi < 64 && ast_candidates & (1u64 << qi) == 0)
+                || (qi >= 64 && !literals.iter().all(|lit| text.contains(lit)))
+            {
                 continue;
             }
             let doc = ast
@@ -2863,8 +3004,10 @@ fn scan_file<'a>(
                 }
             }
             hits
+        } else if let Some(ends) = ends {
+            text_hits(q, &text, ends)
         } else {
-            text_hits(q, &text, &ends)
+            unindexed_text_hits(q, &text)
         };
         if hits.count > 0 {
             found.push((qi, hits));
@@ -2986,6 +3129,7 @@ fn execute_query_group_single_pass(
     });
     candidates.extend(aux);
 
+    let plan = FileQueries::new(queries);
     let mut results: Vec<_> = queries.iter().map(|_| QueryResults::default()).collect();
     let io_bucket = olem_proto::current_disk_io_bucket();
     const CHUNK: usize = 256;
@@ -3005,7 +3149,7 @@ fn execute_query_group_single_pass(
                 tree,
                 files,
                 chunk,
-                queries,
+                &plan,
                 &git_trigrams,
                 &mut results,
                 cancel,
@@ -3020,7 +3164,7 @@ fn execute_query_group_single_pass(
                 .map(|&(fi, mask)| {
                     let _guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
                     let file = &files[fi];
-                    scan_file(file, mask, queries, &results, || {
+                    scan_file(file, mask, &plan, &results, || {
                         load_cached_search_entry_with_stamp(&file.abs_path)
                             .with_context(|| format!("stage=search_read path={}", file.rel_path))
                     })
@@ -4290,6 +4434,61 @@ mod tests {
             let hit = &matches[0];
             assert_eq!((hit.line, hit.column), (expected.0, expected.1));
             assert!(hit.text.ends_with(expected.2) && hit.text.len() <= MAX_MATCH_LINE_BYTES + 6);
+        }
+    }
+
+    #[test]
+    fn sparse_hits_preserve_line_numbers_and_count_across_output_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!("中x x\r\n{}éx\n\nx", "plain\r\n".repeat(100_000));
+        std::fs::write(dir.path().join("sparse.txt"), body).unwrap();
+        let req = serde_json::from_value(serde_json::json!({"queries":[
+            {"kind":"lexical", "pattern":"x"},
+            {"kind":"regex", "pattern":r"x\z"},
+            {"kind":"lexical", "pattern":"x", "output_mode":"count"},
+            {"kind":"lexical", "pattern":"x", "output_mode":"files_with_matches"}
+        ]}))
+        .unwrap();
+        let response = execute_explore(dir.path(), &req).unwrap();
+        assert_eq!(response.results.len(), 4);
+        for (i, result) in response.results.iter().enumerate() {
+            // Single queries on large files scan forward. The batch shares one line index.
+            let single =
+                execute_explore_indexed(dir.path(), &[(i, req.queries[i].clone())]).unwrap();
+            assert_eq!(
+                serde_json::to_value(&single.results[0]).unwrap(),
+                serde_json::to_value(result).unwrap()
+            );
+            let ExploreResultItem::Matches {
+                total_matches,
+                count_truncated,
+                matches,
+                files,
+                ..
+            } = result
+            else {
+                panic!("{result:?}");
+            };
+            assert_eq!((*total_matches, *count_truncated), (3, false));
+            if i < 2 {
+                let positions: Vec<_> = matches
+                    .iter()
+                    .map(|m| (m.line, m.column, m.text.as_str()))
+                    .collect();
+                assert_eq!(
+                    positions,
+                    [
+                        (1, if i == 0 { 2 } else { 4 }, "中x x"),
+                        (100_002, 2, "éx"),
+                        (100_004, 1, "x")
+                    ]
+                );
+            } else {
+                assert!(matches.is_empty());
+            }
+            if i == 3 {
+                assert_eq!(files, &["sparse.txt"]);
+            }
         }
     }
 

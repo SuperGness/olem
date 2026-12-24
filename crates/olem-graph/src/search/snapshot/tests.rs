@@ -90,6 +90,55 @@ fn snapshot_matches_worktree_search_and_ignores_later_edits() {
 }
 
 #[test]
+fn shared_ast_literals_keep_query_positions_across_the_mask_boundary() {
+    let tmp = fixture();
+    let hit =
+        json!({"kind":"ast", "pattern":"pub fn old_value($V: i32) -> i32 { $$$B }", "lang":"rust"});
+    let miss =
+        json!({"kind":"ast", "pattern":"pub fn old_value($V: u64) -> i32 { $$$B }", "lang":"rust"});
+    let mut queries = vec![miss; 67];
+    queries[0] = json!({"kind":"lexical", "pattern":"old_only"});
+    for i in [1, 63, 64] {
+        queries[i] = hit.clone();
+    }
+    queries[65] = json!({"kind":"ast", "pattern":"pub fn $NAME() { $$$BODY }", "lang":"rust"});
+    // The indexed Rust APIs accept arbitrary batch lengths and non-contiguous caller IDs.
+    let queries: Vec<_> = queries
+        .into_iter()
+        .enumerate()
+        .map(|(i, q)| (i * 3 + 7, serde_json::from_value(q).unwrap()))
+        .collect();
+    let tree = GitSnapshot::open(tmp.path(), "HEAD").unwrap();
+    for result in [
+        execute_explore_indexed(tmp.path(), &queries).unwrap(),
+        execute_explore_snapshot_indexed(tmp.path(), &tree, &queries, None).unwrap(),
+    ] {
+        assert_eq!(result.results.len(), queries.len());
+        for (i, item) in result.results.iter().enumerate() {
+            let ExploreResultItem::Matches {
+                query_index,
+                total_matches,
+                matches,
+                ..
+            } = item
+            else {
+                panic!("{item:?}");
+            };
+            let expected = match i {
+                0 | 65 => Some("src/only.rs"),
+                1 | 63 | 64 => Some("src/with space.rs"),
+                _ => None,
+            };
+            assert_eq!(
+                (*query_index, *total_matches),
+                (queries[i].0, usize::from(expected.is_some()))
+            );
+            assert_eq!(matches.first().map(|m| m.path.as_str()), expected);
+        }
+    }
+}
+
+#[test]
 fn warm_snapshot_search_skips_unrelated_blobs_without_hiding_changed_files() {
     let tmp = fixture();
     let root = tmp.path();
@@ -183,6 +232,48 @@ fn warm_snapshot_search_skips_unrelated_blobs_without_hiding_changed_files() {
     assert_eq!(
         serde_json::to_value(cold).unwrap(),
         serde_json::to_value(old).unwrap()
+    );
+}
+
+#[test]
+fn truncated_text_query_stops_loading_unrelated_blobs_for_remaining_ast_query() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let text = "x\n".repeat(1024);
+    for i in 0..512 {
+        fs::write(root.join(format!("a{i:03}.txt")), &text).unwrap();
+    }
+    git(root, &["add", "-f", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Olem",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "text files",
+        ],
+    );
+    let snapshot = GitSnapshot::open(root, "HEAD").unwrap();
+    let req = serde_json::from_value(json!({"queries":[
+        {"kind":"lexical", "pattern":"x", "max_results":1},
+        {"kind":"ast", "pattern":"pub fn old_only() { $$$BODY }", "lang":"rust"}
+    ]}))
+    .unwrap();
+    let bucket = Arc::new(olem_proto::DiskIoBucket::default());
+    let _guard = olem_proto::attach_disk_io_bucket(Some(bucket.clone()));
+    let response = execute_explore_with_snapshot(root, &req, &snapshot, None, None).unwrap();
+    assert!(matches!(response.results.as_slice(), [
+        ExploreResultItem::Matches { count_truncated: true, matches: first, .. },
+        ExploreResultItem::Matches { total_matches: 1, matches: last, .. }
+    ] if first.len() == 1 && last[0].path == "src/only.rs"));
+    // Only the first ranking window needs text files. Leave room for the small Rust fixtures.
+    let bytes = bucket.snapshot().read_bytes;
+    assert!(
+        bytes <= (256 * text.len() + 4096) as u64,
+        "read {bytes} bytes"
     );
 }
 

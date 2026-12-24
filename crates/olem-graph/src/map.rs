@@ -627,7 +627,7 @@ fn module_stem_for_rel(rel: &str) -> Option<String> {
         .then(|| cand.replace('-', "_"))
 }
 
-fn collect_import_identifiers(text: &str, out: &mut HashSet<String>) {
+fn visit_import_identifiers(text: &str, mut visit: impl FnMut(&str)) {
     for t in text.lines().take(120).map(str::trim_start) {
         let is_mod_decl = t.starts_with("mod ") || t.starts_with("pub mod ");
         let is_gd_dep = t.starts_with("extends ")
@@ -668,7 +668,7 @@ fn collect_import_identifiers(text: &str, out: &mut HashSet<String>) {
                 )
                 && (is_mod_decl || tok != "core")
             {
-                out.insert(tok.into());
+                visit(tok);
             }
         }
     }
@@ -719,14 +719,19 @@ fn score_imports(files: &mut [MapFile], deadline: Instant) {
             && let Some(text) = read_fast_source(&files[i].path, Some(&deadline))
         {
             refs.clear();
-            collect_import_identifiers(&text, &mut refs);
-            for name in &refs {
-                for &other in stems.get(name).into_iter().flatten() {
-                    if i != other {
-                        files[other].score += 15;
+            visit_import_identifiers(&text, |name| {
+                // Borrow stable keys from the module table. Only local modules
+                // can affect ranking, at most once per importing source file.
+                if let Some((module, targets)) = stems.get_key_value(name)
+                    && refs.insert(module)
+                {
+                    for &other in targets {
+                        if i != other {
+                            files[other].score += 15;
+                        }
                     }
                 }
-            }
+            });
         }
     }
 }
@@ -1138,7 +1143,7 @@ fn read_fast_source(path: &Path, deadline: Option<&Instant>) -> Option<String> {
     if meta.len() > MAX_L0_FAST_FILE_BYTES || expired() {
         return None;
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     file.take(MAX_L0_FAST_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -1388,6 +1393,38 @@ fn hash_meta_stamp(hasher: &mut blake3::Hasher, tag: &[u8], path: &Path) -> anyh
 mod tests {
     use super::*;
     use crate::test_project::write_file;
+
+    #[test]
+    fn import_scores_count_each_local_module_once_per_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files: Vec<_> = [
+            (
+                "api.rs",
+                "use crate::api;\nuse shared::Thing;\nuse shared::Other;\n",
+            ),
+            ("a/shared.rs", "use crate::shared;\n"),
+            ("b/shared.rs", "// no imports\n"),
+            ("external.rs", "use elsewhere::Thing;\n"),
+        ]
+        .into_iter()
+        .map(|(rel, body)| {
+            let path = dir.path().join(rel);
+            write_file(path.clone(), body);
+            MapFile {
+                rel: rel.to_owned(),
+                path,
+                score: 0,
+                source: true,
+                auxiliary: false,
+            }
+        })
+        .collect();
+        score_imports(&mut files, Instant::now() + Duration::from_secs(5));
+        assert_eq!(
+            files.iter().map(|f| f.score).collect::<Vec<_>>(),
+            [0, 15, 30, 0]
+        );
+    }
 
     #[cfg(unix)]
     #[test]

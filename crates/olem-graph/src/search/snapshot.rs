@@ -252,12 +252,10 @@ impl TrigramFilter {
         filter
     }
 
-    fn possible(&self, queries: &[Vec<u32>]) -> bool {
-        queries.iter().any(|required| {
-            required.iter().all(|&tri| {
-                let (word, mask) = Self::bit(tri);
-                self.0[word] & mask != 0
-            })
+    fn possible(&self, required: &[u32]) -> bool {
+        required.iter().all(|&tri| {
+            let (word, mask) = Self::bit(tri);
+            self.0[word] & mask != 0
         })
     }
 }
@@ -270,38 +268,36 @@ pub(super) fn scan_chunk(
     snapshot: &GitSnapshot,
     files: &[WalkedFileEntry],
     chunk: &[(usize, u64)],
-    queries: &[CompiledQuery],
+    plan: &FileQueries<'_>,
     trigrams: &[Vec<u32>],
     results: &mut [QueryResults],
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     const BATCH_BYTES: u64 = 8 * 1024 * 1024;
-    let mut candidates = chunk
-        .iter()
-        .filter_map(|&(id, _)| {
-            let file = &files[id];
-            // A batch is read before scan_file runs. Skip irrelevant languages here
-            // so a Rust AST search does not load every asset in the repository.
-            if !queries.iter().any(|query| match &query.matcher {
-                CompiledMatcher::Ast(m) => builtin_slot(file.grammar)
-                    .is_some_and(|slot| m.patterns_by_slot[slot].is_some()),
-                _ => true,
-            }) {
-                return None;
-            }
-            let entry = snapshot.file(&file.rel_path).expect("selected Git file");
-            if entry.size > MAX_SEARCHABLE_FILE_BYTES as u64 {
-                olem_proto::record_disk_skip_oversize();
-                return None;
-            }
-            Some((file, entry.size))
-        })
-        .peekable();
+    let queries = plan.queries;
+    let mut candidates = chunk.iter().peekable();
     while candidates.peek().is_some() {
         check_scan(cancel)?;
         let mut batch = Vec::new();
         let mut total = 0;
-        while let Some(&(file, size)) = candidates.peek() {
+        while let Some(&&(id, _)) = candidates.peek() {
+            let file = &files[id];
+            // Apply the same query limits and language constraints before I/O
+            // as during matching. Only an eligible query can require this blob.
+            let mut eligible = plan.eligible(file.grammar, u64::MAX, results).peekable();
+            if eligible.peek().is_none() {
+                candidates.next();
+                continue;
+            }
+            let size = snapshot
+                .file(&file.rel_path)
+                .expect("selected snapshot file")
+                .size;
+            if size > MAX_SEARCHABLE_FILE_BYTES as u64 {
+                olem_proto::record_disk_skip_oversize();
+                candidates.next();
+                continue;
+            }
             if !batch.is_empty() && total + size > BATCH_BYTES {
                 break;
             }
@@ -310,7 +306,7 @@ pub(super) fn scan_chunk(
             if !trigrams.is_empty() && size <= FILE_CACHE_MAX_FILE_BYTES {
                 let oid = snapshot.blob_id(&file.rel_path, MAX_SEARCHABLE_FILE_BYTES)?;
                 if let Some(filter) = GIT_FILTERS.get(&file.abs_path, oid.to_owned()) {
-                    if !filter.possible(trigrams) {
+                    if !eligible.any(|q| filter.possible(&trigrams[q.index])) {
                         continue;
                     }
                 } else {
@@ -335,7 +331,7 @@ pub(super) fn scan_chunk(
             .map(|((file, index_oid), bytes)| {
                 check_scan(cancel)?;
                 let _guard = olem_proto::attach_disk_io_bucket(bucket.clone());
-                scan_file(file, u64::MAX, queries, results, || {
+                scan_file(file, u64::MAX, plan, results, || {
                     let Some(text) = decode_file_bytes_owned(bytes) else {
                         olem_proto::record_disk_skip_binary();
                         return Ok(None);
@@ -351,8 +347,7 @@ pub(super) fn scan_chunk(
                             weight,
                         );
                     }
-                    let ends = build_line_ends(text.as_bytes());
-                    Ok(Some((Arc::from(text), ends, None)))
+                    Ok(Some((Arc::from(text), None, None)))
                 })
             })
             .collect::<Result<Vec<_>>>()?;
