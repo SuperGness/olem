@@ -301,6 +301,28 @@ impl DaemonAdmission {
     }
 }
 
+// All repository daemons scan the same cache. Only throttle automatic scans.
+fn verify_gc_if_due(
+    cache_root: &Path,
+    collect: impl FnOnce() -> Result<olem_verify::VerifyCacheGcReport>,
+) -> Result<()> {
+    const INTERVAL: Duration = Duration::from_secs(10 * 60);
+    let Some(_lock) = olem_proto::try_lock_file(&cache_root.join("verify-gc.lock"))? else {
+        return Ok(());
+    };
+    let stamp = cache_root.join("last-verify-gc");
+    if stamp.try_exists()?
+        && std::fs::metadata(&stamp)?
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age < INTERVAL)
+    {
+        return Ok(());
+    }
+    collect()?;
+    std::fs::write(&stamp, []).with_context(|| format!("update {}", stamp.display()))
+}
+
 async fn maintain(engine: OlemEngine) {
     if let Err(error) = engine.store.maintain_retention_default().await {
         log_daemon_event(
@@ -312,7 +334,10 @@ async fn maintain(engine: OlemEngine) {
     let repo = engine.repo.clone();
     let gc = tokio::task::spawn_blocking(move || {
         crate::session::gc_if_due(&repo);
-        olem_verify::gc_verify_cache_default()
+        verify_gc_if_due(
+            &olem_proto::olem_cache_root(),
+            olem_verify::gc_verify_cache_default,
+        )
     })
     .await;
     let message = match gc {
@@ -2435,6 +2460,32 @@ mod tests {
     use crate::mcp::OlemMcpServer;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn verify_gc_throttles_only_completed_scans_across_daemons() {
+        let cache = tempdir().unwrap();
+        let root = cache.path();
+        assert!(verify_gc_if_due(root, || anyhow::bail!("scan failed")).is_err());
+        verify_gc_if_due(root, || {
+            verify_gc_if_due(root, || panic!("concurrent scan"))?;
+            Ok(Default::default())
+        })
+        .unwrap();
+        verify_gc_if_due(root, || panic!("duplicate scan")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(root.join("last-verify-gc"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(601))
+            .unwrap();
+        let mut ran = false;
+        verify_gc_if_due(root, || {
+            ran = true;
+            Ok(Default::default())
+        })
+        .unwrap();
+        assert!(ran);
+    }
 
     #[tokio::test]
     async fn saturated_queue_reserves_callbacks_only_for_running_code_and_releases_cancelled_slots()

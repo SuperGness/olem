@@ -615,6 +615,10 @@ olem exec --root . -- cargo test --workspace
 olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 ```
 
+`verify`、`snapshots` 和 `node_deps` 共享 6 GiB 的默认额度。Olem 会先清理已删除工作区的缓存和连续 14 天未使用的缓存。总量超限后，优先按修改时间从旧到新删除 Rust 增量编译目录。如仍需释放空间，再从最久未使用的缓存开始整份删除，直到占用降至额度的 75%（默认 4.5 GiB）或没有可清理的内容。正在使用的缓存会跳过。
+
+守护进程空闲维护时，同一缓存目录每 10 分钟最多全量扫描一次。可用 `OLEM_VERIFY_CACHE_MAX_BYTES` 设置后台清理上限（字节）。手动执行 `olem gc` 不受扫描间隔限制，可用 `--max-cache-mb` 指定本次上限（MiB）。
+
 ### 5. 高级配置
 
 | 配置项 | 配置路径 / 环境变量 | 安全与行为说明 |

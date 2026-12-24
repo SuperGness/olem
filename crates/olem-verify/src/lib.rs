@@ -1,3 +1,7 @@
+mod cache_gc;
+pub use cache_gc::{
+    DEFAULT_VERIFY_CACHE_MAX_BYTES, VerifyCacheGcReport, gc_verify_cache, gc_verify_cache_default,
+};
 pub mod dap;
 pub mod mutation;
 mod python;
@@ -7143,21 +7147,6 @@ fn create_frozen_snapshot_for_repo(
     })
 }
 
-pub const DEFAULT_VERIFY_CACHE_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
-
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct VerifyCacheGcReport {
-    pub cache_root: PathBuf,
-    pub removed_dirs: usize,
-    pub reclaimed_bytes: u64,
-    pub remaining_dirs: usize,
-    pub remaining_bytes: u64,
-    pub legacy_tmp_removed: bool,
-    /// Byte totals are lower bounds when scanning was budgeted or entries were leased.
-    #[serde(default)]
-    pub size_scan_incomplete: bool,
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct VerifyCacheEntryMeta {
     worktree_root: PathBuf,
@@ -7190,39 +7179,6 @@ fn write_cache_entry_meta(entry_dir: &Path, meta: &VerifyCacheEntryMeta) {
 
 pub fn olem_cache_root() -> PathBuf {
     olem_proto::olem_cache_root()
-}
-
-fn dir_size_bytes(path: &Path, budget: &mut usize, incomplete: &mut bool) -> u64 {
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        if *budget == 0 {
-            *incomplete = true;
-            break;
-        }
-        *budget -= 1;
-        let Ok(rd) = fs::read_dir(&cur) else {
-            *incomplete = true;
-            continue;
-        };
-        for entry in rd.flatten() {
-            if *budget == 0 {
-                *incomplete = true;
-                return total;
-            }
-            *budget -= 1;
-            match entry.file_type() {
-                Ok(ft) if ft.is_dir() => stack.push(entry.path()),
-                Ok(ft) if ft.is_file() => match entry.metadata() {
-                    Ok(m) => total = total.saturating_add(m.len()),
-                    Err(_) => *incomplete = true,
-                },
-                Ok(_) => {}
-                Err(_) => *incomplete = true,
-            }
-        }
-    }
-    total
 }
 
 struct CacheLease {
@@ -7396,111 +7352,6 @@ fn prepare_verify_target_cache_dir(repo: &olem_proto::RepoIdentity) -> Result<Sn
         backing,
         restricted_dirs: Vec::new(),
     })
-}
-
-pub fn gc_verify_cache(max_bytes: u64, remove_all: bool) -> Result<VerifyCacheGcReport> {
-    let mut report = gc_verify_cache_in(&olem_cache_root(), max_bytes, remove_all)?;
-    let legacy_tmp = std::env::temp_dir().join("olem-verify-cache");
-    if legacy_tmp.exists() {
-        let (mut budget, mut inc) = (5_000_000usize, false);
-        let bytes = dir_size_bytes(&legacy_tmp, &mut budget, &mut inc);
-        if fs::remove_dir_all(&legacy_tmp).is_ok() {
-            report.legacy_tmp_removed = true;
-            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-        }
-    }
-    Ok(report)
-}
-
-fn gc_verify_cache_in(
-    cache_base: &Path,
-    max_bytes: u64,
-    remove_all: bool,
-) -> Result<VerifyCacheGcReport> {
-    let mut report = VerifyCacheGcReport {
-        cache_root: cache_base.join(CacheArea::Target.pool()),
-        ..Default::default()
-    };
-    let (mut budget, mut incomplete) = (5_000_000usize, false);
-    let mut cands = Vec::new();
-    for area in [CacheArea::Target, CacheArea::Snapshot, CacheArea::NodeDeps] {
-        let dir_root = cache_base.join(area.pool());
-        let Ok(rd) = fs::read_dir(dir_root) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let fname = entry.file_name();
-            if fname == ".leases"
-                || fname == ".trash"
-                || !entry.file_type().is_ok_and(|ft| ft.is_dir())
-            {
-                continue;
-            }
-            let p = entry.path();
-            let meta = read_cache_entry_meta(&p);
-            let last_used = meta
-                .as_ref()
-                .map(|m| m.last_used_epoch_secs)
-                .unwrap_or_else(|| {
-                    entry
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0)
-                });
-            let dead = meta
-                .as_ref()
-                .is_some_and(|m| matches!(m.worktree_root.try_exists(), Ok(false)));
-            let bytes = dir_size_bytes(&p, &mut budget, &mut incomplete);
-            cands.push((p, area, bytes, last_used, dead));
-        }
-    }
-    report.size_scan_incomplete = incomplete;
-    cands.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.3.cmp(&b.3)));
-    let mut total_bytes: u64 = cands.iter().map(|c| c.2).sum();
-    for (path, area, bytes, scanned_lu, dead) in cands {
-        let over_cap = total_bytes > max_bytes;
-        if remove_all || dead || over_cap {
-            match try_cache_lease(&path, area, true) {
-                Ok(Some(lease)) => {
-                    let refreshed = !remove_all
-                        && read_cache_entry_meta(&path).is_some_and(|m| {
-                            m.last_used_epoch_secs > scanned_lu
-                                || (dead && m.worktree_root.exists() && !over_cap)
-                        });
-                    if refreshed {
-                        report.remaining_dirs += 1;
-                    } else if !path.exists() {
-                        total_bytes = total_bytes.saturating_sub(bytes);
-                    } else if remove_leased_dir(&path, lease) {
-                        report.removed_dirs += 1;
-                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-                        total_bytes = total_bytes.saturating_sub(bytes);
-                    } else {
-                        report.remaining_dirs += 1;
-                    }
-                }
-                _ => {
-                    report.remaining_dirs += 1;
-                    report.size_scan_incomplete = true;
-                }
-            }
-        } else {
-            report.remaining_dirs += 1;
-        }
-    }
-    report.remaining_bytes = total_bytes;
-    Ok(report)
-}
-
-pub fn gc_verify_cache_default() -> Result<VerifyCacheGcReport> {
-    let cap = std::env::var("OLEM_VERIFY_CACHE_MAX_BYTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_VERIFY_CACHE_MAX_BYTES);
-    gc_verify_cache(cap, false)
 }
 
 pub fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<bool> {
@@ -8743,27 +8594,6 @@ mod tests {
         assert!(acquire().is_none());
         drop(second);
         assert!(acquire().is_some());
-    }
-
-    #[test]
-    fn gc_verify_cache_evicts_unleased_entries() {
-        let cache = tempdir().unwrap();
-        let dead_entry = cache.path().join("verify/dead-entry");
-        fs::create_dir_all(&dead_entry).unwrap();
-        fs::write(dead_entry.join("blob.bin"), vec![1u8; 4096]).unwrap();
-        write_cache_entry_meta(
-            &dead_entry,
-            &VerifyCacheEntryMeta {
-                worktree_root: cache.path().join("missing-wt"),
-                repo_id: "r1".into(),
-                worktree_id: "w1".into(),
-                last_used_epoch_secs: 1,
-            },
-        );
-        let report =
-            gc_verify_cache_in(cache.path(), DEFAULT_VERIFY_CACHE_MAX_BYTES, false).unwrap();
-        assert_eq!(report.removed_dirs, 1);
-        assert!(!dead_entry.exists());
     }
 
     #[tokio::test]
