@@ -260,7 +260,7 @@ struct ExploreArgs {
     /// Retrieve redacted chunks using the spill_id returned by exec, verify or explore.
     #[arg(long, value_parser = NonEmptyStringValueParser::new())]
     spill_id: Option<String>,
-    /// Filter and rank matching chunks. Omit to keep the original order.
+    /// Filter and rank matching chunks. Omit to read in the original order.
     #[arg(long, requires = "spill_id")]
     spill_query: Option<String>,
     /// Skip this many matching chunks (zero-based).
