@@ -22,6 +22,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
+// libtest runs cases in one process. Match the suite's nextest and Olem isolation
+// so unrelated cases cannot exhaust the shared worker pool or skew deadlines.
+static WORKER_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn deadlines(cooperative_ms: u64, kill_ms: u64) -> CodeModeRequest {
     CodeModeRequest {
         coop_timeout_ms: Some(cooperative_ms),
@@ -63,6 +67,7 @@ async fn search(socket: &Path, root: &Path, pattern: &str) -> DaemonResponse {
 
 #[tokio::test]
 async fn standalone_worker_can_read_git_status_and_check_diffs() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     assert!(git(&root, &["init", "-q"]).success());
@@ -84,6 +89,7 @@ async fn standalone_worker_can_read_git_status_and_check_diffs() {
 
 #[tokio::test]
 async fn standalone_worker_preserves_git_batches_larger_than_the_windows_job_limit() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     assert!(git(&root, &["init", "-q"]).success());
@@ -121,6 +127,7 @@ async fn standalone_worker_preserves_git_batches_larger_than_the_windows_job_lim
 
 #[tokio::test]
 async fn code_mode_keeps_query_errors_even_when_scripts_project_them_away() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     write_file(root.join("auth.ts"), "login(user);\n");
@@ -156,6 +163,7 @@ async fn code_mode_keeps_query_errors_even_when_scripts_project_them_away() {
 
 #[tokio::test]
 async fn code_mode_reads_always_return_source_after_truncation() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     write_file(root.join("first.txt"), &"first ".repeat(100));
@@ -203,6 +211,7 @@ async fn code_mode_reads_always_return_source_after_truncation() {
 
 #[tokio::test]
 async fn issue5_thinkphp_app_propagates_class_tokens_to_all_four_direct_calls() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     write_file(
@@ -328,6 +337,7 @@ final class OrderController
 
 #[tokio::test]
 async fn issue5_ambiguous_routes_stop_and_source_is_redacted_before_script_access() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
@@ -359,6 +369,7 @@ async fn issue5_ambiguous_routes_stop_and_source_is_redacted_before_script_acces
 
 #[tokio::test]
 async fn issue5_call_reports_and_http_links_match_in_both_backends() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     write_file(
@@ -449,6 +460,7 @@ async fn issue5_call_reports_and_http_links_match_in_both_backends() {
 
 #[tokio::test]
 async fn index_warnings_follow_the_files_visited_by_the_query_in_both_backends() {
+    let _guard = WORKER_TEST.lock().await;
     use olem_graph::scip_wire::{ScipDocument, ScipIndex, encode_scip_index};
     use std::time::SystemTime;
 
@@ -551,6 +563,7 @@ async fn index_warnings_follow_the_files_visited_by_the_query_in_both_backends()
 
 #[tokio::test]
 async fn call_sdk_cursors_work_across_workers_and_daemon_requests() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     write_file(
@@ -671,6 +684,7 @@ async fn call_sdk_mcp_resumes_at_the_last_delivered_edge_and_rejects_stale_pages
 
 #[tokio::test]
 async fn call_sdk_direct_return_respects_the_host_envelope() {
+    let _guard = WORKER_TEST.lock().await;
     use serde_json::{Value, json};
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
@@ -718,6 +732,7 @@ async fn call_sdk_direct_return_respects_the_host_envelope() {
 
 #[tokio::test]
 async fn call_sdk_resolves_directed_paths_and_disambiguates_identical_method_names() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     write_file(
@@ -799,6 +814,7 @@ async fn call_sdk_resolves_directed_paths_and_disambiguates_identical_method_nam
 
 #[tokio::test]
 async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
+    let _guard = WORKER_TEST.lock().await;
     if rerun_with_env(
         dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss,
         &[("OLEM_SANDBOX_TEST_HOOKS", Some("1"))],
@@ -903,6 +919,7 @@ async fn dual_tier_quotas_js_64mb_and_combined_128mb_with_separate_rss() {
 
 #[tokio::test]
 async fn multistep_ts_sdk_and_output_budget() {
+    let _guard = WORKER_TEST.lock().await;
     let dir = tempdir().unwrap();
     let root = dir.path().join("repo");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -1127,6 +1144,7 @@ async fn multistep_ts_sdk_and_output_budget() {
 
 #[tokio::test]
 async fn timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel() {
+    let _guard = WORKER_TEST.lock().await;
     if rerun_with_env(
         timeouts_500ms_coop_650ms_sigkill_under_700ms_and_daemon_scan_cancel,
         &[("OLEM_SANDBOX_TEST_HOOKS", Some("1"))],
