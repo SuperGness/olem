@@ -279,6 +279,29 @@ test("a failed installation keeps the previous executable and removes incomplete
   assert.deepEqual(fs.readdirSync(dir).sort(), ["olem", "source"]);
 });
 
+test("Homebrew migrates installed hosts only after installing the new executable", (t) => {
+  const dest = join(workspace(t), "olem.rb");
+  execFileSync(process.execPath, ["scripts/render-homebrew-formula.mjs", "--out", dest,
+    "--version", "1.2.3", "--allow-placeholders"]);
+  const text = fs.readFileSync(dest, "utf8");
+  assert.match(text, /def post_install\s+system bin\/"olem", "migrate"\s+end/);
+  assert.doesNotMatch(text, /system .*"setup"/);
+});
+
+test("npm postinstall migrates only global installations", { skip: process.platform === "win32" }, (t) => {
+  const root = workspace(t);
+  fs.cpSync("npm/olem/scripts", join(root, "scripts"), { recursive: true });
+  fs.writeFileSync(join(root, "package.json"), "{}");
+  fs.mkdirSync(join(root, "vendor"));
+  fakeCli(join(root, "vendor"));
+  const run = (extra) => execFileSync(process.execPath, [join(root, "scripts/postinstall.cjs")], {
+    encoding: "utf8", env: { HOME: root, PATH: process.env.PATH, ...extra },
+  }).trim();
+  assert.equal(run({}), "");
+  assert.equal(run({ npm_config_global: "true", OLEM_NO_SETUP: "1" }), "");
+  assert.equal(run({ npm_config_global: "true" }), "called migrate");
+});
+
 test("inconsistent release checksums cannot replace the last usable Homebrew formula", (t) => {
   const dir = workspace(t);
   const sums = join(dir, "SHA256SUMS");
@@ -297,19 +320,21 @@ test("inconsistent release checksums cannot replace the last usable Homebrew for
   }
 });
 
-function uninstall(home, unix, windows, extraEnv = {}) {
+function runDistributionScript(script, home, unix, windows, extraEnv = {}) {
   const win = process.platform === "win32";
   const shell = win
     ? process.env.PATH.split(delimiter).map(dir => join(dir, "pwsh.exe")).find(fs.existsSync)
     : "/bin/sh";
-  assert.ok(shell, "pwsh is required on Windows to test uninstall.ps1");
+  assert.ok(shell, `pwsh is required on Windows to test ${script}.ps1`);
   const args = win
-    ? ["-NoProfile", "-NonInteractive", "-File", "uninstall.ps1", ...windows]
-    : ["uninstall.sh", ...unix];
+    ? ["-NoProfile", "-NonInteractive", "-File", `${script}.ps1`, ...windows]
+    : [`${script}.sh`, ...unix];
   const result = spawnSync(shell, args, {
     encoding: "utf8",
     env: {
       SystemRoot: process.env.SystemRoot,
+      ComSpec: process.env.ComSpec,
+      PATHEXT: process.env.PATHEXT,
       PATH: win ? home : "/usr/bin:/bin",
       POWERSHELL_TELEMETRY_OPTOUT: "1",
       HOME: home,
@@ -325,6 +350,105 @@ function uninstall(home, unix, windows, extraEnv = {}) {
   assert.ifError(result.error);
   return result;
 }
+
+function uninstall(home, unix, windows, extraEnv) {
+  return runDistributionScript("uninstall", home, unix, windows, extraEnv);
+}
+
+function fakeCli(home) {
+  const win = process.platform === "win32";
+  const file = join(home, win ? "olem.cmd" : "olem");
+  fs.writeFileSync(file, win ? "@echo called %*\r\n" :
+    '#!/bin/sh\nif [ "$1" = --version ]; then echo "olem 1.0.0"; else echo "called $*"; fi\n', { mode: 0o755 });
+  return file;
+}
+
+test("an in-place script upgrade migrates existing hosts and honors --no-setup", { skip: process.platform === "win32" }, (t) => {
+  const home = workspace(t);
+  const archive = join(home, "fixture.tar.gz");
+  fakeCli(home);
+  execFileSync("tar", ["-czf", archive, "-C", home, "olem"]);
+  for (const flags of [[], ["--no-setup"]]) {
+    const result = runDistributionScript("install", home, flags, [], { OLEM_ARCHIVE: archive });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.split("\n").filter(line => line.startsWith("called ")),
+      flags.length ? [] : ["called migrate"]);
+  }
+});
+
+test("managed client setup handles explicit, detected, all and none selections", (t) => {
+  const home = workspace(t);
+  const win = process.platform === "win32";
+  const archive = join(home, win ? "missing.zip" : "fixture.tar.gz");
+  if (!win) {
+    fakeCli(home);
+    execFileSync("tar", ["-czf", archive, "-C", home, "olem"]);
+  }
+  const profiles = { KIMI_CODE_HOME: join(home, "Kimi Code") };
+  fs.mkdirSync(profiles.KIMI_CODE_HOME);
+  const run = (unix, windows, env, expected) => {
+    const result = runDistributionScript("install", home, unix, windows, {
+      ...profiles, OLEM_ARCHIVE: archive, CODEX_HOME: join(home, "missing"), ...env,
+    });
+    if (win) {
+      // Stop after selection so the installer never changes the real Windows User PATH.
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /missing\.zip/);
+      if (expected && expected !== "detected") assert.ok(result.stdout.includes(`: ${expected}`), result.stdout);
+      else assert.doesNotMatch(result.stdout, /Target hosts specified|Detected hosts/);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      const calls = result.stdout.split("\n").filter(line => line.startsWith("called "));
+      const selection = expected === "detected" ? "--yes" : expected === "all" ? "--all" : `--host ${expected}`;
+      assert.deepEqual(calls, expected ? [`called setup --binary ${join(home, "olem")} ${selection}`] : []);
+    }
+  };
+  run(["--host", "Qoder,kimi,qoder,claude-code"], ["-Hosts", "Qoder,kimi,qoder,claude-code"], {}, "qoder,kimi,claude");
+  run(["--yes"], ["-Yes"], {}, "detected");
+  run([], [], { OLEM_HOSTS: "all" }, "all");
+  run([], [], { OLEM_HOST: "none" }, "");
+});
+
+test("managed client uninstall forwards only selected targets and respects the registry", (t) => {
+  const home = workspace(t);
+  const cli = fakeCli(home);
+  const config = join(home, "custom config");
+  fs.mkdirSync(join(config, "olem"), { recursive: true });
+  fs.writeFileSync(join(config, "olem", "hosts.json"), "{}");
+  const run = (unix, windows, env, expected) => {
+    const result = uninstall(home, unix, windows, { XDG_CONFIG_HOME: config, ...env });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.split(/\r?\n/).filter(line => line.startsWith("called ")), expected);
+    assert.ok(fs.existsSync(cli));
+  };
+  run(["--dry-run"], ["-DryRun"], { OLEM_HOSTS: "CodeBuddy,kimi,Qoder,kimi" }, [
+    "called uninstall --global --host codebuddy,kimi,qoder --dry-run",
+  ]);
+  run(["--yes", "--keep-binary"], ["-Yes", "-KeepBinary"], {}, ["called uninstall --global --managed-only"]);
+  run(["--host", "none"], ["-Hosts", "none"], {}, []);
+  run(["--host", "all"], ["-Hosts", "all"], {}, [
+    ...["agy", "claude", "codex", "dsh", "pi"].map(id => `called uninstall --global --host ${id}`),
+    "called uninstall --global --managed-only",
+  ]);
+});
+
+test("managed clients without a CLI are reported and their files stay intact", (t) => {
+  const home = workspace(t);
+  const registry = join(home, ".config", "olem", "hosts.json");
+  const settings = join(home, ".qoder", "settings.json");
+  fs.mkdirSync(join(home, ".config", "olem"), { recursive: true });
+  fs.mkdirSync(join(home, ".qoder"));
+  fs.writeFileSync(registry, "{}");
+  fs.writeFileSync(settings, '{"mcpServers":{"olem":{}}}');
+  for (const env of [{ OLEM_HOST: "qoder" }, { OLEM_YES: "1" }]) {
+    const result = uninstall(home, [], [], env);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Olem CLI not found/i);
+    assert.match(result.stderr, /qoder/i);
+    assert.equal(fs.readFileSync(registry, "utf8"), "{}");
+    assert.equal(fs.readFileSync(settings, "utf8"), '{"mcpServers":{"olem":{}}}');
+  }
+});
 
 test("the uninstaller rejects empty host lists and a cache path covering personal files", (t) => {
   const home = workspace(t);

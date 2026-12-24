@@ -27,7 +27,8 @@ usage() {
 Olem Installer (macOS & Linux)
 
 Detects installed AI coding tools (Google Antigravity, Claude Code, Codex CLI,
-DeepSeek Harness, Pi Coding Agent) and lets you interactively check which ones to configure.
+DeepSeek Harness, Pi Coding Agent, CodeBuddy, Kimi Code, Qoder) and lets you
+choose which ones to configure globally.
 
 Options:
   --version <vX.Y.Z|latest>   Release version to install (default: latest)
@@ -35,7 +36,7 @@ Options:
   --install-dir <dir>         Target directory for `olem` binary (default: ~/.local/bin)
   --mode <lite|full>          Mode passed to `olem setup` (default: saved mode or full)
   --host, --hosts <list>      Comma-separated hosts to configure without prompting
-                              (agy,claude,codex,dsh,pi, all, or none)
+                              (agy,claude,codex,dsh,pi,codebuddy,kimi,qoder, all, or none)
   -y, --yes                   Non-interactive mode: auto-configure detected hosts
   --no-setup                  Only install the binary; skip host configuration
   --from-archive <path>       Install from a local .tar.gz archive (offline / CI)
@@ -194,7 +195,7 @@ extract_managed_version() {
   ' "$file" 2>/dev/null || true
 }
 
-# The menu has 5 fixed single-digit shortcuts. Store the selected digits
+# The menu has 8 fixed single-digit shortcuts. Store the selected digits
 # once, in any order. Reports and commands always follow menu order.
 is_checked() {
   case "$checked" in
@@ -212,10 +213,10 @@ toggle_choice() {
 }
 
 toggle_all() {
-  if [ "${#checked}" -eq 5 ]; then
+  if [ "${#checked}" -eq 8 ]; then
     checked=""
   else
-    checked=12345
+    checked=12345678
   fi
 }
 
@@ -226,6 +227,9 @@ menu_item() {
     3) set -- codex 'Codex CLI' "$codex_signal" "$codex_config" ;;
     4) set -- dsh 'DeepSeek Harness (dsh)' "$dsh_signal" "$dsh_config" ;;
     5) set -- pi 'Pi Coding Agent' "$pi_signal" "$pi_config" ;;
+    6) set -- codebuddy 'CodeBuddy' "$codebuddy_signal" '' ;;
+    7) set -- kimi 'Kimi Code' "$kimi_signal" '' ;;
+    8) set -- qoder 'Qoder' "$qoder_signal" '' ;;
   esac
   item_id="$1"
   name="$2"
@@ -235,13 +239,16 @@ menu_item() {
 
 host_signal() {
   hint=""
-  if [ -e "$2" ]; then
-    hint="$(format_home_path "$2")"
-  elif [ -n "${3:-}" ] && [ -e "$3" ]; then
-    hint="$(format_home_path "$3")"
-  fi
-  if command -v "$1" >/dev/null 2>&1; then
-    hint="${hint:+$hint, }$1"
+  cmd="$1"
+  shift
+  for path in "$@"; do
+    if [ -e "$path" ]; then
+      hint="$(format_home_path "$path")"
+      break
+    fi
+  done
+  if [ -n "$cmd" ] && command -v "$cmd" >/dev/null 2>&1; then
+    hint="${hint:+$hint, }$cmd"
   fi
   printf '%s' "$hint"
 }
@@ -263,11 +270,23 @@ detect_dev_tools() {
   dsh="${DSH_HOME:-$HOME/.dsh}"
   pi="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
   agy_signal="$(host_signal agy "$agy")"
-  if [ -z "$agy_signal" ] && [ "$(uname -s)" = Darwin ]; then
-    if [ -d "$HOME/Applications/Antigravity.app" ] \
-      || { [ "$HOME" = "/Users/$(id -un)" ] && [ -d /Applications/Antigravity.app ]; }; then
-      agy_signal="Antigravity.app"
-    fi
+  jetbrains="${XDG_DATA_HOME:-$HOME/.local/share}/JetBrains"
+  if [ "$(uname -s)" = Darwin ]; then jetbrains="$HOME/Library/Application Support/JetBrains"; fi
+  codebuddy_signal="$(host_signal '' "$HOME"/.vscode*/extensions/tencent-cloud.coding-copilot-*/package.json "$jetbrains"/*/plugins/coding-copilot-jetbrains/lib/*.jar)"
+  kimi_signal="$(host_signal kimi "${KIMI_CODE_HOME:-$HOME/.kimi-code}" "$HOME"/.vscode*/extensions/moonshot-ai.kimi-code-*/package.json)"
+  qoder_signal="$(host_signal qoder)"
+  if [ -z "$qoder_signal" ] && command -v qodercli >/dev/null 2>&1; then qoder_signal=qodercli; fi
+  if [ "$(uname -s)" = Darwin ]; then
+    for app in Antigravity CodeBuddy Qoder; do
+      if [ -d "$HOME/Applications/$app.app" ] \
+        || { [ "$HOME" = "/Users/$(id -un)" ] && [ -d "/Applications/$app.app" ]; }; then
+        case "$app" in
+          Antigravity) agy_signal="${agy_signal:-$app.app}" ;;
+          CodeBuddy) codebuddy_signal="${codebuddy_signal:-$app.app}" ;;
+          Qoder) qoder_signal="${qoder_signal:-$app.app}" ;;
+        esac
+      fi
+    done
   fi
   claude_signal="$(host_signal claude "$claude" "$claude_json")"
   codex_signal="$(host_signal codex "$codex")"
@@ -299,7 +318,7 @@ detect_dev_tools() {
     pi_config="$(configured_version "$pi/AGENTS.md")"
   fi
   defaults=""
-  for i in 1 2 3 4 5; do
+  for i in 1 2 3 4 5 6 7 8; do
     menu_item "$i"
     if [ -n "$signal$configured" ]; then
       defaults="$defaults$i"
@@ -310,7 +329,7 @@ detect_dev_tools() {
 
 selected_hosts() {
   result=""
-  for i in 1 2 3 4 5; do
+  for i in 1 2 3 4 5 6 7 8; do
     is_checked "$i" || continue
     menu_item "$i"
     if [ "$1" = names ]; then
@@ -332,7 +351,7 @@ normalize_explicit_hosts() {
       return 0
       ;;
     all)
-      printf 'agy,claude,codex,dsh,pi'
+      printf 'all'
       return 0
       ;;
   esac
@@ -347,10 +366,10 @@ normalize_explicit_hosts() {
       claude|claude-code) tok="claude" ;;
       codex) tok="codex" ;;
       dsh|deepseek) tok="dsh" ;;
-      pi) tok="pi" ;;
+      pi|codebuddy|kimi|qoder) ;;
       "") continue ;;
       *)
-        err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none."
+        err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, codebuddy, kimi, qoder, all, none."
         ;;
     esac
     case ",${out}," in
@@ -387,7 +406,7 @@ render_tui_frame() {
     "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >/dev/tty
   printf '\r\033[2K%s│%s\r\n' "$C_CYAN" "$C_RESET" >/dev/tty
 
-  for i in 1 2 3 4 5; do
+  for i in 1 2 3 4 5 6 7 8; do
     menu_item "$i"
     format_host_meta "$i"
     if [ "$i" = "$cursor" ]; then
@@ -427,7 +446,7 @@ read_byte_hex() {
 
 prompt_hosts_tui() {
   cursor=1
-  for i in 1 2 3 4 5; do
+  for i in 1 2 3 4 5 6 7 8; do
     if is_checked "$i"; then
       cursor=$i
       break
@@ -443,7 +462,7 @@ prompt_hosts_tui() {
   action=""
   while :; do
     render_tui_frame "$cursor" "$rendered"
-    rendered=11
+    rendered=14
 
     key="$(read_byte_hex)"
     if [ "$key" = "1b" ]; then
@@ -466,11 +485,11 @@ prompt_hosts_tui() {
         ;;
       0d|0a) break ;;
       20) toggle_choice "$cursor" ;;
-      6b|4b) cursor=$(( (cursor + 3) % 5 + 1 )) ;;
-      6a|4a) cursor=$(( cursor % 5 + 1 )) ;;
+      6b|4b) cursor=$(( (cursor + 6) % 8 + 1 )) ;;
+      6a|4a) cursor=$(( cursor % 8 + 1 )) ;;
       61|41) toggle_all ;;
       64|44) checked="$defaults" ;;
-      3[1-5])
+      3[1-8])
         cursor="${key#3}"
         toggle_choice "$cursor"
         ;;
@@ -502,7 +521,7 @@ prompt_hosts_numbered() {
   printf 'Olem Installer (mode=%s)\n' "${MODE:-saved or full}" >/dev/tty
   while :; do
     printf '\nSelect AI coding tools to configure globally:\n' >/dev/tty
-    for i in 1 2 3 4 5; do
+    for i in 1 2 3 4 5 6 7 8; do
       menu_item "$i"
       mark=" "
       is_checked "$i" && mark="x"
@@ -548,6 +567,9 @@ prompt_hosts_numbered() {
         3|codex) toggle_choice 3 ;;
         4|dsh|deepseek) toggle_choice 4 ;;
         5|pi) toggle_choice 5 ;;
+        6|codebuddy) toggle_choice 6 ;;
+        7|kimi) toggle_choice 7 ;;
+        8|qoder) toggle_choice 8 ;;
       esac
     done
   done
@@ -666,21 +688,20 @@ if ! enabled "$NO_SETUP"; then
       SELECTED_HOSTS="$norm"
       log "Target hosts specified: ${SELECTED_HOSTS}"
     fi
+  elif [ -f "$INSTALL_DIR/olem" ] && [ -z "$MODE" ] && ! enabled "$YES"; then
+    # An in-place upgrade must not enroll newly detected hosts.
+    SELECTED_HOSTS=existing
   else
-    detect_dev_tools
     if ! enabled "$YES" && can_prompt_tty; then
+      detect_dev_tools
       if can_use_raw_tui; then
         prompt_hosts_tui
       else
         prompt_hosts_numbered
       fi
     else
-      SELECTED_HOSTS="$(selected_hosts ids)"
-      if [ -n "$SELECTED_HOSTS" ]; then
-        log "Detected hosts (non-interactive): ${SELECTED_HOSTS}"
-      else
-        log "No supported AI coding tools detected (non-interactive); will install binary only."
-      fi
+      # The CLI can distinguish installed clients from leftover settings directories.
+      SELECTED_HOSTS=detected
     fi
   fi
 fi
@@ -756,9 +777,21 @@ STAGE_BIN=""
 log "Installed ${INSTALLED_VER} -> ${DEST_BIN}"
 
 if ! enabled "$NO_SETUP"; then
-  if [ -n "$SELECTED_HOSTS" ]; then
+  if [ "$SELECTED_HOSTS" = existing ]; then
+    # An explicitly selected older release may predate the migrate command.
+    if "$DEST_BIN" migrate --help >/dev/null 2>&1; then
+      OLEM_INSTALL_DIR="$INSTALL_DIR" "$DEST_BIN" migrate
+    else
+      log "This release lacks automatic host migration. Run 'olem setup' to refresh your hosts."
+    fi
+  elif [ -n "$SELECTED_HOSTS" ]; then
     log "Configuring selected host(s): ${SELECTED_HOSTS} (mode=${MODE:-saved or full})..."
-    set -- setup --binary "$DEST_BIN" --host "$SELECTED_HOSTS"
+    set -- setup --binary "$DEST_BIN"
+    case "$SELECTED_HOSTS" in
+      all|agy,claude,codex,dsh,pi,codebuddy,kimi,qoder) set -- "$@" --all ;;
+      detected) set -- "$@" --yes ;;
+      *) set -- "$@" --host "$SELECTED_HOSTS" ;;
+    esac
     if [ -n "$MODE" ]; then
       set -- "$@" --mode "$MODE"
     fi

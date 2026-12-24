@@ -27,14 +27,14 @@ if ($Help.IsPresent) {
 Olem Uninstaller (Windows PowerShell)
 
 Detects configured AI coding tools (Google Antigravity, Claude Code, Codex CLI,
-DeepSeek Harness, Pi Coding Agent), the installed olem.exe binary, and local cache/config, then
-lets you interactively check which items to remove while preserving your own
-host settings.
+DeepSeek Harness, Pi Coding Agent, CodeBuddy, Kimi Code, Qoder), custom clients,
+the installed olem.exe binary and local cache/config. Choose which items to remove
+while preserving your own host settings.
 
 Parameters:
   -InstallDir <dir>          Directory containing olem.exe
   -Hosts <list>              Comma-separated hosts to clean without prompting
-                             (agy,claude,codex,dsh,pi, all, or none)
+                             (agy,claude,codex,dsh,pi,codebuddy,kimi,qoder, all, or none)
   -KeepBinary                Keep olem.exe; only clean host integrations
   -Purge                     Also remove verification cache and ~/.config/olem
   -DryRun                    Preview actions without modifying or deleting files
@@ -238,17 +238,27 @@ function Get-OlemUninstallItems {
     }
     if (Test-Path -LiteralPath $script:ConfigDir) { $parts += '~/.config/olem' }
     New-OlemMenuItem cache 'Cache & Global Config' ($parts -join ', ') $null $IsPurge
+
+    $config = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME }
+              elseif ($env:HOME) { Join-Path $env:HOME '.config' }
+              else { $env:APPDATA }
+    $info = if ($config -and (Test-Path -LiteralPath (Join-Path $config 'olem\hosts.json') -PathType Leaf)) {
+        'CodeBuddy, Kimi Code, Qoder, custom'
+    }
+    New-OlemMenuItem managed 'Managed clients' $info $null
 }
 
 function Apply-OlemExplicitHosts([object[]]$Items, [string]$RawHosts) {
     $lower = ($RawHosts -replace '\s+', '').ToLowerInvariant()
     if (-not $lower.Trim(',')) { throw 'Empty host list. Use -Hosts none to skip host cleanup.' }
     for ($i = 0; $i -lt 5; $i++) { $Items[$i].Checked = $false }
+    $Items[7].Checked = ($lower -eq 'all' -and $Items[7].Present)
     if ($lower -eq 'none') { return }
     if ($lower -eq 'all') {
         for ($i = 0; $i -lt 5; $i++) { $Items[$i].Checked = $true }
         return
     }
+    $managed = @()
     foreach ($tok in ($lower -split ',')) {
         if (-not $tok) { continue }
         switch ($tok) {
@@ -260,8 +270,13 @@ function Apply-OlemExplicitHosts([object[]]$Items, [string]$RawHosts) {
             'dsh'         { $Items[3].Checked = $true }
             'deepseek'    { $Items[3].Checked = $true }
             'pi'          { $Items[4].Checked = $true }
-            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none." }
+            { $_ -in 'codebuddy', 'kimi', 'qoder' } { if ($tok -notin $managed) { $managed += $tok } }
+            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, codebuddy, kimi, qoder, all, none." }
         }
+    }
+    if ($managed.Count) {
+        $Items[7].Id = $managed -join ','
+        $Items[7].Checked = $true
     }
 }
 
@@ -379,7 +394,7 @@ function Show-OlemUninstallSelector([object[]]$Items) {
                 '^D$' {
                     foreach ($it in $Items) { $it.Checked = $it.DefaultChecked }
                 }
-                '^(D|NumPad)([1-7])$' {
+                '^(D|NumPad)([1-8])$' {
                     $cursor = [int]$Matches[2] - 1
                     $Items[$cursor].Checked = -not $Items[$cursor].Checked
                 }
@@ -585,7 +600,9 @@ function Remove-OlemJsonEntries($HostId, $McpPath, $SettingsPath) {
 
 function Invoke-OlemHostUninstall([string]$HostId) {
     if ($script:BinPath -and (Test-Path -LiteralPath $script:BinPath)) {
-        $args = @('uninstall', '--global', '--host', $HostId)
+        $args = @('uninstall', '--global')
+        if ($HostId -eq 'managed') { $args += '--managed-only' }
+        else { $args += @('--host', $HostId) }
         if ($IsDryRun) { $args += '--dry-run' }
         & $script:BinPath @args
         if ($LASTEXITCODE -ne 0) {
@@ -596,6 +613,10 @@ function Invoke-OlemHostUninstall([string]$HostId) {
         return
     }
 
+    if (-not $script:Roots.Contains($HostId)) {
+        if ($HostId -eq 'managed') { $HostId = 'CodeBuddy, Kimi Code, Qoder and custom clients' }
+        throw "Olem CLI not found. Cannot clean $HostId. Reinstall Olem and retry."
+    }
     # Standalone cleanup when the executable has already been removed.
     $dir = $script:Roots[$HostId]
     switch ($HostId) {
@@ -787,7 +808,8 @@ if ($Hosts) {
 if ($allItems[6].Checked -and -not $IsPurge) { Assert-OlemCachePath }
 
 # Step 3: Clean selected host integrations FIRST (while olem.exe is still available)
-for ($i = 0; $i -lt 5; $i++) {
+foreach ($i in 0, 1, 2, 3, 4, 7) {
+    if ($allItems[$i].Id -eq 'managed' -and -not $allItems[$i].Present) { continue }
     if ($allItems[$i].Checked) {
         Write-OlemLog "Cleaning host integration: $($allItems[$i].Name) ($($allItems[$i].Id))..."
         Invoke-OlemHostUninstall -HostId $allItems[$i].Id
@@ -841,6 +863,10 @@ if ($allItems[6].Checked) {
     foreach ($kind in 'cache', 'config') {
         $path = if ($kind -eq 'cache') { $script:CacheDir } else { $script:ConfigDir }
         if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+        if (Test-Path -LiteralPath (Join-Path $path 'hosts.json') -PathType Leaf) {
+            Write-OlemLog "Keeping $path because it still contains the managed client registry (hosts.json)."
+            continue
+        }
         if ($IsDryRun) {
             Write-OlemLog "[dry-run] Would remove $kind directory: $path"
         } else {

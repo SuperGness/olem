@@ -36,7 +36,8 @@ if ($Help.IsPresent) {
 Olem Installer (Windows PowerShell)
 
 Detects installed AI coding tools (Google Antigravity, Claude Code, Codex CLI,
-DeepSeek Harness, Pi Coding Agent) and lets you interactively check which ones to configure.
+DeepSeek Harness, Pi Coding Agent, CodeBuddy, Kimi Code, Qoder) and lets you
+choose which ones to configure globally.
 
 Parameters:
   -Version <vX.Y.Z|latest>   Release version to install (default: latest)
@@ -44,7 +45,7 @@ Parameters:
   -InstallDir <dir>          Target directory for olem.exe
   -Mode <lite|full>          Mode passed to ``olem setup`` (default: saved mode or full)
   -Hosts <list>              Comma-separated hosts without prompting
-                             (agy,claude,codex,dsh,pi, all, or none)
+                             (agy,claude,codex,dsh,pi,codebuddy,kimi,qoder, all, or none)
   -Yes                       Non-interactive mode: auto-configure detected hosts
   -NoSetup                   Only install olem.exe; skip host configuration
   -FromArchive <path>        Install from a local .zip archive (offline / CI)
@@ -111,12 +112,13 @@ function Get-OlemManagedVersion([string]$FilePath) {
     return $null
 }
 
-function Get-OlemHostItem($Id, $Name, $Root, $Rules, [bool]$Configured, $ExtraPath) {
+function Get-OlemHostItem($Id, $Name, $Root, $Rules, [bool]$Configured, $ExtraPath, $ExtraCommand) {
     $signals = @()
-    foreach ($path in @($Root, $ExtraPath)) {
+    foreach ($path in (@($Root) + $ExtraPath)) {
         if ($path -and (Test-Path -LiteralPath $path)) { $signals += Format-OlemHomePath $path }
     }
-    if (Get-Command $Id -ErrorAction SilentlyContinue) { $signals += $Id }
+    if ($Id -ne 'codebuddy' -and (Get-Command $Id -ErrorAction SilentlyContinue)) { $signals += $Id }
+    if ($ExtraCommand -and (Get-Command $ExtraCommand -ErrorAction SilentlyContinue)) { $signals += $ExtraCommand }
     $detected = $signals.Count -gt 0 -or $Configured
     [pscustomobject]@{
         Id                = $Id
@@ -171,12 +173,32 @@ function Get-OlemDetectedHosts {
     $active = (Test-OlemMcpEntry (Join-Path $pi 'mcp.json')) -or
         ([IO.File]::Exists($extension) -and [IO.File]::ReadAllText($extension).StartsWith('// OLEM_MANAGED_EXTENSION'))
     Get-OlemHostItem pi 'Pi Coding Agent' $pi 'AGENTS.md' $active
+
+    $codebuddy = @()
+    $qoder = @()
+    foreach ($root in @("$env:LOCALAPPDATA\Programs", $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (!$root) { continue }
+        $codebuddy += Join-Path $root 'CodeBuddy\CodeBuddy.exe'
+        $qoder += Join-Path $root 'Qoder\Qoder.exe'
+    }
+    $buddy = @(Get-ChildItem -Path "$env:APPDATA\JetBrains\*\plugins\coding-copilot-jetbrains\lib\*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $kimi = if ($env:KIMI_CODE_HOME) { $env:KIMI_CODE_HOME } else { Join-Path $HOME '.kimi-code' }
+    $kimiExtension = @()
+    foreach ($extensions in @("$HOME\.vscode\extensions", "$HOME\.vscode-insiders\extensions")) {
+        if (Test-Path -LiteralPath $extensions -PathType Container) {
+            $buddy += [IO.Directory]::GetDirectories($extensions, 'tencent-cloud.coding-copilot-*')
+            $kimiExtension += [IO.Directory]::GetDirectories($extensions, 'moonshot-ai.kimi-code-*')
+        }
+    }
+    Get-OlemHostItem codebuddy 'CodeBuddy' $codebuddy $null $false $buddy
+    Get-OlemHostItem kimi 'Kimi Code' $kimi $null $false $kimiExtension
+    Get-OlemHostItem qoder 'Qoder' $qoder $null $false $null 'qodercli'
 }
 
 function Resolve-OlemExplicitHosts([string]$RawHosts) {
     $lower = ($RawHosts -replace '\s+', '').ToLowerInvariant()
     if ($lower -eq 'none') { return 'NONE' }
-    if ($lower -eq 'all') { return 'agy,claude,codex,dsh,pi' }
+    if ($lower -eq 'all') { return 'all' }
 
     $resolved = [System.Collections.Generic.List[string]]::new()
     foreach ($tok in ($lower -split ',')) {
@@ -190,7 +212,10 @@ function Resolve-OlemExplicitHosts([string]$RawHosts) {
             'dsh'         { 'dsh' }
             'deepseek'    { 'dsh' }
             'pi'          { 'pi' }
-            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none." }
+            'codebuddy'   { 'codebuddy' }
+            'kimi'        { 'kimi' }
+            'qoder'       { 'qoder' }
+            default       { throw "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, codebuddy, kimi, qoder, all, none." }
         }
         if (-not $resolved.Contains($mapped)) {
             $resolved.Add($mapped)
@@ -322,7 +347,7 @@ function Show-OlemHostSelector([object[]]$HostItems, [string]$ActiveMode) {
                 '^D$' {
                     foreach ($it in $HostItems) { $it.Checked = $it.Detected }
                 }
-                '^(D|NumPad)([1-5])$' {
+                '^(D|NumPad)([1-8])$' {
                     $cursor = [int]$Matches[2] - 1
                     $HostItems[$cursor].Checked = -not $HostItems[$cursor].Checked
                 }
@@ -490,21 +515,20 @@ if (-not $IsNoSetup) {
             $SelectedHosts = $norm
             Write-OlemLog "Target hosts specified: $SelectedHosts"
         }
+    } elseif (-not $IsYes -and -not $Mode -and (Test-Path -LiteralPath (Join-Path $InstallDir 'olem.exe') -PathType Leaf)) {
+        # An in-place upgrade must not enroll newly detected hosts.
+        $SelectedHosts = 'existing'
     } else {
-        $detectedItems = Get-OlemDetectedHosts
         if ((-not $IsYes) -and (Test-OlemInteractiveConsole)) {
+            $detectedItems = Get-OlemDetectedHosts
             $picked = Show-OlemHostSelector -HostItems $detectedItems -ActiveMode $DisplayMode
             if ($null -eq $picked) {
                 exit 0
             }
             $SelectedHosts = $picked
         } else {
-            $SelectedHosts = (($detectedItems | Where-Object { $_.Detected } | ForEach-Object { $_.Id }) -join ',')
-            if ($SelectedHosts) {
-                Write-OlemLog "Detected hosts (non-interactive): $SelectedHosts"
-            } else {
-                Write-OlemLog 'No supported AI coding tools detected (non-interactive); will install binary only.'
-            }
+            # Use the same client detection as direct CLI setup.
+            $SelectedHosts = 'detected'
         }
     }
 }
@@ -598,10 +622,27 @@ try {
     Write-OlemLog "Installed $VerOut -> $DestBin"
 
     if (-not $IsNoSetup) {
-        if ($SelectedHosts) {
+        if ($SelectedHosts -eq 'existing') {
+            # Older archives can predate the migrate command.
+            if ((& $DestBin --help) -match '^\s+migrate\s') {
+                & $DestBin migrate
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Host migration failed with code $LASTEXITCODE. Run 'olem migrate' to retry."
+                }
+            } else {
+                Write-OlemLog "This release lacks automatic host migration. Run 'olem setup' to refresh your hosts."
+            }
+        } elseif ($SelectedHosts) {
             Write-OlemLog "Configuring selected host(s): $SelectedHosts (mode=$DisplayMode)..."
             $env:OLEM_INSTALL_DIR = $InstallDir
-            $SetupArgs = @('setup', '--binary', $DestBin, '--host', $SelectedHosts)
+            $SetupArgs = @('setup', '--binary', $DestBin)
+            if ($SelectedHosts -in @('all', 'agy,claude,codex,dsh,pi,codebuddy,kimi,qoder')) {
+                $SetupArgs += '--all'
+            } elseif ($SelectedHosts -eq 'detected') {
+                $SetupArgs += '--yes'
+            } else {
+                $SetupArgs += @('--host', $SelectedHosts)
+            }
             if ($Mode) { $SetupArgs += @('--mode', $Mode) }
             & $DestBin @SetupArgs
             if ($LASTEXITCODE -ne 0) {

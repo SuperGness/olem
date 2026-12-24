@@ -32,9 +32,13 @@ class Olem < Formula
     bin.install "olem"
   end
 
+  def post_install
+    system bin/"olem", "migrate"
+  end
+
   def caveats
     <<~EOS
-      Activate Olem globally across your installed AI coding hosts (Claude Code, Antigravity, Codex, DSH):
+      Existing Olem integrations migrate automatically. To configure additional hosts:
         olem setup
 
       Verify host integrations and daemon health anytime:

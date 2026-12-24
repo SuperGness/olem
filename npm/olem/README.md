@@ -29,6 +29,8 @@ npm install -g @olemer/cli
 olem setup
 ```
 
+Global npm upgrades migrate existing Olem integrations automatically. If package scripts are disabled, the next MCP or session startup checks for outdated settings. Use `olem migrate --dry-run` to preview pending global migrations or `olem migrate` to retry them.
+
 ## License
 
 Licensed under [GNU Affero General Public License v3.0 (AGPL-3.0-only)](https://github.com/SuperGness/olem/blob/main/LICENSE).

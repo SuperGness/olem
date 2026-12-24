@@ -18,7 +18,7 @@ version = "0.1.17"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.96"
-description = "Cross-host AI coding acceleration & deterministic verification engine for Claude Code, Antigravity, Codex, and DeepSeek Harness"
+description = "Local code search, editing and deterministic verification for AI coding assistants via MCP"
 homepage = "https://github.com/SuperGness/olem"
 repository = "https://github.com/SuperGness/olem"
 

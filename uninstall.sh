@@ -22,14 +22,14 @@ usage() {
 Olem Uninstaller (macOS & Linux)
 
 Detects configured AI coding tools (Google Antigravity, Claude Code, Codex CLI,
-DeepSeek Harness, Pi Coding Agent), the installed `olem` binary, and local cache/config, then
-lets you interactively check which items to remove while preserving your own
-host settings.
+DeepSeek Harness, Pi Coding Agent, CodeBuddy, Kimi Code, Qoder), custom clients,
+the installed `olem` binary and local cache/config. Choose which items to remove
+while preserving your own host settings.
 
 Options:
   --install-dir <dir>         Directory containing `olem` binary (default: ~/.local/bin)
   --host, --hosts <list>      Comma-separated hosts to clean without prompting
-                              (agy,claude,codex,dsh,pi, all, or none)
+                              (agy,claude,codex,dsh,pi,codebuddy,kimi,qoder, all, or none)
   --keep-binary               Keep the `olem` executable; only clean host configs
   --purge                     Also remove verification cache and ~/.config/olem
   --dry-run                   Preview what would be removed without modifying files
@@ -180,7 +180,7 @@ dir_size_human() {
   fi
 }
 
-# The menu has 7 fixed single-digit shortcuts. Store the selected digits
+# The menu has 8 fixed single-digit shortcuts. Store the selected digits
 # once, in any order. Reports and commands always follow menu order.
 is_checked() {
   case "$checked" in
@@ -198,10 +198,10 @@ toggle_choice() {
 }
 
 toggle_all() {
-  if [ "${#checked}" -eq 7 ]; then
+  if [ "${#checked}" -eq 8 ]; then
     checked=""
   else
-    checked=1234567
+    checked=12345678
   fi
 }
 
@@ -214,6 +214,7 @@ menu_item() {
     5) set -- pi 'Pi Coding Agent' "$pi_info" "$pi_ver" ;;
     6) set -- binary 'Olem Binary' "$binary_info" "$binary_ver" ;;
     7) set -- cache 'Cache & Global Config' "$cache_info" "$cache_ver" ;;
+    8) set -- "${managed_hosts:-managed}" 'Managed clients' "$managed_info" '' ;;
   esac
   item_id="$1"
   name="$2"
@@ -312,6 +313,11 @@ detect_installed_components() {
   fi
 
   CONFIG_DIR="$HOME/.config/olem"
+  managed_hosts=""
+  managed_info=""
+  if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/olem/hosts.json" ]; then
+    managed_info='CodeBuddy, Kimi Code, Qoder, custom'
+  fi
   cache_info=""
   cache_ver=""
   if [ -d "$CACHE_DIR" ]; then
@@ -327,7 +333,7 @@ detect_installed_components() {
 
   present=""
   defaults=""
-  for i in 1 2 3 4 5 6 7; do
+  for i in 1 2 3 4 5 6 7 8; do
     menu_item "$i"
     [ -n "$info" ] || continue
     present="$present$i"
@@ -349,7 +355,7 @@ apply_explicit_hosts() {
   checked=""
   case "$lower" in
     none) ;;
-    all) checked=12345 ;;
+    all) checked="12345${managed_info:+8}" ;;
     *)
       tokens="$lower,"
       while [ -n "$tokens" ]; do
@@ -361,8 +367,15 @@ apply_explicit_hosts() {
           codex) i=3 ;;
           dsh|deepseek) i=4 ;;
           pi) i=5 ;;
+          codebuddy|kimi|qoder)
+            i=8
+            case ",$managed_hosts," in
+              *",$tok,"*) ;;
+              *) managed_hosts="${managed_hosts:+$managed_hosts,}$tok" ;;
+            esac
+            ;;
           "") continue ;;
-          *) err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, all, none." ;;
+          *) err "Unknown host '$tok'. Expected one of: agy, claude, codex, dsh, pi, codebuddy, kimi, qoder, all, none." ;;
         esac
         is_checked "$i" || checked="$checked$i"
       done
@@ -379,7 +392,7 @@ apply_explicit_hosts() {
 
 build_selected_names() {
   out=""
-  for i in 1 2 3 4 5 6 7; do
+  for i in 1 2 3 4 5 6 7 8; do
     is_checked "$i" || continue
     menu_item "$i"
     out="${out:+$out, }$name"
@@ -417,7 +430,7 @@ render_tui_frame() {
     "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >/dev/tty
   printf '\r\033[2K%s│%s\r\n' "$C_CYAN" "$C_RESET" >/dev/tty
 
-  for i in 1 2 3 4 5 6 7; do
+  for i in 1 2 3 4 5 6 7 8; do
     menu_item "$i"
     format_item_meta "$i"
     if [ "$i" = "$cursor" ]; then
@@ -457,7 +470,7 @@ read_byte_hex() {
 
 prompt_uninstall_tui() {
   cursor=1
-  for i in 1 2 3 4 5 6 7; do
+  for i in 1 2 3 4 5 6 7 8; do
     if is_checked "$i"; then
       cursor=$i
       break
@@ -473,7 +486,7 @@ prompt_uninstall_tui() {
   action=""
   while :; do
     render_tui_frame "$cursor" "$rendered"
-    rendered=13
+    rendered=14
 
     key="$(read_byte_hex)"
     if [ "$key" = "1b" ]; then
@@ -496,11 +509,11 @@ prompt_uninstall_tui() {
         ;;
       0d|0a) break ;;
       20) toggle_choice "$cursor" ;;
-      6b|4b) cursor=$(( (cursor + 5) % 7 + 1 )) ;;
-      6a|4a) cursor=$(( cursor % 7 + 1 )) ;;
+      6b|4b) cursor=$(( (cursor + 6) % 8 + 1 )) ;;
+      6a|4a) cursor=$(( cursor % 8 + 1 )) ;;
       61|41) toggle_all ;;
       64|44) checked="$defaults" ;;
-      3[1-7])
+      3[1-8])
         cursor="${key#3}"
         toggle_choice "$cursor"
         ;;
@@ -532,7 +545,7 @@ prompt_uninstall_numbered() {
   printf 'Olem Uninstaller (preserves user host configs)\n' >/dev/tty
   while :; do
     printf '\nSelect components to uninstall:\n' >/dev/tty
-    for i in 1 2 3 4 5 6 7; do
+    for i in 1 2 3 4 5 6 7 8; do
       menu_item "$i"
       mark=" "
       is_checked "$i" && mark="x"
@@ -580,6 +593,7 @@ prompt_uninstall_numbered() {
         5|pi) toggle_choice 5 ;;
         6|binary|bin) toggle_choice 6 ;;
         7|cache|config) toggle_choice 7 ;;
+        8|managed) toggle_choice 8 ;;
       esac
     done
   done
@@ -801,7 +815,11 @@ remove_skill() {
 
 uninstall_host() {
   if [ -x "$BIN_PATH" ]; then
-    set -- uninstall --global --host "$1"
+    if [ "$1" = managed ]; then
+      set -- uninstall --global --managed-only
+    else
+      set -- uninstall --global --host "$1"
+    fi
     if [ "$DRY_RUN" = 1 ]; then
       set -- "$@" --dry-run
     fi
@@ -849,6 +867,7 @@ uninstall_host() {
         remove_file "$root/extensions/olem.ts"
       fi
       ;;
+    *) err "Olem CLI not found. Cannot clean ${managed_hosts:-CodeBuddy, Kimi Code, Qoder and custom clients}. Reinstall Olem and retry." ;;
   esac
   remove_file "$root/olem-install.json"
   if [ "$1" = agy ] && [ "$DRY_RUN" != 1 ]; then
@@ -894,8 +913,9 @@ fi
 if is_checked 7 && ! enabled "$PURGE"; then validate_cache; fi
 
 # Step 3: Clean selected host integrations FIRST (while `olem` binary is still available)
-for i in 1 2 3 4 5; do
+for i in 1 2 3 4 5 8; do
   is_checked "$i" || continue
+  if [ "$i" = 8 ] && [ -z "$managed_hosts$managed_info" ]; then continue; fi
   menu_item "$i"
   log "Cleaning host integration: $name ($item_id)..."
   uninstall_host "$item_id"
@@ -936,6 +956,10 @@ if is_checked 7; then
       config) path="$CONFIG_DIR" ;;
     esac
     [ -d "$path" ] || continue
+    if [ -f "$path/hosts.json" ]; then
+      log "Keeping $path because it still contains the managed client registry (hosts.json)."
+      continue
+    fi
     if [ "$DRY_RUN" = 1 ]; then
       log "[dry-run] Would remove $kind directory: $path"
     else

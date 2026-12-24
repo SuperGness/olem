@@ -1,5 +1,6 @@
 "use strict";
 
+const { spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const https = require("node:https");
@@ -68,4 +69,16 @@ async function fallbackDownload() {
   }
 }
 
-fallbackDownload();
+async function postinstall() {
+  await fallbackDownload();
+  // Project dependencies and transient npx installs must not edit the user's hosts.
+  if (process.env.npm_config_global !== "true" || process.env.OLEM_NO_SETUP === "1") return;
+  const binary = installedBinary();
+  if (!binary) return;
+  const result = spawnSync(binary, ["migrate"], { stdio: "inherit", windowsHide: true });
+  if (result.status !== 0) {
+    console.warn(`[olem postinstall] Host migration failed (${result.error?.message ?? result.status}). Run 'olem migrate' to retry.`);
+  }
+}
+
+postinstall();
