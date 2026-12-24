@@ -40,7 +40,7 @@ async function isolated(t) {
   return { env, home, root, directory, run, apply };
 }
 
-test('all five hosts keep global settings distinct from the project and uninstall cleanly', async t => {
+test('the five hook integrations keep global settings distinct from the project and uninstall cleanly', async t => {
   const { root, env, home, run, apply } = await isolated(t);
   const config = join(env.CODEX_HOME, 'config.toml');
   const user = 'model = "fixture"\n[mcp_servers.user]\ncommand = "user-command"\n';
@@ -61,9 +61,11 @@ test('all five hosts keep global settings distinct from the project and uninstal
     await apply({ action: 'setup', host, mode: 'full', rule: 'prefer', ...options });
   }
   const state = await run('status', {});
-  assert.equal(state.doctor.hosts.length, 5);
-  for (const host of state.doctor.hosts) {
-    assert.ok(host.global_configured && !host.workspace_configured, host.host);
+  const hosts = state.doctor.hosts;
+  assert.deepEqual(hosts.map(h => h.host).sort(), [...ids, 'codebuddy', 'kimi', 'qoder'].sort());
+  assert.deepEqual(hosts.filter(h => h.global_configured).map(h => h.host).sort(), [...ids].sort());
+  assert.ok(hosts.every(h => !h.workspace_configured));
+  for (const host of hosts.filter(h => h.global_configured)) {
     assert.equal(host.global_mode, 'full');
     assert.equal(host.global_policy.rewrite, ['pi', 'claude'].includes(host.host));
   }

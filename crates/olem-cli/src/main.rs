@@ -187,6 +187,90 @@ fn global_paths(dsh_home: Option<PathBuf>) -> Result<GlobalHostPaths> {
     Ok(paths)
 }
 
+// Derive the larger argument lists separately to keep the stack used while
+// constructing clap's subcommand table within Windows' default stack in debug builds.
+#[derive(clap::Args, Debug)]
+#[group(skip)]
+struct SetupArgs {
+    /// Configure specific hosts globally, separated by commas.
+    #[arg(long, value_parser = setup_hosts(), value_delimiter = ',')]
+    host: Vec<HostKind>,
+    #[command(flatten)]
+    managed: integrations::ManagedArgs,
+    #[command(flatten)]
+    other: integrations::OtherArgs,
+    /// Configure every built-in host with a known global location.
+    #[arg(long, default_value_t = false)]
+    all: bool,
+    /// Invoked by the updater on the newly installed binary.
+    #[arg(long, hide = true, conflicts_with_all = ["host", "all", "custom", "print"])]
+    refresh_managed: bool,
+    /// Non-interactive mode: auto-configure all detected hosts without prompting.
+    #[arg(short = 'y', long, default_value_t = false)]
+    yes: bool,
+    #[arg(long, value_parser = installed_mode_choices())]
+    mode: Option<OlemMode>,
+    #[command(flatten)]
+    policy: PolicyArgs,
+    #[arg(long)]
+    binary: Option<PathBuf>,
+    #[arg(long, value_parser = olem_host::installer::parse_dsh_profile)]
+    dsh_profile: Option<String>,
+    #[arg(long)]
+    dsh_home: Option<PathBuf>,
+    /// Back up and disable detected hard-conflict plugins/rules on configured hosts without prompting.
+    #[arg(long, default_value_t = false)]
+    disable_conflicts: bool,
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args, Debug)]
+#[group(skip)]
+struct ExploreArgs {
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Read one local branch, remote-tracking ref, tag or commit without checking it out.
+    #[arg(long, conflicts_with = "spill_id", value_parser = NonEmptyStringValueParser::new())]
+    git_ref: Option<String>,
+    /// Read or search a pinned SVN revision (number, HEAD or BASE).
+    #[arg(long, conflicts_with_all = ["git_ref", "spill_id", "svn"], value_parser = NonEmptyStringValueParser::new())]
+    svn_rev: Option<String>,
+    /// Run a read-only SVN query (status, log, diff or cat).
+    #[arg(long, conflicts_with = "git_ref", value_parser = NonEmptyStringValueParser::new())]
+    svn: Vec<String>,
+    /// Read path, path:start-end or path#Symbol. Repeat for multiple slices.
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    read: Vec<String>,
+    /// Search file names by glob or fuzzy name.
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    files: Vec<String>,
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    lexical: Vec<String>,
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    regex: Vec<String>,
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    ast: Vec<String>,
+    #[arg(long, requires = "ast", value_parser = NonEmptyStringValueParser::new())]
+    lang: Option<String>,
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    outline: Vec<String>,
+    /// Retrieve redacted chunks using the spill_id returned by exec, verify or explore.
+    #[arg(long, value_parser = NonEmptyStringValueParser::new())]
+    spill_id: Option<String>,
+    /// Filter and rank matching chunks. Omit to keep the original order.
+    #[arg(long, requires = "spill_id")]
+    spill_query: Option<String>,
+    /// Skip this many matching chunks (zero-based).
+    #[arg(long, requires = "spill_id")]
+    spill_offset: Option<usize>,
+    /// Return 1 to 50 matching chunks. Defaults to 5.
+    #[arg(long, requires = "spill_id", value_parser = clap::value_parser!(u8).range(1..=50))]
+    spill_limit: Option<u8>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Start the repository-scoped Unix Domain Socket daemon backed by SQLite WAL.
@@ -261,47 +345,7 @@ enum Commands {
             .multiple(true)
             .required(true)
     ))]
-    Explore {
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Read one local branch, remote-tracking ref, tag or commit without checking it out.
-        #[arg(long, conflicts_with = "spill_id", value_parser = NonEmptyStringValueParser::new())]
-        git_ref: Option<String>,
-        /// Read or search a pinned SVN revision (number, HEAD or BASE).
-        #[arg(long, conflicts_with_all = ["git_ref", "spill_id", "svn"], value_parser = NonEmptyStringValueParser::new())]
-        svn_rev: Option<String>,
-        /// Run a read-only SVN query (status, log, diff or cat).
-        #[arg(long, conflicts_with = "git_ref", value_parser = NonEmptyStringValueParser::new())]
-        svn: Vec<String>,
-        /// Read path, path:start-end or path#Symbol. Repeat for multiple slices.
-        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-        read: Vec<String>,
-        /// Search file names by glob or fuzzy name.
-        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-        files: Vec<String>,
-        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-        lexical: Vec<String>,
-        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-        regex: Vec<String>,
-        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-        ast: Vec<String>,
-        #[arg(long, requires = "ast", value_parser = NonEmptyStringValueParser::new())]
-        lang: Option<String>,
-        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-        outline: Vec<String>,
-        /// Retrieve redacted chunks using the spill_id returned by exec, verify or explore.
-        #[arg(long, value_parser = NonEmptyStringValueParser::new())]
-        spill_id: Option<String>,
-        /// Filter and rank matching chunks. Omit to read in the original order.
-        #[arg(long, requires = "spill_id")]
-        spill_query: Option<String>,
-        /// Skip this many matching chunks (zero-based).
-        #[arg(long, requires = "spill_id")]
-        spill_offset: Option<usize>,
-        /// Return 1 to 50 matching chunks. Defaults to 5.
-        #[arg(long, requires = "spill_id", value_parser = clap::value_parser!(u8).range(1..=50))]
-        spill_limit: Option<u8>,
-    },
+    Explore(ExploreArgs),
     /// Apply a JSON ApplyRequest file with AST syntax gate and optional inline verification.
     Apply {
         #[arg(long, default_value = ".")]
@@ -356,41 +400,7 @@ enum Commands {
         dry_run: bool,
     },
     /// Global onboarding: detects installed AI coding tools and lets you interactively select which hosts to configure.
-    Setup {
-        /// Configure specific hosts globally, separated by commas.
-        #[arg(long, value_parser = setup_hosts(), value_delimiter = ',')]
-        host: Vec<HostKind>,
-        #[command(flatten)]
-        managed: integrations::ManagedArgs,
-        #[command(flatten)]
-        other: integrations::OtherArgs,
-        /// Configure every built-in host with a known global location.
-        #[arg(long, default_value_t = false)]
-        all: bool,
-        /// Invoked by the updater on the newly installed binary.
-        #[arg(long, hide = true, conflicts_with_all = ["host", "all", "custom", "print"])]
-        refresh_managed: bool,
-        /// Non-interactive mode: auto-configure all detected hosts without prompting.
-        #[arg(short = 'y', long, default_value_t = false)]
-        yes: bool,
-        #[arg(long, value_parser = installed_mode_choices())]
-        mode: Option<OlemMode>,
-        #[command(flatten)]
-        policy: PolicyArgs,
-        #[arg(long)]
-        binary: Option<PathBuf>,
-        #[arg(long, value_parser = olem_host::installer::parse_dsh_profile)]
-        dsh_profile: Option<String>,
-        #[arg(long)]
-        dsh_home: Option<PathBuf>,
-        /// Back up and disable detected hard-conflict plugins/rules on configured hosts without prompting.
-        #[arg(long, default_value_t = false)]
-        disable_conflicts: bool,
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-        #[arg(long, default_value_t = false)]
-        json: bool,
-    },
+    Setup(SetupArgs),
     /// Diagnose Olem binary PATH, MCP schema budget, host integrations, and repository daemon health.
     Doctor {
         #[command(flatten)]
@@ -596,7 +606,7 @@ fn main() -> Result<()> {
             });
             migration::on_start(workspace.as_deref().map(|root| (root, *host)));
         }
-        Commands::Explore { .. }
+        Commands::Explore(_)
         | Commands::Apply { .. }
         | Commands::Verify { .. }
         | Commands::Status { .. }
@@ -632,7 +642,7 @@ fn is_sync_command(command: &Commands) -> bool {
         Commands::Hook { .. }
             | Commands::ExecSlice { .. }
             | Commands::Migrate { .. }
-            | Commands::Setup { .. }
+            | Commands::Setup(_)
             | Commands::Install { .. }
             | Commands::Uninstall { .. }
             | Commands::Update { .. }
@@ -674,7 +684,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&slice)?);
             Ok(())
         }
-        Commands::Setup {
+        Commands::Setup(SetupArgs {
             host,
             managed,
             mut other,
@@ -689,7 +699,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
             disable_conflicts,
             dry_run,
             json: as_json,
-        } => {
+        }) => {
             let olem_mode = mode.unwrap_or_default();
             anyhow::ensure!(
                 other.custom.is_some() || other.config.is_none(),
@@ -949,7 +959,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
                     "{} requires --global without --target-dir or --repo-root",
                     host.as_str()
                 );
-                return run_sync_command(Commands::Setup {
+                return run_sync_command(Commands::Setup(SetupArgs {
                     host: vec![host],
                     managed,
                     other: Default::default(),
@@ -964,7 +974,7 @@ fn run_sync_command(command: Commands) -> Result<()> {
                     disable_conflicts: false,
                     dry_run,
                     json,
-                });
+                }));
             }
             managed.validate(&[host], None, false, &policy)?;
             let bin = match binary {
@@ -1721,7 +1731,7 @@ async fn async_main(command: Commands) -> Result<()> {
         Commands::Hook { .. }
         | Commands::ExecSlice { .. }
         | Commands::Migrate { .. }
-        | Commands::Setup { .. }
+        | Commands::Setup(_)
         | Commands::Install { .. }
         | Commands::Uninstall { .. }
         | Commands::Update { .. }
@@ -1763,7 +1773,7 @@ async fn async_main(command: Commands) -> Result<()> {
                 }
             }
         }
-        Commands::Explore {
+        Commands::Explore(ExploreArgs {
             root,
             git_ref,
             svn_rev,
@@ -1779,7 +1789,7 @@ async fn async_main(command: Commands) -> Result<()> {
             spill_query,
             spill_offset,
             spill_limit,
-        } => {
+        }) => {
             let mut queries = Vec::new();
             queries.extend(svn.into_iter().map(|args| ExploreQuery::Svn { args }));
             for p in lexical {
@@ -3520,7 +3530,7 @@ mod tests {
                 line: std::num::NonZeroUsize::MIN,
                 var: None,
             },
-            Commands::Setup {
+            Commands::Setup(SetupArgs {
                 host: vec![],
                 managed: Default::default(),
                 other: Default::default(),
@@ -3535,7 +3545,7 @@ mod tests {
                 disable_conflicts: false,
                 dry_run: true,
                 json: true,
-            },
+            }),
             Commands::Install {
                 host: HostKind::Claude,
                 managed: Default::default(),

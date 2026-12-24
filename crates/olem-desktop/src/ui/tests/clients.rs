@@ -436,12 +436,13 @@ fn configured_clients_render_on_home_management_and_health() -> anyhow::Result<(
         });
     }
     let plan = inventory(tmp.path()).plan(&app.0.state.binary, "0.1.16", &changes)?;
-    let root = fs::canonicalize(tmp.path())?;
-    assert!(
-        plan.files()
-            .iter()
-            .all(|p| p.starts_with(&root) || p.starts_with(tmp.path()))
-    );
+    let root = olem_proto::try_normalize_canon_path(tmp.path())?;
+    for path in plan.files() {
+        assert!(
+            path.starts_with(&root) || path.starts_with(tmp.path()),
+            "planned file outside the temporary home: {path:?}"
+        );
+    }
     plan.commit()?;
     app.0.state.clients = inventory(tmp.path()).statuses();
     for (product, name, version) in [

@@ -42,8 +42,8 @@ impl std::fmt::Display for Version {
     }
 }
 
-fn version(command: &mut Command) -> Result<String> {
-    let output = discovery::run(command, 3)?;
+fn version(command: &mut Command, timeout_seconds: u64) -> Result<String> {
+    let output = discovery::run(command, timeout_seconds)?;
     ensure!(output.status.success(), "版本查询失败，{}", output.status);
     let text = if output.stdout.is_empty() {
         &output.stderr
@@ -93,15 +93,20 @@ fn application_version(bundle: &Path) -> Result<String> {
         Command::new("/usr/bin/plutil")
             .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
             .arg(bundle.join("Contents/Info.plist")),
+        3,
     )
 }
 
 #[cfg(windows)]
 fn application_version(exe: &Path) -> Result<String> {
-    version(Command::new("powershell.exe").env("OLEM_HOST_EXE", exe).args([
-        "-NoProfile", "-NonInteractive", "-Command",
-        "$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:OLEM_HOST_EXE)\nif ($info.ProductVersion) { $info.ProductVersion } else { $info.FileVersion }",
-    ]))
+    version(
+        Command::new("powershell.exe").env("OLEM_HOST_EXE", exe).args([
+            "-NoProfile", "-NonInteractive", "-Command",
+            "$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:OLEM_HOST_EXE)\nif ($info.ProductVersion) { $info.ProductVersion } else { $info.FileVersion }",
+        ]),
+        // Windows PowerShell can take several seconds to start on a busy machine.
+        10,
+    )
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -222,6 +227,7 @@ impl Manager {
                 .arg("--version")
                 .env("PATH", search)
                 .current_dir(&self.paths.home_dir),
+            3,
         )
     }
 
