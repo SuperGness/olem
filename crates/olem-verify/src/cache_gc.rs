@@ -159,10 +159,13 @@ impl Scan {
                 } else if kind.is_dir() {
                     let path = child.path();
                     if let Some(owner) = owner {
+                        // Windows directory enumeration can return a stale timestamp.
+                        // Use the same lookup as unchanged(), before walking the unit.
+                        let modified = fs::symlink_metadata(&path).and_then(|m| m.modified());
                         let bytes = self.size(&path, None);
                         total = total.saturating_add(bytes);
                         if bytes > 0
-                            && let Ok(modified) = child.metadata().and_then(|m| m.modified())
+                            && let Ok(modified) = modified
                         {
                             self.incremental.push(Incremental {
                                 owner,

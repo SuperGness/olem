@@ -917,7 +917,7 @@ fn gc_manual_limit_trims_incremental_cache_even_after_recent_maintenance() {
     assert!(out.status.success(), "{out:?}");
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     let verify = &report["verify_cache"];
-    assert_eq!(verify["removed_incremental_dirs"], 1);
+    assert_eq!(verify["removed_incremental_dirs"], 1, "{verify}");
     assert_eq!(verify["removed_dirs"], 0);
     assert_eq!(verify["remaining_bytes"], 600 * 1024);
     assert!(!unit.exists());

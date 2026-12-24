@@ -143,6 +143,19 @@ fn a_build_that_refreshed_an_expired_entry_during_the_scan_keeps_it() {
     assert!(entry.lease(false).unwrap().is_none());
 }
 
+#[test]
+fn incremental_recheck_requires_the_scanned_directory_timestamp() {
+    let cache = tempdir().unwrap();
+    let target = cache.path().join("verify/demo");
+    artifact(&target, "debug/incremental/lib", 20);
+    let mut scan = Scan::new();
+    assert_eq!(scan.size(&target, Some(0)), 20);
+    let mut unit = scan.incremental.pop().unwrap();
+    assert!(unit.unchanged(&target).unwrap());
+    unit.modified -= std::time::Duration::from_secs(60);
+    assert!(!unit.unchanged(&target).unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn replacing_incremental_parent_with_link_after_scan_preserves_moved_files() {
