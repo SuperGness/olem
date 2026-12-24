@@ -14,6 +14,7 @@ use olem_proto::{
 
 use crate::impact::is_test_path;
 
+mod outgoing;
 mod pages;
 mod paths;
 pub(crate) use paths::impact_paths;
@@ -21,11 +22,22 @@ pub(crate) use paths::impact_paths;
 const MAX_CANDIDATES: usize = 32;
 const MAX_VISITS: usize = 16_384;
 
+fn canonical_chars(name: &str) -> impl Iterator<Item = char> + '_ {
+    let mut chars = name.chars().peekable();
+    std::iter::from_fn(move || {
+        Some(match chars.next()? {
+            '\\' => '.',
+            ':' if chars.next_if_eq(&':').is_some() => '.',
+            c => c,
+        })
+    })
+}
+
 fn canonical(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.contains('\\') {
-        name.replace("::", ".").replace('\\', ".").into()
-    } else if name.contains("::") {
-        name.replace("::", ".").into()
+    if name.contains('\\') || name.contains("::") {
+        let mut normalized = String::with_capacity(name.len());
+        normalized.extend(canonical_chars(name));
+        normalized.into()
     } else {
         name.into()
     }
@@ -50,11 +62,16 @@ fn node_name<'a>(file: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
     canonical(unrooted(file, name))
 }
 
-fn matches_node(file: &str, name: &str, expected: &str) -> bool {
-    let name = unrooted(file, name);
-    // Normalizing a separator always produces a dot. An unqualified query
-    // can reject unrelated methods without allocating a normalized name.
-    name == expected || expected.contains('.') && canonical(name) == expected
+fn node_matcher<'a>(file: &'a str, expected: &'a str) -> impl Fn(&str) -> bool + 'a {
+    // Normalizing a separator only produces a dot. The first owner therefore
+    // has to match verbatim, even when the remaining separators differ.
+    let owner = expected.split_once('.').map(|(owner, _)| owner);
+    move |raw| {
+        let name = unrooted(file, raw);
+        name == expected
+            || owner.is_some_and(|part| name.starts_with(part))
+                && canonical_chars(name).eq(expected.chars())
+    }
 }
 
 fn candidate(arena: &StringArena, ex: &CompactExport) -> SymbolCandidate {
@@ -434,8 +451,8 @@ struct Node {
     overload: Option<usize>,
 }
 
-/// Outgoing calls share a segment per file. Group only sources on this BFS
-/// level, and keep row positions separate for each immutable graph.
+/// A single breadth-first level can still batch a file when the walk-wide
+/// adjacency budget is full, or there are too few hops left to amortize it.
 #[derive(Default)]
 struct SourceBatch<'a> {
     names: Vec<&'a str>,
@@ -468,11 +485,22 @@ impl<'a> SourceBatch<'a> {
     ) -> &[usize] {
         let groups = self.by_graph.entry(graph).or_insert_with(|| {
             let mut groups: HashMap<_, _> = self.names.iter().map(|&s| (s, Vec::new())).collect();
-            for (i, row) in rows.iter().enumerate() {
-                let name = node_name(&node.file, arena.sym_str(row.from_sym));
-                if let Some(positions) = groups.get_mut(name.as_ref()) {
-                    positions.push(i);
+            let mut start = 0;
+            let mut normalized = String::new();
+            for run in rows.chunk_by(|a, b| a.from_sym == b.from_sym) {
+                let raw = unrooted(&node.file, arena.sym_str(run[0].from_sym));
+                let name = if raw.contains('\\') || raw.contains("::") {
+                    normalized.clear();
+                    normalized.extend(canonical_chars(raw));
+                    normalized.as_str()
+                } else {
+                    raw
+                };
+                let end = start + run.len();
+                if let Some(positions) = groups.get_mut(name) {
+                    positions.extend(start..end);
                 }
+                start = end;
             }
             groups
         });
@@ -515,6 +543,7 @@ struct Walk<'a> {
     more: bool,
     scope: HashSet<&'a str>,
     overloads: HashMap<String, HashMap<String, Vec<usize>>>,
+    outgoing: outgoing::Sources,
     analysis: CallAnalysis,
     result: CallTraversal,
     remaining: usize,
@@ -572,10 +601,13 @@ impl Walk<'_> {
         node: &Node,
         incoming: bool,
         mut batch: Option<&mut SourceBatch<'_>>,
+        hops_left: usize,
     ) -> Vec<SemanticEdge> {
         let mut edges = Vec::new();
         let mut exhausted = false;
-        let grouped = batch.is_some();
+        let tail = olem_proto::symbol_tail_name(&node.symbol);
+        let matches_node = node_matcher(&node.file, &node.symbol);
+        let matches_tail = node_matcher(&node.file, tail);
         for (index, graph) in self.graphs.iter().enumerate() {
             let mut add = |arena: &StringArena, e: CompactEdge| {
                 let unresolved = e.unresolved_call(arena);
@@ -586,14 +618,16 @@ impl Walk<'_> {
                 {
                     return true;
                 }
-                let sym = if incoming { e.to_sym } else { e.from_sym };
-                let expected = if incoming && unresolved {
-                    olem_proto::symbol_tail_name(&node.symbol)
-                } else {
-                    &node.symbol
-                };
-                if !grouped && !matches_node(&node.file, arena.sym_str(sym), expected) {
-                    return true;
+                if incoming {
+                    let name = arena.sym_str(e.to_sym);
+                    let matches = if unresolved {
+                        matches_tail(name)
+                    } else {
+                        matches_node(name)
+                    };
+                    if !matches {
+                        return true;
+                    }
                 }
                 let other = arena.file_str(if incoming { e.from_file } else { e.to_file });
                 if !other.is_empty() && !allowed(other, self.query, &self.scope) {
@@ -608,22 +642,43 @@ impl Walk<'_> {
                 true
             };
             if incoming {
-                graph.visit_incoming(
-                    &node.file,
-                    olem_proto::symbol_tail_name(&node.symbol),
-                    &mut add,
-                );
+                graph.visit_incoming(&node.file, tail, &mut add);
             } else {
+                // A plain name has the same interned tail with or without Rust's
+                // crate:: prefix. A leading ':' can overlap that prefix.
+                let plain = node.symbol == tail && !tail.starts_with(':');
                 graph.visit_sources(Some(&node.file), |arena, _, rows| {
-                    if let Some(batch) = &mut batch {
+                    let tail_id = if plain && batch.is_none() {
+                        let Some(id) = arena.lookup_tail_id(tail) else {
+                            return;
+                        };
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    if let Some(runs) =
+                        self.outgoing
+                            .lookup(index, rows, hops_left, batch.is_some(), tail_id)
+                    {
+                        runs.visit(node, arena, rows, tail_id, &mut add);
+                    } else if let Some(batch) = &mut batch {
                         for &i in batch.positions(index, node, arena, rows) {
                             if !add(arena, rows[i]) {
                                 break;
                             }
                         }
                     } else {
-                        for &e in rows {
-                            if !add(arena, e) {
+                        // Don't scan to the end of a long run before checking the visit limit.
+                        let mut previous = None;
+                        let mut matches = false;
+                        for &edge in rows {
+                            if previous != Some(edge.from_sym) {
+                                previous = Some(edge.from_sym);
+                                matches = tail_id
+                                    .is_none_or(|id| id == arena.sym_tail_id(edge.from_sym))
+                                    && matches_node(arena.sym_str(edge.from_sym));
+                            }
+                            if matches && !add(arena, edge) {
                                 break;
                             }
                         }
@@ -790,7 +845,7 @@ impl Walk<'_> {
                         .get_mut(current.file.as_str())
                         .filter(|b| b.names.len() > 1)
                 };
-                for edge in self.neighbors(current, incoming, batch) {
+                for edge in self.neighbors(current, incoming, batch, self.query.depth - depth) {
                     let Some((next, step, fresh)) = self.follow(current, incoming, depth + 1, edge)
                     else {
                         continue;
@@ -910,6 +965,7 @@ fn scan(graphs: &[Graph], request: &ImpactRequest, limit: usize, track_files: bo
         remaining: MAX_VISITS,
         result: CallTraversal::default(),
         overloads: HashMap::new(),
+        outgoing: outgoing::Sources::default(),
         emitted: HashSet::new(),
     };
     if walk

@@ -191,6 +191,48 @@ fn batching_charges_the_visit_budget_in_breadth_first_order() {
 }
 
 #[test]
+fn qualified_sources_preserve_mixed_separators_and_disjoint_runs() {
+    for batch in [false, true] {
+        let mut edges = vec![edge("start", 1, "域.Service.run")];
+        if batch {
+            edges.push(edge("start", 2, "Also.run"));
+        }
+        edges.extend([
+            edge(r"域\Service::run", 3, "first"),
+            edge(r"域\Service::run", 4, "second"),
+            edge("Other.Service.run", 5, "unrelated"),
+            edge(r"域\Service::run", 6, "third"),
+            edge("Also::run", 7, "fourth"),
+        ]);
+        let g = graph(edges, vec![def("start", 1, "start()")]);
+        let result = run(
+            &g,
+            "start",
+            CallQuery {
+                direction: CallDirection::Callees,
+                depth: 2,
+                ..Default::default()
+            },
+        );
+        let lines: Vec<_> = result
+            .traversal
+            .unwrap()
+            .edges
+            .into_iter()
+            .map(|s| s.edge.from_line)
+            .collect();
+        assert_eq!(
+            lines,
+            if batch {
+                vec![1, 2, 3, 4, 6, 7]
+            } else {
+                vec![1, 3, 4, 6]
+            }
+        );
+    }
+}
+
+#[test]
 fn same_file_frontier_preserves_overloads_evidence_and_shortest_path_order() {
     let mut first = edge("start", 2, "Api.run");
     first.to_line = 20;
@@ -884,5 +926,7 @@ fn traversal_filters_and_output_budget_are_explicit() {
     assert_eq!(limited.traversal.unwrap().edges.len(), 1);
 }
 
+#[path = "call_queries/deep.rs"]
+mod deep;
 #[path = "call_queries/pagination.rs"]
 mod pagination;
