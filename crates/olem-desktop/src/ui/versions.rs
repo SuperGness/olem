@@ -1,8 +1,10 @@
 use super::*;
-use crate::releases::{Request, Updates};
+use crate::releases::{Request, Updates, notes};
 use chrono::Local;
+use notes::{Block, Content, Span};
 use olem_cli::update::SemVer;
 use olem_desktop::manager::{Release, State};
+use pulldown_cmark::HeadingLevel;
 
 pub(super) fn check_button(ui: &mut Ui<'_>, updates: &mut Updates) {
     let checking = updates.pending == Some(Request::Check);
@@ -172,8 +174,8 @@ pub(super) fn official(
         updates.request(request);
     }
     if let Some(release) = notes {
-        let display = notes_for_display(release.notes.as_deref().unwrap_or_default());
-        updates.notes = Some((release, display));
+        let blocks = notes::parse(release.notes.as_deref().unwrap_or_default());
+        updates.notes = Some((release, blocks));
         ui.open_dialog("release-notes");
     }
     download
@@ -244,45 +246,98 @@ fn release_date(release: &Release) -> &str {
         .unwrap_or("—")
 }
 
-// 发布脚本在每条变更末尾附带提交链接。弹窗只显示短提交号，复制时保留原文。
-fn notes_for_display(body: &str) -> String {
-    let mut display = String::with_capacity(body.len());
-    for (index, line) in body.trim().lines().enumerate() {
-        if index != 0 {
-            display.push('\n');
-        }
-        if let Some((text, link)) = line.rsplit_once("([`")
-            && let Some((short, url)) =
-                link.split_once("`](https://github.com/SuperGness/olem/commit/")
-            && let Some(hash) = url.strip_suffix("))")
-            && hash.len() == 40
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-            && !short.is_empty()
-            && hash.starts_with(short)
-        {
-            display.push_str(&format!("{text}({short})"));
-        } else {
-            display.push_str(line);
-        }
-    }
-    display
+fn notes_block(ui: &mut Ui<'_>, t: Palette, block: &Block, first: bool) {
+    let top = match block.content {
+        _ if first => 0,
+        Content::Text(Some(_), _) => 10,
+        _ if block.depth > 0 => 0,
+        _ => 5,
+    };
+    let indent = block
+        .depth
+        .saturating_sub(usize::from(block.marker.is_some()));
+    ui.row()
+        .w_fill()
+        .items_start()
+        .pt(top)
+        .pl(indent as f32 * 20.)
+        .gap(6)
+        .children(|ui| {
+            if let Some(marker) = &block.marker {
+                ui.text(marker)
+                    .text_color(t.accent)
+                    .text_size(13.5)
+                    .line_height(22);
+            }
+            if block.quoted {
+                ui.vertical_separator();
+            }
+            match &block.content {
+                Content::Text(level, spans) => notes_text(ui, t, *level, spans),
+                Content::Rule => ui.separator(),
+                Content::Code(code) => {
+                    ui.column()
+                        .w_fill()
+                        .bg(t.nav)
+                        .rounded(8)
+                        .p(10)
+                        .children(|ui| {
+                            ui.text(code)
+                                .w_fill()
+                                .mono()
+                                .text_size(12.5)
+                                .line_height(20)
+                                .text_color(t.ink)
+                                .selectable();
+                        });
+                }
+            }
+        });
 }
 
-#[test]
-fn compact_commit_links_preserve_manual_notes() {
-    let hash = "0123456789abcdef0123456789abcdef01234567";
-    let link = format!("([`0123456`](https://github.com/SuperGness/olem/commit/{hash}))");
-    let notes = format!("改进\n\n- 优化查询 {link}\n[说明](https://example.org)");
-    assert_eq!(
-        notes_for_display(&notes),
-        "改进\n\n- 优化查询 (0123456)\n[说明](https://example.org)"
-    );
-    let unrelated = link.replace("`0123456`", "`7654321`");
-    assert_eq!(notes_for_display(&unrelated), unrelated);
+fn notes_text(ui: &mut Ui<'_>, t: Palette, level: Option<HeadingLevel>, spans: &[Span]) {
+    let size: f32 = match level {
+        Some(HeadingLevel::H1) => 18.,
+        Some(HeadingLevel::H2) => 16.,
+        Some(HeadingLevel::H3) => 15.,
+        Some(_) => 14.,
+        None => 13.5,
+    };
+    let clicked = ui
+        .rich_text(|text| {
+            for span in spans {
+                let mut run = match (span.link.as_deref(), span.code) {
+                    (Some(url), true) => text.link(&span.text, url).mono(),
+                    (Some(url), false) => text.link(&span.text, url),
+                    (None, true) => text.code(&span.text).text_color(t.ink),
+                    (None, false) => text.text(&span.text),
+                };
+                if level.is_some() || span.strong {
+                    run = run.font_bold();
+                }
+                if span.emphasis {
+                    run = run.italic();
+                }
+                if span.strike {
+                    run.line_through();
+                }
+            }
+        })
+        .w_fill()
+        .text_color(if level.is_some() { t.ink } else { t.body })
+        .text_size(size)
+        .line_height((size + 8.).round())
+        .selectable()
+        .clicked_key();
+    if let Some(url) = clicked
+        && let Err(e) = open_browser(url)
+    {
+        ui.toast(format!("无法打开链接。{e}")).danger();
+    }
 }
 
 pub(super) fn notes_dialog(ui: &mut Ui<'_>, t: Palette, updates: &mut Updates) {
-    let Some((release, display)) = &updates.notes else {
+    let Some((release, blocks)) = &updates.notes else {
         return;
     };
     let mut close = false;
@@ -294,21 +349,19 @@ pub(super) fn notes_dialog(ui: &mut Ui<'_>, t: Palette, updates: &mut Updates) {
                 release_type(ui, t, release, false);
                 note(ui, release_date(release));
             });
-            let body = release
-                .notes
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if !display.is_empty() {
+            let body = release.notes.as_deref().filter(|s| !s.trim().is_empty());
+            if !blocks.is_empty() {
                 ui.key(&release.version, |ui| {
-                    ui.scroll().w_fill().max_h(height).pr(10).children(|ui| {
-                        ui.text(display.as_str())
-                            .w_fill()
-                            .text_color(t.body)
-                            .text_size(13.5)
-                            .line_height(22)
-                            .selectable();
-                    });
+                    ui.scroll()
+                        .w_fill()
+                        .max_h(height)
+                        .pr(10)
+                        .gap(5)
+                        .children(|ui| {
+                            for (i, block) in blocks.iter().enumerate() {
+                                notes_block(ui, t, block, i == 0);
+                            }
+                        });
                 });
             } else {
                 note(ui, "此版本未提供更新说明。");

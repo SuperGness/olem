@@ -1,3 +1,5 @@
+pub mod notes;
+
 use crate::app::Progress;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -180,7 +182,7 @@ pub struct Updates {
     pub progress: Progress,
     pub error: Option<String>,
     pub query: String,
-    pub notes: Option<(Release, String)>,
+    pub notes: Option<(Release, Vec<notes::Block>)>,
     pub limit: usize,
     lookup_result: Option<(String, Result<Release, String>)>,
     requests: Option<Sender<Request>>,

@@ -92,14 +92,20 @@ fn save(target: &Offscreen, name: &str, w: u32, h: u32) {
         .collect();
     png.write_header().unwrap().write_image_data(&rgb).unwrap();
 }
-fn click(ctx: &mut Context, target: &mut Offscreen, app: &mut Harness, at: (f32, f32)) {
+fn click(
+    ctx: &mut Context,
+    target: &mut Offscreen,
+    app: &mut Harness,
+    at: (f32, f32),
+) -> cpui::FrameOutput {
     ctx.input.pointer = Some(at);
     ctx.frame(target, app);
     ctx.input.pressed = true;
     ctx.frame(target, app);
     ctx.input.released = true;
+    let output = ctx.frame(target, app);
     ctx.frame(target, app);
-    ctx.frame(target, app);
+    output
 }
 fn populate(d: &mut Desktop) {
     d.overview = Some(Arc::new(fixture()));
@@ -589,16 +595,33 @@ fn actions_report_progress_without_moving_the_page() {
 }
 #[test]
 fn versions_show_five_filter_by_tag_and_open_notes_without_installing() {
+    let markdown = "自 `v0.1.16` 以来共包含 **3** 项变更：\n\n\
+        ## 🚀 新特性\n\n\
+        - **改进版本管理**：支持按版本号查询和查看更新说明。([`0123456`](https://github.com/SuperGness/olem/commit/0123456789abcdef0123456789abcdef01234567))\n\
+        - 支持在 `olem update` 中查看可用版本。\n\n\
+        ## 🐛 问题修复\n\n\
+        - 优化网络不可用时的提示。\n\n\
+        ---\n\n\
+        ### 📥 安装与升级\n\n\
+        ```bash\n# 已安装用户一键自升级\nolem update\n```\n\n\
+        **完整变更对比**: https://github.com/SuperGness/olem/compare/v0.1.16...v0.1.17\n";
     let tmp = tempfile::tempdir().unwrap();
     let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
     populate(&mut app.0);
     app.0.updates.catalog = Some(ReleaseCatalog {
-        entries: (11..=18).rev().map(|n| Release {
-            version: if n == 18 { "0.1.18-rc.1".into() } else { format!("0.1.{n}") },
-            prerelease: n == 18,
-            published_at: Some(format!("2026-12-{:02}T00:00:00Z", n + 6)),
-            notes: (n == 17).then(|| "改进版本管理\n\n支持按版本号查询和查看更新说明。\n\n问题修复\n\n优化网络不可用时的提示。".into()),
-        }).collect(),
+        entries: (11..=18)
+            .rev()
+            .map(|n| Release {
+                version: if n == 18 {
+                    "0.1.18-rc.1".into()
+                } else {
+                    format!("0.1.{n}")
+                },
+                prerelease: n == 18,
+                published_at: Some(format!("2026-12-{:02}T00:00:00Z", n + 6)),
+                notes: (n == 17).then(|| markdown.to_owned()),
+            })
+            .collect(),
         next_offset: None,
     });
     app.0.updates.checked_at = Some(chrono::Utc::now());
@@ -642,9 +665,9 @@ fn versions_show_five_filter_by_tag_and_open_notes_without_installing() {
     assert!(!list.iter().any(|s| s == "v0.1.12"));
     let at = center(&ctx, "查看 v0.1.17 更新内容");
     click(&mut ctx, &mut target, &mut app, at);
-    let (release, display) = app.0.updates.notes.as_ref().unwrap();
+    let (release, _) = app.0.updates.notes.as_ref().unwrap();
     assert_eq!(release.version, "0.1.17");
-    assert_eq!(release.notes.as_ref(), Some(display));
+    assert_eq!(release.notes.as_deref(), Some(markdown));
     assert!(app.0.job.is_none() && app.0.dialog.is_none());
     let start = std::time::Instant::now();
     for frame in 1..=16 {
@@ -652,7 +675,27 @@ fn versions_show_five_filter_by_tag_and_open_notes_without_installing() {
         ctx.frame(&mut target, &mut app);
     }
     save(&target, "ReleaseNotes", 1440, 1600);
-    assert!(labels(&ctx).iter().any(|s| s.contains("改进版本管理")));
+    let shown = labels(&ctx);
+    assert!(shown.iter().any(|s| s == "🚀 新特性"));
+    assert!(
+        shown
+            .iter()
+            .any(|s| s == "自 v0.1.16 以来共包含 3 项变更：")
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|s| s == "改进版本管理：支持按版本号查询和查看更新说明。(0123456)")
+    );
+    assert!(shown.iter().any(|s| s == "0123456"));
+    assert!(
+        shown
+            .iter()
+            .any(|s| s == "# 已安装用户一键自升级\nolem update")
+    );
+    let at = center(&ctx, "复制内容");
+    let copied = click(&mut ctx, &mut target, &mut app, at);
+    assert_eq!(copied.clipboard.as_deref(), Some(markdown));
     ctx.input.keys.push(Key::Escape);
     ctx.frame(&mut target, &mut app);
     ctx.input.keys.clear();
@@ -726,6 +769,14 @@ fn published_release_notes_render() -> anyhow::Result<()> {
     let (opened, _) = app.0.updates.notes.as_ref().unwrap();
     assert_eq!(opened, &by_tag);
     save(&target, "ReleaseNotesLive", 1440, 1600);
+    ctx.set_system_dark(true);
+    ctx.input.pointer = Some((360., 400.));
+    ctx.input.scroll = 5000.;
+    for frame in 17..=36 {
+        ctx.input.time = Some(start + Duration::from_millis(frame * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "ReleaseNotesLiveDark", 1440, 1600);
     Ok(())
 }
 
