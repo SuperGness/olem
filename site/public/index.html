@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Olem · 少读一半代码，照样改对</title>
-  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 与 Pi Coding Agent，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。也可通过 Magpie 插件管理接入、查看用量和检查配置。">
+  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 与 Pi Coding Agent，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。也可通过 Olem Desktop 或 Magpie 插件管理接入、查看用量和检查配置。">
   <meta property="og:title" content="Olem · AI 编程工具的本地代码引擎">
   <meta property="og:description" content="4 个宿主、9 个场景、360 次运行的 A/B 实测：288 个指标格中 172 格显著更好、0 格更差，包括不利结果。">
   <meta name="theme-color" content="#06090e">
@@ -31,6 +31,7 @@
       </a>
       <nav class="nav-links" aria-label="主导航">
         <span class="nav-ind" aria-hidden="true"></span>
+        <a href="#desktop">下载</a>
         <a href="#flow">流程</a>
         <a href="#bench">实测</a>
         <a href="#features">工具</a>
@@ -90,6 +91,10 @@
               <svg class="i-check" viewBox="0 0 16 16" width="14" height="14"><path d="m3 8.5 3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </span>
           </button>
+          <a class="desktop-cta" href="#desktop" data-magnetic>
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path id="download-icon" d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            下载 Olem Desktop
+          </a>
           <a class="text-link" href="#race-sec">看一次真实回放 <span aria-hidden="true">→</span></a>
           <button class="text-link hero-qr" type="button" data-qr-open><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9.4 3.5C5.2 3.5 2 6.2 2 9.7c0 1.9 1 3.5 2.6 4.6l-.7 2.5 2.8-1.5c.8.2 1.7.4 2.7.4 4.2 0 7.5-2.7 7.5-6S13.6 3.5 9.4 3.5Z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path d="M15.6 9.3c3.4.3 5.9 2.3 5.9 4.9 0 1.5-.8 2.8-2.1 3.7l.6 2-2.3-1.2c-.7.2-1.4.3-2.2.3-2.7 0-5-1.3-5.8-3.1" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><circle cx="6.8" cy="8.7" r=".9" fill="currentColor"/><circle cx="12" cy="8.7" r=".9" fill="currentColor"/></svg>加入微信交流群</button>
         </div>
@@ -116,6 +121,35 @@
     </section>
 
     <div class="ticker" aria-hidden="true"><div class="ticker-track" id="ticker"></div></div>
+
+    <!-- 桌面客户端下载 -->
+    <section class="section desktop" id="desktop" aria-labelledby="desktop-title">
+      <div class="wrap desktop-grid">
+        <header class="head">
+          <p class="tag" data-reveal="blur"><i></i><span data-scramble>DOWNLOAD</span><em id="desktop-version" role="status">请启用 JavaScript 获取下载链接</em><button type="button" id="desktop-retry" hidden>重试</button></p>
+          <h2 id="desktop-title" data-reveal="split">Olem Desktop</h2>
+          <p class="lead" data-reveal="blur">在桌面端管理编程助手的接入、检查配置，查看节省了多少 Token。首次使用时，可以直接在应用内安装 Olem CLI。</p>
+          <div class="desktop-actions" data-reveal>
+            <a class="text-link" href="https://github.com/SuperGness/olem/tree/main/crates/olem-desktop" target="_blank" rel="noopener">使用指南 <span aria-hidden="true">↗</span></a>
+            <a class="text-link" href="#install">命令行安装 <span aria-hidden="true">→</span></a>
+          </div>
+        </header>
+        <div class="panel desktop-packages" data-reveal>
+          <div class="desktop-platform">
+            <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.1 1.6a5.2 5.2 0 0 1-4.9 5.5c-.2-2.8 2.3-5.3 4.9-5.5ZM20.9 9a5.2 5.2 0 0 0 .6 9c-1 2.3-2.6 5-4.7 5-1.6 0-2.2-1-4.2-1s-2.9 1-4.3 1c-2.9 0-6-5.7-6-10 0-3.8 2.5-6.1 5.7-6.1 1.7 0 3.2 1.1 4.4 1.1 1.1 0 3-1.2 4.7-1.2 1.6 0 3 .7 3.8 2.2Z"/></svg>macOS <small>.dmg</small></h3>
+            <a data-target="aarch64-apple-darwin" aria-label="下载 macOS 版 Apple Silicon">Apple Silicon<small></small><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#download-icon"/></svg></a>
+            <a data-target="x86_64-apple-darwin" aria-label="下载 macOS 版 Intel">Intel<small></small><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#download-icon"/></svg></a>
+            <p>打开苹果菜单中的「关于本机」，M 系列芯片选 Apple Silicon。</p>
+          </div>
+          <div class="desktop-platform">
+            <h3><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 2h9.3v9.3H2zM12.7 2H22v9.3h-9.3zM2 12.7h9.3V22H2zm10.7 0H22V22h-9.3z"/></svg>Windows <small>.exe</small></h3>
+            <a data-target="x86_64-pc-windows-msvc" aria-label="下载 Windows 版 x64">x64<small></small><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#download-icon"/></svg></a>
+            <a data-target="aarch64-pc-windows-msvc" aria-label="下载 Windows 版 ARM64">ARM64<small></small><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#download-icon"/></svg></a>
+            <p>在「设置 → 系统 → 系统信息」中查看系统类型。</p>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <!-- 执行流程 -->
     <section class="section" id="flow">
@@ -570,7 +604,7 @@ args = ["mcp",
         <header class="head">
           <p class="tag" data-reveal="blur"><i></i><span data-scramble>INSTALL</span></p>
           <h2 data-reveal="split">安装</h2>
-          <p class="lead" data-reveal="blur">会下载对应平台的预编译程序，不需要 Rust 工具链。装好后自动接入本机已安装的宿主。也可以<a href="#magpie">通过 Magpie 插件安装</a>。</p>
+          <p class="lead" data-reveal="blur">以下命令会下载对应平台的预编译程序，不需要 Rust 工具链。装好后自动接入本机已安装的宿主。也可以<a href="#desktop">下载 Olem Desktop</a> 或<a href="#magpie">通过 Magpie 插件安装</a>。</p>
           <p class="install-label" data-reveal>装好之后</p>
           <div class="install-more" data-reveal>
             <button class="more-cmd" type="button" data-copy="olem doctor" aria-label="复制 olem doctor"><code>olem doctor</code><span>检查 PATH、Schema 大小、宿主配置和守护进程</span><span class="cmd-icon" aria-hidden="true"></span></button>
@@ -680,6 +714,7 @@ args = ["mcp",
         <nav class="foot-links" aria-label="页脚导航">
           <a href="https://github.com/SuperGness/olem" target="_blank" rel="noopener">GitHub</a>
           <a href="https://github.com/SuperGness/olem/issues" target="_blank" rel="noopener">反馈问题</a>
+          <a href="#desktop">下载 Olem Desktop</a>
           <a href="#magpie">Magpie 插件</a>
           <a href="#install">安装</a>
           <a href="#method">测试方法</a>

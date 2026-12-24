@@ -26,6 +26,10 @@ npm run deploy
 
 也可以在 Cloudflare 控制台里用 Git 集成部署：根目录设为 `site`，部署命令设为 `npx wrangler deploy`。
 
+## Olem Desktop 下载
+
+官网的 [桌面端下载区](https://olemer.com/#desktop) 从[公开版本接口](https://release.olemer.com/api/public/projects/olem-desktop/versions?limit=1) 读取最新正式版，按平台匹配 macOS 的 Apple Silicon、Intel 和 Windows 的 x64、ARM64 安装包。管理台[发布桌面版](../docs/release.md#olem-desktop)后，刷新页面即可看到新版本，无需重新部署官网。查询失败时可在下载区重试。
+
 ## 更新图标
 
 官网页眉、页脚和快速跳转面板使用 `public/assets/olem-blue.svg`，浅色主题下自动改用 `public/assets/olem-blue-light.svg`。标签页使用 `public/favicon.svg`，兼容图标为 `public/favicon.ico`。Apple 主屏幕使用 `public/apple-touch-icon.png`。

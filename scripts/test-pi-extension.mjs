@@ -17,8 +17,22 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { testCacheEnv } from './test-cache.mjs';
 
-// The installed extension also spawns hooks directly from the Node test process.
-Object.assign(process.env, testCacheEnv());
+function hostEnv(home) {
+  return {
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: join(home, '.config'),
+    GEMINI_HOME: join(home, '.gemini'),
+    PI_CODING_AGENT_DIR: join(home, '.pi', 'agent'),
+    CODEX_HOME: join(home, '.codex'),
+    DSH_HOME: join(home, '.dsh'),
+    CLAUDE_CONFIG_DIR: join(home, '.claude'),
+  };
+}
+
+// The installed extension spawns hooks directly from Node, including startup migration.
+const cache = testCacheEnv();
+Object.assign(process.env, cache, hostEnv(cache.OLEM_CACHE_DIR));
 
 const binary = resolve(
   process.env.OLEM_TEST_BINARY || 'target/debug/olem' + (process.platform === 'win32' ? '.exe' : ''),
@@ -26,44 +40,38 @@ const binary = resolve(
 function sandbox(t) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'olem-events-')));
   const home = join(base, 'home'),
-    root = join(base, 'repo'),
-    agent = join(home, '.pi', 'agent');
-  t.after(async () => {
-    // Installation and SessionStart reserve a lock before spawning prewarm.
-    // Keep the Git directory intact until that child has finished indexing.
+    root = join(base, 'repo');
+  // Installation and SessionStart reserve a lock before spawning prewarm.
+  // Wait before changing indexed files or removing the repository.
+  async function waitForPrewarm() {
     const data = join(root, '.git', 'olem');
     const deadline = Date.now() + 15000;
-    try {
-      while (existsSync(data)) {
-        const lock = readdirSync(data).find((file) => /^prewarm-.*\.lock$/.test(file));
-        if (!lock) break;
-        if (Date.now() >= deadline) {
-          let state;
-          try {
-            state = readFileSync(join(data, lock), 'utf8').trim();
-          } catch (error) {
-            if (error.code === 'ENOENT') continue;
-            throw error;
-          }
-          assert.fail(`prewarm did not finish in ${data}: ${state}`);
+    while (existsSync(data)) {
+      const lock = readdirSync(data).find((file) => /^prewarm-.*\.lock$/.test(file));
+      if (!lock) return;
+      if (Date.now() >= deadline) {
+        let state;
+        try {
+          state = readFileSync(join(data, lock), 'utf8').trim();
+        } catch (error) {
+          if (error.code === 'ENOENT') continue;
+          throw error;
         }
-        await delay(20);
+        assert.fail(`prewarm did not finish in ${data}: ${state}`);
       }
+      await delay(20);
+    }
+  }
+  t.after(async () => {
+    try {
+      await waitForPrewarm();
     } finally {
       rmSync(base, { recursive: true, force: true, maxRetries: 5 });
     }
   });
   mkdirSync(root);
   mkdirSync(home);
-  const env = {
-    ...process.env,
-    HOME: home,
-    USERPROFILE: home,
-    PI_CODING_AGENT_DIR: agent,
-    CODEX_HOME: join(home, '.codex'),
-    DSH_HOME: join(home, '.dsh'),
-    CLAUDE_CONFIG_DIR: join(home, '.claude'),
-  };
+  const env = { ...process.env, ...hostEnv(home) };
   function command(exe, args, options = {}) {
     const run = spawnSync(exe, args, { cwd: root, env, encoding: 'utf8', timeout: 20000, ...options });
     assert.ifError(run.error);
@@ -77,7 +85,7 @@ function sandbox(t) {
     const source = readFileSync(join(root, '.pi/extensions/olem.ts'));
     return (await import('data:text/javascript;base64,' + source.toString('base64'))).default;
   };
-  return { root, agent, env, command, install, extension };
+  return { root, agent: env.PI_CODING_AGENT_DIR, env, command, install, extension, waitForPrewarm };
 }
 
 // Exercise the generated extension against Pi's ordered, short-circuiting event contract.
@@ -135,7 +143,8 @@ function runtime(load, root, id, thirdPartyFirst = false) {
   };
 }
 
-function edit(s, server, path) {
+async function edit(s, server, path) {
+  await s.waitForPrewarm();
   writeFileSync(join(s.root, path), 'fn original() {}\n');
   const input =
     [
@@ -186,8 +195,8 @@ for (const first of [true, false])
     }
     assert.equal(a.server.env.OLEM_SESSION_ID, 'A');
     assert.equal(b.server.env.OLEM_SESSION_ID, 'B');
-    edit(s, a.server, 'a.rs');
-    edit(s, b.server, 'b.rs');
+    await edit(s, a.server, 'a.rs');
+    await edit(s, b.server, 'b.rs');
     const cancel = { cancel: true };
     assert.deepEqual(await a.emit('session_before_compact', { response: cancel }), cancel);
     await a.emit('session_compact_failed', { aborted: true });
@@ -253,7 +262,7 @@ test('Pi retries a failed tree reset before restoring progress', async (t) => {
   const client = runtime(await s.extension(), s.root, 'branch');
   await client.emit('session_start', { reason: 'startup' });
   client.messages.push(await client.next());
-  edit(s, client.server, 'old-branch.rs');
+  await edit(s, client.server, 'old-branch.rs');
   const sessions = join(s.root, '.git/olem/sessions');
   const saved = sessions + '-saved';
   renameSync(sessions, saved);
@@ -272,7 +281,7 @@ test('Pi retries a failed tree reset before restoring progress', async (t) => {
   const next = await client.next();
   assert.match(next.content, /olem L0 map/);
   assert.doesNotMatch(next.content, /continuity digest/);
-  edit(s, client.server, 'new-branch.rs');
+  await edit(s, client.server, 'new-branch.rs');
   await client.emit('session_compact');
   const restored = await client.next();
   assert.match(restored.content, /files=\[new-branch\.rs/);
@@ -304,6 +313,7 @@ test('opt-in rewrite preserves shell semantics and the nested test target', asyn
     assert.equal(await rewrite(cmd), cmd);
   const wrapped = await rewrite('npm test');
   assert.match(wrapped, /--cwd ['"]?\.['"]? -- npm test/);
+  await s.waitForPrewarm();
   const cwd = join(s.root, 'frontend');
   mkdirSync(cwd);
   for (const code of [1, 0]) {
@@ -368,6 +378,7 @@ test('migration and upgrades preserve scope-specific choices and user files', as
   writeFileSync(mcp, JSON.stringify(custom));
   const user = '# My rules\r\nKeep this.\r\n';
   writeFileSync(rules, user);
+  await s.waitForPrewarm();
   writeFileSync(join(s.root, 'AGENTS.md'), user);
   for (const host of ['codex', 'dsh', 'pi', 'claude', 'agy']) {
     s.install(host, '--rules', 'off', '--no-rewrite');
@@ -506,7 +517,7 @@ test('DSH initialization uses the worktree policy and the connected server tool 
   }
 });
 
-test('overlapping host rules, Claude switches and legacy modes remain independent', (t) => {
+test('overlapping host rules, Claude switches and legacy modes remain independent', async (t) => {
   const s = sandbox(t);
   const agents = join(s.root, 'AGENTS.md');
   const body =
@@ -521,6 +532,8 @@ test('overlapping host rules, Claude switches and legacy modes remain independen
     join(s.root, '.codex/config.toml'),
     '[mcp_servers.olem]\ncommand="olem"\nargs=["mcp","--root",".","--host","codex","--mode","ultra"]\n',
   );
+  // Codex removes the legacy block from AGENTS.md, which DSH's prewarm may still be reading.
+  await s.waitForPrewarm();
   s.install('codex', '--rules', 'prefer');
   assert.equal(readFileSync(agents, 'utf8'), 'User header.\r\n');
   assert.equal(JSON.parse(readFileSync(join(s.root, '.codex/olem-install.json'), 'utf8')).mode, 'full');
@@ -543,7 +556,6 @@ test('overlapping host rules, Claude switches and legacy modes remain independen
 
 test('doctor distinguishes missing workflow files from intentionally disabled rules', (t) => {
   const s = sandbox(t);
-  s.env.GEMINI_HOME = join(s.env.HOME, '.gemini');
   const files = {
     claude: '.claude/olem-install.json',
     codex: '.codex/olem-install.json',

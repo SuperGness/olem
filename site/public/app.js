@@ -68,6 +68,7 @@ function initChrome() {
   initQr();
   $$("[data-copy] .cmd-icon:empty").forEach((n) => (n.innerHTML = ICON_COPY));
   $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy, b)));
+  initDesktop();
   initMagpie();
   initInstall();
   initPipeline();
@@ -122,7 +123,7 @@ function initTheme() {
 function initNav() {
   const nav = $("#nav"), box = $(".nav-links"), ind = $(".nav-ind");
   const links = $$("a", box), sections = $$(".section[id]");
-  const GROUP = { hero: "", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "safety", hosts: "hosts", magpie: "magpie", install: "install", method: "method" };
+  const GROUP = { hero: "", desktop: "desktop", "race-sec": "bench", flow: "flow", bench: "bench", honest: "bench", features: "features", safety: "safety", hosts: "hosts", magpie: "magpie", install: "install", method: "method" };
   let active = null, hover = null;
   const place = () => {
     const a = hover || active;
@@ -229,7 +230,7 @@ function initQr() {
       es.forEach((e) => watched.set(e.target, e.isIntersecting));
       vis();
     }) : null;
-    [".qr-help", ".foot-qr"].forEach((sel) => {
+    ["#desktop", ".qr-help", ".foot-qr"].forEach((sel) => {
       const el = $(sel);
       if (el && io) io.observe(el);
       else if (el) watched.set(el, false);
@@ -353,6 +354,7 @@ function initTilt() {
 
 /* ---------------- Command palette ---------------- */
 const SECTION_CMDS = [
+  ["#desktop", "下载 Olem Desktop", "macOS · Windows", "download 桌面端 客户端 xiazai zhuomian AppleSilicon Intel x64 ARM64 dmg exe"],
   ["#flow", "执行流程", "一次调用是怎么走完的", "flow how runs liucheng"],
   ["#race-sec", "回放", "同一个任务，两种做法", "replay race huifang"],
   ["#bench", "实测结果", "360 次运行 · 288 格判定", "benchmark heatmap shice"],
@@ -1042,7 +1044,7 @@ function renderMethod(data) {
   $("#footer-source").textContent = `数据来自${F.date ? ` ${F.date} ` : ""}的 A/B 实测，共 ${F.runs || "–"} 次运行`;
   if (ver) {
     setupVersion = ver;
-    $("#hero-meta").textContent = `v${ver} · 开源`;
+    $("#hero-meta").textContent = `实测 CLI v${ver} · 开源`;
   }
 }
 
@@ -1061,6 +1063,55 @@ function renderKpis(data) {
   $('[data-kpi="native"]').textContent = data.summary.native;
   $("#kpi-cells").textContent = `/${data.summary.cells}`;
   if (n) $("#kpi-note").textContent = `接入 Olem 前后对比。前三项是 ${n} 组「宿主 × 场景」中位数变化的中位数。`;
+}
+
+/* ---------------- Desktop downloads ---------------- */
+const DESKTOP_RELEASES = "https://release.olemer.com/api/public/projects/olem-desktop/versions?limit=1";
+
+function initDesktop() {
+  const status = $("#desktop-version"), retry = $("#desktop-retry");
+  async function load() {
+    retry.hidden = true;
+    status.textContent = "正在获取最新版本…";
+    try {
+      const res = await fetch(DESKTOP_RELEASES, { signal: AbortSignal.timeout(12000) });
+      if (!res.ok) throw new Error(`桌面版发布服务返回 HTTP ${res.status}`);
+      const { items } = await res.json();
+      if (items.length === 0) {
+        status.textContent = "暂无已发布的版本";
+        return;
+      }
+      const { version, assets } = items[0];
+      if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error("桌面版版本号无效");
+
+      // 按平台匹配同一次发布的四个安装包，核对文件名和下载路径后再启用链接。
+      const downloads = $$("#desktop [data-target]").map((link) => {
+        const { target } = link.dataset;
+        const asset = assets.find((a) => a.target === target);
+        const suffix = target.endsWith("-darwin") ? ".dmg" : "-setup.exe";
+        const name = `olem-desktop-v${version}-${target}${suffix}`;
+        if (!asset || asset.fileName !== name || !Number.isSafeInteger(asset.size) || asset.size <= 0 || !/^[a-f0-9]{64}$/.test(asset.sha256)) {
+          throw new Error(`桌面版安装包信息无效：${name}`);
+        }
+        const url = new URL(asset.url);
+        if (url.protocol !== "https:" || asset.url !== `${url.origin}/olem-desktop/desktop-v${version}/${asset.sha256}/${name}`) {
+          throw new Error(`桌面版下载地址无效：${name}`);
+        }
+        return { link, asset };
+      });
+      for (const { link, asset } of downloads) {
+        link.href = asset.url;
+        $("small", link).textContent = `${(asset.size / 1e6).toFixed(1)} MB`;
+      }
+      status.textContent = `最新版 v${version}`;
+    } catch (error) {
+      status.textContent = "暂时无法获取下载链接";
+      retry.hidden = false;
+      console.error(error);
+    }
+  }
+  retry.addEventListener("click", load);
+  load();
 }
 
 /* ---------------- Install ---------------- */
