@@ -7,6 +7,9 @@ These icons identify supported products. Their trademarks belong to their respec
 - Codex uses the [Codex color icon from Lobe Icons](https://github.com/lobehub/lobe-icons/blob/master/packages/static-png/light/codex-color.png).
 - DeepSeek Harness uses the 128 px macOS app icon from [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/resources/icon-macos.svg).
 - Pi uses the [Pi favicon](https://github.com/earendil-works/pi/blob/main/apps/p2/public/icons/favicon.svg) rendered at 128 px.
+- CodeBuddy uses the 128 px icon from Tencent Cloud's [CodeBuddy extension for VS Code](https://marketplace.visualstudio.com/items?itemName=Tencent-Cloud.coding-copilot), version 4.12.44272834.
+- Kimi Code uses the 128 px icon from Moonshot AI's [Kimi Code extension for VS Code](https://marketplace.visualstudio.com/items?itemName=moonshot-ai.kimi-code), version 0.11.4.
+- Qoder uses the 128 px icon from the [Qoder macOS app](https://qoder.com/download), version 0.6.11.
 
 ### MIT License for Lobe Icons, DeepSeek Harness and Pi
 

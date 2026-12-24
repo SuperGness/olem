@@ -1,10 +1,45 @@
 use super::*;
+use installer::clients::{Installations, find_cli};
+use std::io::{BufReader, Read};
 use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct HostInstallation {
     pub path: PathBuf,
     pub version: Result<String, String>,
+}
+
+impl HostInstallation {
+    fn new(path: PathBuf, result: Result<String>) -> Self {
+        Self {
+            path,
+            version: result.map_err(|e| format!("{e:#}")),
+        }
+    }
+}
+
+// Windows 的产品版本和部分 JetBrains 插件版本会带第四段修订号。
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Version(SemVer, u64);
+
+impl Version {
+    fn parse(token: &str) -> Option<Self> {
+        if let Ok(v) = SemVer::parse(token) {
+            return Some(Self(v, 0));
+        }
+        let (base, revision) = token.rsplit_once('.')?;
+        Some(Self(SemVer::parse(base).ok()?, revision.parse().ok()?))
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)?;
+        if self.1 != 0 {
+            write!(f, ".{}", self.1)?;
+        }
+        Ok(())
+    }
 }
 
 fn version(command: &mut Command) -> Result<String> {
@@ -17,30 +52,23 @@ fn version(command: &mut Command) -> Result<String> {
     };
     std::str::from_utf8(text)?
         .split_whitespace()
-        .find_map(|s| SemVer::parse(s).ok())
+        .find_map(Version::parse)
         .map(|v| v.to_string())
         .context("无法识别宿主返回的版本号")
 }
 
 #[cfg(target_os = "macos")]
-fn application(home: &Path, name: &str) -> Option<(PathBuf, Command)> {
+fn application(home: &Path, name: &str) -> Option<PathBuf> {
     let system = (olem_proto::user_home_dir().as_deref() == Some(home))
         .then(|| PathBuf::from("/Applications"));
-    for dir in std::iter::once(home.join("Applications")).chain(system) {
-        let bundle = dir.join(format!("{name}.app"));
-        let plist = bundle.join("Contents/Info.plist");
-        if plist.is_file() {
-            let mut cmd = Command::new("/usr/bin/plutil");
-            cmd.args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
-                .arg(plist);
-            return Some((bundle, cmd));
-        }
-    }
-    None
+    std::iter::once(home.join("Applications"))
+        .chain(system)
+        .map(|dir| dir.join(format!("{name}.app")))
+        .find(|bundle| bundle.join("Contents/Info.plist").is_file())
 }
 
 #[cfg(windows)]
-fn application(home: &Path, name: &str) -> Option<(PathBuf, Command)> {
+fn application(home: &Path, name: &str) -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("AppData/Local"));
@@ -48,25 +76,88 @@ fn application(home: &Path, name: &str) -> Option<(PathBuf, Command)> {
         .into_iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from);
-    for dir in std::iter::once(local.join("Programs")).chain(system) {
-        let exe = dir.join(name).join(format!("{name}.exe"));
-        if exe.is_file() {
-            let mut cmd = Command::new("powershell.exe");
-            cmd.env("OLEM_HOST_EXE", &exe).args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Diagnostics.FileVersionInfo]::GetVersionInfo($env:OLEM_HOST_EXE).ProductVersion",
-            ]);
-            return Some((exe, cmd));
-        }
-    }
-    None
+    std::iter::once(local.join("Programs"))
+        .chain(system)
+        .map(|dir| dir.join(name).join(format!("{name}.exe")))
+        .find(|exe| exe.is_file())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn application(_home: &Path, _name: &str) -> Option<(PathBuf, Command)> {
+fn application(_home: &Path, _name: &str) -> Option<PathBuf> {
     None
+}
+
+#[cfg(target_os = "macos")]
+fn application_version(bundle: &Path) -> Result<String> {
+    version(
+        Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+            .arg(bundle.join("Contents/Info.plist")),
+    )
+}
+
+#[cfg(windows)]
+fn application_version(exe: &Path) -> Result<String> {
+    version(Command::new("powershell.exe").env("OLEM_HOST_EXE", exe).args([
+        "-NoProfile", "-NonInteractive", "-Command",
+        "$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:OLEM_HOST_EXE)\nif ($info.ProductVersion) { $info.ProductVersion } else { $info.FileVersion }",
+    ]))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn application_version(_path: &Path) -> Result<String> {
+    unreachable!()
+}
+
+#[derive(Deserialize)]
+struct PluginManifest {
+    version: String,
+}
+
+fn plugin_version(path: &Path) -> Result<Option<Version>> {
+    let file = BufReader::new(File::open(path)?);
+    let manifest: PluginManifest = if path.extension().is_some_and(|ext| ext == "jar") {
+        let mut jar = zip::ZipArchive::new(file)?;
+        let descriptor = match jar.by_name("META-INF/plugin.xml") {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        quick_xml::de::from_reader(BufReader::new(descriptor.take(4 * 1024 * 1024)))?
+    } else {
+        serde_json::from_reader(file)?
+    };
+    Ok(Some(
+        Version::parse(manifest.version.trim()).context("无法识别插件版本号")?,
+    ))
+}
+
+fn plugin_installation(installed: &Installations) -> Option<HostInstallation> {
+    let mut failure = None;
+    for paths in [&installed.vscode_manifests, &installed.jetbrains_jars] {
+        let latest = paths
+            .iter()
+            .filter_map(|path| match plugin_version(path) {
+                Ok(Some(version)) => Some((version, path)),
+                Ok(None) => None,
+                Err(e) => {
+                    failure.get_or_insert_with(|| HostInstallation::new(path.clone(), Err(e)));
+                    None
+                }
+            })
+            .max();
+        if let Some((v, path)) = latest {
+            return Some(HostInstallation::new(path.clone(), Ok(v.to_string())));
+        }
+    }
+    failure.or_else(|| {
+        installed.jetbrains_jars.first().map(|path| {
+            HostInstallation::new(
+                path.clone(),
+                Err(anyhow::anyhow!("未找到 JetBrains 插件描述文件")),
+            )
+        })
+    })
 }
 
 fn cli(search: &[PathBuf], id: &str) -> Option<PathBuf> {
@@ -100,18 +191,26 @@ impl Manager {
             "dsh" => application(home, "DeepSeek Harness"),
             _ => None,
         };
-        let (path, result) = match app {
-            Some((path, mut command)) => (path, version(command.current_dir(home))),
-            None => {
-                let path = cli(&self.search, id)?;
-                let result = self.cli_version(&path);
-                (path, result)
-            }
-        };
-        Some(HostInstallation {
-            path,
-            version: result.map_err(|e| format!("{e:#}")),
-        })
+        if let Some(path) = app {
+            let version = application_version(&path);
+            return Some(HostInstallation::new(path, version));
+        }
+        let path = cli(&self.search, id)?;
+        let version = self.cli_version(&path);
+        Some(HostInstallation::new(path, version))
+    }
+
+    fn client_installation(&self, installed: &Installations) -> Option<HostInstallation> {
+        if let Some(path) = &installed.application {
+            Some(HostInstallation::new(
+                path.clone(),
+                application_version(path),
+            ))
+        } else if let Some(path) = &installed.cli {
+            Some(HostInstallation::new(path.clone(), self.cli_version(path)))
+        } else {
+            plugin_installation(installed)
+        }
     }
 
     fn cli_version(&self, path: &Path) -> Result<String> {
@@ -126,14 +225,47 @@ impl Manager {
         )
     }
 
-    pub(super) fn detect_host_versions(&self, hosts: &mut [Host]) {
+    pub(super) fn detect_host_versions(&self, state: &mut State) {
+        // 从图形界面启动时，补查 npm、nvm 等桌面端已知的命令目录。
+        match std::env::join_paths(self.search.iter().filter(|dir| dir.is_absolute())) {
+            Ok(search) => {
+                for spec in &mut state.specs {
+                    let installed = &mut spec.installations;
+                    if installed.application.is_none() && installed.cli.is_none() {
+                        installed.cli = find_cli(spec.product, &search);
+                    }
+                }
+            }
+            Err(e) => state
+                .warnings
+                .push(format!("无法组合宿主命令的搜索路径。{e}")),
+        }
         std::thread::scope(|scope| {
-            for host in hosts {
+            for host in &mut state.hosts {
                 scope.spawn(move || {
                     host.installation = self.host_installation(host.id);
                     host.detected |= host.installation.is_some();
                 });
             }
+            let clients = state
+                .specs
+                .iter()
+                .filter(|spec| spec.detected())
+                .map(|spec| {
+                    (
+                        spec.product,
+                        scope.spawn(move || self.client_installation(&spec.installations)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for (id, task) in clients {
+                if let Some(installation) = task.join().unwrap() {
+                    state.client_installations.insert(id, installation);
+                }
+            }
         });
+        for status in &mut state.clients {
+            status.detected |= state.client_installations.contains_key(status.id.as_str());
+        }
     }
 }

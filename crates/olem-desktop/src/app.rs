@@ -1,11 +1,14 @@
+mod client;
 use crate::{desktop_update::DesktopUpdate, releases::Updates};
 use anyhow::{Context, Result, ensure};
 use chrono::{Local, NaiveDate};
+pub use client::Editor;
 use cpui::{Date, Waker};
 use olem_desktop::{
     manager::{ConflictPreview, Manager, Preview, Settings, State},
     usage::{DateRange, History, Report, Snapshot},
 };
+use olem_host::installer::managed::{Operation, Options as ClientOptions};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -24,6 +27,7 @@ pub enum Page {
     Home,
     Usage,
     Hosts,
+    Manual,
     Versions,
     Health,
     Preferences,
@@ -101,6 +105,8 @@ pub enum Action {
     Switch(String),
     Rollback,
     Host(&'static str, Option<Settings>),
+    Client(Operation),
+    AddCustom(ClientOptions),
     Confirm(Box<Preview>),
     Remove(String),
     Diagnostics,
@@ -115,6 +121,7 @@ impl Action {
             Self::Remove(_) => "正在删除副本",
             Self::Diagnostics => "正在检查终端、宿主和守护进程",
             Self::Conflict(..) => "正在核对冲突配置和备份位置",
+            Self::Client(_) | Self::AddCustom(_) => "正在预览全局配置",
             _ => "正在检查并应用全局配置",
         }
     }
@@ -143,8 +150,12 @@ impl Action {
             Self::Switch(v) => m.preview_switch(&v)?,
             Self::Rollback => m.preview_rollback()?,
             Self::Host(id, settings) => m.preview_host(id, settings)?,
+            Self::Client(operation) => m.preview_client(operation)?,
+            Self::AddCustom(options) => m.preview_custom(options)?,
             Self::Confirm(preview) => {
-                m.apply(&preview, true)?;
+                if let Some(fresh) = m.apply_confirmed(&preview)? {
+                    return Ok(Outcome::Revised(fresh));
+                }
                 return Ok(applied(&preview));
             }
         };
@@ -173,7 +184,23 @@ fn applied(preview: &Preview) -> Outcome {
             }
         ))
     }
-    if !preview.changes.is_empty() {
+    if let Some(clients) = &preview.clients {
+        let what = match preview.client_removal() {
+            Some(true) => "已解除管理，宿主文件保持原样",
+            Some(false) => "已移除接入，其他客户端共用的配置会保留",
+            None => "已保存全局配置",
+        };
+        let names = clients
+            .names
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("、");
+        parts.push(format!("{names} {what}"));
+        if preview.client_removal() != Some(true) {
+            parts.push("请重启相关宿主，并按提示完成授权".into());
+        }
+    } else if !preview.changes.is_empty() {
         parts.push("请重连相关宿主".into())
     }
     if parts.is_empty() {
@@ -184,6 +211,7 @@ fn applied(preview: &Preview) -> Outcome {
 enum Outcome {
     Done(String),
     Preview(Box<Preview>),
+    Revised(Box<Preview>),
     Conflict(Box<ConflictPreview>),
 }
 struct Response {
@@ -192,7 +220,7 @@ struct Response {
 }
 
 pub enum Confirmation {
-    Plan(Box<Preview>),
+    Plan(Box<Preview>, bool),
     Conflict(Box<ConflictPreview>),
     Remove(String),
     ClearAll(NaiveDate),
@@ -303,6 +331,11 @@ fn history_worker(path: PathBuf, requests: Receiver<Query>, out: Sender<Answer>,
     }
 }
 
+pub enum HostDraft {
+    Direct(&'static str, Settings),
+    Client(Box<Editor>),
+}
+
 pub struct Desktop {
     pub root: PathBuf,
     pub prefs: Preferences,
@@ -321,7 +354,8 @@ pub struct Desktop {
     pub notice: Option<(bool, String)>,
     pub dialog: Option<Confirmation>,
     pub opened: bool,
-    pub editing: Option<(&'static str, Settings)>,
+    pub editing: Option<HostDraft>,
+    pub editor: Editor,
     pub updates: Updates,
     pub desktop_update: DesktopUpdate,
     pub history_bytes: Option<std::io::Result<u64>>,
@@ -367,6 +401,7 @@ impl Desktop {
             dialog: None,
             opened: false,
             editing: None,
+            editor: Editor::default(),
             updates: Updates::default(),
             desktop_update: DesktopUpdate::Idle,
             history_bytes: None,
@@ -508,6 +543,9 @@ impl Desktop {
     }
     pub fn receive(&mut self) -> bool {
         let mut changed = self.updates.receive();
+        if let Some(editor) = self.client_draft_mut() {
+            changed |= editor.receive();
+        }
         changed |= self.desktop_update.receive();
         while let Ok(a) = self.answers.try_recv() {
             if a.id != self.query {
@@ -536,11 +574,17 @@ impl Desktop {
                 || !matches!(res.result, Ok(Outcome::Done(_)));
             match res.result {
                 Ok(Outcome::Done(s)) => {
+                    if self.page == Page::Manual && matches!(self.job, Some(Action::AddCustom(_))) {
+                        self.navigate(Page::Hosts);
+                    } else if matches!(self.job, Some(Action::Client(_))) {
+                        self.editing = None;
+                    }
                     if !s.is_empty() {
                         self.notice = Some((false, s))
                     }
                 }
-                Ok(Outcome::Preview(p)) => self.confirm(Confirmation::Plan(p)),
+                Ok(Outcome::Preview(p)) => self.confirm(Confirmation::Plan(p, false)),
+                Ok(Outcome::Revised(p)) => self.confirm(Confirmation::Plan(p, true)),
                 Ok(Outcome::Conflict(p)) => self.confirm(Confirmation::Conflict(p)),
                 Err(e) => self.error(format!("{e:#}")),
             }

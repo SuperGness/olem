@@ -18,6 +18,7 @@ olem-host.workspace = true
 olem-proto.workspace = true
 olem-store.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
+quick-xml = { version = "0.41", features = ["serialize"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,6 +26,7 @@ shlex.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 toml_edit.workspace = true
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # QuickJS ships ARM64 bindings for MSVC only. Generate them for LLVM-MinGW builds.
 [target.aarch64-pc-windows-gnullvm.dependencies]

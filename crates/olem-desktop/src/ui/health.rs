@@ -26,7 +26,7 @@ pub(super) fn preview(ui: &mut Ui<'_>, t: Palette, plan: &ConflictPreview) {
     ui.scroll().w_fill().h(height).gap(10).children(|ui| {
         for (c, backup) in plan.changes() {
             let description = match c.kind {
-                "agy_plugin" => "重命名整个插件目录，保留全部文件".into(),
+                "agy_plugin" => "将整个插件移出加载目录，保留全部文件".into(),
                 "mcp_server" => format!("移除 MCP 服务 {}", c.server_key.as_deref().unwrap()),
                 "managed_rule" => format!("移除 {} 的工作流规则", c.plugin_id),
                 "hook" => "移除 RTK 的命令改写钩子".into(),
@@ -136,7 +136,7 @@ fn host_row(ui: &mut Ui<'_>, t: Palette, host: &Host) {
         ui.column().w_fill().gap(2).children(|ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.text(host.name).font_medium();
-                management::host_version(ui, host);
+                management::host_version(ui, host.name, host.detected, host.installation.as_ref());
                 ui.text(management::status(host)).text_size(12.).muted();
             });
             if let Some(path) = &host.command {
@@ -174,8 +174,9 @@ impl Desktop {
     pub(super) fn health_status(&self, t: Palette) -> (Icon, Color, String, String) {
         let state = &self.state;
         let conflicts: usize = state.hosts.iter().map(|h| h.conflicts.len()).sum();
-        let config =
-            state.warnings.len() + state.hosts.iter().map(|h| h.issues.len()).sum::<usize>();
+        let config = state.warnings.len()
+            + state.hosts.iter().map(|h| h.issues.len()).sum::<usize>()
+            + state.managed().map(|s| s.issues.len()).sum::<usize>();
         let mut categories = std::collections::BTreeMap::new();
         if config > 0 {
             categories.insert("配置提醒", config);
@@ -250,7 +251,7 @@ impl Desktop {
                 go_hosts = ui.button("管理接入").small().outline().clicked();
             });
             let mut connected = state.hosts.iter().filter(|h| h.connected()).peekable();
-            if connected.peek().is_none() {
+            if connected.peek().is_none() && state.managed().next().is_none() {
                 note(
                     ui,
                     if state.hosts.is_empty() {
@@ -272,6 +273,10 @@ impl Desktop {
                         }
                     }
                 });
+            }
+            for status in state.managed() {
+                ui.separator();
+                clients::health_row(ui, t, state, status);
             }
             for host in state.hosts.iter().filter(|h| !h.connected()) {
                 for issue in &host.issues {

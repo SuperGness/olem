@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 
+mod client_versions;
+#[cfg(unix)]
+mod clients;
+
 fn fixture() -> (tempfile::TempDir, Manager) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("Olem test home");
@@ -360,6 +364,7 @@ fn plugin_directory_disable_rechecks_ownership_and_preserves_a_new_backup() {
     assert!(dir.is_dir());
     let preview = manager.preview_conflict("agy", "agy-fast").unwrap();
     let dest = preview.changes().next().unwrap().1.to_owned();
+    assert_eq!(dest, gp.agy_config_dir.join(".agy-fast.olem-disabled"));
     fs::create_dir(&dest).unwrap();
     assert!(manager.resolve_conflict(preview).is_err());
     assert!(dir.is_dir());

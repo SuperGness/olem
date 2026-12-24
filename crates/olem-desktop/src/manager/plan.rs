@@ -7,11 +7,19 @@ pub(super) enum Request {
     Switch(Replacement),
     Use(PathBuf),
     Host(String, Option<Settings>),
+    Client(Operation),
+    AddCustom(ClientOptions),
 }
 
 impl Request {
     pub(super) fn switching(&self) -> bool {
         matches!(self, Self::Switch(_) | Self::Use(_))
+    }
+    fn removing(&self) -> bool {
+        matches!(
+            self,
+            Self::Host(_, None) | Self::Client(Operation::Remove { .. })
+        )
     }
 }
 
@@ -304,6 +312,14 @@ impl Manager {
         self.preview(Request::Host(id.to_owned(), settings))
     }
 
+    pub fn preview_client(&self, operation: Operation) -> Result<Preview> {
+        self.preview(Request::Client(operation))
+    }
+
+    pub fn preview_custom(&self, options: ClientOptions) -> Result<Preview> {
+        self.preview(Request::AddCustom(options))
+    }
+
     fn preview(&self, request: Request) -> Result<Preview> {
         let selected = self.configuration()?;
         let mut entry = selected.binary.clone();
@@ -336,7 +352,7 @@ impl Manager {
                 entry = program.path;
                 Some(program.version)
             }
-            Request::Host(_, None) => selected.active.clone(),
+            _ if request.removing() => selected.active.clone(),
             _ => Some(
                 selected
                     .active
@@ -355,10 +371,14 @@ impl Manager {
             Request::Switch(replacement) => replacement.source.clone(),
             _ => entry.clone(),
         };
-        if !matches!(request, Request::Host(_, None))
+        if !request.removing()
             && let Some(version) = &target
         {
             discovery::check_version(&binary, version)?;
+        }
+        let clients = self.plan_clients(&request, &binary, &entry, target.as_deref())?;
+        if let Some(clients) = &clients {
+            files.extend(clients.plan.files());
         }
         for host in self.hosts()? {
             let mut settings = match &request {
@@ -414,7 +434,7 @@ impl Manager {
                 files: affected,
             });
         }
-        if changes.is_empty() && !request.switching() {
+        if changes.is_empty() && clients.is_none() && !request.switching() {
             bail!("没有检测到可管理的编程助手，请单独选择要接入的助手");
         }
         Ok(Preview {
@@ -424,24 +444,35 @@ impl Manager {
             from: selected.active,
             target,
             changes,
+            clients,
             files,
             request,
             inputs,
         })
     }
 
-    pub fn apply(&self, preview: &Preview, confirm_disconnect: bool) -> Result<()> {
+    pub fn apply(&self, preview: &Preview, confirmed: bool) -> Result<()> {
         ensure!(
-            !preview.needs_confirmation() || confirm_disconnect,
-            "请先确认要断开的编程助手和配置文件"
+            !preview.needs_confirmation() || confirmed,
+            "请先确认受影响的宿主和配置文件"
         );
-        let _lock = self.lock()?;
         ensure!(
-            self.preview(preview.request.clone())? == *preview,
+            self.apply_confirmed(preview)?.is_none(),
             "版本或配置在预览后发生变化，请重新预览"
         );
-        if !preview.needs_confirmation() {
-            return self.activate(preview);
+        Ok(())
+    }
+
+    /// 在锁内重建计划。内容有变时不写文件，返回新预览供用户再次确认。
+    pub fn apply_confirmed(&self, preview: &Preview) -> Result<Option<Box<Preview>>> {
+        let _lock = self.lock()?;
+        let fresh = self.preview(preview.request.clone())?;
+        if fresh != *preview {
+            return Ok(Some(Box::new(fresh)));
+        }
+        if !preview.disconnects() {
+            self.activate(preview)?;
+            return Ok(None);
         }
         // 先解除明确授权的直连，后续任一步失败时由外层事务一起恢复。
         let mut disconnects = ConfigTransaction::default();
@@ -452,7 +483,8 @@ impl Manager {
         {
             self.stage_host(&mut disconnects, preview, change)?;
         }
-        disconnects.commit_then(|| self.activate(preview))
+        disconnects.commit_then(|| self.activate(preview))?;
+        Ok(None)
     }
 
     fn activate(&self, preview: &Preview) -> Result<()> {
@@ -518,6 +550,9 @@ impl Manager {
         {
             self.stage_host(&mut tx, preview, change)?;
         }
+        if let Some(clients) = &preview.clients {
+            clients.plan.stage(&mut tx)?;
+        }
         tx.commit_then(|| {
             self.validate(preview)?;
             #[cfg(all(windows, not(test)))]
@@ -579,7 +614,10 @@ impl Manager {
 
     fn validate(&self, preview: &Preview) -> Result<()> {
         let binary = preview.entry.clone();
-        if !matches!(preview.request, Request::Host(_, None))
+        if let Some(clients) = &preview.clients {
+            clients.plan.validate()?;
+        }
+        if !preview.request.removing()
             && let Some(version) = &preview.target
         {
             discovery::check_version(&binary, version)?;

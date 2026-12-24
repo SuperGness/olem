@@ -40,7 +40,8 @@ impl Client {
             .hosts
             .iter()
             .filter(|h| h.configured && !h.read_only)
-            .count();
+            .count()
+            + d.state.managed().count();
         TrayMenu::new()
             .item(TrayItem::new("open", "打开 Olem Desktop"))
             .item(
@@ -54,7 +55,7 @@ impl Client {
                 TrayItem::new(
                     "cli",
                     format!(
-                        "CLI {}   ·   已直连 {count} 个宿主",
+                        "CLI {}   ·   已配置 {count} 个宿主",
                         d.state.active.as_deref().unwrap_or("未启用")
                     ),
                 )

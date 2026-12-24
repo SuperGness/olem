@@ -212,6 +212,14 @@ impl Manager {
                 != olem_proto::normalize_canon_path(&program.path),
             "此文件正在使用，请先切换入口"
         );
+        let path = olem_proto::normalize_canon_path(&program.path);
+        if let Some(target) = Inventory::load(&self.paths)?
+            .targets()
+            .values()
+            .find(|t| olem_proto::normalize_canon_path(&t.binary) == path)
+        {
+            bail!("{} 仍在使用此副本，请先切换入口或移除接入", target.name);
+        }
         let dir = program.path.parent().unwrap();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;

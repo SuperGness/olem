@@ -202,7 +202,12 @@ pub(super) fn program(raw: &Path) -> Result<Program> {
 }
 
 impl Manager {
-    pub(super) fn discover(&self, hosts: &[Host], warnings: &mut Vec<String>) -> Vec<Program> {
+    pub(super) fn discover(
+        &self,
+        hosts: &[Host],
+        clients: &[Status],
+        warnings: &mut Vec<String>,
+    ) -> Vec<Program> {
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let managed = olem_proto::normalize_canon_path(&self.root);
@@ -230,9 +235,16 @@ impl Manager {
                 visit(path);
             }
         }
-        for host in hosts.iter().filter(|h| h.configured && !h.read_only) {
-            if let Some(path) = &host.command
-                && path.is_absolute()
+        let commands = hosts
+            .iter()
+            .filter(|h| h.configured && !h.read_only)
+            .filter_map(|h| h.command.as_ref());
+        let registered = clients
+            .iter()
+            .filter_map(|s| s.target.as_ref().map(|t| &t.binary));
+        for path in commands.chain(registered) {
+            if path.is_absolute()
+                && !path.starts_with(&self.root)
                 && path.file_name().is_some_and(|n| n == EXE)
             {
                 visit(path.clone());

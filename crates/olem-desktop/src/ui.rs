@@ -1,4 +1,5 @@
 mod charts;
+mod clients;
 mod health;
 mod home;
 mod management;
@@ -7,7 +8,7 @@ mod reports;
 mod tests;
 mod versions;
 
-use crate::app::{Action, Confirmation, Desktop, Page, Period, Progress};
+use crate::app::{Action, Confirmation, Desktop, HostDraft, Page, Period, Progress};
 use cpui::{
     Align, Button, Color, CursorIcon, Element, FileDialog, FileDialogOutcome, FontWeight,
     IconName as Icon, Key, Shortcut, Sizing, Theme, Ui,
@@ -132,12 +133,12 @@ pub(super) fn icon_box(ui: &mut Ui<'_>, icon: Icon, color: Color, size: f32) {
             ui.icon(icon).size(size * 0.55).text_color(color);
         });
 }
-fn host_icon(id: &str) -> (&'static cpui::Bitmap, f32) {
+fn host_icon(id: &str) -> Option<(&'static cpui::Bitmap, f32)> {
     use cpui::Bitmap;
     use std::sync::LazyLock;
 
     // 图标原图的透明留白不同。保留统一的布局宽度，分别调整标志的显示大小。
-    static ICONS: LazyLock<[(&str, Bitmap, f32); 5]> = LazyLock::new(|| {
+    static ICONS: LazyLock<[(&str, Bitmap, f32); 8]> = LazyLock::new(|| {
         let png = |bytes: &[u8]| Bitmap::from_png(bytes).expect("无法解码内置宿主图标");
         [
             ("agy", png(include_bytes!("../assets/hosts/agy.png")), 1.0),
@@ -153,17 +154,30 @@ fn host_icon(id: &str) -> (&'static cpui::Bitmap, f32) {
             ),
             ("dsh", png(include_bytes!("../assets/hosts/dsh.png")), 1.0),
             ("pi", png(include_bytes!("../assets/hosts/pi.png")), 0.6),
+            (
+                "codebuddy",
+                png(include_bytes!("../assets/hosts/codebuddy.png")),
+                0.8,
+            ),
+            ("kimi", png(include_bytes!("../assets/hosts/kimi.png")), 0.8),
+            (
+                "qoder",
+                png(include_bytes!("../assets/hosts/qoder.png")),
+                1.0,
+            ),
         ]
     });
-    let (_, icon, scale) = ICONS
+    ICONS
         .iter()
         .find(|(host, _, _)| *host == id)
-        .expect("缺少宿主图标");
-    (icon, *scale)
+        .map(|(_, icon, scale)| (icon, *scale))
 }
 
 fn host_logo(ui: &mut Ui<'_>, id: &str, slot: f32) {
-    let (icon, scale) = host_icon(id);
+    let Some((icon, scale)) = host_icon(id) else {
+        let t = Palette::new(ui.theme().is_dark());
+        return icon_box(ui, Icon::Plug, t.dim, slot);
+    };
     let size = (slot * scale).round();
     ui.row()
         .w(slot)
@@ -323,7 +337,8 @@ impl Act for Element<'_, '_, Button> {
         match fb.of(action) {
             Stage::Running => self.loading(true),
             Stage::Done => self.icon(Icon::Check),
-            Stage::Idle => self.disabled(fb.stage == Stage::Running),
+            Stage::Idle if fb.stage == Stage::Running => self.disabled(true),
+            Stage::Idle => self,
         }
     }
 }
@@ -334,6 +349,12 @@ impl Desktop {
         }
         self.page = p;
         self.editing = None;
+    }
+    fn back_page(&self) -> Page {
+        match self.page {
+            Page::Manual => Page::Hosts,
+            _ => Page::Home,
+        }
     }
     pub(super) fn feedback(&self) -> Feedback {
         Feedback {
@@ -417,7 +438,7 @@ impl Desktop {
         if escape && self.editing.is_some() {
             self.editing = None;
         } else if escape || ui.back_pressed() || ui.shortcut_pressed(Shortcut::command('[')) {
-            self.navigate(Page::Home);
+            self.navigate(self.back_page());
         }
     }
     pub fn draw(&mut self, ui: &mut Ui<'_>) {
@@ -451,6 +472,7 @@ impl Desktop {
                         Page::Home => self.home(ui, t),
                         Page::Usage => self.usage(ui, t, content),
                         Page::Hosts => self.hosts(ui, t),
+                        Page::Manual => self.manual_setup(ui, t),
                         Page::Versions => self.versions(ui, t),
                         Page::Health => self.health(ui, t),
                         Page::Preferences => self.preferences(ui, t),
@@ -481,12 +503,14 @@ impl Desktop {
             Page::Home => ("", ""),
             Page::Usage if sync.is_empty() => ("收益明细", "本机 Olem 用量统计"),
             Page::Usage => ("收益明细", sync.as_str()),
-            Page::Hosts => ("宿主接入", "管理 Claude Code、Codex 等宿主的全局直连"),
+            Page::Hosts => ("宿主接入", "管理本机的全局配置"),
+            Page::Manual if self.editor.copy_only => ("复制配置", "手动接入其他宿主，不会写入文件"),
+            Page::Manual => ("添加自定义宿主", "仅管理全局 MCP 服务"),
             Page::Versions => ("版本管理", "本机 Olem CLI 与官方发布版本"),
             Page::Health => ("健康检查", "宿主插件、终端与守护进程"),
             Page::Preferences => ("偏好设置", "运行方式、数据与关于"),
         };
-        let subtitle = working.unwrap_or(subtitle);
+        let subtitle = working.unwrap_or(subtitle).to_owned();
         let mut go = None;
         ui.row()
             .w_fill()
@@ -509,10 +533,10 @@ impl Desktop {
                         .icon(Icon::ArrowLeft)
                         .icon_only()
                         .ghost()
-                        .tooltip("返回首页（Esc）")
+                        .tooltip("返回（Esc）")
                         .clicked()
                     {
-                        go = Some(Page::Home);
+                        go = Some(self.back_page());
                     }
                     ui.column().w_fill().gap(1).children(|ui| {
                         ui.text(title)
@@ -522,6 +546,25 @@ impl Desktop {
                             .truncate();
                         ui.text(subtitle).w_fill().text_size(12.).muted().truncate();
                     });
+                }
+                if self.page == Page::Hosts {
+                    let copy = ui
+                        .button("复制配置")
+                        .icon(Icon::Copy)
+                        .outline()
+                        .disabled(self.busy.is_some())
+                        .clicked();
+                    let add = ui
+                        .button("添加自定义宿主")
+                        .icon(Icon::Plus)
+                        .primary()
+                        .disabled(self.busy.is_some())
+                        .clicked();
+                    if copy || add {
+                        self.editor = Default::default();
+                        self.editor.copy_only = copy;
+                        go = Some(Page::Manual);
+                    }
                 }
                 if self.page == Page::Versions {
                     if ui
@@ -655,12 +698,26 @@ impl Desktop {
     }
 
     fn files(&mut self, ui: &mut Ui<'_>) {
-        for key in ["import", "project", "export"] {
+        for key in ["import", "project", "export", "client-config"] {
             match ui.file_dialog_outcome(key) {
                 Some(FileDialogOutcome::Chosen(paths)) => {
                     let path = paths[0].clone();
                     match key {
                         "import" => self.run(Action::Import(path)),
+                        "client-config" => {
+                            let Some(draft) =
+                                self.client_draft_mut().filter(|draft| draft.custom())
+                            else {
+                                continue;
+                            };
+                            let Some(path) = path.to_str() else {
+                                self.error("配置文件路径需要使用 UTF-8 编码");
+                                continue;
+                            };
+                            draft.path = path.into();
+                            draft.change_path();
+                            self.inspect_client();
+                        }
                         "project" => {
                             if !self.prefs.projects.contains(&path) {
                                 self.prefs.projects.push(path)

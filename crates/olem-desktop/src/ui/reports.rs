@@ -12,6 +12,10 @@ pub(super) fn host(id: &str) -> &str {
         "pi" => "Pi",
         "agy" => "Antigravity",
         "dsh" => "DeepSeek Harness",
+        "codebuddy" => "CodeBuddy",
+        "kimi" => "Kimi Code",
+        "qoder" => "Qoder",
+        "custom" => "自定义宿主",
         _ => id,
     }
 }

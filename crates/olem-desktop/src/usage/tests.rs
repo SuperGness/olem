@@ -395,6 +395,7 @@ fn antigravity_keeps_active_steps_and_ignores_messages_and_checkpoints() -> Resu
         json!({"created_at":now,"source":"MODEL","step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[call,call,
             {"name":"call_mcp_tool","args":{"ServerName":"\"olem_olem\"","ToolName":"\"olem_apply\"","Arguments":json!({"cwd":repo.worktree_root}).to_string()}},
             {"name":"run_command","args":{"Cwd":repo.worktree_root,"CommandLine":"olem verify"}},
+            {"name":"mcp__agy-fast_olem-disabled_fast_batch_search","args":{"cwd":repo.worktree_root}},
             {"name":"call_mcp_tool","args":{"ServerName":"other","ToolName":"olem_apply"}}
         ]}),
         json!({"created_at":now,"source":"TOOL","step_index":4,"content":"mcp_olem_olem_olem_explore"})

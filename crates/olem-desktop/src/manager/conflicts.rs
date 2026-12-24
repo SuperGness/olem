@@ -89,7 +89,7 @@ impl Manager {
                 && plan.actions().iter().all(|a| a.backup_path.is_some()),
             "无法自动处理 {name} 的全部 {plugin} 配置，请核对列出的文件"
         );
-        // 文件修改由配置事务校验。对即将改名的插件目录，另核对清单和服务配置。
+        // 文件修改由配置事务校验。对即将移出的插件目录，另核对清单和服务配置。
         let mut plugin_files = plan::Inputs::new();
         for c in locations.iter().filter(|c| c.kind == "agy_plugin") {
             for file in ["plugin.json", "mcp_config.json"] {

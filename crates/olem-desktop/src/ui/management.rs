@@ -1,6 +1,7 @@
 use super::*;
 use crate::desktop_update::DesktopUpdate;
-use olem_desktop::manager::{Host, OlemMode, RulePolicy};
+use olem_desktop::manager::{Host, HostInstallation, OlemMode, RulePolicy};
+use olem_host::installer::managed::{Operation, Status};
 
 fn file_size(bytes: u64) -> String {
     let (scale, unit) = match bytes {
@@ -12,16 +13,21 @@ fn file_size(bytes: u64) -> String {
     format!("{:.1} {unit}", bytes as f64 / scale)
 }
 
-pub(super) fn host_version(ui: &mut Ui<'_>, host: &Host) {
-    let (label, detail) = match &host.installation {
+pub(super) fn host_version(
+    ui: &mut Ui<'_>,
+    name: &str,
+    detected: bool,
+    installation: Option<&HostInstallation>,
+) {
+    let (label, detail) = match installation {
         Some(app) => match &app.version {
             Ok(v) => (
                 format!("v{v}"),
-                format!("{} v{v}\n{}", host.name, app.path.display()),
+                format!("{name} v{v}\n{}", app.path.display()),
             ),
             Err(e) => ("版本未知".into(), format!("{e}\n{}", app.path.display())),
         },
-        None if host.detected => ("版本未知".into(), "已检测到配置，未找到宿主程序".into()),
+        None if detected => ("版本未知".into(), "已检测到配置，未找到宿主程序".into()),
         None => return,
     };
     ui.text(label)
@@ -50,7 +56,12 @@ pub(super) fn status(h: &Host) -> &'static str {
         "未检测到"
     }
 }
-fn option_row(ui: &mut Ui<'_>, title: &str, detail: &str, control: impl FnOnce(&mut Ui<'_>)) {
+pub(super) fn option_row(
+    ui: &mut Ui<'_>,
+    title: &str,
+    detail: &str,
+    control: impl FnOnce(&mut Ui<'_>),
+) {
     ui.row()
         .w_fill()
         .px(16)
@@ -65,7 +76,12 @@ fn option_row(ui: &mut Ui<'_>, title: &str, detail: &str, control: impl FnOnce(&
             control(ui);
         });
 }
-fn choice<V: PartialEq + Copy>(ui: &mut Ui<'_>, value: &mut V, label: &str, options: &[(V, &str)]) {
+pub(super) fn choice<V: PartialEq + Copy>(
+    ui: &mut Ui<'_>,
+    value: &mut V,
+    label: &str,
+    options: &[(V, &str)],
+) {
     ui.row().w(240).children(|ui| {
         ui.segmented(value)
             .small()
@@ -78,7 +94,54 @@ fn choice<V: PartialEq + Copy>(ui: &mut Ui<'_>, value: &mut V, label: &str, opti
             });
     });
 }
-fn active_tip(d: &mut Desktop, ui: &mut Ui<'_>, t: Palette) {
+pub(super) fn settings_panel(ui: &mut Ui<'_>, t: Palette, body: impl FnOnce(&mut Ui<'_>)) {
+    let (_, panel) = ui
+        .column()
+        .w_fill()
+        .rounded(10)
+        .border(1, t.line)
+        .children_with_response(body);
+    if panel.rect().h == 0. {
+        ui.scroll_into_view(&panel);
+    }
+}
+
+pub(super) fn mode_row(ui: &mut Ui<'_>, mode: &mut OlemMode) {
+    let detail = match mode {
+        OlemMode::Full => "提供全部 5 个工具，包括 impact 和 code_mode",
+        OlemMode::Lite => "只提供 explore、apply 和 verify",
+    };
+    option_row(ui, "工具模式", detail, |ui| {
+        choice(
+            ui,
+            mode,
+            "工具模式",
+            &[(OlemMode::Full, "完整工具"), (OlemMode::Lite, "精简工具")],
+        );
+    });
+}
+
+pub(super) fn rules_row(ui: &mut Ui<'_>, rules: &mut RulePolicy) {
+    let detail = match rules {
+        RulePolicy::Prefer => "提示模型优先用 Olem 查找、读取、编辑和验证代码",
+        RulePolicy::Strict => "要求模型在 Olem 支持的操作中使用 Olem",
+        RulePolicy::Off => "不提供工作流指引，保留工具说明和项目地图",
+    };
+    option_row(ui, "工作流规则", detail, |ui| {
+        choice(
+            ui,
+            rules,
+            "工作流规则",
+            &[
+                (RulePolicy::Prefer, "优先使用"),
+                (RulePolicy::Strict, "严格执行"),
+                (RulePolicy::Off, "关闭规则"),
+            ],
+        );
+    });
+}
+
+pub(super) fn active_tip(d: &mut Desktop, ui: &mut Ui<'_>, t: Palette) {
     if d.state.active.is_some() {
         return;
     }
@@ -314,205 +377,256 @@ impl Desktop {
                 "仅管理全局直连。已接入的宿主保留原有偏好，项目配置与 Magpie 分配保持不变。",
             );
         });
+        enum Row<'a> {
+            Host(&'a Host),
+            Client(&'a Status),
+        }
         let fb = self.feedback();
+        if let Some(HostDraft::Client(draft)) = &self.editing
+            && !self.state.clients.iter().any(|s| {
+                draft.id.as_ref() == Some(&s.id)
+                    && s.detected
+                    && !self.state.read_only_clients.contains(&s.id)
+            })
+        {
+            self.editing = None;
+        }
+        let mut client_click = None;
         let mut action = None;
-        let mut cancel_edit = false;
         let inactive = self.state.active.is_none();
-        card_flush(ui, t, |ui| {
-            for (i, h) in self.state.hosts.iter().enumerate() {
-                ui.key(h.id, |ui| {
+        for (connected, title) in [(true, "已接入"), (false, "未接入")] {
+            let hosts = self
+                .state
+                .hosts
+                .iter()
+                .filter(|h| h.connected() == connected)
+                .map(|h| (h.detected, Row::Host(h)));
+            let clients = self
+                .state
+                .clients
+                .iter()
+                .filter(|s| s.target.is_some() == connected)
+                .map(|s| (s.detected, Row::Client(s)));
+            let mut rows: Vec<_> = hosts.chain(clients).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            rows.sort_by_key(|(detected, _)| !detected);
+            section_label(ui, title, t);
+            card_flush(ui, t, |ui| {
+                for (i, (_, row)) in rows.into_iter().enumerate() {
                     if i > 0 {
                         ui.separator();
                     }
-                    ui.column().w_fill().px(20).py(16).gap(12).children(|ui| {
-                        ui.row().w_fill().items_center().gap(10).children(|ui| {
-                            host_logo(ui, h.id, 36.);
-                            ui.column().w_fill().gap(3).children(|ui| {
-                                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                    ui.text(h.name).font_semibold().text_size(14.5);
-                                    host_version(ui, h);
-                                });
-                                let summary = if h.configured && !h.read_only {
-                                    let rules = match h.settings.rules {
-                                        RulePolicy::Prefer => "优先使用",
-                                        RulePolicy::Strict => "严格执行",
-                                        RulePolicy::Off => "关闭规则",
-                                    };
-                                    format!(
-                                        "{} · {rules}{}",
-                                        h.settings.mode.as_str(),
-                                        if h.settings.rewrite {
-                                            " · 开启命令改写"
-                                        } else {
-                                            ""
-                                        }
-                                    )
-                                } else if h.read_only {
-                                    "由 Magpie 管理，只读".to_owned()
-                                } else if h.detected {
-                                    "已检测到，尚未接入".to_owned()
-                                } else {
-                                    "未在本机检测到".to_owned()
-                                };
-                                note(ui, summary);
-                            });
-                            let tag_color = if !h.issues.is_empty() {
-                                t.danger
-                            } else if h.configured && !h.read_only {
-                                t.accent
-                            } else if h.detected && !h.read_only {
-                                t.blue
-                            } else {
-                                t.dim
-                            };
-                            tag(ui, status(h), tag_color);
-                            if !h.read_only {
-                                if icon_button(ui, Icon::Settings, "接入设置") {
-                                    if self.editing.as_ref().is_some_and(|(id, _)| *id == h.id) {
-                                        cancel_edit = true;
-                                    } else {
-                                        self.editing = Some((h.id, h.settings));
-                                    }
-                                }
-                                if h.configured
-                                    && ui
-                                        .button("解除接入")
-                                        .icon(Icon::Unlink)
-                                        .icon_only()
-                                        .ghost()
-                                        .tooltip("解除接入")
-                                        .act(&fb, &Action::Host(h.id, None))
-                                        .clicked()
+                    match row {
+                        Row::Host(h) => {
+                            ui.key(h.id, |ui| {
+                                if let Some(a) =
+                                    Self::host_row(ui, t, h, &mut self.editing, inactive, &fb)
                                 {
-                                    action = Some(Action::Host(h.id, None));
+                                    action = Some(a);
                                 }
-                                let connect = Action::Host(h.id, Some(h.settings));
-                                let btn = if h.configured {
-                                    ui.button("重新接入").icon(Icon::Repeat).outline()
-                                } else {
-                                    ui.button("接入").icon(Icon::Plus).primary()
-                                };
-                                if btn.small().disabled(inactive).act(&fb, &connect).clicked() {
-                                    action = Some(connect);
-                                }
-                            }
-                        });
-                        for msg in &h.issues {
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.icon(Icon::Warning).size(13.).text_color(t.danger);
-                                ui.text(msg).text_color(t.danger).text_size(12.5).w_fill();
                             });
                         }
-                        if h.configured && !h.read_only && h.id == "codex" {
-                            note(ui, "请在 Codex 的 /hooks 中确认钩子信任状态");
+                        Row::Client(s) => {
+                            ui.key(&s.id, |ui| {
+                                if let Some(click) = clients::host_row(
+                                    ui,
+                                    t,
+                                    &self.state,
+                                    s,
+                                    &mut self.editing,
+                                    self.busy.is_some(),
+                                ) {
+                                    client_click = Some((s.id.clone(), click));
+                                }
+                            });
                         }
-                        if let Some((id, s)) = &mut self.editing
-                            && *id == h.id
-                            && !h.read_only
-                        {
-                            ui.column()
-                                .w_fill()
-                                .rounded(10)
-                                .border(1, t.line)
-                                .children(|ui| {
-                                    let mode = match s.mode {
-                                        OlemMode::Full => {
-                                            "提供全部 5 个工具，包括 impact 和 code_mode"
-                                        }
-                                        OlemMode::Lite => "只提供 explore、apply 和 verify",
-                                    };
-                                    option_row(ui, "工具模式", mode, |ui| {
-                                        choice(
-                                            ui,
-                                            &mut s.mode,
-                                            "工具模式",
-                                            &[
-                                                (OlemMode::Full, "完整工具"),
-                                                (OlemMode::Lite, "精简工具"),
-                                            ],
-                                        );
-                                    });
-                                    ui.separator();
-                                    let rules = match s.rules {
-                                        RulePolicy::Prefer => {
-                                            "提示模型优先用 Olem 查找、读取、编辑和验证代码"
-                                        }
-                                        RulePolicy::Strict => {
-                                            "要求模型在 Olem 支持的操作中使用 Olem"
-                                        }
-                                        RulePolicy::Off => "不提供工作流指引，保留工具说明和项目地图",
-                                    };
-                                    option_row(ui, "工作流规则", rules, |ui| {
-                                        choice(
-                                            ui,
-                                            &mut s.rules,
-                                            "工作流规则",
-                                            &[
-                                                (RulePolicy::Prefer, "优先使用"),
-                                                (RulePolicy::Strict, "严格执行"),
-                                                (RulePolicy::Off, "关闭规则"),
-                                            ],
-                                        );
-                                    });
-                                    if matches!(h.id, "claude" | "pi") {
-                                        ui.separator();
-                                        option_row(
-                                            ui,
-                                            "命令改写",
-                                            "独立的测试和检查命令改由 olem exec 执行，管道和组合命令保持原样",
-                                            |ui| {
-                                                // 无标签的开关右侧留有标签间距，按滑轨宽度收紧才能与上方控件右对齐。
-                                                ui.row().w(36).children(|ui| {
-                                                    ui.switch(&mut s.rewrite, "")
-                                                        .aria_label("命令改写");
-                                                });
-                                            },
-                                        );
-                                    }
-                                    ui.separator();
-                                    ui.row()
-                                        .w_fill()
-                                        .px(16)
-                                        .py(10)
-                                        .gap(8)
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.icon(Icon::Info).size(13.).text_color(t.dim);
-                                            ui.text("保存后请在任务结束时重连宿主")
-                                                .w_fill()
-                                                .text_size(12.)
-                                                .muted();
-                                            if ui.button("取消").outline().small().clicked() {
-                                                cancel_edit = true;
-                                            }
-                                            if ui
-                                                .button("保存并接入")
-                                                .small()
-                                                .primary()
-                                                .disabled(inactive)
-                                                .act(&fb, &Action::Host(h.id, Some(*s)))
-                                                .clicked()
-                                            {
-                                                action = Some(Action::Host(h.id, Some(*s)));
-                                            }
-                                        });
-                                });
-                        }
-                    });
-                });
-            }
-        });
+                    }
+                }
+            });
+        }
         for msg in &self.state.warnings {
             ui.text(msg).text_color(t.danger).w_fill().selectable();
         }
-        if cancel_edit {
-            self.editing = None;
-        }
-        if let Some(a) = action {
+        if let Some((id, click)) = client_click {
+            use clients::ClientClick;
+            match click {
+                ClientClick::Toggle => self.start_client(&id, false),
+                ClientClick::Connect => self.start_client(&id, true),
+                ClientClick::Inspect => self.inspect_client(),
+                ClientClick::Preview => {
+                    if let Some(HostDraft::Client(draft)) = &self.editing {
+                        match draft.action(&self.state) {
+                            Ok(action) => self.run(action),
+                            Err(e) => self.error(format!("{e:#}")),
+                        }
+                    }
+                }
+                ClientClick::Remove { forget } => {
+                    self.run(Action::Client(Operation::Remove { id, forget }))
+                }
+            }
+        } else if let Some(a) = action {
             self.editing = None;
             self.run(a);
         }
     }
+
+    fn host_row(
+        ui: &mut Ui<'_>,
+        t: Palette,
+        h: &Host,
+        editing: &mut Option<HostDraft>,
+        inactive: bool,
+        fb: &Feedback,
+    ) -> Option<Action> {
+        let mut action = None;
+        let mut cancel_edit = false;
+        let editable = h.detected && !h.read_only;
+        ui.column().w_fill().px(20).py(14).gap(12).children(|ui| {
+            ui.row().w_fill().items_center().gap(10).children(|ui| {
+                host_logo(ui, h.id, 36.);
+                ui.column().w_fill().gap(3).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(h.name).font_semibold().text_size(14.5);
+                        host_version(ui, h.name, h.detected, h.installation.as_ref());
+                    });
+                    let summary = if h.configured && !h.read_only {
+                        let rules = match h.settings.rules {
+                            RulePolicy::Prefer => "优先使用",
+                            RulePolicy::Strict => "严格执行",
+                            RulePolicy::Off => "关闭规则",
+                        };
+                        format!(
+                            "{} · {rules}{}",
+                            h.settings.mode.as_str(),
+                            if h.settings.rewrite {
+                                " · 开启命令改写"
+                            } else {
+                                ""
+                            }
+                        )
+                    } else if h.read_only {
+                        "由 Magpie 管理，只读".to_owned()
+                    } else if h.detected {
+                        "已检测到，尚未接入".to_owned()
+                    } else {
+                        "安装后刷新即可接入".to_owned()
+                    };
+                    note(ui, summary);
+                });
+                let tag_color = if !h.issues.is_empty() {
+                    t.danger
+                } else if h.configured && !h.read_only {
+                    t.accent
+                } else if h.detected && !h.read_only {
+                    t.blue
+                } else {
+                    t.dim
+                };
+                tag(ui, status(h), tag_color);
+                if editable {
+                    if icon_button(ui, Icon::Settings, "接入设置") {
+                        if matches!(editing, Some(HostDraft::Direct(id, _)) if *id == h.id) {
+                            cancel_edit = true;
+                        } else {
+                            *editing = Some(HostDraft::Direct(h.id, h.settings));
+                        }
+                    }
+                    if h.configured
+                        && ui
+                            .button("解除接入")
+                            .icon(Icon::Unlink)
+                            .icon_only()
+                            .ghost()
+                            .tooltip("解除接入")
+                            .act(fb, &Action::Host(h.id, None))
+                            .clicked()
+                    {
+                        action = Some(Action::Host(h.id, None));
+                    }
+                    let connect = Action::Host(h.id, Some(h.settings));
+                    let btn = if h.configured {
+                        ui.button("重新接入").icon(Icon::Repeat).outline()
+                    } else {
+                        ui.button("接入").icon(Icon::Plus).primary()
+                    };
+                    if btn.small().disabled(inactive).act(fb, &connect).clicked() {
+                        action = Some(connect);
+                    }
+                }
+            });
+            for msg in &h.issues {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.icon(Icon::Warning).size(13.).text_color(t.danger);
+                    ui.text(msg).text_color(t.danger).text_size(12.5).w_fill();
+                });
+            }
+            if h.configured && !h.read_only && h.id == "codex" {
+                note(ui, "请在 Codex 的 /hooks 中确认钩子信任状态");
+            }
+            if let Some(HostDraft::Direct(id, s)) = editing
+                && *id == h.id
+            {
+                if !editable {
+                    *editing = None;
+                    return;
+                }
+                settings_panel(ui, t, |ui| {
+                    mode_row(ui, &mut s.mode);
+                    ui.separator();
+                    rules_row(ui, &mut s.rules);
+                    if matches!(h.id, "claude" | "pi") {
+                        ui.separator();
+                        option_row(
+                            ui,
+                            "命令改写",
+                            "独立的测试和检查命令改由 olem exec 执行，管道和组合命令保持原样",
+                            |ui| {
+                                // 无标签的开关右侧留有标签间距，按滑轨宽度收紧才能与上方控件右对齐。
+                                ui.row().w(36).children(|ui| {
+                                    ui.switch(&mut s.rewrite, "").aria_label("命令改写");
+                                });
+                            },
+                        );
+                    }
+                    ui.separator();
+                    ui.row()
+                        .w_fill()
+                        .px(16)
+                        .py(10)
+                        .gap(8)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(Icon::Info).size(13.).text_color(t.dim);
+                            ui.text("保存后请在任务结束时重连宿主")
+                                .w_fill()
+                                .text_size(12.)
+                                .muted();
+                            if ui.button("取消").outline().small().clicked() {
+                                cancel_edit = true;
+                            }
+                            if ui
+                                .button("保存并接入")
+                                .small()
+                                .primary()
+                                .disabled(inactive)
+                                .act(fb, &Action::Host(h.id, Some(*s)))
+                                .clicked()
+                            {
+                                action = Some(Action::Host(h.id, Some(*s)));
+                            }
+                        });
+                });
+            }
+        });
+        if cancel_edit {
+            *editing = None;
+        }
+        action
+    }
+
     pub(super) fn preferences(&mut self, ui: &mut Ui<'_>, t: Palette) {
         let stay_label = if cfg!(target_os = "macos") {
             "关闭窗口后保留菜单栏图标"
@@ -756,11 +870,23 @@ impl Desktop {
             self.opened = true;
         }
         let (title, button) = match c {
-            Confirmation::Plan(p) if p.needs_confirmation() && p.changes_program() => {
+            Confirmation::Plan(p, _) if p.disconnects() && p.changes_program() => {
                 ("有宿主与目标版本不兼容", "确认解除并切换")
             }
-            Confirmation::Plan(p) if p.needs_confirmation() => ("解除全局接入", "解除接入"),
-            Confirmation::Plan(_) => ("启用统一的 Olem 入口", "确认启用"),
+            Confirmation::Plan(p, _) if p.disconnects() => ("解除全局接入", "解除接入"),
+            Confirmation::Plan(p, _) if p.client_removal() == Some(true) => {
+                ("只解除管理", "保留配置并解除管理")
+            }
+            Confirmation::Plan(p, _) if p.client_removal() == Some(false) => {
+                ("移除全局接入", "确认移除")
+            }
+            Confirmation::Plan(p, _) if p.clients.as_ref().is_some_and(|c| c.adopts) => {
+                ("接管已有的 MCP 服务", "备份并接管")
+            }
+            Confirmation::Plan(p, _) if !p.changes_program() && p.clients.is_some() => {
+                ("全局配置预览", "确认写入")
+            }
+            Confirmation::Plan(..) => ("启用统一的 Olem 入口", "确认启用"),
             Confirmation::Conflict(_) => ("解决插件冲突", "备份并停用"),
             Confirmation::Remove(_) => ("删除托管版本", "删除副本"),
             Confirmation::ClearAll(_) => ("清理全部历史", "确认清理"),
@@ -770,7 +896,10 @@ impl Desktop {
         ui.dialog("confirm").title(title).children(|ui| {
             ui.column().w_fill().gap(14).children(|ui| {
                 match c {
-                    Confirmation::Plan(p) => {
+                    Confirmation::Plan(p, revised) => {
+                        if *revised {
+                            ui.text("配置或版本已有变化，本次尚未写入。请核对更新后的预览。").w_fill().text_size(13.).text_color(t.warning);
+                        }
                         if let Some(target) = &p.target
                             && p.changes_program()
                         {
@@ -788,7 +917,8 @@ impl Desktop {
                                 );
                             }
                         }
-                        ui.scroll().w_fill().h(210).gap(8).children(|ui| {
+                        ui.scroll().w_fill().h(if p.changes_program() { 210 } else { 295 }).gap(8).children(|ui| {
+                            clients::preview(ui, t, p);
                             for change in &p.changes {
                                 if change.settings.is_none() {
                                     ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -844,7 +974,7 @@ impl Desktop {
                 ui.row().w_fill().justify_end().gap(10).children(|ui| {
                     cancel = ui.button("取消").outline().clicked();
                     let b = ui.button(button);
-                    apply = if matches!(c, Confirmation::Plan(p) if !p.needs_confirmation()) {
+                    apply = if matches!(c, Confirmation::Plan(p, _) if !p.disconnects() && p.client_removal().is_none() && !p.clients.as_ref().is_some_and(|c| c.adopts)) {
                         b.primary()
                     } else {
                         b.danger()
@@ -858,7 +988,7 @@ impl Desktop {
             let c = self.dialog.take().unwrap();
             if apply {
                 match c {
-                    Confirmation::Plan(p) => self.run(Action::Confirm(p)),
+                    Confirmation::Plan(p, _) => self.run(Action::Confirm(p)),
                     Confirmation::Conflict(p) => self.resolve_conflict(*p),
                     Confirmation::Remove(v) => self.run(Action::Remove(v)),
                     Confirmation::ClearAll(end) => self.query(false, Some(end)),

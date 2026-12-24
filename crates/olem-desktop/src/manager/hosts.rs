@@ -27,9 +27,17 @@ struct MagpieProject {
     servers: Option<std::collections::BTreeMap<String, Vec<String>>>,
 }
 #[derive(Default)]
-struct Assignments {
+pub(super) struct Assignments {
     global: BTreeSet<String>,
     projects: BTreeSet<String>,
+}
+
+impl Assignments {
+    pub(super) fn manages(&self, id: &str) -> bool {
+        [id, clients::product(id)]
+            .iter()
+            .any(|&key| self.global.contains(key) || self.projects.contains(key))
+    }
 }
 fn host_id(id: &str) -> String {
     if id == "antigravity" {
@@ -49,7 +57,7 @@ struct Assignment {
     hidden: bool,
 }
 
-fn magpie_hosts(libraries: &[PathBuf]) -> Result<Assignments> {
+pub(super) fn magpie_hosts(libraries: &[PathBuf]) -> Result<Assignments> {
     let mut ids = Assignments::default();
     for path in libraries {
         let Some(data) = read(path)? else { continue };

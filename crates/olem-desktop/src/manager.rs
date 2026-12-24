@@ -1,5 +1,6 @@
 //! Local versions and global integrations. All methods are blocking and run off the UI thread.
 
+mod clients;
 mod conflicts;
 mod diagnostics;
 mod discovery;
@@ -12,13 +13,18 @@ mod versions;
 pub use versions::ReleaseCatalog;
 
 use anyhow::{Context, Result, bail, ensure};
+pub use clients::ClientPlan;
 pub use conflicts::ConflictPreview;
 pub use diagnostics::Diagnostic;
 pub use host_versions::HostInstallation;
 use olem_cli::update::{self, SemVer};
 use olem_host::DetectedConflict;
 pub use olem_host::RulePolicy;
-use olem_host::installer::{self, ConfigTransaction, GlobalHostPaths};
+use olem_host::installer::{
+    self, ConfigTransaction, GlobalHostPaths,
+    clients::ClientSpec,
+    managed::{Inventory, Operation, Options as ClientOptions, Status},
+};
 pub use olem_proto::OlemMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -94,6 +100,11 @@ pub struct State {
     pub installed: Vec<Program>,
     pub local: Vec<Program>,
     pub hosts: Vec<Host>,
+    pub clients: Vec<Status>,
+    pub specs: Vec<ClientSpec>,
+    pub client_installations: BTreeMap<&'static str, HostInstallation>,
+    pub supported: Vec<String>,
+    pub read_only_clients: std::collections::BTreeSet<String>,
     pub warnings: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
     pub missing_projects: Vec<PathBuf>,
@@ -117,6 +128,7 @@ pub struct Preview {
     pub from: Option<String>,
     pub target: Option<String>,
     pub changes: Vec<Change>,
+    pub clients: Option<ClientPlan>,
     pub files: Vec<PathBuf>,
     request: plan::Request,
     inputs: plan::Inputs,
@@ -139,7 +151,23 @@ impl Preview {
         self.request.switching()
     }
     pub fn needs_confirmation(&self) -> bool {
+        self.clients.is_some() || self.disconnects()
+    }
+    pub fn disconnects(&self) -> bool {
         self.changes.iter().any(|change| change.settings.is_none())
+    }
+    pub fn client_options(&self) -> Option<&ClientOptions> {
+        match &self.request {
+            plan::Request::Client(Operation::Configure { options, .. })
+            | plan::Request::AddCustom(options) => Some(options),
+            _ => None,
+        }
+    }
+    pub fn client_removal(&self) -> Option<bool> {
+        match &self.request {
+            plan::Request::Client(Operation::Remove { forget, .. }) => Some(*forget),
+            _ => None,
+        }
     }
 }
 
@@ -251,7 +279,8 @@ impl Manager {
     /// 自动识别只读本机环境，不在扫描时复制程序、写入宿主或修改 PATH。
     pub fn state(&self) -> Result<State> {
         let mut state = self.configuration()?;
-        self.detect_host_versions(&mut state.hosts);
+        self.detect_host_versions(&mut state);
+        self.check_clients(&mut state);
         Ok(state)
     }
 
@@ -267,7 +296,8 @@ impl Manager {
             Ok(hosts) => state.hosts = hosts,
             Err(e) => state.warnings.push(format!("暂时无法检查宿主配置。{e:#}")),
         }
-        state.local = self.discover(&state.hosts, &mut state.warnings);
+        self.load_clients(&mut state);
+        state.local = self.discover(&state.hosts, &state.clients, &mut state.warnings);
         let entry = saved.entry.unwrap_or_else(|| self.binary());
         if saved.active.is_some() && !state.local.iter().any(|p| p.path == entry) {
             match discovery::probe(&entry) {

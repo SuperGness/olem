@@ -4,7 +4,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 
 ## Summary
 
-- **External runtime & build crates audited**: 407
+- **External runtime & build crates audited**: 419
 - **Cargo legacy `/` separator crates parsed as SPDX `OR`**: 16
 - **Multi-license crates with copyleft branch excluded via permissive `OR` selection**: 1
 - **`uluru` (MPL-2.0) present in dependency graph**: No (verified absent)
@@ -143,6 +143,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `cpui-desktop` | `0.4.3` | `Apache-2.0` | `Apache-2.0` |
 | `cpui-icons` | `0.4.3` | `Apache-2.0` | `Apache-2.0` |
 | `cpui-render` | `0.4.3` | `Apache-2.0` | `Apache-2.0` |
+| `crc32fast` | `1.5.6` | `MIT OR Apache-2.0` | `MIT` |
 | `crossbeam-deque` | `0.8.8` | `MIT OR Apache-2.0` | `MIT` |
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | `MIT` |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | `MIT` |
@@ -169,6 +170,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `fallible-streaming-iterator` | `0.1.9` | `MIT/Apache-2.0` | `MIT` |
 | `fastrand` | `2.5.0` | `Apache-2.0 OR MIT` | `MIT` |
 | `find-msvc-tools` | `0.1.16` | `MIT OR Apache-2.0` | `MIT` |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | `MIT` |
 | `foldhash` | `0.2.0` | `Zlib` | `Zlib` |
 | `font-types` | `0.12.7` | `MIT OR Apache-2.0` | `MIT` |
 | `fontconfig` | `0.11.0` | `MIT` | `MIT` |
@@ -214,10 +216,12 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `jni-sys-macros` | `0.4.1` | `MIT OR Apache-2.0` | `MIT` |
 | `jobserver` | `0.1.36` | `MIT OR Apache-2.0` | `MIT` |
 | `js-sys` | `0.3.107` | `MIT OR Apache-2.0` | `MIT` |
+| `jsonc-parser` | `0.34.2` | `MIT` | `MIT` |
 | `libc` | `0.2.191` | `MIT OR Apache-2.0` | `MIT` |
 | `libloading` | `0.8.9` | `ISC` | `ISC` |
 | `libredox` | `0.1.25` | `MIT` | `MIT` |
 | `libsqlite3-sys` | `0.40.0` | `MIT` | `MIT` |
+| `linkify` | `0.12.0` | `MIT OR Apache-2.0` | `MIT` |
 | `linux-raw-sys` | `0.12.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | `MIT` |
 | `linux-raw-sys` | `0.4.15` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | `MIT` |
 | `litemap` | `0.8.3` | `Unicode-3.0` | `Unicode-3.0` |
@@ -232,6 +236,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `ndk` | `0.9.0` | `MIT OR Apache-2.0` | `MIT` |
 | `ndk-context` | `0.1.1` | `MIT OR Apache-2.0` | `MIT` |
 | `ndk-sys` | `0.6.0+11769913` | `MIT OR Apache-2.0` | `MIT` |
+| `nix` | `0.32.0` | `MIT` | `MIT` |
 | `nom` | `7.1.3` | `MIT` | `MIT` |
 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | `MIT` |
 | `num_enum` | `0.7.6` | `BSD-3-Clause OR MIT OR Apache-2.0` | `MIT` |
@@ -282,6 +287,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `prettyplease` | `0.2.37` | `MIT OR Apache-2.0` | `MIT` |
 | `proc-macro-crate` | `3.5.0` | `MIT OR Apache-2.0` | `MIT` |
 | `proc-macro2` | `1.0.107` | `MIT OR Apache-2.0` | `MIT` |
+| `pulldown-cmark` | `0.13.6` | `MIT` | `MIT` |
 | `quick-xml` | `0.41.0` | `MIT` | `MIT` |
 | `quote` | `1.0.47` | `MIT OR Apache-2.0` | `MIT` |
 | `r-efi` | `6.0.0` | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | `MIT` |
@@ -376,7 +382,9 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `tree-sitter-typescript` | `0.23.2` | `MIT` | `MIT` |
 | `ttf-parser` | `0.25.1` | `MIT OR Apache-2.0` | `MIT` |
 | `twox-hash` | `2.1.5` | `MIT` | `MIT` |
+| `typed-path` | `0.13.0` | `MIT OR Apache-2.0` | `MIT` |
 | `uds_windows` | `1.2.1` | `MIT` | `MIT` |
+| `unicase` | `2.10.0` | `MIT OR Apache-2.0` | `MIT` |
 | `unicode-bidi` | `0.3.18` | `MIT OR Apache-2.0` | `MIT` |
 | `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | `MIT AND Unicode-3.0` |
 | `unicode-properties` | `0.1.5` | `(MIT OR Apache-2.0) AND Unicode-3.0` | `MIT AND Unicode-3.0` |
@@ -459,9 +467,13 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `zerocopy-derive` | `0.8.66` | `BSD-2-Clause OR Apache-2.0 OR MIT` | `MIT` |
 | `zerofrom` | `0.1.8` | `Unicode-3.0` | `Unicode-3.0` |
 | `zerofrom-derive` | `0.1.8` | `Unicode-3.0` | `Unicode-3.0` |
+| `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | `MIT` |
+| `zeroize_derive` | `1.5.0` | `Apache-2.0 OR MIT` | `MIT` |
 | `zerotrie` | `0.2.5` | `Unicode-3.0` | `Unicode-3.0` |
 | `zerovec` | `0.11.9` | `Unicode-3.0` | `Unicode-3.0` |
 | `zerovec-derive` | `0.11.7` | `Unicode-3.0` | `Unicode-3.0` |
+| `zip` | `9.10.1` | `MIT` | `MIT` |
+| `zlib-rs` | `0.6.10` | `Zlib` | `Zlib` |
 | `zmij` | `1.0.23` | `MIT` | `MIT` |
 | `zvariant` | `5.15.1` | `MIT` | `MIT` |
 | `zvariant_derive` | `5.15.1` | `MIT` | `MIT` |

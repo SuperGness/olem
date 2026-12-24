@@ -1,5 +1,7 @@
 use super::*;
 use chrono::Days;
+
+mod clients;
 use cpui::{App, Context, Offscreen, TitleBarInsets};
 use olem_desktop::{
     manager::{Host, Program, Release, ReleaseCatalog, Settings},
@@ -797,7 +799,7 @@ fn host_settings_edit_a_draft_until_saved() {
             ctx.frame(target, app);
         }
     };
-    app.0.editing = Some(("dsh", Settings::default()));
+    app.0.editing = Some(HostDraft::Direct("dsh", Settings::default()));
     settle(&mut ctx, &mut target, &mut app, 0);
     save(&target, "HostSettings", 1440, 1600);
     let labels: Vec<_> = ctx
@@ -811,7 +813,7 @@ fn host_settings_edit_a_draft_until_saved() {
     assert!(labels.iter().any(|s| s == "工作流规则"));
     assert!(labels.iter().all(|s| s != "命令改写"));
 
-    app.0.editing = Some(("pi", Settings::default()));
+    app.0.editing = Some(HostDraft::Direct("pi", Settings::default()));
     settle(&mut ctx, &mut target, &mut app, 1000);
     save(&target, "HostSettingsRewrite", 1440, 1600);
     for (i, label) in ["精简工具", "严格执行", "命令改写"].into_iter().enumerate() {
@@ -832,7 +834,7 @@ fn host_settings_edit_a_draft_until_saved() {
         rules: RulePolicy::Strict,
         rewrite: true,
     };
-    assert_eq!(app.0.editing, Some(("pi", changed)));
+    assert!(matches!(app.0.editing, Some(HostDraft::Direct("pi", s)) if s == changed));
     assert_eq!(app.0.state.hosts[4].settings, Settings::default());
     ctx.input.pointer = None;
     settle(&mut ctx, &mut target, &mut app, 6000);
