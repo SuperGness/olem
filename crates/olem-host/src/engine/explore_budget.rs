@@ -171,6 +171,7 @@ fn is_discovery_item(item: &ExploreResultItem) -> bool {
         item,
         ExploreResultItem::Matches { .. }
             | ExploreResultItem::Git { .. }
+            | ExploreResultItem::Svn { .. }
             | ExploreResultItem::Outlines { .. }
             | ExploreResultItem::Note { .. }
     )
@@ -182,6 +183,7 @@ fn has_queries_or_outlines(items: &[ExploreResultItem]) -> bool {
             item,
             ExploreResultItem::Matches { .. }
                 | ExploreResultItem::Git { .. }
+                | ExploreResultItem::Svn { .. }
                 | ExploreResultItem::Outlines { .. }
         )
     })
@@ -189,8 +191,7 @@ fn has_queries_or_outlines(items: &[ExploreResultItem]) -> bool {
 
 fn response_overhead(resp: &ExploreResponse, root: Option<&Path>) -> usize {
     let header = resp
-        .git_commit
-        .as_deref()
+        .snapshot_id()
         .map_or(0, |id| crate::mcp::snapshot_header(id).len());
     header
         + crate::mcp::explore_problem_header(resp).map_or(0, |text| text.len())
@@ -398,7 +399,23 @@ fn fitting_lines(lines: &[&str], mut available: usize) -> usize {
         .count()
 }
 
-fn degrade_git(item: &ExploreResultItem, target: usize) -> ExploreResultItem {
+fn degrade_vcs(item: &ExploreResultItem, target: usize) -> ExploreResultItem {
+    if let ExploreResultItem::Svn {
+        query_index,
+        args,
+        output,
+    } = item
+    {
+        let notice = "… [svn output truncated; narrow the revision range or path]";
+        let lines: Vec<_> = output.lines().collect();
+        let overhead = explore_item_text_len(item) - output.len() + notice.len() + 1;
+        let kept = fitting_lines(&lines, target.saturating_sub(overhead));
+        return ExploreResultItem::Svn {
+            query_index: *query_index,
+            args: args.clone(),
+            output: format!("{}\n{notice}", lines[..kept].join("\n")),
+        };
+    }
     let ExploreResultItem::Git {
         query_index,
         args,
@@ -704,7 +721,11 @@ fn discovery_sizes(items: &[ExploreResultItem], outlines_only: bool) -> Vec<usiz
     let mut sizes = Vec::new();
     for item in items {
         match item {
-            ExploreResultItem::Matches { .. } | ExploreResultItem::Git { .. } if !outlines_only => {
+            ExploreResultItem::Matches { .. }
+            | ExploreResultItem::Git { .. }
+            | ExploreResultItem::Svn { .. }
+                if !outlines_only =>
+            {
                 sizes.push(section_total(item))
             }
             ExploreResultItem::Outlines { outlines } => {
@@ -727,13 +748,20 @@ fn degrade_discovery(
     let (mut cursor, mut out) = (0usize, Vec::with_capacity(items.len() + 4));
     for item in items {
         match item {
-            ExploreResultItem::Matches { .. } | ExploreResultItem::Git { .. } if !outlines_only => {
+            ExploreResultItem::Matches { .. }
+            | ExploreResultItem::Git { .. }
+            | ExploreResultItem::Svn { .. }
+                if !outlines_only =>
+            {
                 let (size, allot) = (sizes[cursor], allots[cursor]);
                 cursor += 1;
                 if allot >= size {
                     out.push(item.clone());
-                } else if matches!(item, ExploreResultItem::Git { .. }) {
-                    out.push(degrade_git(item, allot.saturating_sub(JOIN_BYTES)));
+                } else if matches!(
+                    item,
+                    ExploreResultItem::Git { .. } | ExploreResultItem::Svn { .. }
+                ) {
+                    out.push(degrade_vcs(item, allot.saturating_sub(JOIN_BYTES)));
                 } else {
                     let (degraded, note) = degrade_matches(item, allot.saturating_sub(JOIN_BYTES));
                     out.push(degraded);
@@ -1246,6 +1274,7 @@ impl OlemEngine {
                     item,
                     ExploreResultItem::Matches { .. }
                         | ExploreResultItem::Git { .. }
+                        | ExploreResultItem::Svn { .. }
                         | ExploreResultItem::Slices { .. }
                 )
             });
@@ -1288,6 +1317,7 @@ impl OlemEngine {
                 }
                 ExploreResultItem::Matches { .. }
                 | ExploreResultItem::Git { .. }
+                | ExploreResultItem::Svn { .. }
                 | ExploreResultItem::Outlines { .. } => {}
                 _ => fixed += section_total(item),
             }
@@ -1429,7 +1459,7 @@ impl OlemEngine {
             .min(DEFAULT_SLICE_INLINE_CAP_BYTES);
 
         let mut plan = SlicePlan {
-            git_commit: resp.git_commit.clone(),
+            git_commit: resp.snapshot_id().map(str::to_owned),
             base_bytes: results_total(&base),
             base,
             slices_pos,

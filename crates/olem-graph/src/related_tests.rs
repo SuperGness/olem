@@ -54,7 +54,7 @@ pub fn related_tests(
         }
     }
     for edge in response.exact_edges.iter().chain(&response.inferred_edges) {
-        if edge.source == EdgeSource::GitCoChange || edge.source == EdgeSource::DynamicCandidate {
+        if edge.source.is_co_change() || edge.source == EdgeSource::DynamicCandidate {
             continue;
         }
         let Some(reasons) = rows.get_mut(edge.from_file.as_str()) else {

@@ -106,6 +106,7 @@ fn paths_do_not_join_ambiguous_names_unresolved_targets_or_non_calls() {
     for (kind, source) in [
         (EdgeKind::Calls, EdgeSource::DynamicCandidate),
         (EdgeKind::Calls, EdgeSource::GitCoChange),
+        (EdgeKind::Calls, EdgeSource::SvnCoChange),
         (EdgeKind::References, EdgeSource::Scip),
         (EdgeKind::Imports, EdgeSource::SyntaxInferred),
     ] {

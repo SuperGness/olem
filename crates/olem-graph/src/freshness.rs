@@ -105,7 +105,7 @@ impl IndexFreshness {
             note(&slice.path);
         }
         let mut edge = |e: &olem_proto::SemanticEdge| {
-            if e.source == olem_proto::EdgeSource::GitCoChange {
+            if e.source.is_co_change() {
                 return;
             }
             note(&e.from_file);

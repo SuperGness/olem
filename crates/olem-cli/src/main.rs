@@ -286,7 +286,7 @@ enum Commands {
     /// Search or read source code, or retrieve a saved log by spill ID.
     #[command(group(
         ArgGroup::new("source")
-            .args(["lexical", "regex", "ast", "files", "outline", "read", "spill_id"])
+            .args(["lexical", "regex", "ast", "files", "outline", "read", "spill_id", "svn"])
             .multiple(true)
             .required(true)
     ))]
@@ -296,6 +296,12 @@ enum Commands {
         /// Read one local branch, remote-tracking ref, tag or commit without checking it out.
         #[arg(long, conflicts_with = "spill_id", value_parser = NonEmptyStringValueParser::new())]
         git_ref: Option<String>,
+        /// Read or search a pinned SVN revision (number, HEAD or BASE).
+        #[arg(long, conflicts_with_all = ["git_ref", "spill_id", "svn"], value_parser = NonEmptyStringValueParser::new())]
+        svn_rev: Option<String>,
+        /// Run a read-only SVN query (status, log, diff or cat).
+        #[arg(long, conflicts_with = "git_ref", value_parser = NonEmptyStringValueParser::new())]
+        svn: Vec<String>,
         /// Read path, path:start-end or path#Symbol. Repeat for multiple slices.
         #[arg(long, value_parser = NonEmptyStringValueParser::new())]
         read: Vec<String>,
@@ -1638,6 +1644,8 @@ async fn async_main(command: Commands) -> Result<()> {
         Commands::Explore {
             root,
             git_ref,
+            svn_rev,
+            svn,
             read,
             files,
             lexical,
@@ -1651,6 +1659,7 @@ async fn async_main(command: Commands) -> Result<()> {
             spill_limit,
         } => {
             let mut queries = Vec::new();
+            queries.extend(svn.into_iter().map(|args| ExploreQuery::Svn { args }));
             for p in lexical {
                 queries.push(ExploreQuery::Lexical {
                     pattern: p,
@@ -1703,6 +1712,7 @@ async fn async_main(command: Commands) -> Result<()> {
             let req = ExploreRequest {
                 worktree_root: Some(repo.worktree_root.clone()),
                 git_ref,
+                svn_rev,
                 queries,
                 outline_paths: outline,
                 read_files: read,

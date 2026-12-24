@@ -195,6 +195,9 @@ pub enum ExploreQuery {
     Git {
         args: String,
     },
+    Svn {
+        args: String,
+    },
     Outline {
         paths: Vec<String>,
     },
@@ -236,6 +239,12 @@ pub struct ExploreRequest {
     /// Resolve once for all source queries, outlines and slices in this request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::svn::deserialize_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub svn_rev: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -351,6 +360,11 @@ pub enum ExploreResultItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<GitFileView>,
     },
+    Svn {
+        query_index: usize,
+        args: String,
+        output: String,
+    },
     Outlines {
         outlines: Vec<FileOutline>,
     },
@@ -379,6 +393,7 @@ impl ExploreResultItem {
         match self {
             Self::Matches { query_index, .. }
             | Self::Git { query_index, .. }
+            | Self::Svn { query_index, .. }
             | Self::Error { query_index, .. } => Some(*query_index),
             Self::Spilled { query_index, .. } => *query_index,
             Self::Outlines { .. } | Self::Slices { .. } | Self::Spill(_) | Self::Note { .. } => {
@@ -393,6 +408,9 @@ pub struct ExploreResponse {
     /// Full commit ID for a read-only Git snapshot. Omitted for working tree requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<String>,
+    /// Pinned SVN revision as rNNN. Git IDs are always full hexadecimal object IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svn_rev: Option<String>,
     pub results: Vec<ExploreResultItem>,
     /// Explicit outline requests that could not be read, excluding redacted files.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -414,6 +432,10 @@ pub struct ExploreResponse {
 }
 
 impl ExploreResponse {
+    pub fn snapshot_id(&self) -> Option<&str> {
+        self.git_commit.as_deref().or(self.svn_rev.as_deref())
+    }
+
     pub fn report_unavailable_outlines(&mut self, problems: &[String]) {
         if problems.is_empty() {
             return;
@@ -1360,9 +1382,14 @@ pub enum EdgeSource {
     SyntaxInferred = 3,
     DynamicCandidate = 4,
     GitCoChange = 5,
+    SvnCoChange = 6,
 }
 
 impl EdgeSource {
+    pub fn is_co_change(self) -> bool {
+        matches!(self, Self::GitCoChange | Self::SvnCoChange)
+    }
+
     pub fn is_exact(&self) -> bool {
         matches!(
             self,
@@ -1378,16 +1405,18 @@ impl EdgeSource {
             Self::SyntaxInferred => "syntax_inferred",
             Self::DynamicCandidate => "dynamic_candidate",
             Self::GitCoChange => "git_co_change",
+            Self::SvnCoChange => "svn_co_change",
         }
     }
 
-    pub(crate) const BY_CODE: [Self; 6] = [
+    pub(crate) const BY_CODE: [Self; 7] = [
         Self::Scip,
         Self::RustAnalyzer,
         Self::TypeScriptCompiler,
         Self::SyntaxInferred,
         Self::DynamicCandidate,
         Self::GitCoChange,
+        Self::SvnCoChange,
     ];
 
     pub fn from_db_str(s: &str) -> Self {
@@ -1534,6 +1563,7 @@ pub struct ProgramSlice {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoChangeMatch {
+    pub source: EdgeSource,
     pub target_file: String,
     pub co_file: String,
     pub support: usize,
@@ -1571,6 +1601,9 @@ pub struct HistoricalFixHint {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImpactRequest {
+    /// A Code Mode cochange lookup only needs the checkout's history.
+    #[serde(skip_serializing_if = "is_false")]
+    pub cochange_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<crate::ChangeScope>,
     /// Opt in to a bounded call-only traversal instead of the two-hop impact report.

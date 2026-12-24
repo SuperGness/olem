@@ -824,6 +824,22 @@ impl OlemEngine {
         let root = self.resolve_root(req.worktree_root.as_ref())?;
         let wt = discover_repo(&root);
         req.validate_calls()?;
+        if req.cochange_only {
+            return olem_proto::spawn_blocking_with_disk_io(move || {
+                let mut warnings = Vec::new();
+                let co_changes = olem_graph::cochange::compute_cochanges_with_warnings(
+                    &root,
+                    &req.paths,
+                    &mut warnings,
+                )?;
+                Ok(ImpactResponse {
+                    co_changes,
+                    warnings,
+                    ..Default::default()
+                })
+            })
+            .await?;
+        }
         let worktree_id = wt.worktree_id.clone();
         let SemanticInputs {
             freshness,

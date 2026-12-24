@@ -1,7 +1,39 @@
-use crate::REDACTED_MARKER;
+//! Shared credential filtering for history, source excerpts and process output.
 use regex::{Captures, Regex};
 use std::borrow::Cow;
 use std::sync::OnceLock;
+
+pub const REDACTED_MARKER: &str = "<REDACTED_SECRET>";
+
+/// Collapse terminal progress updates before detecting credentials.
+pub fn normalize_ansi_and_cr(raw_input: &str) -> Cow<'_, str> {
+    let clean = crate::encoding::strip_ansi_sequences(raw_input);
+    if clean
+        .match_indices('\r')
+        .all(|(i, _)| clean.as_bytes().get(i + 1) == Some(&b'\n'))
+    {
+        return clean;
+    }
+    let mut out = String::with_capacity(clean.len());
+    for line in clean.split_inclusive('\n') {
+        let mut parts = line.trim_end_matches(['\r', '\n']).rsplit('\r');
+        let visible = parts.next().unwrap();
+        if let Some(prefix) = parts
+            .find(|s| !s.trim().is_empty())
+            .filter(|s| is_credential_prompt(s))
+        {
+            out.push_str(prefix);
+            if !prefix.ends_with(['"', '\'']) {
+                out.push(' ');
+            }
+        }
+        out.push_str(visible);
+        if line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    Cow::Owned(out)
+}
 
 const SECRET_WORDS: &str = r"api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|aws_secret_access_key|token|client[_-]?secret|password|passwd|pwd|salt|database_url|connection[_-]?string|conn[_-]?str|webhook[_-]?secret|signing[_-]?key|private[_-]?key|passphrase|encryption[_-]?key|session[_-]?(?:cookie|secret|key)|cookie[_-]?secret|credentials?";
 
@@ -564,7 +596,7 @@ impl LogTailContext {
     }
 
     pub fn observe_evicted_line(&mut self, raw_line: &str) {
-        let line = super::normalize_ansi_and_cr(raw_line);
+        let line = normalize_ansi_and_cr(raw_line);
         let full_body = line.trim_end_matches(['\r', '\n']);
         self.diff_mode |= is_diff_header(full_body);
 
@@ -595,7 +627,7 @@ impl LogTailContext {
     }
 }
 
-pub(super) fn is_pem_continuation_line(trimmed: &str) -> bool {
+pub fn is_pem_continuation_line(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
@@ -608,7 +640,7 @@ pub(super) fn is_pem_continuation_line(trimmed: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
-pub(super) fn is_credential_prompt(text: &str) -> bool {
+fn is_credential_prompt(text: &str) -> bool {
     let end = text.trim_end();
     let Some(label) = end.trim_end_matches(['"', '\'']).strip_suffix([':', '=']) else {
         if ends_with_bearer_word(end) {
@@ -647,7 +679,7 @@ fn ends_with_bearer_word(s: &str) -> bool {
 /// Seed the redactor with the state at the head of the retained tail.
 /// Line-preserving redaction lets us discard the prefix without inspecting replacement text.
 pub fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
-    let clean = super::normalize_ansi_and_cr(tail);
+    let clean = normalize_ansi_and_cr(tail);
     let mut tail = clean.as_ref();
     let mut output = String::new();
     if ctx.hidden_fragment && !tail.is_empty() {

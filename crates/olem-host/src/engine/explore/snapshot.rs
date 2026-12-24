@@ -5,7 +5,7 @@ pub(super) async fn open(
     req: &mut ExploreRequest,
     slices: &mut Vec<SliceRequest>,
     outlines: &[String],
-) -> Result<Option<GitSnapshot>> {
+) -> Result<Option<SourceSnapshot>> {
     // A single MCP file query can use the full source budget. Keep the Git
     // result shape for scripts, directory listings and mixed batches.
     let show = if req.economic_budget
@@ -18,12 +18,10 @@ pub(super) async fn open(
     } else {
         None
     };
-    let Some(reference) = req
-        .git_ref
-        .as_ref()
-        .or_else(|| show.as_ref().map(|(r, _)| r))
-        .cloned()
-    else {
+    let Some(reference) = req.snapshot_ref().or_else(|| {
+        show.as_ref()
+            .map(|(r, _)| olem_proto::git_snapshot::SnapshotRef::Git(r.clone()))
+    }) else {
         return Ok(None);
     };
     let paths = if let Some((_, path)) = &show {
@@ -39,7 +37,7 @@ pub(super) async fn open(
     };
     let root = root.to_owned();
     let tree = olem_proto::spawn_blocking_with_disk_io(move || {
-        GitSnapshot::open_paths(&root, &reference, &paths)
+        SourceSnapshot::open_ref(&root, reference, &paths)
     })
     .await??;
     if let Some((_, path)) = show {
@@ -59,7 +57,7 @@ pub(super) async fn open(
 
 impl ExploreDocuments {
     pub(super) fn commit(&self) -> Option<&str> {
-        self.snapshot.as_ref().map(GitSnapshot::commit)
+        self.snapshot.as_ref().map(SourceSnapshot::commit)
     }
 
     pub(super) fn read_key(&self, path: PathBuf, doc: &ExploreDocument) -> ReadKey {
@@ -122,7 +120,7 @@ impl ExploreDocuments {
 
     pub(super) fn read_git_core(
         &self,
-        tree: &GitSnapshot,
+        tree: &SourceSnapshot,
         canon: &Path,
     ) -> Result<Arc<CachedDocCore>> {
         let rel = olem_proto::git::slash_path(canon.strip_prefix(&self.root)?);

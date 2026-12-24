@@ -8,7 +8,7 @@ mod tests;
 pub fn execute_explore_with_snapshot(
     root: &Path,
     request: &ExploreRequest,
-    snapshot: &GitSnapshot,
+    snapshot: &SourceSnapshot,
     cancel: Option<&AtomicBool>,
     deadline: Option<std::time::Instant>,
 ) -> Result<ExploreResponse> {
@@ -84,7 +84,7 @@ pub(super) fn show_files(
     for (reference, group) in groups {
         check_scan(cancel)?;
         let (jobs, paths): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-        let snapshot = GitSnapshot::open_paths(root, &reference, &paths);
+        let snapshot = SourceSnapshot::open_paths(root, &reference, &paths);
         for ((query_index, args), path) in jobs.into_iter().zip(paths) {
             check_scan(cancel)?;
             let error = |message| ExploreResultItem::Error {
@@ -147,7 +147,7 @@ fn show_prefix(
 /// The host resolves outlines itself, using the same documents as its source slices.
 pub fn execute_explore_snapshot_indexed(
     root: &Path,
-    snapshot: &GitSnapshot,
+    snapshot: &SourceSnapshot,
     queries: &[(usize, ExploreQuery)],
     cancel: Option<&AtomicBool>,
 ) -> Result<ExploreResponse> {
@@ -162,7 +162,7 @@ pub fn execute_explore_snapshot_indexed(
 
 pub(super) fn scope(
     root: &Path,
-    snapshot: &GitSnapshot,
+    snapshot: &SourceSnapshot,
     path: Option<&str>,
     glob: Option<&str>,
     redacted_paths: &Mutex<Vec<String>>,
@@ -187,7 +187,7 @@ pub(super) fn scope(
             .filter(|_| hits.next().is_none())
             .with_context(|| {
                 format!(
-                    "path '{base}' does not exist in Git commit {}",
+                    "path '{base}' does not exist in snapshot {}",
                     snapshot.commit()
                 )
             })?;
@@ -265,7 +265,7 @@ static GIT_FILTERS: LazyLock<FileCache<Arc<TrigramFilter>, String>> =
 
 /// Split the normal ranking window into bounded I/O batches without changing its order.
 pub(super) fn scan_chunk(
-    snapshot: &GitSnapshot,
+    snapshot: &SourceSnapshot,
     files: &[WalkedFileEntry],
     chunk: &[(usize, u64)],
     plan: &FileQueries<'_>,

@@ -1237,7 +1237,15 @@ mod tests {
     #[test]
     fn csr_rejects_unknown_edge_codes_instead_of_inventing_a_reference() {
         let mut graph = sample_graph();
-        for bits in [0x0600, 0x0006, 0xffff] {
+        // Persisted source codes 5 and 6 must remain distinct across a round trip.
+        for (code, source) in [(5, EdgeSource::GitCoChange), (6, EdgeSource::SvnCoChange)] {
+            graph.edges[0].kind_src = code;
+            let decoded = CsrSemanticGraph::decode(&graph.encode()).unwrap();
+            assert_eq!(decoded.edges[0].source(), source);
+        }
+        let invalid_sources = 7..=0xff;
+        let invalid_kinds = (6..=0xff).map(|kind| kind << 8);
+        for bits in invalid_sources.chain(invalid_kinds).chain([0xffff]) {
             graph.edges[0].kind_src = bits;
             let blob = graph.encode();
             let error = CsrSemanticGraph::decode(&blob).unwrap_err();

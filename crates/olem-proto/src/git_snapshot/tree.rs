@@ -1,4 +1,4 @@
-use super::{GitFile, GitSnapshot};
+use super::SnapshotFile;
 use crate::{ExploreQuery, Lock};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ pub fn request_paths<'a>(
             | ExploreQuery::Files { path, .. } => path,
             ExploreQuery::Outline { .. }
             | ExploreQuery::Git { .. }
+            | ExploreQuery::Svn { .. }
             | ExploreQuery::Spill { .. } => continue,
         };
         let Some(path) = path else { return Vec::new() };
@@ -52,7 +53,7 @@ pub(super) fn compact_paths(paths: &[String]) -> anyhow::Result<Vec<String>> {
 
 /// A file name and its children are mutually exclusive in a Git tree. Sorted
 /// entries let narrow searches use an existing full manifest without walking it.
-pub(super) fn under<'a>(files: &'a [GitFile], path: &str) -> &'a [GitFile] {
+pub(super) fn under<'a>(files: &'a [SnapshotFile], path: &str) -> &'a [SnapshotFile] {
     if path.is_empty() {
         return files;
     }
@@ -69,7 +70,7 @@ struct Entry {
     root: PathBuf,
     commit: String,
     paths: Vec<String>,
-    files: Arc<[GitFile]>,
+    files: Arc<[SnapshotFile]>,
     bytes: usize,
 }
 
@@ -80,7 +81,7 @@ struct TreeCache {
 }
 
 impl TreeCache {
-    fn get(&mut self, root: &Path, commit: &str, paths: &[String]) -> Option<Arc<[GitFile]>> {
+    fn get(&mut self, root: &Path, commit: &str, paths: &[String]) -> Option<Arc<[SnapshotFile]>> {
         let index = self
             .recent
             .iter()
@@ -106,10 +107,15 @@ impl TreeCache {
 }
 
 // Only immutable manifests are shared. Always resolve named refs before looking
-// here, and never hold this lock while running Git or copying a subtree.
+// here, and never hold this lock while loading or copying a subtree.
 static CACHE: LazyLock<Lock<TreeCache>> = LazyLock::new(Default::default);
 
-pub(super) fn load(root: &Path, commit: &str, paths: &[String]) -> anyhow::Result<Arc<[GitFile]>> {
+pub(super) fn load(
+    root: &Path,
+    commit: &str,
+    paths: &[String],
+    list: impl FnOnce() -> anyhow::Result<Vec<SnapshotFile>>,
+) -> anyhow::Result<Arc<[SnapshotFile]>> {
     let full = {
         let mut cache = CACHE.lock();
         if let Some(files) = cache.get(root, commit, paths) {
@@ -117,7 +123,7 @@ pub(super) fn load(root: &Path, commit: &str, paths: &[String]) -> anyhow::Resul
         }
         cache.get(root, commit, &[])
     };
-    let files: Arc<[GitFile]> = if let Some(full) = full {
+    let files: Arc<[SnapshotFile]> = if let Some(full) = full {
         let mut selected = paths
             .iter()
             .flat_map(|path| under(&full, path))
@@ -127,7 +133,7 @@ pub(super) fn load(root: &Path, commit: &str, paths: &[String]) -> anyhow::Resul
         selected.dedup_by(|a, b| a.path == b.path);
         selected.into()
     } else {
-        GitSnapshot::list_files(root, commit, paths)?.into()
+        list()?.into()
     };
     let bytes = std::mem::size_of::<Entry>()
         + root.as_os_str().len()

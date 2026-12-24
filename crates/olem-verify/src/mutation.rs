@@ -360,7 +360,9 @@ fn indexed_callers(
                 && !name.is_empty()
                 && !matches!(
                     edge.source(),
-                    EdgeSource::DynamicCandidate | EdgeSource::GitCoChange
+                    EdgeSource::DynamicCandidate
+                        | EdgeSource::GitCoChange
+                        | EdgeSource::SvnCoChange
                 )
                 && callers
                     .get(name)
@@ -445,13 +447,13 @@ pub(super) fn plan_selection(
             .subplans
             .iter()
             .map(|sub| {
-                crate::git_scope(
+                crate::checkout_scope(
                     project.root,
                     sub.work_subdir.as_deref().unwrap_or(Path::new("")),
                 )
             })
             .collect::<std::collections::BTreeSet<_>>();
-        let cached = project.git_changes.borrow();
+        let cached = project.changes.borrow();
         for scope in scopes {
             match cached.get(scope) {
                 Some(Ok(paths)) => detected.push(Arc::clone(paths)),
@@ -472,7 +474,7 @@ pub(super) fn plan_selection(
         work.runtime = reports.before_baseline(snapshot);
         return callers::resolve(project, store, cache, std::future::ready(Ok(work)));
     }
-    // Only the mutation check needs this Git status. Run it alongside the baseline.
+    // Only the mutation check needs the changed paths. Run it alongside the baseline.
     let root = project.root.to_owned();
     let hashes = Arc::clone(project.hashes);
     let graphs = graphs.to_vec();
@@ -484,7 +486,7 @@ pub(super) fn plan_selection(
     let work = olem_proto::spawn_blocking_with_disk_io(move || {
         for scope in missing {
             detected.push(
-                crate::git_changes_in_scope(&root, &scope)
+                crate::changes_in_scope(&root, &scope)
                     .map_err(|e| format!("cannot identify changed files: {e}"))?,
             );
         }
@@ -1147,24 +1149,57 @@ fn collect_changed_line_ranges(
     if target_files.is_empty() {
         return ranges;
     }
-    let mut args = vec![
-        "diff",
-        "--raw",
-        "-z",
-        "-U0",
-        "--relative",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "HEAD",
-        "--",
-    ];
-    args.extend(target_files.iter().map(String::as_str));
-    let Some(diff) = olem_proto::git_readonly(root, &args, None) else {
-        // A project without Git history has no changed-line priority.
-        return ranges;
+    let svn = olem_proto::svn::working_copy_root(root).is_some();
+    let diff = if svn {
+        olem_proto::svn::changed_line_diff(root, target_files, 16 * 1024 * 1024)
+    } else {
+        if !olem_proto::discover_repo_fast(root).is_git_repo {
+            return ranges;
+        }
+        let mut args = vec![
+            "diff",
+            "--raw",
+            "-z",
+            "-U0",
+            "--relative",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD",
+            "--",
+        ];
+        args.extend(target_files.iter().map(String::as_str));
+        olem_proto::git::try_git_readonly(root, &args, None)
+    };
+    let diff = match diff {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            olem_proto::log_daemon_event(
+                "warn",
+                "mutation_diff",
+                &format!("root={root:?} {error:#}"),
+            );
+            return ranges;
+        }
     };
     let diff = String::from_utf8_lossy(&diff);
+    if svn {
+        for section in diff
+            .strip_prefix("Index: ")
+            .into_iter()
+            .flat_map(|d| d.split("\nIndex: "))
+        {
+            let Some((path, patch)) = section.split_once('\n') else {
+                continue;
+            };
+            let path = path.trim_end_matches('\r');
+            ranges.insert(
+                olem_proto::git::slash_path(Path::new(path)),
+                hunk_ranges(patch),
+            );
+        }
+        return ranges;
+    }
     let Some((raw, patch)) = diff.split_once("\0\0") else {
         return ranges;
     };
@@ -1187,24 +1222,27 @@ fn collect_changed_line_ranges(
             );
             return HashMap::new();
         };
-        let lines: Vec<_> = section
-            .lines()
-            .filter_map(|line| {
-                let span = line
-                    .strip_prefix("@@ -")?
-                    .split_once(" +")?
-                    .1
-                    .split_once(' ')?
-                    .0;
-                let (start, count) = span.split_once(',').unwrap_or((span, "1"));
-                let start: usize = start.parse().ok()?;
-                let count: usize = count.parse().ok()?;
-                Some((start, start.checked_add(count.checked_sub(1)?)?))
-            })
-            .collect();
-        ranges.insert(path.to_owned(), lines);
+        ranges.insert(path.to_owned(), hunk_ranges(section));
     }
     ranges
+}
+
+fn hunk_ranges(section: &str) -> Vec<(usize, usize)> {
+    section
+        .lines()
+        .filter_map(|line| {
+            let span = line
+                .strip_prefix("@@ -")?
+                .split_once(" +")?
+                .1
+                .split_once(' ')?
+                .0;
+            let (start, count) = span.split_once(',').unwrap_or((span, "1"));
+            let start: usize = start.parse().ok()?;
+            let count: usize = count.parse().ok()?;
+            Some((start, start.checked_add(count.checked_sub(1)?)?))
+        })
+        .collect()
 }
 
 fn in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
@@ -1556,7 +1594,7 @@ pub fn format_mutation_summary_line(report: &MutationReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GitChanges;
+    use crate::WorkspaceChanges;
     use crate::{FileHash, FileHashes, ProjectFiles, VerifyPlan, VerifySubPlan};
     use olem_proto::OlemMode;
     use tempfile::tempdir;
@@ -1614,13 +1652,13 @@ mod tests {
     #[test]
     fn explicit_mutation_choice_survives_ipc_and_overrides_auto_triggers() {
         let root = tempdir().unwrap();
-        let changes = GitChanges::default();
+        let changes = WorkspaceChanges::default();
         let hashes = inputs(&["src/calc.py"]);
         let project = ProjectFiles {
             hashes: &hashes,
             prefix: "",
             root: root.path(),
-            git_changes: &changes,
+            changes: &changes,
         };
         for mode in [OlemMode::Lite, OlemMode::Full] {
             for choice in [None, Some(false), Some(true)] {
@@ -1664,12 +1702,12 @@ mod tests {
             "core/OrderTest.php",
             "core2/other.rs",
         ]);
-        let changes = GitChanges::default();
+        let changes = WorkspaceChanges::default();
         let project = ProjectFiles {
             hashes: &hashes,
             prefix: "",
             root: root.path(),
-            git_changes: &changes,
+            changes: &changes,
         };
         let plan = test_plan();
         let mut req = VerifyRequest {
@@ -1743,7 +1781,7 @@ mod tests {
             root: root.path(),
             prefix: "",
             hashes: &hashes,
-            git_changes: &GitChanges::default(),
+            changes: &WorkspaceChanges::default(),
         };
         let request = VerifyRequest {
             mutation_core_dirs: vec!["core".into()],
@@ -1828,7 +1866,7 @@ mod tests {
             hashes: &hashes,
             prefix: "",
             root: root.path(),
-            git_changes: &GitChanges::default(),
+            changes: &WorkspaceChanges::default(),
         };
         let request = VerifyRequest {
             changed_files: vec![target.into(), "core/fee.py".into(), "a.py".into()],
@@ -1900,7 +1938,7 @@ mod tests {
         let project = ProjectFiles {
             root: root.path(),
             hashes: &Arc::new(hashes),
-            git_changes: &GitChanges::default(),
+            changes: &WorkspaceChanges::default(),
             prefix: "",
         };
         let request = VerifyRequest {
@@ -1949,7 +1987,7 @@ mod tests {
         let project = ProjectFiles {
             root: root.path(),
             hashes: &hashes,
-            git_changes: &GitChanges::default(),
+            changes: &WorkspaceChanges::default(),
             prefix: "",
         };
         let req = VerifyRequest {
@@ -2017,7 +2055,7 @@ mod tests {
             hashes: &hashes,
             prefix: "",
             root: project.path(),
-            git_changes: &GitChanges::default(),
+            changes: &WorkspaceChanges::default(),
         };
         let selected = select_without_query(files, &plan, &request, &[])
             .unwrap()

@@ -54,14 +54,14 @@ Olem 使用 Rust 2024 开发，通过一个原生可执行文件为 Claude Code�
 | 核心环节 | 工程机制 | 确定性收益 |
 | :--- | :--- | :--- |
 | **批量代码检索** | 单次调用并发执行词法、正则、`ast-grep` 查询与符号大纲提取；基于 IPC 交付确认维护会话级读去重账本 | 收敛多轮碎片化探索，同版本重复读取字节缩减 **98.9%** |
-| **变更波及分析** | 融合多语言二跳调用图（区分精确边与推断边）、接口动态分发、函数内逆向切片与 Git 历史共变挖掘 | 修改前显式暴露调用方、受影响测试及隐式耦合文件（如 Rust DTO ↔ SQL 迁移） |
+| **变更波及分析** | 融合多语言二跳调用图（区分精确边与推断边）、接口动态分发、函数内逆向切片与 Git、SVN 历史共变分析 | 修改前显式暴露调用方、受影响测试及隐式耦合文件（如 Rust DTO ↔ SQL 迁移） |
 | **原子事务编辑** | 基于行范围与内容版本锁 `rev` 在内存合并多文件补丁，经 Tree-sitter 语法门禁校验后写 WAL 日志并原子 `rename` | 语法损坏或版本过期约 **10 ms** 拒写，磁盘零字节改动；崩溃重启支持精准回滚 |
 | **快照隔离验证** | 在 APFS `clonefile` / Linux `reflink` 写时复制副本中运行受影响测试，挂载 Seatbelt / Landlock 写围栏并默认禁网 | 源工作区零构建污染；编译与通过用例日志折叠 **96.9%**，失败时提取断言与 DAP 栈帧 |
 
 ### 核心设计原则
 
 - **严控上下文与协议开销**：5 个工具的 Schema 严格控制在 `2.7 KB` 预算内（兼容 Gemini `FunctionDeclaration`）；检索合并往返、噪音自动折叠、响应按宿主窗口上限无损收敛。
-- **前置暴露跨文件依赖**：结合静态语法语义分析与 Git 提交共变统计，在落笔修改前给出确定性影响半径与关联测试集。
+- **前置暴露跨文件依赖**：结合静态语法语义分析与 Git、SVN 提交共变统计，在落笔修改前给出确定性影响半径与关联测试集。
 - **工作区强一致性与隔离保护**：乐观锁 `rev` 阻止并发覆盖，AST 门禁阻断非法语法落盘，系统级写围栏与快照机制将测试副作用完全隔离在源仓库之外。
 - **无侵入事务化接入**：宿主配置写入前自动备份并在异常时逆序回滚，仅维护受管条目，卸载后无损还原用户原有环境。
 
@@ -129,17 +129,17 @@ Olem 使用 Rust 2024 开发，通过一个原生可执行文件为 Claude Code�
 
 | 工具名称 | 启用模式 | 核心职责 | 工程实现要点 |
 | :--- | :---: | :--- | :--- |
-| `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 只读）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；已交付且未变更行自动去重 |
-| `olem_impact` | `full` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 历史共变文件及变更片段、函数内逆向切片 |
+| `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 和 SVN 只读查询）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；已交付且未变更行自动去重 |
+| `olem_impact` | `full` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 和 SVN 历史共变文件及提交示例、函数内逆向切片 |
 | `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
 | `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`full` 根据源码改动和函数的调用范围决定是否追加变异测试 |
 | `olem_code_mode` | `full` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
 
 ### 按查询类型传参
 
-七种 `kind` 的完整参数表只放在 `tools/list` 返回的 `olem_explore` 工具说明中。字段名后的 `?` 表示可选，`[]` 表示数组。MCP 初始化和会话启动钩子各保留一条简短的路径提示，按紧凑 JSON 编码后各占 84 字节（含换行）。
+八种 `kind` 的完整参数表只放在 `tools/list` 返回的 `olem_explore` 工具说明中。字段名后的 `?` 表示可选，`[]` 表示数组。MCP 初始化和会话启动钩子各保留一条简短的路径提示。
 
-`lexical`、`regex`、`ast` 和 `files` 共享三个可选字段 `path`、`glob` 和 `max_results`。每条查询最多指定一个 `path`。搜索多个目录时，在同一次请求里写多条查询。`outline` 用 `paths` 数组，Git 路径写进 `args`。
+`lexical`、`regex`、`ast` 和 `files` 共享三个可选字段 `path`、`glob` 和 `max_results`。每条查询最多指定一个 `path`。搜索多个目录时，在同一次请求里写多条查询。`outline` 用 `paths` 数组，Git 和 SVN 的相对路径写进 `args`。
 
 ```json
 {"queries":[
@@ -171,6 +171,43 @@ Olem 使用 Rust 2024 开发，通过一个原生可执行文件为 Claude Code�
 查询大仓库时，尽量用 `path` 指定文件或目录。同一提交、同一范围的多个关键词可放进一次 `queries`，多个文件可合并到 `read_files`。Olem 会在内存中复用文件清单、搜索索引和已读取的文件内容。每次请求都会重新解析分支名，后续请求能看到分支的新提交。
 
 要查看另一个工作树的未提交修改，先调用 `{"queries":[{"kind":"git","args":"worktree list --porcelain"}]}`，再在全局模式下把目标路径传给 `cwd`。也支持 `worktree list`。`git` 和 `spill` 查询需与 `git_ref` 分开调用。
+
+### 在 SVN 工作副本中使用 Olem
+
+安装 Subversion 命令行客户端，确保 Olem 能找到 `svn` 和 `svnversion`。将 `cwd` 或 `--root` 设为工作副本或其中的项目目录。Olem 使用当前账户的 SVN 配置和已有凭据，执行只读命令时不弹出登录提示。首次使用远程仓库前，可在终端运行 `svn log -l 1` 确认访问权限。
+
+在 `olem_explore` 中用 `kind: "svn"` 查询本地状态、差异、提交记录或文件内容。路径以当前项目目录为准，带空格的路径需要在 `args` 中加引号。
+
+```json
+{"queries":[
+  {"kind":"svn","args":"status"},
+  {"kind":"svn","args":"diff -- src/orders.ts"},
+  {"kind":"svn","args":"log -v -l 10 -- src"},
+  {"kind":"svn","args":"diff -c 42 -- src/orders.ts"},
+  {"kind":"svn","args":"cat -r 42 -- src/orders.ts"}
+]}
+```
+
+`status` 和不指定版本的 `diff` 在本地执行。`log` 和 `diff` 支持 `-r 40:42`。`log -v` 列出本项目内的变更路径，默认显示 10 条，`-l` 最多指定 1000 条。`cat` 默认读取 `HEAD`。版本选项不能重复，`log` 也不接受多个 `-l` 或 `--limit`。`diff -c` 只接受正整数，不能与 `-r` 同用。Olem 不接受仓库 URL、外部差异程序或写入命令。
+
+要在同一版本中搜索、列出符号和分页读取文件，在顶层传 `svn_rev`。可以使用 `"42"`、`"r42"`、`"HEAD"` 或 `"BASE"`。`BASE` 取当前项目目录的基础版本，混合版本工作副本中文件自身的版本可能不同。Olem 会把整次请求和续读固定到同一版本，跳过符号链接和敏感文件。历史读取需要访问仓库，不会切换或修改工作副本。`svn_rev` 与 `git_ref` 互斥，版本查询和 `git`、`svn`、`spill` 命令分开调用。
+
+```json
+{"svn_rev":"42","queries":[{"kind":"lexical","pattern":"calculatePrice","path":"src"}],"outline_paths":["src/orders.ts"],"read_files":["src/orders.ts:1-60"]}
+```
+
+```sh
+olem explore --root . --svn 'status' --svn 'log -l 5'
+olem explore --root . --svn-rev 42 --lexical calculatePrice --read src/orders.ts:1-60
+```
+
+`olem_verify` 在 `affected` 模式下省略 `changed_files` 时，会从本地 SVN 状态识别改动。显式提供的文件列表优先。生成验证快照时，Olem 还会通过本地 `svn status --xml --verbose` 补入被忽略规则排除的受管文件和符号链接。此步骤可离线执行。若客户端无法列出完整结果，验证会报告错误。
+
+`olem_impact`、`olem.cochange()` 和展开的 `olem.tests()` 会使用 SVN 历史记录。Git 和 SVN 都跳过变更文件数超过 30 的提交。SVN 按服务器返回的整次提交计数，包含当前项目以外的文件和受保护文件。两份文件至少共同修改 3 次，且共同修改次数占目标文件提交次数的比例不低于 75%，才会列为关联。SVN 示例列出修订号和提交摘要，具体改动可用 `diff -c` 查看。Git 示例会跳过二进制文件和任一版本超过 256 KiB 的文件。
+
+首次查询日志或分析关联时，Olem 在工作副本外的项目缓存目录中保存当前路径最近 1000 条提交的元数据和项目内变更路径，写入前会对提交说明脱敏。遇到分支复制点时停止回溯，项目目录或上级目录被替换后重新计算历史。缓存不含历史文件正文，查询缓存范围外的提交或历史差异需要访问仓库。
+
+工作副本出现高于缓存的版本，或距上次检查已过 5 分钟时，下一次查询会检查服务器，只获取新增版本。要立即检查，可用 `{"queries":[{"kind":"svn","args":"log --refresh -l 5"}]}`。已有进程刷新时，其他查询可以读取上一份完整记录。刷新失败时会标明旧记录截至哪个版本，1 分钟后再尝试。首次加载失败时仍可做静态分析。
 
 ### 查询调用关系
 
@@ -295,7 +332,7 @@ MCP 的 `olem_verify` 在快照中运行命令，写入不会同步回工作区�
 
 `full` 在常规测试通过后按需追加变异测试。常规测试的范围仍由 `scope` 决定。`olem_verify` 优先使用 `changed_files`，`olem_apply` 的内联验证使用本次编辑的文件。
 
-没有文件清单时，Olem 会复用 Cargo 已读取的改动记录。配置了核心目录，或 `full` 需要判断函数的影响范围时，缺少的 `git status` 查询会和常规测试并行执行。
+没有文件清单时，Olem 会复用 Cargo 已读取的改动记录。配置了核心目录，或 `full` 需要判断函数的影响范围时，尚未读取的 `git status` 或 `svn status` 查询会和常规测试并行执行。
 
 - **核心目录**可在项目的 `.olem/config.toml` 中配置。`lite` 和 `full` 都遵循这项配置。仅目录存在、工作区没有改动时不会触发。
 - **调用范围较广的函数**由 `full` 自动识别。同一函数被至少 3 个其他非测试源码文件直接调用时，Olem 会在该函数的改动中选择变异点。同一文件内的重复调用只算一次。导入、注释和无法确认目标的调用不计入。
@@ -313,7 +350,7 @@ core_dirs = ["src/billing", "src/orders"]
 
 遇到多层导入、重新导出和回调转发时，Olem 会沿引用继续查找，遇到循环就停止重复追踪。同一文件既转发又调用函数时，只计一次。仅转发的文件不计入调用数。TypeScript 模块同时导出类型和函数时，Olem 可以继续追踪函数，类型名称本身不算调用。
 
-自动选择会排除文档、配置、测试和已删除文件，在本次验证的子项目中最多采样 16 个源码文件、生成 4 个变异样本。Git 能提供改动行时，只在这些行选择变异点。
+自动选择会排除文档、配置、测试和已删除文件，在本次验证的子项目中最多采样 16 个源码文件、生成 4 个变异样本。Git 或 SVN 能提供改动行时，只在这些行选择变异点。
 
 每次验证最多补充分析 64 个候选调用文件，各语言和改动文件共用 2 MiB 读取预算。超出预算时，Olem 会在持久化快照中保存已确认的调用关系、能确定来源的转发名称和分析进度。即使模块还包含其他函数，也可以单独复用这些转发关系。用相同快照和目标文件再次验证时，Olem 会继续检查剩余候选，并在转发链补齐后复查先前未能确认的调用。
 
@@ -472,13 +509,13 @@ Antigravity 只统计对话回退后保留的模型请求，排除检查点。De
 
 ![Olem 系统分层架构](assets/olem-architecture.svg)
 
-Cargo 工作区由 **9 个职责正交的 Crate** 组成，静态链接 SQLite（WAL + FTS5）、QuickJS 及 12 种主流语言 Tree-sitter 语法库（Rust、TypeScript/TSX、JavaScript、Python、Go、Java、PHP、C、C++、Bash、GDScript），最终编译为单一无外部依赖的 `olem` 二进制文件。
+Cargo 工作区包含以下 9 个核心 crate 和独立的 `olem-desktop` 桌面应用。`olem` 可执行文件静态链接 SQLite（WAL + FTS5）、QuickJS 和 Tree-sitter 语法库，支持 Rust、TypeScript/TSX、JavaScript、Python、Go、Java、PHP、C、C++、Bash 和 GDScript。查询 Git 或 SVN 历史还需要相应的命令行客户端。
 
 | Crate | 分层职责 | 核心技术实现 |
 | :--- | :--- | :--- |
-| `olem-proto` | 协议与基础原语 | MCP / IPC 序列化契约、字符编码与换行符无损识别、Git 工作树与 `common-dir` 发现、依赖许可证审计 |
+| `olem-proto` | 协议与基础原语 | MCP / IPC 序列化契约、字符编码与换行符识别、Git 工作树和 SVN 工作副本发现、子进程执行、凭据脱敏、依赖许可证审计 |
 | `olem-store` | 持久化存储引擎 | SQLite WAL 单写队列、Porter + Trigram 双分词 FTS5 倒排索引、跨版本 AST 缓存、会话去重与遥测账本 |
-| `olem-graph` | 语法检索与影响面 | Tree-sitter + `ast-grep` 检索引擎、`L0`/`L1` 代码地图、多语言调用图与逆向切片、SCIP 索引叠加、Git 共变挖掘 |
+| `olem-graph` | 语法检索与影响面 | Tree-sitter + `ast-grep` 检索引擎、`L0`/`L1` 代码地图、多语言调用图与逆向切片、SCIP 索引叠加、Git 和 SVN 共同变更分析 |
 | `olem-firewall` | 上下文防火墙 | 敏感路径策略拦截、多模式凭据脱敏、构建与测试日志折叠、大输出 FTS5 溢出摘要、U 型注意力排序 |
 | `olem-edit` | 原子事务编辑 | 符号级 / 行范围 / 容错块替换、落盘前 Tree-sitter 语法门禁、`fsync` 预写事务日志与崩溃三态恢复 |
 | `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、变异测试 |
@@ -624,7 +661,7 @@ olem verify --root . --scope affected --changed crates/olem-edit/src/lib.rs
 | 配置项 | 配置路径 / 环境变量 | 安全与行为说明 |
 | :--- | :--- | :--- |
 | **验证环境联网开关** | `~/.config/olem/config.toml` 中 `[verify] allow_network = true`，或 `OLEM_VERIFY_ALLOW_NETWORK=1` | **默认严格禁网**；仅允许用户在本机显式开启，模型无法通过任何 MCP 参数越权放行网络访问 |
-| **索引与快照忽略规则** | 仓库根 `.ignore` / `.gitignore`（非 Git 目录同样生效）、全局 `~/.config/git/ignore`（含 `verify` 快照），以及 `<repo>/.olem/config.toml` 或 `~/.config/olem/config.toml` 中 `[ignore] extra_dirs = [...]` / `extra_patterns = [...]` | `explore`、L0 地图、`verify` 快照与文件监听共用同一套过滤：自动跳过 VCS 元数据、常见 IDE/虚拟环境/高置信构建产物目录（如 `target/`、`build/`、`dist/`、`out/`、`obj/`、`bin/`、`coverage/` 等，即使 `.gitignore` 未单独列出也会按产物指纹裁剪；显式指定子路径仍可定向探索）、任意含 `CACHEDIR.TAG` 的目录及系统/编辑器临时文件；Git 已追踪文件在 `verify` 快照中始终保留（避免全局 gitignore 误伤测试夹具）；`olem_apply` 同时默认拒绝写入 VCS、`.olem/`、IDE 本地状态、构建产物缓存及 `extra_dirs` 等非源码目录 |
+| **索引与快照忽略规则** | 仓库根 `.ignore` / `.gitignore`（非 Git 目录同样生效）、全局 `~/.config/git/ignore`（含 `verify` 快照），以及 `<repo>/.olem/config.toml` 或 `~/.config/olem/config.toml` 中 `[ignore] extra_dirs = [...]` / `extra_patterns = [...]` | `explore`、L0 地图、`verify` 快照与文件监听共用同一套过滤：自动跳过 VCS 元数据、常见 IDE/虚拟环境/高置信构建产物目录（如 `target/`、`build/`、`dist/`、`out/`、`obj/`、`bin/`、`coverage/` 等，即使 `.gitignore` 未单独列出也会按产物指纹裁剪；显式指定子路径仍可定向探索）、任意含 `CACHEDIR.TAG` 的目录及系统/编辑器临时文件；`verify` 会补入 Git 和 SVN 受管的测试文件及符号链接，仍按敏感路径和依赖目录规则处理；`olem_apply` 同时默认拒绝写入 VCS、`.olem/`、IDE 本地状态、构建产物缓存及 `extra_dirs` 等非源码目录 |
 | **推理侧车** | `<repo>/.olem/config.toml` 或 `~/.config/olem/config.toml` 中 `[sidecar]`，或 `OLEM_SIDECAR_URL` / `OLEM_SIDECAR_BACKEND` / `OLEM_SIDECAR_MODEL` | 可选接入 vLLM、SGLang、MLX、MindIE 等 OpenAI 兼容服务；仓库级配置仅接受本机回环 `http://` 端点，远程 `https://` 端点只能写在用户级配置或环境变量中（经系统 `curl` 传输）；未配置时自动隐藏关联 Schema 字段 |
 | **外部 SCIP 索引** | `OLEM_SCIP_PATH`（缺省读取仓库根 `index.scip`） | 叠加编译器导出的 SCIP 语义索引，将跨模块推断调用边升级为编译器级精确边；索引生成后被修改的文件自动回退为语法推断 |
 | **原生文件监听开关** | `OLEM_DISABLE_FSWATCH=1` | 关闭 FSEvents / inotify / ReadDirectoryChangesW 监听，统一改用元数据校验（用于排查监听异常） |

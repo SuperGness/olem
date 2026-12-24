@@ -79,7 +79,7 @@ fn external_call(edge: CompactEdge) -> bool {
         && edge.from_file != edge.to_file
         && !matches!(
             edge.source(),
-            EdgeSource::DynamicCandidate | EdgeSource::GitCoChange
+            EdgeSource::DynamicCandidate | EdgeSource::GitCoChange | EdgeSource::SvnCoChange
         )
 }
 

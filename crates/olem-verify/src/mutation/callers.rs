@@ -342,7 +342,7 @@ fn prioritize_modules(paths: &mut Vec<String>, hashes: &FileHashes, filters: &na
     paths.truncate(MAX_SAMPLED_FILES);
 }
 
-// For larger changes, asking Git once per repository costs less than resolving
+// For larger changes, one diff per checkout costs less than resolving
 // callers of every function in the file. Tiny edits usually need no diff at all.
 fn target_lines(root: &Path, hashes: &FileHashes, paths: &[String]) -> super::CheckedLines {
     if paths.iter().map(|p| hashes[p].identity.len).sum::<u64>() < 2048 {
@@ -351,7 +351,7 @@ fn target_lines(root: &Path, hashes: &FileHashes, paths: &[String]) -> super::Ch
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for path in paths {
         let file = Path::new(path);
-        let scope = crate::git_scope(root, file.parent().unwrap());
+        let scope = crate::checkout_scope(root, file.parent().unwrap());
         let rel = olem_proto::git::slash_path(file.strip_prefix(scope).unwrap());
         groups.entry(scope).or_default().push(rel);
     }

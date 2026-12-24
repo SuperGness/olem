@@ -190,7 +190,7 @@ pub(crate) fn impact_followup_slice_requests(
     let mut internal = LineSites::default();
     let mut modules = LineSites::default();
     let edges = || resp.exact_edges.iter().chain(&resp.inferred_edges);
-    let links = || edges().filter(|e| e.source != olem_proto::EdgeSource::GitCoChange);
+    let links = || edges().filter(|e| !e.source.is_co_change());
     let definition = resp
         .analysis
         .as_ref()
@@ -1627,6 +1627,7 @@ mod tests {
             ),
         ];
         resp.co_changes = vec![olem_proto::CoChangeMatch {
+            source: olem_proto::EdgeSource::GitCoChange,
             target_file: "crates/core/src/settlement.rs".into(),
             co_file: "web/types/settlement.ts".into(),
             support: 3,
@@ -1932,6 +1933,7 @@ assertion `left == right` failed
         )];
         resp.affected_tests = vec!["tests/api_test.rs".into()];
         resp.co_changes = vec![olem_proto::CoChangeMatch {
+            source: olem_proto::EdgeSource::GitCoChange,
             target_file: "crates/core/src/settlement.rs".into(),
             co_file: "web/types/settlement.ts".into(),
             support: 6,
@@ -2167,6 +2169,7 @@ duration_ms: 5,
         }
         resp.affected_tests = vec!["tests/common.rs".into(), "tests/real.rs".into()];
         resp.co_changes.push(olem_proto::CoChangeMatch {
+            source: olem_proto::EdgeSource::GitCoChange,
             target_file: "examples/bench.rs".into(),
             co_file: "other.rs".into(),
             support: 5,

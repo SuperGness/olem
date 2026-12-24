@@ -41,7 +41,9 @@ pub(crate) fn impact_paths<'a>(
                 && !e.to_file.is_empty()
                 && !matches!(
                     e.source,
-                    EdgeSource::DynamicCandidate | EdgeSource::GitCoChange
+                    EdgeSource::DynamicCandidate
+                        | EdgeSource::GitCoChange
+                        | EdgeSource::SvnCoChange
                 )
         })
         .take(MAX_VISITS)

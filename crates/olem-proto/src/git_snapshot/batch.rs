@@ -1,6 +1,6 @@
 //! One lazily started `git cat-file --batch` per snapshot. Only the current
 //! bounded batch is in flight, even when several outline workers share a tree.
-use super::{GIT_TIMEOUT, GitFile, git_command, output_error};
+use super::{GIT_TIMEOUT, SnapshotFile, git_command, output_error};
 use crate::Lock;
 use crate::proc_exec::{JobQuotaLimits, ProcessTreeGuard, capture_pipe, configure_no_window_std};
 use anyhow::{Context, Result, bail, ensure};
@@ -30,7 +30,7 @@ impl Reader {
     pub(super) fn read(
         &self,
         root: &Path,
-        files: &[&GitFile],
+        files: &[&SnapshotFile],
         cancel: Option<&AtomicBool>,
     ) -> Result<Blobs> {
         let mut slot = self.0.lock();
@@ -138,7 +138,7 @@ impl Process {
 
     fn read(
         &mut self,
-        files: &[&GitFile],
+        files: &[&SnapshotFile],
         cancel: Option<&AtomicBool>,
         timeout: Duration,
     ) -> Result<Blobs> {

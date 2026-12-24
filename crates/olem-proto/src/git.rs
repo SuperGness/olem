@@ -1557,8 +1557,14 @@ fn path_id(path: &Path) -> String {
 /// Resolves the nearest worktree without a subprocess, including linked worktrees.
 pub fn discover_repo_fast(start: &Path) -> RepoIdentity {
     let start = normalize_canon_path(start);
-    if let Some(repo) = start.ancestors().find_map(git_worktree) {
-        return repo;
+    for dir in start.ancestors() {
+        if let Some(repo) = git_worktree(dir) {
+            return repo;
+        }
+        // A checkout inside a Git repository is an independent workspace.
+        if dir.join(".svn/wc.db").is_file() {
+            break;
+        }
     }
     let root = strip_workspace_plugin_dir(&start);
     let repo_id = path_id(root);
@@ -1668,46 +1674,25 @@ pub fn git_path_status(
 /// Seatbelt / Landlock that deny `$HOME` never hit `EPERM`), pathspecs are literal, no optional
 /// index locks are taken, and no console window is allocated on Windows.
 pub fn git_readonly(workdir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Option<Vec<u8>> {
-    read_git(workdir, args, stdin).ok()
+    try_git_readonly(workdir, args, stdin.map(<[u8]>::to_vec)).ok()
 }
 
-fn read_git(workdir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
-    use std::process::Stdio;
-    let mut cmd = git_command(workdir);
-    cmd.args(["-c", "safe.directory=*"])
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::proc_exec::configure_no_window_std(&mut cmd, false);
-    let mut child = cmd.spawn().context("start git")?;
-    std::thread::scope(|scope| {
-        let writer = stdin
-            .zip(child.stdin.take())
-            .map(|(input, mut pipe)| scope.spawn(move || pipe.write_all(input)));
-        let out = child.wait_with_output().context("read git output")?;
-        anyhow::ensure!(
-            out.status.success(),
-            "git {} failed ({}): {}",
-            args.first().unwrap_or(&""),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        if let Some(writer) = writer {
-            writer
-                .join()
-                .expect("git stdin writer panicked")
-                .context("write git input")?;
-        }
-        Ok(out.stdout)
-    })
+/// Use this for complete, machine-readable Git results. A timeout, non-zero exit
+/// or truncated stream is an error, never a partial file list.
+pub fn try_git_readonly(workdir: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let command = args.first().context("missing Git subcommand")?;
+    let started = std::time::Instant::now();
+    let out = crate::git_snapshot::run_local_git(workdir, args, stdin, 64 * 1024 * 1024)?;
+    anyhow::ensure!(
+        out.success && !out.timed_out && out.truncated_bytes == 0,
+        "stage=git_read git {command} exit={} timeout={} truncated_bytes={} elapsed_ms={}: {}",
+        out.exit_code,
+        out.timed_out,
+        out.truncated_bytes,
+        started.elapsed().as_millis(),
+        crate::git_snapshot::output_error(&out.stderr)
+    );
+    Ok(out.stdout)
 }
 
 fn read_offset_varint(input: &mut ByteReader<'_>) -> Option<usize> {
@@ -1785,7 +1770,7 @@ fn read_repo_index_paths(repo: &RepoIdentity) -> Result<Vec<Vec<u8>>> {
     {
         return Ok(paths);
     }
-    let out = read_git(&repo.worktree_root, &["ls-files", "-z"], None)?;
+    let out = try_git_readonly(&repo.worktree_root, &["ls-files", "-z"], None)?;
     Ok(out
         .split(|&b| b == 0)
         .filter(|p| !p.is_empty())
@@ -1793,14 +1778,22 @@ fn read_repo_index_paths(repo: &RepoIdentity) -> Result<Vec<Vec<u8>>> {
         .collect())
 }
 
-// Git reports paths relative to its worktree. A workspace can start below
-// the worktree root or contain several independent worktrees.
-fn visit_git_projects(
+enum Checkout<'a> {
+    Git(&'a RepoIdentity),
+    Svn,
+}
+
+// A workspace may start below a checkout or contain independent Git and SVN projects.
+fn visit_checkouts(
     root: &Path,
-    mut visit: impl FnMut(&RepoIdentity, &Path, &str) -> Result<()>,
+    include_svn: bool,
+    mut visit: impl FnMut(Checkout<'_>, &Path, &str) -> Result<()>,
 ) -> Result<()> {
+    if include_svn && crate::svn::working_copy_root(root).is_some() {
+        return visit(Checkout::Svn, root, "");
+    }
     if let Some(repo) = root.ancestors().find_map(git_worktree) {
-        return visit(&repo, root, "");
+        return visit(Checkout::Git(&repo), root, "");
     }
     if crate::has_any_vcs_marker(root) {
         return Ok(());
@@ -1809,19 +1802,42 @@ fn visit_git_projects(
         if vcs == Some(crate::VcsKind::Git) {
             let repo = git_worktree(&path)
                 .with_context(|| format!("stage=git_index invalid .git in {path:?}"))?;
-            visit(&repo, &path, &format!("{name}/"))?;
+            visit(Checkout::Git(&repo), &path, &format!("{name}/"))?;
+        } else if include_svn
+            && vcs == Some(crate::VcsKind::Svn)
+            && path.join(".svn/wc.db").is_file()
+        {
+            visit(Checkout::Svn, &path, &format!("{name}/"))?;
         }
         Ok(())
     })?;
     Ok(())
 }
 
+/// Only consult Git, even when a sibling project uses SVN.
 pub fn detect_git_changed_files(root: &Path) -> Result<Vec<String>> {
+    changed_files(root, false)
+}
+
+/// Local changes in Git and SVN projects, relative to `root`.
+pub fn detect_changed_files(root: &Path) -> Result<Vec<String>> {
+    changed_files(root, true)
+}
+
+fn changed_files(root: &Path, include_svn: bool) -> Result<Vec<String>> {
     let root = normalize_canon_path(root);
     let mut files = Vec::new();
-    visit_git_projects(&root, |repo, dir, _| {
+    visit_checkouts(&root, include_svn, |checkout, dir, mount| {
+        let Checkout::Git(repo) = checkout else {
+            files.extend(
+                crate::svn::changed_files(dir)?
+                    .into_iter()
+                    .map(|path| format!("{mount}{path}")),
+            );
+            return Ok(());
+        };
         // A rename counts as both a deletion and an addition.
-        let raw = read_git(
+        let raw = try_git_readonly(
             dir,
             &[
                 "status",
@@ -1848,11 +1864,41 @@ pub fn detect_git_changed_files(root: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-/// Complete tracked inputs for verification, including files excluded by ignore rules.
+/// Git index paths only, including nested Git worktrees.
 pub fn try_collect_git_tracked_rel_paths(root: &Path) -> Result<Vec<String>> {
+    collect_tracked_paths(root, false)
+}
+
+/// Tracked inputs for verification, including paths excluded by the directory walk.
+pub fn try_collect_tracked_rel_paths(root: &Path) -> Result<Vec<String>> {
+    collect_tracked_paths(root, true)
+}
+
+fn collect_tracked_paths(root: &Path, include_svn: bool) -> Result<Vec<String>> {
     let root = normalize_canon_path(root);
     let mut out = Vec::new();
-    visit_git_projects(&root, |repo, dir, mount| {
+    visit_checkouts(&root, include_svn, |checkout, dir, mount| {
+        let mut add = |mut rel: String| {
+            if rel.is_empty()
+                || rel.split('/').any(|seg| {
+                    seg == ".."
+                        || crate::is_vcs_metadata_dir_name(seg)
+                        || crate::is_olem_internal_dir_name(seg)
+                })
+            {
+                return;
+            }
+            rel.insert_str(0, mount);
+            if out.last() != Some(&rel) {
+                out.push(rel);
+            }
+        };
+        let Checkout::Git(repo) = checkout else {
+            let paths = crate::svn::tracked_paths(dir)
+                .with_context(|| format!("stage=svn_status root={dir:?}"))?;
+            paths.into_iter().for_each(add);
+            return Ok(());
+        };
         let sub =
             strip_prefix_platform(dir, &repo.worktree_root).context("project outside worktree")?;
         let mut prefix = slash_path(&sub);
@@ -1868,19 +1914,7 @@ pub fn try_collect_git_tracked_rel_paths(root: &Path) -> Result<Vec<String>> {
             let mut rel = String::from_utf8(path)
                 .with_context(|| format!("stage=git_index non-UTF-8 path in {:?}", repo.git_dir))?;
             rel.drain(..prefix.len());
-            if rel.is_empty()
-                || rel.split('/').any(|seg| {
-                    seg == ".."
-                        || crate::is_vcs_metadata_dir_name(seg)
-                        || crate::is_olem_internal_dir_name(seg)
-                })
-            {
-                continue;
-            }
-            rel.insert_str(0, mount);
-            if out.last() != Some(&rel) {
-                out.push(rel);
-            }
+            add(rel);
         }
         Ok(())
     })?;

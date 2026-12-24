@@ -487,6 +487,7 @@ fn recommendations_merge_evidence_and_count_hidden_tests_once() {
         co_changes: ["z.test.ts", "history.test.ts"]
             .into_iter()
             .map(|p| olem_proto::CoChangeMatch {
+                source: olem_proto::EdgeSource::GitCoChange,
                 target_file: "flow.ts".into(),
                 co_file: p.into(),
                 support: 3,

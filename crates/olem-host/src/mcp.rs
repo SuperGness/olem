@@ -556,7 +556,7 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
         return Err(fail_fast_err(
             "E_MISSING_QUERY_KIND",
             &format!(
-                "queries[{i}] requires explicit \"kind\" (lexical|regex|ast|files|git|outline|spill)"
+                "queries[{i}] requires explicit \"kind\" (lexical|regex|ast|files|git|svn|outline|spill)"
             ),
             r#"{"kind":"lexical","pattern":"foo"} or {"kind":"git","args":"status --short"}"#,
         ));
@@ -571,6 +571,7 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
             &["kind", "pattern", "lang", "path", "glob", "max_results"],
             r#"{"kind":"ast","pattern":"fn $N()","lang":"rust"}"#,
         ),
+        "svn" => (&["kind", "args"], r#"{"kind":"svn","args":"log -l 5"}"#),
         "git" => (
             &["kind", "args"],
             r#"{"kind":"git","args":"status --short"}"#,
@@ -595,18 +596,21 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
             ));
         }
     };
-    if kind == "git"
+    if matches!(kind, "git" | "svn")
         && let Some(field) = ["path", "paths"].into_iter().find(|k| obj.contains_key(*k))
     {
         anyhow::bail!(
-            "[E_UNKNOWN_FIELD] unknown field '{field}' in queries[{i}] (git) (allowed: {})\n\
+            "[E_UNKNOWN_FIELD] unknown field '{field}' in queries[{i}] ({kind}) (allowed: {})\n\
              Fix: Remove '{field}' and put relative paths in 'args' after '--'.\n\
              Example: {}",
             allowed.join(", "),
-            r#"{"kind":"git","args":"diff -- src/lib.rs"}"#
+            format_args!(r#"{{"kind":"{kind}","args":"diff -- src/lib.rs"}}"#)
         );
     }
     let example = match kind {
+        _ if obj.contains_key("svn_rev") => {
+            r#"Set svn_rev at the top level: {"svn_rev":"42","read_files":["src/lib.rs"]}"#
+        }
         _ if obj.contains_key("git_ref") => {
             r#"Set git_ref once at the top level: {"git_ref":"origin/main","queries":[{"kind":"lexical","pattern":"foo"}]}"#
         }
@@ -655,10 +659,10 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
         check_outline_paths(paths, &format!("queries[{i}].paths"))?;
         *outline_count += paths.len();
     }
-    if kind == "git" && !obj.contains_key("args") {
+    if matches!(kind, "git" | "svn") && !obj.contains_key("args") {
         return Err(fail_fast_err(
             "E_INVALID_QUERY",
-            &format!("queries[{i}] (git) requires 'args' starting with a read-only subcommand"),
+            &format!("queries[{i}] ({kind}) requires 'args' starting with a read-only subcommand"),
             ex,
         ));
     }
@@ -682,6 +686,7 @@ fn prepare_explore(args: &mut JsonObject) -> Result<()> {
         &[
             "queries",
             "git_ref",
+            "svn_rev",
             "outline_paths",
             "read_slices",
             "read_files",
@@ -954,7 +959,7 @@ fn next_mcp_session_id() -> String {
 
 /// Startup messages share the short hint. Only tools/list carries the full table.
 pub const EXPLORE_QUERY_HINT: &str =
-    "olem_explore (? optional). One path per search, paths[] for outline, args for git.";
+    "olem_explore (? optional). One path per search, paths[] for outline, args for git/svn.";
 
 const EXPLORE_DESCRIPTION: &str = "\
 Read f[:1-9|#Sym][?fresh|full]
@@ -963,6 +968,7 @@ ast pattern lang?
 files pattern?
 All 4 use path? glob? max_results?
 git args (log -- f)
+svn args
 outline paths[]
 spill spill_id query? offset? limit?";
 
@@ -983,15 +989,17 @@ pub fn tool_definitions_with_options(
     let strings = json!({ "type": "array", "items": string });
     let boolean = json!({ "type": "boolean" });
     let integer = json!({ "type": "integer" });
-    let scope = json!({ "type": "string", "enum": ["affected", "full"] });
+    // The enum already restricts values to strings, including in the shared verify schema.
+    let scope = json!({ "enum": ["affected", "full"] });
     let mut explore = json!({
         "git_ref": string,
+        "svn_rev": string,
         "queries": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["lexical", "regex", "ast", "files", "git", "outline", "spill"] },
+                    "kind": { "type": "string", "enum": ["lexical", "regex", "ast", "files", "git", "svn", "outline", "spill"] },
                     "pattern": string,
                     "path": string,
                     "glob": string,
@@ -1028,14 +1036,14 @@ pub fn tool_definitions_with_options(
     } else {
         let mut fields = json!({ "target": string, "replacement": string, "replace_all": boolean });
         let hint = if five_tools && dynamic_root {
-            "blocks start_line,end_line+rev"
+            "start_line,end_line+rev"
         } else {
             fields["start_line"] = integer.clone();
             fields["end_line"] = integer.clone();
             if !five_tools || !sidecar_active {
                 block["required"] = json!(["replacement"]);
             }
-            "blocks use target or lines+rev"
+            "blocks target/lines+rev"
         };
         block["properties"] = fields;
         hint
@@ -1072,7 +1080,7 @@ pub fn tool_definitions_with_options(
         ),
         McpToolDef::new(
             "olem_verify",
-            "mutate=mutation tests",
+            "mutation tests",
             json!({
                 "type": "object",
                 "properties": {
@@ -1995,6 +2003,14 @@ fn write_explore_item_text<W: fmt::Write + ?Sized>(
                 out.write_str(". Narrow with path/glob or a more specific pattern.]")?;
             }
         }
+        ExploreResultItem::Svn {
+            query_index,
+            args,
+            output,
+        } => {
+            writeln!(out, "=== SVN [q#{query_index} svn {args}] ===")?;
+            out.write_str(output)?;
+        }
         ExploreResultItem::Git {
             query_index,
             args,
@@ -2551,13 +2567,17 @@ pub(crate) fn redacted_section<'a>(
         .as_deref()
         .map(Cow::Borrowed)
         .or_else(|| {
-            let root = root.filter(|_| resp.git_commit.is_none());
+            let root = root.filter(|_| resp.snapshot_id().is_none());
             format_redacted_paths_section(&resp.redacted_paths, root).map(Cow::Owned)
         })
 }
 
 pub(crate) fn snapshot_header(commit: &str) -> String {
-    format!("[Git snapshot, read-only, git_ref={commit}]\n\n")
+    if commit.starts_with('r') {
+        format!("[SVN snapshot, read-only, svn_rev={commit}]\n\n")
+    } else {
+        format!("[Git snapshot, read-only, git_ref={commit}]\n\n")
+    }
 }
 
 pub(crate) fn explore_problem_header(resp: &ExploreResponse) -> Option<String> {
@@ -2572,7 +2592,7 @@ fn write_explore_response(
     resp: &ExploreResponse,
     root: Option<&Path>,
 ) -> fmt::Result {
-    if let Some(commit) = &resp.git_commit {
+    if let Some(commit) = resp.snapshot_id() {
         out.write_str(&snapshot_header(commit))?;
     }
     if let Some(header) = explore_problem_header(resp) {
@@ -3204,7 +3224,7 @@ fn render_impact_u_shaped_capped_with_delivered(
             .iter()
             .chain(&resp.inferred_edges)
             .chain(&resp.dynamic_candidates)
-            .filter(|e| e.source != olem_proto::EdgeSource::GitCoChange)
+            .filter(|e| !e.source.is_co_change())
     };
     let mut hop2_targets = HashSet::new();
     for e in edges().filter(|e| is_hop2_detail(&e.detail)) {
@@ -3302,7 +3322,11 @@ fn render_impact_u_shaped_capped_with_delivered(
                 );
                 if show_examples {
                     for ex in &c.examples {
-                        entry.push_str(&format!("\n      e.g. {} {}", ex.commit, ex.subject));
+                        entry.push_str(&format!(
+                            "\n      e.g. {} {}",
+                            ex.commit,
+                            redact_secrets(&ex.subject).0
+                        ));
                         for l in &ex.lines {
                             entry.push_str(&format!("\n        {}", redact_secrets(l).0));
                         }
@@ -3316,8 +3340,21 @@ fn render_impact_u_shaped_capped_with_delivered(
             .map(|c| c.total_target_commits)
             .max()
             .unwrap_or(0);
+        let vcs = if dedup
+            .iter()
+            .all(|c| c.source == olem_proto::EdgeSource::GitCoChange)
+        {
+            "Git"
+        } else if dedup
+            .iter()
+            .all(|c| c.source == olem_proto::EdgeSource::SvnCoChange)
+        {
+            "SVN"
+        } else {
+            "Git/SVN"
+        };
         out.push(format!(
-            "=== Git Co-Changes ({}) — historically modified together across {} target commits; verify schema/type coupling before co-editing (skip git log/show) ===\n{}",
+            "=== {vcs} Co-Changes ({}) — historically modified together across {} target commits; verify schema/type coupling before co-editing ===\n{}",
             lines.len(),
             scanned,
             lines.join("\n")
@@ -3360,9 +3397,9 @@ fn render_impact_u_shaped_capped_with_delivered(
     if !resp.inferred_edges.is_empty() {
         let lines = format_grouped_semantic_edges(
             "inferred",
-            resp.inferred_edges.iter().filter(|e| {
-                resp.co_changes.is_empty() || e.source != olem_proto::EdgeSource::GitCoChange
-            }),
+            resp.inferred_edges
+                .iter()
+                .filter(|e| resp.co_changes.is_empty() || !e.source.is_co_change()),
             &hop2_targets,
             cap,
         );
@@ -3438,7 +3475,7 @@ fn render_impact_u_shaped_capped_with_delivered(
     out.finish(resp, cap)
 }
 
-const IMPACT_SACRIFICE_ORDER: [&str; 9] = [
+const IMPACT_SACRIFICE_ORDER: [&str; 11] = [
     "=== Suggested Checks",
     "=== Associated Tests",
     "=== Slice ",
@@ -3447,6 +3484,8 @@ const IMPACT_SACRIFICE_ORDER: [&str; 9] = [
     "=== Dynamic Candidates",
     "=== Exact Edges",
     "=== Git Co-Changes",
+    "=== SVN Co-Changes",
+    "=== Git/SVN Co-Changes",
     "=== Call Paths",
 ];
 
@@ -5144,6 +5183,7 @@ impl OlemMcpServer {
         };
         let identity = self.call_identity(meta.unwrap_or(&Value::Null));
         let reads_snapshot = args_val.get("git_ref").is_some_and(Value::is_string)
+            || args_val.get("svn_rev").is_some_and(|v| !v.is_null())
             || args_val
                 .get("queries")
                 .and_then(Value::as_array)
@@ -5428,6 +5468,7 @@ mod tests {
             assert!(explore.description.contains("[:1-9|#Sym][?fresh|full]"));
             let props = &explore.input_schema["properties"];
             assert_eq!(props["git_ref"]["type"], "string");
+            assert_eq!(props["svn_rev"]["type"], "string");
             let fields = &props["queries"]["items"]["properties"];
             assert_eq!(fields["path"]["type"], "string");
             assert_eq!(
@@ -7118,6 +7159,7 @@ export function outer(c:any){dynamic(c);}"#,
             );
             if i < 23 {
                 resp.co_changes.push(olem_proto::CoChangeMatch {
+                    source: olem_proto::EdgeSource::GitCoChange,
                     target_file: "errors.py".into(),
                     co_file: format!("related_{i}.py"),
                     support: 4,
@@ -7809,6 +7851,7 @@ export function outer(c:any){dynamic(c);}"#,
 
         let mut resp = ImpactResponse {
             co_changes: vec![olem_proto::CoChangeMatch {
+                source: olem_proto::EdgeSource::GitCoChange,
                 target_file: "src/settlement.rs".into(),
                 co_file: "web/dto.ts".into(),
                 support: 4,
@@ -7992,6 +8035,7 @@ export function outer(c:any){dynamic(c);}"#,
                 "hop1",
             )],
             co_changes: vec![olem_proto::CoChangeMatch {
+                source: olem_proto::EdgeSource::GitCoChange,
                 target_file: "crates/core/src/settlement.rs".into(),
                 co_file: "migrations/002.sql".into(),
                 support: 6,

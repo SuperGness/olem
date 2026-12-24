@@ -1,5 +1,5 @@
 use super::*;
-use crate::git_snapshot::GitSnapshot;
+use crate::git_snapshot::SourceSnapshot;
 
 #[test]
 fn one_process_handles_many_batches_and_is_reaped_on_drop() {
@@ -20,13 +20,16 @@ fn one_process_handles_many_batches_and_is_reaped_on_drop() {
         "-qm",
         "sample",
     ]);
-    let tree = GitSnapshot::open(root, "HEAD").unwrap();
-    assert!(tree.reader.0.lock().is_none());
+    let tree = SourceSnapshot::open(root, "HEAD").unwrap();
+    let crate::git_snapshot::Backend::Git(reader) = &tree.backend else {
+        unreachable!()
+    };
+    assert!(reader.0.lock().is_none());
     assert!(tree.read("sample", 1).is_err());
-    assert!(tree.reader.0.lock().is_none());
+    assert!(reader.0.lock().is_none());
     let first = tree.read("sample", sample.len()).unwrap();
     assert_eq!(first, sample);
-    let pid = tree.reader.0.lock().as_ref().unwrap().child.id();
+    let pid = reader.0.lock().as_ref().unwrap().child.id();
     // More input than a pipe can hold, with a much larger response.
     let paths = ["empty", "sample"].repeat(1024);
     let blobs = tree.read_batch(&paths, sample.len()).unwrap();
@@ -37,7 +40,7 @@ fn one_process_handles_many_batches_and_is_reaped_on_drop() {
             .all(|pair| pair[0].is_empty() && pair[1] == sample)
     );
     assert_eq!(tree.read("sample", sample.len()).unwrap(), sample);
-    assert_eq!(tree.reader.0.lock().as_ref().unwrap().child.id(), pid);
+    assert_eq!(reader.0.lock().as_ref().unwrap().child.id(), pid);
     drop(tree);
     assert!(!crate::is_pid_alive(pid));
 }
@@ -68,7 +71,7 @@ fn frames_require_the_requested_oid_size_and_separator() {
 #[cfg(unix)]
 #[test]
 fn interrupted_batches_reap_the_child_and_discard_the_protocol_state() {
-    let file = GitFile {
+    let file = SnapshotFile {
         oid: "a".repeat(40),
         size: 1,
         sensitive: false,

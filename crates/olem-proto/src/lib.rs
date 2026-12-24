@@ -24,11 +24,13 @@ pub mod proc_exec;
 pub mod protobuf;
 pub mod protocol;
 pub mod query_args;
+pub mod redact;
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
 pub mod segmented_csr;
 pub mod sensitive;
 pub mod subrepo;
+pub mod svn;
 pub mod sync_id;
 #[cfg(test)]
 #[path = "../../test-support/git.rs"]

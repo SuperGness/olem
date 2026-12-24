@@ -267,8 +267,8 @@ pub fn normalize_query(obj: &mut Object, source: QuerySource) {
                 obj.insert("paths".into(), paths);
             }
         }
-        "git" | "outline" => {
-            if kind == "git" {
+        "git" | "svn" | "outline" => {
+            if matches!(kind, "git" | "svn") {
                 for alias in ["query", "pattern", "cmd", "command"] {
                     take_alias(obj, "args", alias);
                 }
@@ -618,6 +618,7 @@ pub fn read_range(path: &str, start: usize, end: usize) -> String {
 
 pub fn read_request(commit: Option<&str>, ranges: &[String]) -> String {
     match commit {
+        Some(id) if id.starts_with('r') => json!({"svn_rev":id, "read_files":ranges}).to_string(),
         Some(id) => json!({"git_ref":id, "read_files":ranges}).to_string(),
         None => format!("read_files={}", serde_json::to_string(ranges).unwrap()),
     }
@@ -698,13 +699,19 @@ impl ExploreRequest {
             "too many queries ({}): max supported per request is {MAX_EXPLORE_QUERIES}",
             self.queries.len()
         );
-        if self.git_ref.is_some() {
+        anyhow::ensure!(
+            self.git_ref.is_none() || self.svn_rev.is_none(),
+            "git_ref and svn_rev are mutually exclusive"
+        );
+        if self.git_ref.is_some() || self.svn_rev.is_some() {
             anyhow::ensure!(
-                !self
-                    .queries
-                    .iter()
-                    .any(|q| matches!(q, ExploreQuery::Git { .. } | ExploreQuery::Spill { .. })),
-                "git_ref selects source files only. Run git or spill queries in a separate request without git_ref"
+                !self.queries.iter().any(|q| matches!(
+                    q,
+                    ExploreQuery::Git { .. }
+                        | ExploreQuery::Svn { .. }
+                        | ExploreQuery::Spill { .. }
+                )),
+                "git_ref and svn_rev select source files only. Run git, svn or spill queries in a separate request without git_ref or svn_rev"
             );
         }
         let nested = self.queries.iter().filter_map(|q| match q {

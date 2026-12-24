@@ -1,11 +1,11 @@
 use anyhow::{Context as AnyhowContext, Result};
 use olem_graph::{
-    ImpactInput, analyze_impact, backward_slice, compute_cochanges, index_cpp_worktree,
+    ImpactInput, analyze_impact, backward_slice, index_cpp_worktree,
     index_external_scip_with_freshness, index_gdscript_worktree, index_go_worktree,
     index_java_worktree, index_php_worktree, index_python_worktree, index_rust_worktree,
     index_typescript_worktree, is_sensitive_path, search::execute_explore_cancellable,
 };
-use olem_proto::git_snapshot::{GitSnapshot, normalize_path};
+use olem_proto::git_snapshot::{SourceSnapshot, normalize_path};
 use olem_proto::query_args::{
     QuerySource, ROOT_ALIASES, append_git_args, apply_outer_path, normalize_impact_args,
     normalize_query, normalize_slice_aliases, prepare_queries, take_alias,
@@ -102,7 +102,7 @@ fn normalize_sandbox_slice_obj(obj: &mut serde_json::Map<String, serde_json::Val
     normalize_slice_aliases(obj);
 }
 
-const EXPLORE_USAGE_HINT: &str = "Usage: olem.explore(\"pat\" | {pattern, path?, kind?} | {git_ref?, queries?, read_files?, outline_paths?}); SDK: search, explore, read, outline, slice, astSearch, callers, cochange, querySpill";
+const EXPLORE_USAGE_HINT: &str = "Usage: olem.explore(\"pat\" | {pattern, path?, kind?} | {git_ref?, svn_rev?, queries?, read_files?, outline_paths?}); SDK: search, explore, read, outline, slice, astSearch, callers, cochange, querySpill";
 
 fn normalize_sandbox_explore_value(val: &mut serde_json::Value) -> Result<()> {
     use serde_json::{Value, json};
@@ -153,8 +153,10 @@ fn normalize_sandbox_explore_value(val: &mut serde_json::Value) -> Result<()> {
     .any(|k| args.contains_key(*k));
     if !has_request_envelope_key && has_single_query_key {
         let mut single = std::mem::take(args);
-        if let Some(reference) = single.remove("git_ref") {
-            args.insert("git_ref".into(), reference);
+        for key in ["git_ref", "svn_rev"] {
+            if let Some(reference) = single.remove(key) {
+                args.insert(key.into(), reference);
+            }
         }
         args.insert("queries".into(), Value::Array(vec![Value::Object(single)]));
     }
@@ -335,7 +337,7 @@ struct SdkBridge {
 fn read_local_slice(
     root: &std::path::Path,
     req: &olem_proto::SliceRequest,
-    snapshot: Option<&GitSnapshot>,
+    snapshot: Option<&SourceSnapshot>,
 ) -> Result<Option<olem_proto::FileSliceResult>> {
     let rel = &req.path;
     let (path, bytes) = if let Some(tree) = snapshot {
@@ -509,8 +511,7 @@ impl SdkBridge {
             }
         }
         let snapshot = req
-            .git_ref
-            .as_deref()
+            .snapshot_ref()
             .map(|reference| {
                 let paths = olem_proto::git_snapshot::request_paths(
                     &req.queries,
@@ -519,7 +520,7 @@ impl SdkBridge {
                         .map(|s| s.path.as_str())
                         .chain(req.checked_outline_paths()?.map(String::as_str)),
                 );
-                GitSnapshot::open_paths(&self.worktree_root, reference, &paths)
+                SourceSnapshot::open_ref(&self.worktree_root, reference, &paths)
             })
             .transpose()?;
         let mut resp = match &snapshot {
@@ -604,8 +605,7 @@ impl SdkBridge {
                     .push(olem_proto::ExploreResultItem::Slices { slices: results });
             }
             if !remaining.is_empty() {
-                let request =
-                    olem_proto::query_args::read_request(resp.git_commit.as_deref(), &remaining);
+                let request = olem_proto::query_args::read_request(resp.snapshot_id(), &remaining);
                 resp.results.push(olem_proto::ExploreResultItem::Note {
                     text: format!("[continue with {request}]"),
                 });
@@ -992,7 +992,43 @@ impl SdkBridge {
         } else {
             serde_json::from_value(val)?
         };
-        let matches = compute_cochanges(&self.worktree_root, &paths)?;
+        // The worker has no network access or permission to write the daemon's cache.
+        let (mut matches, notices) = if self.daemon_socket.is_some() {
+            let request = ImpactRequest {
+                worktree_root: Some(self.worktree_root.clone()),
+                paths,
+                cochange_only: true,
+                ..Default::default()
+            };
+            match self.send_daemon(&DaemonRequest::Impact(request))? {
+                DaemonResponse::Impact(resp) => (resp.co_changes, resp.warnings),
+                DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            }
+        } else {
+            let mut notices = Vec::new();
+            let pairs = olem_graph::cochange::compute_cochanges_with_warnings(
+                &self.worktree_root,
+                &paths,
+                &mut notices,
+            )?;
+            (pairs, notices)
+        };
+        let mut warnings = self.warnings.lock();
+        for notice in notices {
+            if warnings.len() == MAX_WARNINGS {
+                break;
+            }
+            let mut safe = olem_firewall::redact_secrets(&notice).0;
+            safe.truncate(safe.floor_char_boundary(MAX_WARNING_BYTES));
+            warnings.push(safe);
+        }
+        for example in matches.iter_mut().flat_map(|m| &mut m.examples) {
+            example.subject = olem_firewall::redact_secrets(&example.subject).0;
+            example.lines = olem_firewall::redact_line_texts(
+                &example.lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+        }
         Ok(serde_json::to_string(&matches)?)
     }
 

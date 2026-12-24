@@ -9,7 +9,7 @@ use olem_graph::outline::{
 };
 use olem_graph::parse_tree;
 use olem_proto::MAX_EXPLORE_FILE_BYTES;
-use olem_proto::git_snapshot::{GitSnapshot, normalize_path};
+use olem_proto::git_snapshot::{SourceSnapshot, normalize_path};
 use std::io::Read;
 
 const MAX_EXPLORE_DOCUMENT_BYTES: usize = 128 * 1024 * 1024;
@@ -260,7 +260,7 @@ impl Drop for ActiveScan<'_> {
 
 pub(super) struct ExploreDocuments {
     pub(super) root: PathBuf,
-    snapshot: Option<GitSnapshot>,
+    snapshot: Option<SourceSnapshot>,
     cancel: Option<Arc<AtomicBool>>,
     scan_cancel: Arc<AtomicBool>,
     deadline: Instant,
@@ -1665,7 +1665,9 @@ impl OlemEngine {
             ordered.sort_by_key(|(index, _)| *index);
         }
         documents.check_cancelled()?;
-        response.git_commit = documents.commit().map(str::to_owned);
+        if let Some(tree) = &documents.snapshot {
+            tree.set_revision(&mut response);
+        }
         response.results = ordered.into_iter().map(|(_, item)| item).collect();
         Ok(response)
     }

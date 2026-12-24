@@ -18,7 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::cochange::compute_cochanges;
+use crate::cochange::compute_cochanges_with_warnings;
 use crate::search::{WalkedFileEntry, collect_walk_files_cached, try_load_search_text};
 use crate::semantic_rust::{diff_exported_signatures_matching, test_targets};
 use crate::slice::backward_slice;
@@ -483,13 +483,14 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
 
     // Historical pairs include targets and direct callers, not second-hop files.
     let cochange_targets: Vec<_> = files.into_iter().map(str::to_owned).collect();
-    response.co_changes = compute_cochanges(worktree_root, &cochange_targets)?;
+    response.co_changes =
+        compute_cochanges_with_warnings(worktree_root, &cochange_targets, &mut response.warnings)?;
     for cc in &response.co_changes {
         response.inferred_edges.push(SemanticEdge::new(
             (cc.co_file.clone(), format!("co_change({})", cc.co_file), 1),
             (cc.target_file.clone(), cc.target_file.clone(), 1),
             EdgeKind::References,
-            EdgeSource::GitCoChange,
+            cc.source,
             format!(
                 "support={}/{}, confidence={:.2}",
                 cc.support, cc.total_target_commits, cc.confidence
@@ -531,7 +532,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     }
     let mut touched: BTreeSet<_> = cochange_targets.into_iter().collect();
     for edge in response.exact_edges.iter().chain(&response.inferred_edges) {
-        if edge.source != EdgeSource::GitCoChange && !touched.contains(&edge.from_file) {
+        if !edge.source.is_co_change() && !touched.contains(&edge.from_file) {
             // Materialized CSR file names are already normalized.
             touched.insert(edge.from_file.clone());
         }

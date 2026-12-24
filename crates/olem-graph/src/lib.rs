@@ -29,6 +29,7 @@ pub mod semantic_python;
 pub mod semantic_rust;
 pub mod semantic_ts;
 pub mod slice;
+mod svn_history;
 pub mod trigram;
 pub mod warpgrep;
 

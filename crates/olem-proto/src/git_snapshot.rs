@@ -1,6 +1,11 @@
 mod batch;
+mod svn;
 mod tree;
 pub use tree::request_paths;
+
+// Keep the public Git snapshot names shipped in v0.1.17.
+pub use SnapshotFile as GitFile;
+pub use SourceSnapshot as GitSnapshot;
 
 use std::path::{Component, Path};
 use std::sync::{Arc, OnceLock};
@@ -14,7 +19,7 @@ const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BATCH_FILES: usize = 4096;
 
 #[derive(Clone, Debug)]
-pub struct GitFile {
+pub struct SnapshotFile {
     pub path: String,
     pub size: u64,
     pub sensitive: bool,
@@ -22,13 +27,33 @@ pub struct GitFile {
 }
 
 #[derive(Clone, Debug)]
-pub struct GitSnapshot {
+pub struct SourceSnapshot {
     root: std::path::PathBuf,
     commit: String,
-    entries: Arc<[GitFile]>,
+    entries: Arc<[SnapshotFile]>,
     scoped: bool,
-    complete: OnceLock<Arc<[GitFile]>>,
-    reader: Arc<batch::Reader>,
+    complete: OnceLock<Arc<[SnapshotFile]>>,
+    backend: Backend,
+}
+
+#[derive(Clone, Debug)]
+enum Backend {
+    Git(Arc<batch::Reader>),
+    Svn(Arc<svn::Tree>),
+}
+
+pub enum SnapshotRef {
+    Git(String),
+    Svn(String),
+}
+
+impl crate::ExploreRequest {
+    pub fn snapshot_ref(&self) -> Option<SnapshotRef> {
+        self.git_ref
+            .clone()
+            .map(SnapshotRef::Git)
+            .or_else(|| self.svn_rev.clone().map(SnapshotRef::Svn))
+    }
 }
 
 /// Normalize a user supplied repository path into Git's slash separated form.
@@ -54,7 +79,32 @@ pub fn normalize_path(path: &str) -> anyhow::Result<String> {
     Ok(parts.join("/"))
 }
 
-impl GitSnapshot {
+impl SourceSnapshot {
+    pub fn open_ref(root: &Path, reference: SnapshotRef, paths: &[String]) -> anyhow::Result<Self> {
+        match reference {
+            SnapshotRef::Git(value) => Self::open_paths(root, &value, paths),
+            SnapshotRef::Svn(value) => {
+                let tree = svn::Tree::open(root, &value)?;
+                let paths = tree::compact_paths(paths)?;
+                Ok(Self {
+                    root: root.to_owned(),
+                    commit: format!("r{}", tree.revision),
+                    entries: tree.list(root, &paths)?,
+                    scoped: !paths.is_empty(),
+                    complete: OnceLock::new(),
+                    backend: Backend::Svn(Arc::new(tree)),
+                })
+            }
+        }
+    }
+
+    pub fn set_revision(&self, response: &mut crate::ExploreResponse) {
+        match &self.backend {
+            Backend::Git(_) => response.git_commit = Some(self.commit.clone()),
+            Backend::Svn(_) => response.svn_rev = Some(self.commit.clone()),
+        }
+    }
+
     /// Open a read-only snapshot of the commit selected by a local revision.
     /// The requested revision is resolved once and all later reads use its full object IDs.
     pub fn open(root: &Path, reference: &str) -> anyhow::Result<Self> {
@@ -66,21 +116,27 @@ impl GitSnapshot {
     pub fn open_paths(root: &Path, reference: &str, paths: &[String]) -> anyhow::Result<Self> {
         let commit = resolve_revision(root, reference)?;
         let paths = tree::compact_paths(paths)?;
-        let entries = tree::load(root, &commit, &paths)?;
+        let entries = tree::load(root, &commit, &paths, || {
+            Self::list_files(root, &commit, &paths)
+        })?;
         Ok(Self {
             root: root.to_owned(),
             commit,
             entries,
             scoped: !paths.is_empty(),
             complete: OnceLock::new(),
-            reader: Arc::default(),
+            backend: Backend::Git(Arc::default()),
         })
     }
 
-    fn list_files(root: &Path, commit: &str, paths: &[String]) -> anyhow::Result<Vec<GitFile>> {
+    fn list_files(
+        root: &Path,
+        commit: &str,
+        paths: &[String],
+    ) -> anyhow::Result<Vec<SnapshotFile>> {
         let mut args = vec!["ls-tree", "-rzl", "--full-tree", commit, "--"];
         args.extend(paths.iter().map(String::as_str));
-        let tree = run_git(root, &args, MAX_TREE_OUTPUT)?;
+        let tree = run_local_git(root, &args, None, MAX_TREE_OUTPUT)?;
         ensure!(
             tree.truncated_bytes == 0,
             "git tree listing exceeded the output limit"
@@ -123,7 +179,7 @@ impl GitSnapshot {
                 .context("git returned an invalid blob size")?;
             let normalized = normalize_path(path)?;
             ensure!(!normalized.is_empty(), "git returned an empty file path");
-            entries.push(GitFile {
+            entries.push(SnapshotFile {
                 sensitive: is_sensitive_git_path(&normalized),
                 path: normalized,
                 size,
@@ -143,7 +199,7 @@ impl GitSnapshot {
         &self.commit
     }
 
-    pub fn entries(&self) -> &[GitFile] {
+    pub fn entries(&self) -> &[SnapshotFile] {
         self.complete.get().unwrap_or(&self.entries)
     }
 
@@ -151,17 +207,22 @@ impl GitSnapshot {
     /// originally pinned commit even if the branch has moved in the meantime.
     pub fn ensure_complete(&self) -> anyhow::Result<()> {
         if self.scoped && self.complete.get().is_none() {
-            let files = tree::load(&self.root, &self.commit, &[])?;
+            let files = match &self.backend {
+                Backend::Git(_) => tree::load(&self.root, &self.commit, &[], || {
+                    Self::list_files(&self.root, &self.commit, &[])
+                })?,
+                Backend::Svn(tree) => tree.list(&self.root, &[])?,
+            };
             let _ = self.complete.set(files);
         }
         Ok(())
     }
 
-    pub fn under(&self, path: &str) -> &[GitFile] {
+    pub fn under(&self, path: &str) -> &[SnapshotFile] {
         tree::under(self.entries(), path)
     }
 
-    pub fn file(&self, rel: &str) -> Option<&GitFile> {
+    pub fn file(&self, rel: &str) -> Option<&SnapshotFile> {
         let entries = self.entries();
         entries
             .binary_search_by(|entry| entry.path.as_str().cmp(rel))
@@ -181,17 +242,17 @@ impl GitSnapshot {
             .is_some_and(|entry| entry.path.starts_with(&prefix))
     }
 
-    fn readable_file(&self, rel: &str, max_bytes: usize) -> anyhow::Result<&GitFile> {
+    fn readable_file(&self, rel: &str, max_bytes: usize) -> anyhow::Result<&SnapshotFile> {
         let file = self
             .file(rel)
-            .with_context(|| format!("file is not present in this Git snapshot: {rel}"))?;
+            .with_context(|| format!("file is not present in this snapshot: {rel}"))?;
         ensure!(
             !file.sensitive,
-            "refusing to read sensitive Git path: {rel}"
+            "refusing to read sensitive repository path: {rel}"
         );
         ensure!(
             file.size <= max_bytes as u64,
-            "Git blob exceeds the per-file byte limit: {rel}"
+            "Snapshot file exceeds the per-file byte limit: {rel}"
         );
         Ok(file)
     }
@@ -223,7 +284,7 @@ impl GitSnapshot {
         }
         ensure!(
             paths.len() <= MAX_BATCH_FILES,
-            "Git batch contains too many files"
+            "Snapshot batch contains too many files"
         );
         let mut requested = Vec::with_capacity(paths.len());
         let mut total = 0usize;
@@ -232,15 +293,18 @@ impl GitSnapshot {
             let size = file.size as usize;
             total = total
                 .checked_add(size)
-                .context("Git batch byte count overflow")?;
+                .context("Snapshot batch byte count overflow")?;
             ensure!(
                 total <= MAX_BATCH_BYTES,
-                "Git batch exceeds the memory limit"
+                "Snapshot batch exceeds the memory limit"
             );
             requested.push(file);
         }
 
-        let result = self.reader.read(&self.root, &requested, cancel)?;
+        let result = match &self.backend {
+            Backend::Git(reader) => reader.read(&self.root, &requested, cancel)?,
+            Backend::Svn(tree) => tree.read(&self.root, &requested, cancel)?,
+        };
         crate::record_disk_read(total as u64);
         Ok(result)
     }
@@ -249,7 +313,7 @@ impl GitSnapshot {
 fn resolve_revision(root: &Path, reference: &str) -> anyhow::Result<String> {
     validate_revision_input(reference)?;
     let expression = format!("{reference}^{{commit}}");
-    let output = run_git(
+    let output = run_local_git(
         root,
         &[
             "-c",
@@ -259,6 +323,7 @@ fn resolve_revision(root: &Path, reference: &str) -> anyhow::Result<String> {
             "--end-of-options",
             &expression,
         ],
+        None,
         4096,
     )?;
     ensure!(
@@ -319,17 +384,19 @@ fn git_command(root: &Path, args: &[&str]) -> std::process::Command {
     command
 }
 
-fn run_git(
+pub(crate) fn run_local_git(
     root: &Path,
     args: &[&str],
+    stdin: Option<Vec<u8>>,
     max_output: usize,
 ) -> anyhow::Result<crate::proc_exec::BoundedOutput> {
-    crate::proc_exec::run_bounded(&mut git_command(root, args), GIT_TIMEOUT, max_output, None)
+    crate::proc_exec::run_bounded(&mut git_command(root, args), GIT_TIMEOUT, max_output, stdin)
         .with_context(|| format!("run git {}", args.first().copied().unwrap_or("command")))
 }
 
-fn output_error(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
+pub(crate) fn output_error(stderr: &[u8]) -> String {
+    crate::redact::redact_secrets_cow(&String::from_utf8_lossy(stderr))
+        .0
         .trim()
         .chars()
         .take(2048)
@@ -354,7 +421,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::{GitSnapshot, is_sensitive_git_path, normalize_path};
+    use super::{SourceSnapshot, is_sensitive_git_path, normalize_path};
 
     fn git(root: &Path, args: &[&str]) {
         assert!(
@@ -410,18 +477,15 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("README.md", root.join("link-to-readme")).unwrap();
         commit_all(root, "initial");
-        let first = GitSnapshot::open(root, "HEAD").unwrap();
+        let first = super::GitSnapshot::open(root, "HEAD").unwrap();
         let first_commit = first.commit().to_owned();
         fs::write(root.join("README.md"), b"working tree changed\n").unwrap();
         fs::write(root.join("src/目录/file with spaces.rs"), b"new content\n").unwrap();
-        let snapshot = GitSnapshot::open(root, &format!("{}~0", "HEAD")).unwrap();
+        let snapshot = SourceSnapshot::open(root, &format!("{}~0", "HEAD")).unwrap();
 
         assert_eq!(snapshot.commit(), first_commit);
-        let paths: Vec<_> = snapshot
-            .entries()
-            .iter()
-            .map(|entry| entry.path.as_str())
-            .collect();
+        let entries: &[super::GitFile] = snapshot.entries();
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
         assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(snapshot.file("link-to-readme").is_none());
         assert!(snapshot.is_dir("src"));
@@ -458,10 +522,10 @@ mod tests {
         fs::write(root.join("src-old"), "other").unwrap();
         commit_all(root, "initial");
         let paths = ["src/a[1].rs".to_owned()];
-        let part = GitSnapshot::open_paths(root, "HEAD", &paths).unwrap();
+        let part = SourceSnapshot::open_paths(root, "HEAD", &paths).unwrap();
         assert_eq!(part.entries().len(), 1);
         assert_eq!(part.entries()[0].path, paths[0]);
-        let same = GitSnapshot::open_paths(root, part.commit(), &paths).unwrap();
+        let same = SourceSnapshot::open_paths(root, part.commit(), &paths).unwrap();
         assert!(std::sync::Arc::ptr_eq(&part.entries, &same.entries));
         fs::write(root.join("src/a[1].rs"), "changed").unwrap();
         fs::write(root.join("new.txt"), "new").unwrap();
@@ -471,10 +535,11 @@ mod tests {
         assert_eq!(part.under("src").len(), 2);
         assert_eq!(part.read(&paths[0], 1024).unwrap(), b"first");
         assert_eq!(same.entries().len(), 1);
-        let newer = GitSnapshot::open_paths(root, "HEAD", &paths).unwrap();
+        let newer = SourceSnapshot::open_paths(root, "HEAD", &paths).unwrap();
         assert_eq!(newer.read(&paths[0], 1024).unwrap(), b"changed");
-        let sub = GitSnapshot::open_paths(root, part.commit(), &["src".into(), paths[0].clone()])
-            .unwrap();
+        let sub =
+            SourceSnapshot::open_paths(root, part.commit(), &["src".into(), paths[0].clone()])
+                .unwrap();
         assert_eq!(sub.entries().len(), 2);
         assert!(sub.file("src-old").is_none());
     }
@@ -485,22 +550,37 @@ mod tests {
         let root = temp.path();
         fs::write(root.join("tracked.txt"), b"one").unwrap();
         commit_all(root, "one");
-        let initial = GitSnapshot::open(root, "HEAD").unwrap().commit().to_owned();
+        let initial = SourceSnapshot::open(root, "HEAD")
+            .unwrap()
+            .commit()
+            .to_owned();
         git(root, &["tag", "v1"]);
         git(root, &["branch", "stable"]);
         fs::write(root.join("tracked.txt"), b"two").unwrap();
         commit_all(root, "two");
 
-        assert_eq!(GitSnapshot::open(root, "v1").unwrap().commit(), initial);
-        assert_eq!(GitSnapshot::open(root, "stable").unwrap().commit(), initial);
-        assert_eq!(GitSnapshot::open(root, "HEAD~1").unwrap().commit(), initial);
-        assert!(GitSnapshot::open(root, "missing-branch").is_err());
-        assert!(GitSnapshot::open(root, "HEAD:tracked.txt").is_err());
-        assert!(GitSnapshot::open(root, "--all").is_err());
-        assert!(GitSnapshot::open(root, "HEAD..HEAD~1").is_err());
-        assert!(GitSnapshot::open(root, "HEAD@{0}").is_err());
-        assert_eq!(GitSnapshot::open(root, "HEAD^1").unwrap().commit(), initial);
-        assert_eq!(GitSnapshot::open(root, "HEAD~").unwrap().commit(), initial);
+        assert_eq!(SourceSnapshot::open(root, "v1").unwrap().commit(), initial);
+        assert_eq!(
+            SourceSnapshot::open(root, "stable").unwrap().commit(),
+            initial
+        );
+        assert_eq!(
+            SourceSnapshot::open(root, "HEAD~1").unwrap().commit(),
+            initial
+        );
+        assert!(SourceSnapshot::open(root, "missing-branch").is_err());
+        assert!(SourceSnapshot::open(root, "HEAD:tracked.txt").is_err());
+        assert!(SourceSnapshot::open(root, "--all").is_err());
+        assert!(SourceSnapshot::open(root, "HEAD..HEAD~1").is_err());
+        assert!(SourceSnapshot::open(root, "HEAD@{0}").is_err());
+        assert_eq!(
+            SourceSnapshot::open(root, "HEAD^1").unwrap().commit(),
+            initial
+        );
+        assert_eq!(
+            SourceSnapshot::open(root, "HEAD~").unwrap().commit(),
+            initial
+        );
     }
 
     #[test]
@@ -518,7 +598,7 @@ mod tests {
         .unwrap();
         fs::write(root.join("safe.txt"), b"safe").unwrap();
         commit_all(root, "sensitive files");
-        let snapshot = GitSnapshot::open(root, "HEAD").unwrap();
+        let snapshot = SourceSnapshot::open(root, "HEAD").unwrap();
 
         for path in [
             ".env.production",
@@ -544,7 +624,10 @@ mod tests {
         let root = temp.path();
         fs::write(root.join("a.txt"), b"a").unwrap();
         commit_all(root, "initial");
-        let expected = GitSnapshot::open(root, "HEAD").unwrap().commit().to_owned();
+        let expected = SourceSnapshot::open(root, "HEAD")
+            .unwrap()
+            .commit()
+            .to_owned();
         git(
             root,
             &[
@@ -555,13 +638,13 @@ mod tests {
         );
 
         assert_eq!(
-            GitSnapshot::open(root, "origin/codex/regular-development")
+            SourceSnapshot::open(root, "origin/codex/regular-development")
                 .unwrap()
                 .commit(),
             expected
         );
         assert_eq!(
-            GitSnapshot::open(root, "refs/remotes/origin/codex/regular-development")
+            SourceSnapshot::open(root, "refs/remotes/origin/codex/regular-development")
                 .unwrap()
                 .commit(),
             expected
@@ -576,8 +659,8 @@ mod tests {
         commit_all(root, "initial");
         git(root, &["branch", "shared"]);
         git(root, &["tag", "shared"]);
-        assert!(GitSnapshot::open(root, "shared").is_err());
-        assert!(GitSnapshot::open(root, "refs/heads/shared").is_ok());
-        assert!(GitSnapshot::open(root, "refs/tags/shared").is_ok());
+        assert!(SourceSnapshot::open(root, "shared").is_err());
+        assert!(SourceSnapshot::open(root, "refs/heads/shared").is_ok());
+        assert!(SourceSnapshot::open(root, "refs/tags/shared").is_ok());
     }
 }

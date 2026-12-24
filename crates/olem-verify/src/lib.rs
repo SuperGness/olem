@@ -21,7 +21,7 @@ use olem_graph::{extract_outline, is_sensitive_path, parse_tree};
 use olem_proto::file_meta::{
     FileMetaIdentity, extract_file_meta_identity, file_mode_from_meta, file_stamp_from_meta,
 };
-use olem_proto::git::{detect_git_changed_files, slash_path, try_collect_git_tracked_rel_paths};
+use olem_proto::git::{detect_changed_files, slash_path, try_collect_tracked_rel_paths};
 use olem_proto::proc_exec::{JavaRunner, quote_shell_arg};
 #[cfg(target_os = "macos")]
 use olem_proto::seatbelt::{
@@ -37,7 +37,7 @@ use olem_store::StoreHandle;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -713,15 +713,21 @@ async fn run_verify_with_hook_inner(
                     None
                 } else {
                     let post = collect_worktree_stamps(&r, &keys)?;
-                    if let Some(pre) = &pre_stamps {
-                        first_worktree_stamp_drift(pre, post)
+                    let files_changed = if let Some(pre) = &pre_stamps {
+                        first_worktree_stamp_drift(&pre.files, post.files)
                     } else {
                         let frozen = snap
                             .file_hashes
                             .iter()
                             .map(|(path, file)| (path, &file.identity));
-                        first_worktree_stamp_drift(frozen, post)
-                    }
+                        first_worktree_stamp_drift(frozen, post.files)
+                    };
+                    files_changed
+                        .or_else(|| first_worktree_stamp_drift(&snap.links, post.links))
+                        .or_else(|| {
+                            pre_stamps
+                                .and_then(|pre| first_worktree_stamp_drift(&snap.links, pre.links))
+                        })
                 };
                 snap.timings.post_scan_ms = post_start.elapsed().as_millis() as u64;
                 Ok((snap, drift, dependencies_changed, php_vendor_changed))
@@ -864,14 +870,14 @@ async fn run_verify_with_hook_inner(
             .filter(|_| probe_callers)
             .map(|db| (db.clone(), repo.worktree_id.clone()));
         olem_proto::spawn_blocking_with_disk_io(move || {
-            // Share Git status between Cargo and mutation selection, without
+            // Share checkout status between Cargo and mutation selection, without
             // narrowing the baseline or querying independent worktrees twice.
-            let changes = GitChanges::default();
+            let changes = WorkspaceChanges::default();
             let files = frozen.as_ref().map(|f| ProjectFiles {
                 hashes: &f.file_hashes,
                 prefix: "",
                 root: &r,
-                git_changes: &changes,
+                changes: &changes,
             });
             let plan = if explicit_cmds && req.commands.is_empty() {
                 // 显式命令全部由规则负责时，不能额外启动自动测试。
@@ -1393,7 +1399,8 @@ struct FrozenSnapshot {
     file_hashes: Arc<FileHashes>,
     cow_backend: String,
     timings: VerifyPhaseTimings,
-    /// Files captured outside the regular snapshot walk (git-tracked or explicitly expected paths
+    links: BTreeMap<String, OsString>,
+    /// Files captured outside the regular snapshot walk (tracked or explicitly expected paths
     /// under pruned dirs). The native watcher does not observe those dirs, so its "window clean"
     /// fast path cannot vouch for them and a full stamp re-scan is required.
     has_out_of_walk_files: bool,
@@ -1705,32 +1712,35 @@ struct FileHash {
 
 type FileHashes = BTreeMap<String, FileHash>;
 // Request-local. Planning runs on a single blocking worker.
-type GitChanges = std::cell::RefCell<BTreeMap<PathBuf, Result<Arc<Vec<String>>, String>>>;
+type WorkspaceChanges = std::cell::RefCell<BTreeMap<PathBuf, Result<Arc<Vec<String>>, String>>>;
 
 #[derive(Clone, Copy)]
 struct ProjectFiles<'a> {
     hashes: &'a Arc<FileHashes>,
     prefix: &'a str,
     root: &'a Path,
-    git_changes: &'a GitChanges,
+    changes: &'a WorkspaceChanges,
 }
 
 // A parent repository only reports a nested repository as a directory or
-// submodule. Keep changes from each Git root in workspace-relative form.
-fn git_scope<'a>(root: &Path, subdir: &'a Path) -> &'a Path {
+// submodule. Keep changes from each checkout in workspace-relative form.
+fn checkout_scope<'a>(root: &Path, subdir: &'a Path) -> &'a Path {
     subdir
         .ancestors()
         .take_while(|dir| !dir.as_os_str().is_empty())
-        .find(|dir| root.join(dir).join(".git").exists())
+        .find(|dir| {
+            let path = root.join(dir);
+            path.join(".git").exists() || path.join(".svn/wc.db").is_file()
+        })
         .unwrap_or(Path::new(""))
 }
 
 impl<'a> ProjectFiles<'a> {
     fn changes(self, scope: &Path) -> Result<Arc<Vec<String>>, String> {
-        self.git_changes
+        self.changes
             .borrow_mut()
             .entry(scope.to_owned())
-            .or_insert_with(|| git_changes_in_scope(self.root, scope))
+            .or_insert_with(|| changes_in_scope(self.root, scope))
             .clone()
     }
 
@@ -1744,8 +1754,8 @@ impl<'a> ProjectFiles<'a> {
     }
 }
 
-fn git_changes_in_scope(root: &Path, scope: &Path) -> Result<Arc<Vec<String>>, String> {
-    let mut paths = detect_git_changed_files(&root.join(scope)).map_err(|e| format!("{e:#}"))?;
+fn changes_in_scope(root: &Path, scope: &Path) -> Result<Arc<Vec<String>>, String> {
+    let mut paths = detect_changed_files(&root.join(scope)).map_err(|e| format!("{e:#}"))?;
     if !scope.as_os_str().is_empty() {
         let prefix = format!("{}/", slash_path(scope));
         for path in &mut paths {
@@ -1851,6 +1861,38 @@ fn resolve_verify_plan_with_hashes(
     files: Option<ProjectFiles<'_>>,
 ) -> Result<Option<VerifyPlan>> {
     let mut normalized = Cow::Borrowed(request);
+    // The isolated snapshot omits .svn. Resolve local changes against the original
+    // checkout before deciding which subproject and language suites are affected.
+    if request.scope == VerifyScope::Affected
+        && request.commands.is_empty()
+        && request.changed_files.is_empty()
+        && olem_proto::svn::working_copy_root(orig_root).is_some()
+    {
+        let changes = match files {
+            Some(project) => project.changes(Path::new("")),
+            None => changes_in_scope(orig_root, Path::new("")),
+        };
+        match changes {
+            Ok(paths) => normalized.to_mut().changed_files = Arc::unwrap_or_clone(paths),
+            Err(error) => {
+                normalized.to_mut().scope = VerifyScope::Full;
+                let mut plan = resolve_verify_plan_with_hashes(
+                    orig_root,
+                    work_root,
+                    &normalized,
+                    allow_network,
+                    files,
+                )?;
+                if let Some(plan) = &mut plan {
+                    plan.subplans[0].selection_rationale.insert_str(
+                        0,
+                        &format!("SVN status unavailable ({error}). Running full verification. "),
+                    );
+                }
+                return Ok(plan);
+            }
+        }
+    }
     for (i, path) in request.changed_files.iter().enumerate() {
         if let Cow::Owned(alias) = request_path(orig_root, path) {
             normalized.to_mut().changed_files[i] = alias;
@@ -4532,11 +4574,11 @@ fn plan_cargo_verify(
     let scoped;
     let changed = if req.changed_files.is_empty() {
         let changes = match file_hashes {
-            Some(files) => files.changes(git_scope(
+            Some(files) => files.changes(checkout_scope(
                 files.root,
                 Path::new(files.prefix.trim_end_matches('/')),
             )),
-            None => detect_git_changed_files(orig_root)
+            None => detect_changed_files(orig_root)
                 .map(Arc::new)
                 .map_err(|e| format!("{e:#}")),
         };
@@ -4899,7 +4941,7 @@ fn record_ancestor_dir_modes(
 struct SnapshotIndex {
     files: FileHashes,
     dirs: BTreeMap<String, u32>,
-    links: BTreeMap<String, String>,
+    links: BTreeMap<String, OsString>,
 }
 
 impl SnapshotIndex {
@@ -4946,7 +4988,7 @@ impl SnapshotIndex {
             h.update(b"sym:");
             h.update(rel.as_bytes());
             h.update(&[0]);
-            h.update(target.as_bytes());
+            h.update(target.as_encoded_bytes());
             h.update(&[0]);
         }
         format!("snap-{}", &h.finalize().to_hex()[..16])
@@ -4965,9 +5007,9 @@ fn is_legacy_olem_tmp_name(name: &str) -> bool {
 
 enum SnapshotInput {
     Directory,
-    Symlink(PathBuf),
+    // Compare the exact readlink result. Path equality ignores trailing separators.
+    Symlink(OsString),
     File,
-    Supplemental,
 }
 
 fn in_node_modules(rel: &str) -> bool {
@@ -4979,14 +5021,30 @@ fn in_node_modules(rel: &str) -> bool {
 fn visit_snapshot_inputs(
     root: &Path,
     expected: &[String],
-    mut visit: impl FnMut(&Path, String, SnapshotInput) -> Result<()>,
+    mut visit: impl FnMut(&Path, String, SnapshotInput, bool) -> Result<()>,
 ) -> Result<()> {
-    let mut extra: HashSet<_> = try_collect_git_tracked_rel_paths(root)
+    let mut extra: HashSet<_> = try_collect_tracked_rel_paths(root)
         .with_context(|| format!("stage=snapshot_inputs root={root:?}"))?
         .into_iter()
         .filter(|rel| !in_node_modules(rel))
         .chain(expected.iter().cloned())
         .collect();
+    let mut emit = |src: &Path, rel: String, ft: fs::FileType, supplemental: bool| {
+        let kind = if ft.is_symlink() {
+            SnapshotInput::Symlink(
+                fs::read_link(src)
+                    .with_context(|| format!("stage=snapshot_readlink path={rel:?}"))?
+                    .into_os_string(),
+            )
+        } else if ft.is_file() {
+            SnapshotInput::File
+        } else if ft.is_dir() && !supplemental {
+            SnapshotInput::Directory
+        } else {
+            return Ok(());
+        };
+        visit(src, rel, kind, supplemental)
+    };
     for entry in verification_walk(root, VerifyWalk::Snapshot) {
         let entry = entry.map_err(|err| anyhow::anyhow!("stage=snapshot_walk {err}"))?;
         if entry.depth() == 0 {
@@ -5006,36 +5064,31 @@ fn visit_snapshot_inputs(
         {
             continue;
         }
-        let kind = if ft.is_dir() {
-            SnapshotInput::Directory
-        } else if ft.is_symlink() {
-            SnapshotInput::Symlink(
-                fs::read_link(src)
-                    .with_context(|| format!("stage=snapshot_readlink path={rel:?}"))?,
-            )
-        } else if ft.is_file() {
-            SnapshotInput::File
-        } else {
-            continue;
-        };
-        visit(src, rel, kind)?;
+        emit(src, rel, ft, false)?;
     }
     for rel in extra {
-        let src = match olem_proto::try_normalize_canon_path(&root.join(&rel)) {
-            Ok(src) => src,
-            // A tracked file can legitimately have been deleted in the workspace.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(err).with_context(|| format!("stage=snapshot_resolve path={rel:?}"));
+        let src = root.join(&rel);
+        if !src.starts_with(root) || is_sensitive_path(&src) {
+            continue;
+        }
+        // Never follow a substituted parent directory. Inspect the final link itself,
+        // including dangling links, exactly as the regular walk does.
+        let parent = src.parent().context("missing snapshot input parent")?;
+        if parent != root {
+            match olem_proto::try_normalize_canon_path(parent) {
+                Ok(dir) if olem_proto::paths_eq_platform(&dir, parent) => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("stage=snapshot_resolve path={rel:?}"));
+                }
             }
-        };
-        if src.starts_with(root)
-            && !is_sensitive_path(&src)
-            && fs::symlink_metadata(&src)
-                .with_context(|| format!("stage=snapshot_stat path={rel:?}"))?
-                .is_file()
+        }
+        if let Some(meta) = metadata_if_present(&src)
+            .with_context(|| format!("stage=snapshot_stat path={rel:?}"))?
         {
-            visit(&src, rel, SnapshotInput::Supplemental)?;
+            emit(&src, rel, meta.file_type(), true)?;
         }
     }
     Ok(())
@@ -5047,23 +5100,32 @@ fn source_stamp(src: &Path) -> Result<FileMetaIdentity> {
     Ok(file_stamp_from_meta(src, &meta))
 }
 
-fn collect_worktree_stamps(
-    root: &Path,
-    expected: &[String],
-) -> Result<HashMap<String, FileMetaIdentity>> {
-    let mut stamps = HashMap::new();
-    visit_snapshot_inputs(root, expected, |src, rel, kind| {
-        if matches!(kind, SnapshotInput::File | SnapshotInput::Supplemental) {
-            stamps.insert(rel, source_stamp(src)?);
+#[derive(Default)]
+struct WorktreeStamps {
+    files: HashMap<String, FileMetaIdentity>,
+    links: HashMap<String, OsString>,
+}
+
+fn collect_worktree_stamps(root: &Path, expected: &[String]) -> Result<WorktreeStamps> {
+    let mut stamps = WorktreeStamps::default();
+    visit_snapshot_inputs(root, expected, |src, rel, kind, _| {
+        match kind {
+            SnapshotInput::File => {
+                stamps.files.insert(rel, source_stamp(src)?);
+            }
+            SnapshotInput::Symlink(target) => {
+                stamps.links.insert(rel, target);
+            }
+            SnapshotInput::Directory => {}
         }
         Ok(())
     })?;
     Ok(stamps)
 }
 
-fn first_worktree_stamp_drift<'a>(
-    pre: impl IntoIterator<Item = (&'a String, &'a FileMetaIdentity)>,
-    mut post: HashMap<String, FileMetaIdentity>,
+fn first_worktree_stamp_drift<'a, T: PartialEq + 'a>(
+    pre: impl IntoIterator<Item = (&'a String, &'a T)>,
+    mut post: HashMap<String, T>,
 ) -> Option<String> {
     for (path, stamp) in pre {
         if post.remove(path).as_ref() != Some(stamp) {
@@ -5129,20 +5191,18 @@ pub fn compute_input_snapshot_id(
         "expected_post_apply_hashes",
     )?;
     let mut index = SnapshotIndex::default();
-    visit_snapshot_inputs(&canon_root, &normalized, |src, rel, kind| {
+    visit_snapshot_inputs(&canon_root, &normalized, |src, rel, kind, supplemental| {
+        if supplemental {
+            record_ancestor_dir_modes(&canon_root, &rel, &mut index.dirs)?;
+        }
         match kind {
             SnapshotInput::Directory => {
                 index.dirs.insert(rel, file_mode_fingerprint(src)?);
             }
             SnapshotInput::Symlink(target) => {
-                index
-                    .links
-                    .insert(rel, target.to_string_lossy().into_owned());
+                index.links.insert(rel, target);
             }
-            SnapshotInput::File | SnapshotInput::Supplemental => {
-                if matches!(kind, SnapshotInput::Supplemental) {
-                    record_ancestor_dir_modes(&canon_root, &rel, &mut index.dirs)?;
-                }
+            SnapshotInput::File => {
                 let identity = source_stamp(src)?;
                 let hash = hash_file_streaming(src)
                     .with_context(|| format!("stage=snapshot_hash path={rel:?}"))?;
@@ -6772,7 +6832,7 @@ fn sync_one_snapshot_file(
 fn create_frozen_snapshot_for_repo(
     source_root: &Path,
     repo: &olem_proto::RepoIdentity,
-    explicit_expected_paths: &[String],
+    expected: &[String],
     use_persistent_slot: bool,
     dependencies: &NodeDependencies,
     dependency_files: &[DepRoot],
@@ -6820,7 +6880,25 @@ fn create_frozen_snapshot_for_repo(
     #[cfg(unix)]
     let mut dir_dst_modes: HashMap<String, u32> = HashMap::new();
 
-    visit_snapshot_inputs(&canon_root, explicit_expected_paths, |src, rel, kind| {
+    visit_snapshot_inputs(&canon_root, expected, |src, rel, kind, extra| {
+        if extra {
+            has_out_of_walk_files = true;
+            if in_node_modules(&rel) {
+                // Only explicit file hashes reach this branch. A replacement link
+                // must fail the expected hash check without opening its target.
+                if matches!(kind, SnapshotInput::File) {
+                    dep_paths.push((rel, source_stamp(src)?));
+                }
+                return Ok(());
+            }
+            if rel
+                .rsplit_once('/')
+                .is_some_and(|(dir, _)| !index.dirs.contains_key(dir))
+            {
+                prepare_snapshot_parents(snap_root, Path::new(&rel))?;
+                record_ancestor_dir_modes(&canon_root, &rel, &mut index.dirs)?;
+            }
+        }
         let dst = snap_root.join(&rel);
         match kind {
             SnapshotInput::Directory => {
@@ -6859,25 +6937,9 @@ fn create_frozen_snapshot_for_repo(
                         }
                     }
                 }
-                index
-                    .links
-                    .insert(rel, link_target.to_string_lossy().into_owned());
+                index.links.insert(rel, link_target);
             }
-            SnapshotInput::File | SnapshotInput::Supplemental => {
-                if matches!(kind, SnapshotInput::Supplemental) {
-                    has_out_of_walk_files = true;
-                    if in_node_modules(&rel) {
-                        dep_paths.push((rel, source_stamp(src)?));
-                        return Ok(());
-                    }
-                    if rel
-                        .rsplit_once('/')
-                        .is_some_and(|(dir, _)| !index.dirs.contains_key(dir))
-                    {
-                        prepare_snapshot_parents(snap_root, Path::new(&rel))?;
-                        record_ancestor_dir_modes(&canon_root, &rel, &mut index.dirs)?;
-                    }
-                }
+            SnapshotInput::File => {
                 items.push(SnapshotFile {
                     src: src.to_owned(),
                     dst,
@@ -7130,6 +7192,7 @@ fn create_frozen_snapshot_for_repo(
         input_snapshot_id: index.id(dependencies, &php_vendor_stamps),
         shared_dependencies,
         file_hashes: Arc::new(index.files),
+        links: index.links,
         cow_backend,
         timings: VerifyPhaseTimings {
             scanned_files,
@@ -7781,7 +7844,7 @@ mod tests {
             ],
         );
 
-        let mut paths = detect_git_changed_files(&project).unwrap();
+        let mut paths = detect_changed_files(&project).unwrap();
         paths.sort();
         assert_eq!(
             paths,
@@ -11295,6 +11358,43 @@ mod tests {
             combined_raw.contains("[olem_verify timeout]"),
             "timeout banner missing in output: {combined_raw}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retargeting_a_symlink_during_freeze_aborts_verification() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["one", "two"] {
+            fs::write(root.join(name), "same content").unwrap();
+        }
+        symlink("one", root.join("current")).unwrap();
+        let req = VerifyRequest {
+            commands: vec!["echo ok".into()],
+            ..Default::default()
+        };
+        // The second change turns a file link into a dangling link. Path equality
+        // alone would ignore the trailing separator.
+        for target in ["two", "two/"] {
+            let result = run_verify_with_hook(
+                root,
+                &req,
+                None,
+                Some(&|dir| {
+                    fs::remove_file(dir.join("current")).unwrap();
+                    symlink(target, dir.join("current")).unwrap();
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(
+                result.tainted_by_concurrent_edit && !result.passed,
+                "{target}: {}",
+                result.output
+            );
+            assert!(result.output.contains("current"));
+        }
     }
 
     #[tokio::test]

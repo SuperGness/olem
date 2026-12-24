@@ -7,14 +7,12 @@ use std::sync::{Arc, LazyLock};
 
 mod context;
 mod diagnostics;
-mod redact;
 pub use context::ContextRedactor;
-pub use redact::{
-    LogTailContext, redact_line_in_context, redact_line_texts, redact_secrets, redact_secrets_cow,
-    redact_secrets_keep_lines, redact_secrets_keep_lines_cow, redact_tail_with_context,
+pub use olem_proto::redact::{
+    LogTailContext, REDACTED_MARKER, normalize_ansi_and_cr, redact_line_in_context,
+    redact_line_texts, redact_secrets, redact_secrets_cow, redact_secrets_keep_lines,
+    redact_secrets_keep_lines_cow, redact_tail_with_context,
 };
-
-pub const REDACTED_MARKER: &str = "<REDACTED_SECRET>";
 pub const MAX_SINGLE_LINE_CHARS: usize = 360;
 
 /// Clips any single line exceeding `max_chars` (default 360 chars) on UTF-8 char boundaries,
@@ -93,36 +91,6 @@ pub struct ProcessedOutput {
 }
 
 pub use olem_proto::is_sensitive_path;
-
-/// Collapse terminal progress updates before detecting credentials.
-pub fn normalize_ansi_and_cr(raw_input: &str) -> Cow<'_, str> {
-    let clean = olem_proto::encoding::strip_ansi_sequences(raw_input);
-    if clean
-        .match_indices('\r')
-        .all(|(i, _)| clean.as_bytes().get(i + 1) == Some(&b'\n'))
-    {
-        return clean;
-    }
-    let mut out = String::with_capacity(clean.len());
-    for line in clean.split_inclusive('\n') {
-        let mut parts = line.trim_end_matches(['\r', '\n']).rsplit('\r');
-        let visible = parts.next().unwrap();
-        if let Some(prefix) = parts
-            .find(|s| !s.trim().is_empty())
-            .filter(|s| redact::is_credential_prompt(s))
-        {
-            out.push_str(prefix);
-            if !prefix.ends_with(['"', '\'']) {
-                out.push(' ');
-            }
-        }
-        out.push_str(visible);
-        if line.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    Cow::Owned(out)
-}
 
 /// Normalize terminal output and redact once, before either previewing or storing it.
 pub fn redact_and_fold_log(raw_input: &str) -> FoldedLog<'_> {

@@ -1,4 +1,5 @@
 mod snapshot;
+mod svn;
 pub use snapshot::{execute_explore_snapshot_indexed, execute_explore_with_snapshot};
 
 use anyhow::{Context, Result};
@@ -8,7 +9,7 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use ignore::overrides::OverrideBuilder;
 use olem_proto::binary::ByteReader;
 use olem_proto::encoding::{open_regular_file, strip_ansi_sequences};
-use olem_proto::git_snapshot::GitSnapshot;
+use olem_proto::git_snapshot::SourceSnapshot;
 use olem_proto::{
     DecodedFile, ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem, FileOutline,
     GrammarId, SearchMatch, SearchOutputMode,
@@ -650,13 +651,13 @@ pub fn execute_explore_cancellable(
     cancel: Option<&AtomicBool>,
     deadline: Option<std::time::Instant>,
 ) -> Result<ExploreResponse> {
-    if let Some(reference) = request.git_ref.as_deref() {
+    if let Some(reference) = request.snapshot_ref() {
         check_scan(cancel)?;
         let paths = olem_proto::git_snapshot::request_paths(
             &request.queries,
             request.checked_outline_paths()?.map(String::as_str),
         );
-        let snapshot = GitSnapshot::open_paths(root, reference, &paths)?;
+        let snapshot = SourceSnapshot::open_ref(root, reference, &paths)?;
         return execute_explore_with_snapshot(root, request, &snapshot, cancel, deadline);
     }
     let all_outline_paths: Vec<_> = request.checked_outline_paths()?.collect();
@@ -813,7 +814,7 @@ fn run_queries<'q>(
     root: &Path,
     queries: impl ExactSizeIterator<Item = (usize, &'q ExploreQuery)>,
     cancel: Option<&AtomicBool>,
-    snapshot: Option<&GitSnapshot>,
+    snapshot: Option<&SourceSnapshot>,
     worker_deadline: Option<std::time::Instant>,
 ) -> Result<ExploreResponse> {
     check_scan(cancel)?;
@@ -882,6 +883,29 @@ fn run_queries<'q>(
                 None,
                 compile_ast_matcher(pattern, lang.as_deref()).map(CompiledMatcher::Ast),
             ),
+            ExploreQuery::Svn { args } => {
+                anyhow::ensure!(
+                    snapshot.is_none(),
+                    "run SVN commands separately from snapshot queries"
+                );
+                check_scan(cancel)?;
+                anyhow::ensure!(
+                    worker_deadline.is_none_or(|end| std::time::Instant::now() < end),
+                    "explore scan cancelled"
+                );
+                results.push(match svn::query(&canon_root, args, &redacted_paths) {
+                    Ok(output) => ExploreResultItem::Svn {
+                        query_index: idx,
+                        args: args.clone(),
+                        output,
+                    },
+                    Err(err) => ExploreResultItem::Error {
+                        query_index: idx,
+                        message: format!("{err:#}"),
+                    },
+                });
+                continue;
+            }
             ExploreQuery::Git { args } => {
                 git_queries.push((idx, args.as_str()));
                 continue;
@@ -1031,12 +1055,15 @@ fn run_queries<'q>(
     redacted.sort();
     redacted.dedup();
 
-    Ok(ExploreResponse {
-        git_commit: snapshot.map(|tree| tree.commit().to_owned()),
+    let mut response = ExploreResponse {
         results,
         redacted_paths: redacted,
         ..Default::default()
-    })
+    };
+    if let Some(tree) = snapshot {
+        tree.set_revision(&mut response);
+    }
+    Ok(response)
 }
 
 fn compile_text_matcher(
@@ -1246,7 +1273,7 @@ fn text_hits(query: &CompiledQuery, text: &str, ends: &[u32]) -> PerQueryFileHit
 /// Extracts a plain `git show <revision>:<path>` source-file request for snapshot routing.
 /// Flags, index stages, pathspec magic, and empty paths are deliberately excluded.
 pub fn git_show_file(raw_args: &str) -> Option<(String, String)> {
-    let parsed = split_git_args(raw_args).ok()?;
+    let parsed = split_vcs_args(raw_args).ok()?;
     let [cmd, operand] = parsed.as_slice() else {
         return None;
     };
@@ -1258,7 +1285,7 @@ pub fn git_show_file(raw_args: &str) -> Option<(String, String)> {
     (!path.is_empty()).then(|| (reference.to_owned(), path))
 }
 
-fn split_git_args(raw: &str) -> std::result::Result<Vec<String>, String> {
+fn split_vcs_args(raw: &str) -> std::result::Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut quote = None;
@@ -1281,7 +1308,7 @@ fn split_git_args(raw: &str) -> std::result::Result<Vec<String>, String> {
         }
     }
     if quote.is_some() {
-        return Err("unclosed quote in git args".to_string());
+        return Err("unclosed quote in command arguments".to_string());
     }
     if !cur.is_empty() {
         args.push(cur);
@@ -2158,7 +2185,13 @@ fn git_status_line_has_sensitive_path(line: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn truncate_git_output(mut text: String, limit: usize, suffix: &str) -> String {
+fn truncate_vcs_output(mut text: String, limit: usize, suffix: &str) -> String {
+    // A clipped token can be too short for the host's redactor to recognize.
+    if text.len() > limit
+        && let std::borrow::Cow::Owned(safe) = olem_proto::redact::redact_secrets_cow(&text).0
+    {
+        text = safe;
+    }
     if text.len() > limit {
         text.truncate(text.floor_char_boundary(limit));
         text.push_str(suffix);
@@ -2167,7 +2200,7 @@ fn truncate_git_output(mut text: String, limit: usize, suffix: &str) -> String {
 }
 
 fn sanitize_git_error_text(raw: &str, redacted_paths: &Mutex<Vec<String>>) -> String {
-    truncate_git_output(
+    truncate_vcs_output(
         scrub_git_output_sensitive_files(raw, redacted_paths),
         2048,
         "...[truncated]",
@@ -2175,7 +2208,7 @@ fn sanitize_git_error_text(raw: &str, redacted_paths: &Mutex<Vec<String>>) -> St
 }
 
 fn bounded_git_output(text: String) -> String {
-    truncate_git_output(text, 16 * 1024, "\n...[git output truncated at 16KB]")
+    truncate_vcs_output(text, 16 * 1024, "\n...[git output truncated at 16KB]")
 }
 
 fn strip_subrepo_prefix_from_token(tok: &str, prefix: &str) -> Option<String> {
@@ -2201,7 +2234,7 @@ fn execute_readonly_git(
     raw_args: &str,
     redacted_paths: &Mutex<Vec<String>>,
 ) -> std::result::Result<String, String> {
-    let parsed = split_git_args(raw_args)?;
+    let parsed = split_vcs_args(raw_args)?;
     if parsed.is_empty() {
         return Err("git query args cannot be empty".to_string());
     }
@@ -2464,10 +2497,11 @@ fn execute_readonly_git_on_repo(
         git_args.push("--no-textconv".to_string());
     }
     git_args.extend(parsed[1..].iter().cloned());
-    let out = olem_proto::proc_exec::run_bounded(
+    const STREAM_LIMIT: usize = 64 * 1024;
+    let mut out = olem_proto::proc_exec::run_bounded(
         olem_proto::git::git_command(canon_root).args(git_args),
         std::time::Duration::from_secs(10),
-        64 * 1024,
+        STREAM_LIMIT,
         None,
     )
     .map_err(|e| format!("failed to run git: {e}"))?;
@@ -2478,6 +2512,19 @@ fn execute_readonly_git_on_repo(
         ));
     }
 
+    if out.truncated_bytes > 0 {
+        // Never treat the end of a capture buffer as a complete path or diagnostic.
+        for stream in [&mut out.stdout, &mut out.stderr] {
+            if stream.len() == STREAM_LIMIT {
+                stream.truncate(
+                    stream
+                        .iter()
+                        .rposition(|b| *b == b'\n')
+                        .map_or(0, |i| i + 1),
+                );
+            }
+        }
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     // Exit 2 reports whitespace errors or conflict markers. Other failures stay errors.
     let findings = check && out.exit_code == 2;
@@ -2495,7 +2542,10 @@ fn execute_readonly_git_on_repo(
     }
     let ok_status = out.success
         || findings
-        || (sub == "check-ignore" && out.exit_code == 1 && stderr.trim().is_empty());
+        || (sub == "check-ignore"
+            && out.exit_code == 1
+            && out.truncated_bytes == 0
+            && stderr.trim().is_empty());
     if !ok_status {
         return Err(sanitize_git_error_text(
             &format!(
@@ -2509,7 +2559,7 @@ fn execute_readonly_git_on_repo(
     }
     if sub == "check-ignore" {
         combined = strip_ansi_sequences(&combined).into_owned();
-        if combined.trim().is_empty() {
+        if combined.trim().is_empty() && out.truncated_bytes == 0 {
             combined = "(no paths ignored)".to_string();
         }
     } else {
@@ -2537,6 +2587,10 @@ fn execute_readonly_git_on_repo(
     }
     if matches!(sub, "log" | "show" | "diff" | "ls-tree" | "ls-files") {
         combined = fold_git_bulk_file_runs(&combined);
+    }
+    // Filtering source lines or folding paths can hide the capture limit.
+    if out.truncated_bytes > 0 {
+        combined.push_str("\n...[git output truncated at 64KB per stream. Narrow the query]");
     }
     let mut combined = bounded_git_output(combined);
     combined.truncate(combined.trim_end().len());
@@ -3083,7 +3137,7 @@ fn execute_query_group_single_pass(
     is_root_walk: bool,
     queries: &[CompiledQuery],
     cancel: Option<&AtomicBool>,
-    snapshot: Option<&GitSnapshot>,
+    snapshot: Option<&SourceSnapshot>,
 ) -> Result<Vec<ExploreResultItem>> {
     let files = &scope.files;
     let mut git_trigrams = Vec::new();
@@ -5402,6 +5456,35 @@ pub fn after_tests_dedup() {}
                 ExploreResultItem::Matches { query_index, total_matches: 1, .. } if *query_index == expected_qi
             ));
         }
+    }
+
+    #[test]
+    fn vcs_output_redacts_a_token_that_straddles_the_display_limit() {
+        let prefix = "x".repeat(16 * 1024 - 15);
+        let text = format!("{prefix} ghp_{}\nmore text", "b".repeat(30));
+        let output = bounded_git_output(text);
+        assert!(!output.contains("ghp_"));
+        assert!(output.contains("truncated"));
+    }
+
+    #[test]
+    fn readonly_git_diff_check_discloses_truncation_after_removing_source_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(crate::test_git::run(root, &["init", "-q"]).success());
+        std::fs::write(root.join("file.txt"), "base\n").unwrap();
+        assert!(crate::test_git::run(root, &["add", "file.txt"]).success());
+        let text = format!("base\n{}  \nnext finding  \n", "x".repeat(70_000));
+        std::fs::write(root.join("file.txt"), text).unwrap();
+        let output = execute_readonly_git(
+            &olem_proto::normalize_canon_path(root),
+            "diff --check",
+            &Mutex::new(Vec::new()),
+        )
+        .unwrap();
+        assert!(output.contains("file.txt:2:"), "{output}");
+        assert!(output.contains("truncated"), "{output}");
+        assert!(!output.contains("xxxx"));
     }
 
     #[test]

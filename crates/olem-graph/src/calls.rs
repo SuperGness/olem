@@ -251,7 +251,7 @@ pub(crate) fn impact_analysis(
                 .chain(&response.inferred_edges)
                 .chain(&response.dynamic_candidates)
             {
-                if edge.source != EdgeSource::GitCoChange {
+                if !edge.source.is_co_change() {
                     matched(&edge.to_file, &edge.to_symbol, &mut |i| slots[i].2 = true);
                 }
             }

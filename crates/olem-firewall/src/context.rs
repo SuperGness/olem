@@ -1,4 +1,4 @@
-use crate::redact::{is_pem_continuation_line, redact_secrets_keep_lines_cow};
+use olem_proto::redact::{is_pem_continuation_line, redact_secrets_keep_lines_cow};
 use olem_proto::{DecodedFile, ExploreResultItem, GrammarId};
 use std::collections::HashMap;
 use std::path::Path;
@@ -134,6 +134,7 @@ impl ContextRedactor {
                 }
             }
             ExploreResultItem::Git { output: text, .. }
+            | ExploreResultItem::Svn { output: text, .. }
             | ExploreResultItem::Error { message: text, .. }
             | ExploreResultItem::Spilled { summary: text, .. }
             | ExploreResultItem::Note { text } => {

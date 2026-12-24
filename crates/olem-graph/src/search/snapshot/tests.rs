@@ -108,7 +108,7 @@ fn shared_ast_literals_keep_query_positions_across_the_mask_boundary() {
         .enumerate()
         .map(|(i, q)| (i * 3 + 7, serde_json::from_value(q).unwrap()))
         .collect();
-    let tree = GitSnapshot::open(tmp.path(), "HEAD").unwrap();
+    let tree = SourceSnapshot::open(tmp.path(), "HEAD").unwrap();
     for result in [
         execute_explore_indexed(tmp.path(), &queries).unwrap(),
         execute_explore_snapshot_indexed(tmp.path(), &tree, &queries, None).unwrap(),
@@ -256,7 +256,7 @@ fn truncated_text_query_stops_loading_unrelated_blobs_for_remaining_ast_query() 
             "text files",
         ],
     );
-    let snapshot = GitSnapshot::open(root, "HEAD").unwrap();
+    let snapshot = SourceSnapshot::open(root, "HEAD").unwrap();
     let req = serde_json::from_value(json!({"queries":[
         {"kind":"lexical", "pattern":"x", "max_results":1},
         {"kind":"ast", "pattern":"pub fn old_only() { $$$BODY }", "lang":"rust"}
