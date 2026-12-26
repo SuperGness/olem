@@ -151,7 +151,7 @@ fn get_or_compute_lang_stamps(
     language: SyntaxLanguage,
 ) -> Result<(PathBuf, Arc<Vec<WalkedFileEntry>>, String, String)> {
     let root = semantic_root(root)?;
-    let epoch = current_walk_invalidation_epoch();
+    let epoch = current_walk_invalidation_epoch(&root);
     let key = (root.clone(), language.version);
     let saved = LANG_STAMPS
         .lock()
@@ -182,7 +182,7 @@ fn get_or_compute_lang_stamps(
     };
     let [(config_hash, tree_stamp)] = stamp_languages(&walked, [language])?;
     if let Some(watch_seq) = watch_seq
-        && current_walk_invalidation_epoch() == epoch
+        && current_walk_invalidation_epoch(&root) == epoch
     {
         let mut guard = LANG_STAMPS.lock();
         guard.insert(

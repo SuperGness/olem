@@ -43,11 +43,17 @@ const AST_MATCHER_CACHE_MAX_ENTRIES: usize = 256;
 const OUTLINE_CACHE_MAX_PER_SHARD: usize = 32;
 const TREE_CACHE_MAX_PER_SHARD: usize = 4;
 
-static WALK_INVALIDATION_EPOCH: AtomicU64 = AtomicU64::new(1);
+static WALK_INVALIDATION_EPOCHS: LazyLock<RwLock<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 #[inline]
-pub(crate) fn current_walk_invalidation_epoch() -> u64 {
-    WALK_INVALIDATION_EPOCH.load(Ordering::Acquire)
+pub(crate) fn current_walk_invalidation_epoch(root: &Path) -> u64 {
+    WALK_INVALIDATION_EPOCHS
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .copied()
+        .unwrap_or(1)
 }
 
 #[inline]
@@ -582,7 +588,7 @@ pub(crate) fn watcher_issue(canon_root: &Path) -> Option<olem_proto::WatcherIssu
 }
 
 fn is_walk_entry_fresh(canon_root: &Path, is_root_walk: bool, entry: &CachedWalkEntry) -> bool {
-    let cur_epoch = current_walk_invalidation_epoch();
+    let cur_epoch = current_walk_invalidation_epoch(canon_root);
     // Observe before stat. Events arriving while directories are inspected must
     // still be visible on the next walk.
     let mut checkpoint = None;
@@ -630,10 +636,15 @@ fn is_walk_entry_fresh(canon_root: &Path, is_root_walk: bool, entry: &CachedWalk
     true
 }
 
-pub fn invalidate_walk_cache_for_root(_root: &Path) {
+pub fn invalidate_walk_cache_for_root(root: &Path) {
     // Check directory and file stamps on the next access, even if a native
     // notification for the completed write has not reached this process yet.
-    WALK_INVALIDATION_EPOCH.fetch_add(1, Ordering::Release);
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut epochs = WALK_INVALIDATION_EPOCHS
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    let next = epochs.get(&root).copied().unwrap_or(1).saturating_add(1);
+    epochs.insert(root, next);
 }
 
 pub use olem_proto::is_sensitive_path;
@@ -4155,6 +4166,7 @@ fn walk_scope(
         }]));
     }
 
+    let walk_gen = crate::fswatch::next_walk_gen();
     let has_git = canon_root.join(".git").exists();
     let extra_ignore = Arc::new(olem_proto::load_workspace_ignore_config(canon_root));
     let mut builder = repo_walker(
@@ -4313,7 +4325,7 @@ fn walk_scope(
                 || files_arc.len() >= crate::trigram::TRIGRAM_MIN_FILES
                 || crate::fswatch::root_watcher_health(canon_root).is_some());
         let watch_seq = if request_watch {
-            crate::fswatch::ensure_root_watcher(canon_root, Some(&watched_dirs))
+            crate::fswatch::ensure_root_watcher_with_gen(canon_root, Some(&watched_dirs), walk_gen)
         } else {
             None
         };
@@ -4431,6 +4443,21 @@ mod tests {
         fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
         }
+    }
+
+    #[test]
+    fn walk_invalidation_epoch_is_scoped_to_canonical_root() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let first_root = std::fs::canonicalize(first.path()).unwrap();
+        let second_root = std::fs::canonicalize(second.path()).unwrap();
+        let first_before = current_walk_invalidation_epoch(&first_root);
+        let second_before = current_walk_invalidation_epoch(&second_root);
+
+        invalidate_walk_cache_for_root(first.path());
+
+        assert_eq!(current_walk_invalidation_epoch(&first_root), first_before + 1);
+        assert_eq!(current_walk_invalidation_epoch(&second_root), second_before);
     }
 
     #[cfg(unix)]

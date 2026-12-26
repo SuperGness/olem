@@ -143,6 +143,13 @@ enum WatchVerdict {
     Overflow,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DirSetVerdict {
+    Stale,
+    Unchanged,
+    Changed,
+}
+
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", windows)),
     allow(dead_code)
@@ -150,7 +157,14 @@ enum WatchVerdict {
 #[derive(Default)]
 struct DirFilter {
     known_dirs: Option<HashSet<PathBuf>>,
-    pending_dir_prefixes: Vec<PathBuf>,
+    known_gen: u64,
+    pending_dir_prefixes: Vec<(PathBuf, u64)>,
+}
+
+static WALK_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_walk_gen() -> u64 {
+    WALK_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg_attr(
@@ -158,12 +172,34 @@ struct DirFilter {
     allow(dead_code)
 )]
 impl DirFilter {
+    #[cfg(test)]
     fn set_known<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>) -> bool {
+        matches!(self.set_known_gen_result(dirs, next_walk_gen()), DirSetVerdict::Changed)
+    }
+
+    #[cfg(test)]
+    fn set_known_gen<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>, walk_gen: u64) -> bool {
+        matches!(self.set_known_gen_result(dirs, walk_gen), DirSetVerdict::Changed)
+    }
+
+    fn set_known_gen_result<'a>(
+        &mut self,
+        dirs: impl Iterator<Item = &'a Path>,
+        walk_gen: u64,
+    ) -> DirSetVerdict {
+        if walk_gen < self.known_gen {
+            return DirSetVerdict::Stale;
+        }
         let next = dirs.map(Path::to_owned).collect();
         let changed = self.known_dirs.as_ref() != Some(&next);
         self.known_dirs = Some(next);
-        self.pending_dir_prefixes.clear();
-        changed
+        self.known_gen = walk_gen;
+        self.pending_dir_prefixes.retain(|(_, g)| *g > walk_gen);
+        if changed {
+            DirSetVerdict::Changed
+        } else {
+            DirSetVerdict::Unchanged
+        }
     }
 
     fn judge(
@@ -180,7 +216,7 @@ impl DirFilter {
             || self
                 .pending_dir_prefixes
                 .iter()
-                .any(|prefix| abs_path.starts_with(prefix))
+                .any(|(prefix, _)| abs_path.starts_with(prefix))
         {
             return WatchVerdict::Accept;
         }
@@ -189,7 +225,8 @@ impl DirFilter {
                 if self.pending_dir_prefixes.len() >= MAX_PENDING_DIR_PREFIXES {
                     return WatchVerdict::Overflow;
                 }
-                self.pending_dir_prefixes.push(abs_path.to_owned());
+                self.pending_dir_prefixes
+                    .push((abs_path.to_owned(), next_walk_gen()));
             }
             return WatchVerdict::Accept;
         }
@@ -319,11 +356,26 @@ impl WatchSharedState {
         verdict
     }
 
-    fn set_known_dirs(&self, dirs: &[(PathBuf, FileStamp)]) -> bool {
+    fn known_generation(&self) -> u64 {
+        self.dir_filter.lock().known_gen
+    }
+
+    fn set_known_dirs_with_gen_result(
+        &self,
+        dirs: &[(PathBuf, FileStamp)],
+        walk_gen: u64,
+    ) -> DirSetVerdict {
         self.refresh_ignore_config();
         self.dir_filter
             .lock()
-            .set_known(dirs.iter().map(|(p, _)| p.as_path()))
+            .set_known_gen_result(dirs.iter().map(|(p, _)| p.as_path()), walk_gen)
+    }
+
+    fn set_known_dirs_with_gen(&self, dirs: &[(PathBuf, FileStamp)], walk_gen: u64) -> bool {
+        matches!(
+            self.set_known_dirs_with_gen_result(dirs, walk_gen),
+            DirSetVerdict::Changed
+        )
     }
 }
 
@@ -606,14 +658,18 @@ mod platform {
     }
 
     impl PlatformWatcher {
-        pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+        pub fn start(
+            canon_root: &Path,
+            dirs: Option<&[(PathBuf, FileStamp)]>,
+            walk_gen: u64,
+        ) -> Option<Self> {
             let root_str = canon_root.to_str()?;
             if !is_local_mount(canon_root) {
                 return None;
             }
             let shared = Arc::new(WatchSharedState::new(canon_root.to_path_buf(), true));
             if let Some(d) = dirs {
-                shared.set_known_dirs(d);
+                shared.set_known_dirs_with_gen(d, walk_gen);
             }
 
             unsafe {
@@ -694,8 +750,13 @@ mod platform {
             // our serial GCD queue in ~10ms without blocking callers on volume-wide `FlushSync`.
         }
 
+        #[allow(dead_code)]
         pub fn update_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
-            self.shared.set_known_dirs(dirs);
+            self.update_dirs_with_gen(dirs, next_walk_gen());
+        }
+
+        pub fn update_dirs_with_gen(&self, dirs: &[(PathBuf, FileStamp)], walk_gen: u64) {
+            self.shared.set_known_dirs_with_gen(dirs, walk_gen);
         }
     }
 
@@ -839,7 +900,11 @@ mod platform {
     }
 
     impl PlatformWatcher {
-        pub fn start(root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+        pub fn start(
+            root: &Path,
+            dirs: Option<&[(PathBuf, FileStamp)]>,
+            walk_gen: u64,
+        ) -> Option<Self> {
             let dirs = dirs?;
             if root_on_untrusted_fs(root) {
                 return None;
@@ -848,17 +913,28 @@ mod platform {
                 shared: Arc::new(WatchSharedState::new(root.to_owned(), false)),
                 inner: Mutex::new(None),
             };
-            watcher.update_dirs(dirs);
+            watcher.update_dirs_with_gen(dirs, walk_gen);
             Some(watcher)
         }
 
         pub fn update_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
+            self.update_dirs_with_gen(dirs, next_walk_gen());
+        }
+
+        pub fn update_dirs_with_gen(&self, dirs: &[(PathBuf, FileStamp)], walk_gen: u64) {
             // inotify subscribes to inodes. Drain renames before deciding whether
             // the same path set still covers the current directory tree.
             self.sync_pending();
             let mut inner = self.inner.lock();
-            let changed = self.shared.set_known_dirs(dirs);
-            if !changed && self.shared.healthy.load(Ordering::Acquire) {
+            let verdict = self
+                .shared
+                .set_known_dirs_with_gen_result(dirs, walk_gen);
+            if verdict == DirSetVerdict::Stale {
+                return;
+            }
+            if verdict == DirSetVerdict::Unchanged
+                && self.shared.healthy.load(Ordering::Acquire)
+            {
                 return;
             }
             if inner.take().is_some() {
@@ -1031,7 +1107,11 @@ mod platform {
     }
 
     impl PlatformWatcher {
-        pub fn start(canon_root: &Path, dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+        pub fn start(
+            canon_root: &Path,
+            dirs: Option<&[(PathBuf, FileStamp)]>,
+            walk_gen: u64,
+        ) -> Option<Self> {
             if is_remote_drive(canon_root) {
                 return None;
             }
@@ -1070,17 +1150,23 @@ mod platform {
                 return None;
             }
             if let Some(d) = dirs {
-                watcher.update_dirs(d);
+                watcher.update_dirs_with_gen(d, walk_gen);
             }
             Some(watcher)
         }
 
         pub fn update_dirs(&self, dirs: &[(PathBuf, FileStamp)]) {
-            self.shared.set_known_dirs(dirs);
-            self.inner.lock().rel_dirs = dirs
-                .iter()
-                .filter_map(|(p, _)| Some((rel_key(&self.shared.canon_root, p)?, p.clone())))
-                .collect();
+            self.update_dirs_with_gen(dirs, next_walk_gen());
+        }
+
+        pub fn update_dirs_with_gen(&self, dirs: &[(PathBuf, FileStamp)], walk_gen: u64) {
+            let mut inner = self.inner.lock();
+            if self.shared.set_known_dirs_with_gen(dirs, walk_gen) {
+                inner.rel_dirs = dirs
+                    .iter()
+                    .filter_map(|(p, _)| Some((rel_key(&self.shared.canon_root, p)?, p.clone())))
+                    .collect();
+            }
         }
 
         pub fn sync_pending(&self) {
@@ -1187,10 +1273,15 @@ mod platform {
     }
 
     impl PlatformWatcher {
-        pub fn start(_canon_root: &Path, _dirs: Option<&[(PathBuf, FileStamp)]>) -> Option<Self> {
+        pub fn start(
+            _canon_root: &Path,
+            _dirs: Option<&[(PathBuf, FileStamp)]>,
+            _walk_gen: u64,
+        ) -> Option<Self> {
             None
         }
         pub fn update_dirs(&self, _dirs: &[(PathBuf, FileStamp)]) {}
+        pub fn update_dirs_with_gen(&self, _dirs: &[(PathBuf, FileStamp)], _walk_gen: u64) {}
         pub fn sync_pending(&self) {}
     }
 }
@@ -1220,6 +1311,14 @@ pub(crate) fn ensure_root_watcher(
     canon_root: &Path,
     dirs: Option<&[(PathBuf, FileStamp)]>,
 ) -> Option<u64> {
+    ensure_root_watcher_with_gen(canon_root, dirs, next_walk_gen())
+}
+
+pub(crate) fn ensure_root_watcher_with_gen(
+    canon_root: &Path,
+    dirs: Option<&[(PathBuf, FileStamp)]>,
+    walk_gen: u64,
+) -> Option<u64> {
     if watcher_disabled() {
         return None;
     }
@@ -1232,7 +1331,7 @@ pub(crate) fn ensure_root_watcher(
             .last_access_ms
             .store(now_monotonic_ms(), Ordering::Relaxed);
         if let Some(d) = dirs {
-            w.update_dirs(d);
+            w.update_dirs_with_gen(d, walk_gen);
         }
         if !w.shared.healthy.load(Ordering::Acquire) {
             return None;
@@ -1245,7 +1344,7 @@ pub(crate) fn ensure_root_watcher(
         return Some(rguard.observe_latest_seq());
     }
 
-    let started = Arc::new(platform::PlatformWatcher::start(canon_root, dirs)?);
+    let started = Arc::new(platform::PlatformWatcher::start(canon_root, dirs, walk_gen)?);
     if !started.shared.healthy.load(Ordering::Acquire) {
         return None;
     }
@@ -1255,6 +1354,13 @@ pub(crate) fn ensure_root_watcher(
     };
 
     let mut guard = watcher_registry().lock();
+    if let Some(current) = guard.get(canon_root)
+        && current.shared.healthy.load(Ordering::Acquire)
+        && current.shared.known_generation() >= walk_gen
+    {
+        let mut rguard = current.shared.ring.lock();
+        return Some(rguard.observe_latest_seq());
+    }
     if guard.len() >= MAX_WATCHED_ROOTS
         && !guard.contains_key(canon_root)
         && let Some(victim) = guard
@@ -1283,21 +1389,6 @@ pub fn verify_watch_window_clean(canon_root: &Path, since_seq: u64) -> Option<bo
         WatchDelta::Overflow(_) => Some(false),
         WatchDelta::Unsupported => None,
     }
-}
-
-/// `(accepted, dropped, overflows)` event counters for the root watcher (test observability).
-#[doc(hidden)]
-pub fn watch_event_counters(canon_root: &Path) -> Option<(u64, u64, u64)> {
-    let watcher = {
-        let guard = watcher_registry().lock();
-        guard.get(canon_root).cloned()
-    }?;
-    let overflows = watcher.shared.ring.lock().overflows;
-    Some((
-        watcher.shared.accepted.load(Ordering::Relaxed),
-        watcher.shared.dropped.load(Ordering::Relaxed),
-        overflows,
-    ))
 }
 
 /// Returns events delivered since the cursor. Native callbacks can lag behind
@@ -1661,5 +1752,39 @@ mod tests {
                 "expected watcher to keep {kept}"
             );
         }
+    }
+
+    #[test]
+    fn stale_walk_set_known_cannot_permanently_blind_watcher_to_new_directory() {
+        let root = PathBuf::from("/tmp/stale_walk_root");
+        let mut filter = DirFilter::default();
+        let old_dirs = [root.clone()];
+
+        // (a) A directory created while walk `g1` is in flight survives when `g1` finishes.
+        let g0 = next_walk_gen();
+        assert!(filter.set_known_gen(old_dirs.iter().map(PathBuf::as_path), g0));
+        let g1 = next_walk_gen();
+        assert_eq!(
+            filter.judge(&root, &root.join("pkg"), true, false),
+            WatchVerdict::Accept
+        );
+        assert!(!filter.set_known_gen(old_dirs.iter().map(PathBuf::as_path), g1));
+        assert_eq!(
+            filter.judge(&root, &root.join("pkg/new.rs"), false, false),
+            WatchVerdict::Accept
+        );
+
+        // (b) A stale older walk `g1` arriving after newer walk `g2` cannot un-know `pkg2`.
+        let g2 = next_walk_gen();
+        let new_dirs = [root.clone(), root.join("pkg2")];
+        assert!(filter.set_known_gen(new_dirs.iter().map(PathBuf::as_path), g2));
+        assert_eq!(
+            filter.set_known_gen_result(old_dirs.iter().map(PathBuf::as_path), g1),
+            DirSetVerdict::Stale
+        );
+        assert_eq!(
+            filter.judge(&root, &root.join("pkg2/new.rs"), false, false),
+            WatchVerdict::Accept
+        );
     }
 }

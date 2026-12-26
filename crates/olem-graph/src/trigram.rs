@@ -386,7 +386,7 @@ impl RootTrigramIndex {
         if build_bytes > budget || n_files > u32::MAX as usize {
             return Err(TrigramBuildError::OverBudget);
         }
-        let epoch = current_walk_invalidation_epoch();
+        let epoch = current_walk_invalidation_epoch(canon_root);
         let watch_seq = crate::fswatch::ensure_root_watcher(canon_root, None).unwrap_or(0);
         let transient_limit = budget.saturating_mul(TRIGRAM_BUILD_TRANSIENT_FACTOR);
         let mut dict_entries = 0usize;
@@ -659,7 +659,7 @@ fn try_reconcile_existing(
 ) -> Option<ReconciledIndex> {
     use crate::fswatch::WatchDelta;
     let mut sync = idx.sync.lock();
-    let epoch = current_walk_invalidation_epoch();
+    let epoch = current_walk_invalidation_epoch(canon_root);
     let same_walk = Arc::ptr_eq(&sync.synced_files, root_files);
     let watch = !same_walk || root_files.len() >= 1024;
     // Take the cursor before checking stamps, so an edit during the scan is
@@ -778,7 +778,7 @@ fn ensure_reconciled_index_with_budget(
 
     {
         let mut states = trigram_build_states().lock();
-        let epoch = current_walk_invalidation_epoch();
+        let epoch = current_walk_invalidation_epoch(canon_root);
         if let Some(state) = states.get_mut(canon_root)
             && (state.building
                 || (state.epoch == epoch
@@ -1124,9 +1124,9 @@ fn spawn_persist_index(
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-                if std::fs::write(&tmp, &bytes).is_ok()
-                    && olem_proto::rename_with_windows_retry(&tmp, &path).is_err()
-                {
+                let saved = std::fs::write(&tmp, &bytes).is_ok()
+                    && olem_proto::rename_with_windows_retry(&tmp, &path).is_ok();
+                if !saved {
                     let _ = olem_proto::remove_file_with_windows_retry(&tmp);
                 }
                 inflight.lock().remove(&canon_root);
