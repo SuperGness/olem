@@ -29,7 +29,7 @@ impl State {
 
 // 只解析 --host 的可选值，避免把帮助正文中的产品名当作支持声明。
 fn supported_clients(binary: &Path) -> Result<Vec<String>> {
-    let home = tempfile::tempdir()?;
+    let home = olem_proto::TempDirGuard::new("olem-clients")?;
     let output = discovery::run(
         Command::new(binary)
             .current_dir(home.path())

@@ -106,28 +106,10 @@ pub(super) fn probe(home: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> Resul
     };
     #[cfg(windows)]
     let jetbrains = {
-        let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData/Local"));
+        use super::super::windows;
         let roaming = env("APPDATA").unwrap_or_else(|| home.join("AppData/Roaming"));
-        dirs.extend([roaming.join("npm"), home.join("scoop/shims")]);
-        for dir in [
-            Some(local.join("Programs")),
-            env("ProgramFiles"),
-            env("ProgramFiles(x86)"),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|dir| dir.is_absolute())
-        {
-            for (name, product) in [
-                ("CodeBuddy", &mut found.codebuddy),
-                ("Qoder", &mut found.qoder),
-            ] {
-                let exe = dir.join(name).join(format!("{name}.exe"));
-                if product.application.is_none() && exe.is_file() {
-                    product.application = Some(exe);
-                }
-            }
-        }
+        found.codebuddy.application = windows::application(home, "codebuddy");
+        found.qoder.application = windows::application(home, "qoder");
         roaming.join("JetBrains")
     };
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -136,12 +118,34 @@ pub(super) fn probe(home: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> Resul
         .unwrap_or_else(|| home.join(".local/share"))
         .join("JetBrains");
 
-    let search = std::env::join_paths(dirs).context("无法组合客户端命令的搜索路径")?;
-    found.kimi.cli = find_cli("kimi", &search);
-    found.qoder.cli = find_cli("qoder", &search);
+    let command = |product| -> Result<_> {
+        let search = dirs.iter();
+        #[cfg(windows)]
+        let extra = super::super::windows::command_dirs(home, product);
+        #[cfg(windows)]
+        let search = search.chain(&extra);
+        let path = std::env::join_paths(search).context("无法组合客户端命令的搜索路径")?;
+        Ok(find_cli(product, &path))
+    };
+    found.kimi.cli = command("kimi")?;
+    found.qoder.cli = command("qoder")?;
 
-    for root in [".vscode/extensions", ".vscode-insiders/extensions"] {
-        for dir in entries(&home.join(root))? {
+    let roots = [
+        home.join(".vscode/extensions"),
+        home.join(".vscode-insiders/extensions"),
+    ];
+    #[cfg(windows)]
+    let roots = roots.into_iter().chain(
+        [
+            env("VSCODE_EXTENSIONS"),
+            env("VSCODE_PORTABLE").map(|dir| dir.join("extensions")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|dir| dir.is_absolute()),
+    );
+    for root in roots {
+        for dir in entries(&root)? {
             let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };

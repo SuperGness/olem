@@ -117,8 +117,10 @@ function Get-OlemHostItem($Id, $Name, $Root, $Rules, [bool]$Configured, $ExtraPa
     foreach ($path in (@($Root) + $ExtraPath)) {
         if ($path -and (Test-Path -LiteralPath $path)) { $signals += Format-OlemHomePath $path }
     }
-    if ($Id -ne 'codebuddy' -and (Get-Command $Id -ErrorAction SilentlyContinue)) { $signals += $Id }
-    if ($ExtraCommand -and (Get-Command $ExtraCommand -ErrorAction SilentlyContinue)) { $signals += $ExtraCommand }
+    if ($Id -ne 'codebuddy') {
+        $command = Find-OlemHostCommand $Id $ExtraCommand
+        if ($command) { $signals += Format-OlemHomePath $command }
+    }
     $detected = $signals.Count -gt 0 -or $Configured
     [pscustomobject]@{
         Id                = $Id
@@ -137,13 +139,95 @@ function Test-OlemMcpEntry($Path) {
     return $raw.Contains('"mcpServers"') -and $raw.Contains('"olem"')
 }
 
+function Find-OlemHostCommand($Id, $ExtraCommand) {
+    $commands = if ($ExtraCommand) { @($ExtraCommand, $Id) } else { @($Id) }
+    foreach ($name in $commands) {
+        if (Get-Command $name -CommandType Application,ExternalScript -ErrorAction SilentlyContinue) { return $name }
+    }
+    $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData\Local' }
+    $appData = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $HOME 'AppData\Roaming' }
+    $dirs = @(switch ($Id) {
+        'agy' { Join-Path $localAppData 'agy\bin' }
+        'codex' {
+            $env:CODEX_INSTALL_DIR
+            Join-Path $localAppData 'Programs\OpenAI\Codex\bin'
+            $data = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+            Join-Path $data 'packages\standalone\current\bin'
+        }
+        'pi' {
+            $env:PI_MANAGED_BIN_DIR
+            $env:PI_NPM_INSTALL_PREFIX
+            if ($env:PI_MANAGED_INSTALL_ROOT) {
+                Join-Path (Split-Path $env:PI_MANAGED_INSTALL_ROOT -Parent) 'bin'
+            }
+            if ($env:PI_CODING_AGENT_DIR) { "$env:PI_CODING_AGENT_DIR\bin" } else { "$HOME\.pi\agent\bin" }
+        }
+        'kimi' {
+            if ($env:KIMI_INSTALL_DIR) { "$env:KIMI_INSTALL_DIR\bin" } else { "$HOME\.kimi-code\bin" }
+        }
+    })
+    $dirs += @($env:NPM_CONFIG_PREFIX, (Join-Path $appData 'npm'), "$HOME\.local\bin", "$HOME\scoop\shims")
+    foreach ($scope in 'User', 'Machine') {
+        $dirs += [Environment]::GetEnvironmentVariable('Path', $scope) -split ';'
+    }
+    foreach ($dir in $dirs) {
+        if (!$dir) { continue }
+        $dir = $dir.Trim('"')
+        if (![IO.Path]::IsPathRooted($dir)) { continue }
+        foreach ($name in $commands) {
+            foreach ($suffix in '.exe', '.cmd', '.bat', '.com') {
+                $path = [IO.Path]::Combine($dir, "$name$suffix")
+                if ([IO.File]::Exists($path)) { return $path }
+            }
+        }
+    }
+}
+
+function Get-OlemInstallLocations($Products) {
+    foreach ($hive in 'CurrentUser', 'LocalMachine') {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, 'Registry64')
+        try {
+            foreach ($id in $Products) {
+                $path = if ($id.EndsWith('_is1')) {
+                    "Software\Microsoft\Windows\CurrentVersion\Uninstall\$id"
+                } else { "Software\$id" }
+                $key = $base.OpenSubKey($path)
+                if (!$key) { continue }
+                try { $key.GetValue('InstallLocation') } finally { $key.Dispose() }
+            }
+        } finally { $base.Dispose() }
+    }
+}
+
+function Find-OlemApplication($Names, $Products) {
+    foreach ($dir in (Get-OlemInstallLocations $Products)) {
+        if (![IO.Path]::IsPathRooted($dir)) { continue }
+        foreach ($name in $names) {
+            $exe = [IO.Path]::Combine($dir, "$name.exe")
+            if ([IO.File]::Exists($exe)) { return $exe }
+        }
+    }
+    $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME 'AppData\Local' }
+    foreach ($root in @( (Join-Path $localAppData 'Programs'), $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if (!$root) { continue }
+        foreach ($name in $names) {
+            $exe = [IO.Path]::Combine($root, $name, "$name.exe")
+            if ([IO.File]::Exists($exe)) { return $exe }
+        }
+    }
+}
+
 function Get-OlemDetectedHosts {
     $agy = if ($env:GEMINI_HOME) { $env:GEMINI_HOME } else { Join-Path $HOME '.gemini' }
     $plugin = Join-Path $agy 'config\plugins\olem'
     $mcp = Join-Path $plugin 'mcp_config.json'
     $active = (Test-Path -LiteralPath (Join-Path $plugin 'plugin.json')) -and
         (Test-Path -LiteralPath $mcp -PathType Leaf) -and [IO.File]::ReadAllText($mcp).Contains('"olem"')
-    Get-OlemHostItem agy 'Google Antigravity' $agy 'config\plugins\olem\rules\AGENTS.md' $active
+    $agyApp = Find-OlemApplication @('Antigravity', 'Antigravity IDE') @(
+        '121a0be4-63bd-531e-acf8-fc3924c7e984',
+        '{AA73B3E3-C6C8-45C8-B1DC-4AE56C751432}_is1', '{057BEF68-E891-4AD8-871C-3C9893C9F8A7}_is1'
+    )
+    Get-OlemHostItem agy 'Google Antigravity' $agy 'config\plugins\olem\rules\AGENTS.md' $active $agyApp
 
     $claude = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
     $json = if ($env:CLAUDE_CONFIG_DIR) { Join-Path $claude '.claude.json' } else { Join-Path $HOME '.claude.json' }
@@ -166,7 +250,8 @@ function Get-OlemDetectedHosts {
             }
         }
     }
-    Get-OlemHostItem dsh 'DeepSeek Harness (dsh)' $dsh 'AGENTS.md' $active
+    $dshApp = Find-OlemApplication 'DeepSeek Harness' '1bf39983-50d0-5fe0-9ef4-cece76f67c5e'
+    Get-OlemHostItem dsh 'DeepSeek Harness (dsh)' $dsh 'AGENTS.md' $active $dshApp
 
     $pi = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
     $extension = Join-Path $pi 'extensions\olem.ts'
@@ -174,20 +259,30 @@ function Get-OlemDetectedHosts {
         ([IO.File]::Exists($extension) -and [IO.File]::ReadAllText($extension).StartsWith('// OLEM_MANAGED_EXTENSION'))
     Get-OlemHostItem pi 'Pi Coding Agent' $pi 'AGENTS.md' $active
 
-    $codebuddy = @()
-    $qoder = @()
-    foreach ($root in @("$env:LOCALAPPDATA\Programs", $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-        if (!$root) { continue }
-        $codebuddy += Join-Path $root 'CodeBuddy\CodeBuddy.exe'
-        $qoder += Join-Path $root 'Qoder\Qoder.exe'
-    }
+    # The CodeBuddy CN product IDs end in two closing braces.
+    $codebuddy = Find-OlemApplication @('CodeBuddy', 'CodeBuddy CN', 'WorkBuddy Code', 'WorkBuddy Code CN') @(
+        '{CC6B787D-37A0-49E8-AE24-8559A032BE0C}_is1', '{76543210-DCBA-9876-5432-10FEDCBA9876}}_is1',
+        '{D77B7E06-80BA-4137-BCF4-654B95CCEBC5}_is1', '{98765432-FEDC-BA98-7654-3210FEDCBA98}}_is1'
+    )
+    $qoder = Find-OlemApplication @('Qoder', 'Qoder CN', 'Qoder IDE', 'Qoder CN IDE') @(
+        '14d8c5cd-3d3a-5fb8-8746-849118a754ce', 'f160a86b-5726-553b-9fff-d78743c4373f',
+        '{943D6004-554E-4B49-A1D5-52F999A1B3C9}_is1', '{1E3C56D8-2ED2-406D-ABCF-423258E2D1AB}_is1',
+        '{5D8EA147-6C69-472E-B958-C37C7EFE95A2}_is1', '{BC6ADD90-08CA-4DB6-BA20-880304768E9F}_is1'
+    )
     $buddy = @(Get-ChildItem -Path "$env:APPDATA\JetBrains\*\plugins\coding-copilot-jetbrains\lib\*.jar" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
     $kimi = if ($env:KIMI_CODE_HOME) { $env:KIMI_CODE_HOME } else { Join-Path $HOME '.kimi-code' }
     $kimiExtension = @()
-    foreach ($extensions in @("$HOME\.vscode\extensions", "$HOME\.vscode-insiders\extensions")) {
-        if (Test-Path -LiteralPath $extensions -PathType Container) {
-            $buddy += [IO.Directory]::GetDirectories($extensions, 'tencent-cloud.coding-copilot-*')
-            $kimiExtension += [IO.Directory]::GetDirectories($extensions, 'moonshot-ai.kimi-code-*')
+    $extensionDirs = @("$HOME\.vscode\extensions", "$HOME\.vscode-insiders\extensions")
+    if ($env:VSCODE_EXTENSIONS) { $extensionDirs += $env:VSCODE_EXTENSIONS }
+    if ($env:VSCODE_PORTABLE) { $extensionDirs += Join-Path $env:VSCODE_PORTABLE 'extensions' }
+    foreach ($extensions in $extensionDirs) {
+        if (![IO.Path]::IsPathRooted($extensions) -or ![IO.Directory]::Exists($extensions)) { continue }
+        foreach ($dir in [IO.Directory]::EnumerateDirectories($extensions)) {
+            $name = [IO.Path]::GetFileName($dir)
+            if ($name -notmatch '^(tencent-cloud\.coding-copilot|moonshot-ai\.kimi-code)(-\d.*)?$') { continue }
+            $manifest = Join-Path $dir 'package.json'
+            if (![IO.File]::Exists($manifest)) { continue }
+            if ($Matches[1] -eq 'tencent-cloud.coding-copilot') { $buddy += $manifest } else { $kimiExtension += $manifest }
         }
     }
     Get-OlemHostItem codebuddy 'CodeBuddy' $codebuddy $null $false $buddy

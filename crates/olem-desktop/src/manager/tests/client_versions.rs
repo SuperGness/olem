@@ -179,11 +179,18 @@ fn windows_uses_product_versions_without_launching_the_ide() -> Result<()> {
     let (_tmp, manager) = fixture();
     let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
     let root = manager.paths.home_dir.join("AppData/Local/Programs");
-    for name in ["CodeBuddy", "Qoder"] {
+    for name in ["CodeBuddy", "Qoder", "Antigravity IDE", "DeepSeek Harness"] {
         fs::create_dir_all(root.join(name))?;
         fs::copy(&system, root.join(name).join(format!("{name}.exe")))?;
     }
     let state = manager.state()?;
+    for (id, name) in [("agy", "Antigravity IDE"), ("dsh", "DeepSeek Harness")] {
+        let host = state.hosts.iter().find(|host| host.id == id).unwrap();
+        assert!(host.detected && !host.configured);
+        let installed = host.installation.as_ref().unwrap();
+        assert_eq!(installed.path, root.join(name).join(format!("{name}.exe")));
+        assert!(installed.version.as_deref().unwrap().starts_with("10."));
+    }
     for (product, name) in [("codebuddy", "CodeBuddy"), ("qoder", "Qoder")] {
         let installed = &state.client_installations[product];
         assert_eq!(installed.path, root.join(name).join(format!("{name}.exe")));

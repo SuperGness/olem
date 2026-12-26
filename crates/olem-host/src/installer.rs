@@ -22,6 +22,8 @@ pub use policy::{
 mod transaction;
 #[cfg(test)]
 mod transaction_tests;
+#[cfg(any(windows, test))]
+pub mod windows;
 
 use hooks::{codex_mcp_command, plan_codex_hooks, remove_codex_hooks_file, remove_olem_hooks};
 pub use hooks::{has_claude_bash_hook, missing_claude_hooks, missing_codex_hooks};
@@ -904,9 +906,17 @@ fn clean_olem_entries_from_claude_settings_obj(
 fn find_executable_in_path_in_var(
     path_var: &std::ffi::OsStr,
     name: &str,
+    accept: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    find_executable_in_dirs(std::env::split_paths(path_var), name, accept)
+}
+
+fn find_executable_in_dirs(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    name: &str,
     mut accept: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    for dir in std::env::split_paths(path_var) {
+    for dir in dirs {
         #[cfg(windows)]
         let cands = [
             dir.join(format!("{name}.exe")),
@@ -1911,16 +1921,6 @@ pub fn uninstall_claude(target_dir: &Path, dry_run: bool) -> Result<InstallRepor
     )
 }
 
-pub fn install_claude_global(
-    paths: &GlobalHostPaths,
-    olem_binary: &Path,
-    mode: OlemMode,
-    policy: InstallPolicy,
-    dry_run: bool,
-) -> Result<InstallReport> {
-    GlobalSetup::prepare(paths, olem_binary, dry_run)?.install(HostKind::Claude, mode, policy, None)
-}
-
 pub fn uninstall_claude_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<InstallReport> {
     uninstall_claude_core(
         paths.claude_json_path.clone(),
@@ -1945,6 +1945,23 @@ pub fn codex_config_has_olem(path: &Path) -> bool {
 pub fn codex_toml_extract_olem_cmd_args(raw: &str) -> Option<(String, Vec<String>)> {
     let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
     codex_cmd_args(&doc)
+}
+
+/// Validates Codex `config.toml` and returns `[mcp_servers.olem]` command/args if present.
+pub fn codex_toml_olem_server(raw: &str) -> Result<Option<(String, Vec<String>)>> {
+    let doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .context("invalid Codex config.toml")?;
+    if doc
+        .get("mcp_servers")
+        .and_then(|servers| servers.get("olem"))
+        .is_none()
+    {
+        return Ok(None);
+    }
+    codex_cmd_args(&doc)
+        .map(Some)
+        .context("Codex [mcp_servers.olem] has an unrecognized launch command")
 }
 
 fn codex_cmd_args(doc: &toml_edit::DocumentMut) -> Option<(String, Vec<String>)> {
@@ -2233,16 +2250,6 @@ pub fn uninstall_agy(target_dir: &Path, dry_run: bool) -> Result<InstallReport> 
     )
 }
 
-pub fn install_agy_global(
-    paths: &GlobalHostPaths,
-    olem_binary: &Path,
-    mode: OlemMode,
-    policy: InstallPolicy,
-    dry_run: bool,
-) -> Result<InstallReport> {
-    GlobalSetup::prepare(paths, olem_binary, dry_run)?.install(HostKind::Agy, mode, policy, None)
-}
-
 pub fn uninstall_agy_global(paths: &GlobalHostPaths, dry_run: bool) -> Result<InstallReport> {
     uninstall_agy_core(paths.agy_config_dir.join("plugins").join("olem"), dry_run)
 }
@@ -2341,17 +2348,6 @@ fn install_dsh_workspace(
     plan.finish()
 }
 
-pub fn install_dsh_profile(
-    opts: &InstallOptions,
-    dsh_home: &Path,
-    profile: &str,
-) -> Result<FilePlanAction> {
-    let (cmd, _) = resolve_install_command(opts);
-    let mut plan = HostPlan::new("dsh", opts.mode, opts.dry_run);
-    plan.write_dsh_profile(dsh_home, profile, &cmd, Some(&opts.repo_root))?;
-    Ok(plan.finish()?.actions.pop().unwrap())
-}
-
 impl HostPlan {
     fn save_dsh_settings(&mut self, dir: &Path, rules: &Path, policy: InstallPolicy) -> Result<()> {
         self.save_installation(dir, policy)?;
@@ -2408,10 +2404,6 @@ impl HostPlan {
     }
 }
 
-pub fn uninstall_dsh(target_dir: &Path, dry_run: bool) -> Result<InstallReport> {
-    uninstall_dsh_workspace(target_dir, None, dry_run)
-}
-
 pub fn uninstall_dsh_workspace(
     target_dir: &Path,
     profile: Option<(&Path, &str)>,
@@ -2428,16 +2420,6 @@ pub fn uninstall_dsh_workspace(
         plan.remove_dsh_profile(home, name, false)?;
     }
     plan.finish()
-}
-
-pub fn uninstall_dsh_profile(
-    dsh_home: &Path,
-    profile: &str,
-    dry_run: bool,
-) -> Result<Option<FilePlanAction>> {
-    let mut plan = HostPlan::new("dsh", OlemMode::Full, dry_run);
-    plan.remove_dsh_profile(dsh_home, profile, false)?;
-    Ok(plan.finish()?.actions.pop())
 }
 
 pub fn install_dsh_global(
@@ -2709,6 +2691,15 @@ pub fn detect_host_statuses(paths: &GlobalHostPaths) -> Vec<DetectedHostInfo> {
         if find_executable_in_path(bin).is_some() {
             s.push(bin.to_string());
         }
+        #[cfg(windows)]
+        if s.is_empty()
+            && let Some(path) = windows::application(&paths.home_dir, bin).or_else(|| {
+                let dirs = windows::command_dirs(&paths.home_dir, bin);
+                find_executable_in_dirs(dirs, bin, |_| true)
+            })
+        {
+            s.push(format_signal_path(&path, &paths.home_dir));
+        }
         s
     };
 
@@ -2771,14 +2762,6 @@ pub fn detect_host_statuses(paths: &GlobalHostPaths) -> Vec<DetectedHostInfo> {
         hosts.push(info);
     }
     hosts
-}
-
-pub fn detect_installed_hosts(paths: &GlobalHostPaths) -> Vec<&'static str> {
-    detect_host_statuses(paths)
-        .into_iter()
-        .filter(|h| h.detected)
-        .map(|h| h.id)
-        .collect()
 }
 
 const HOSTS: [(&str, &str); 5] = [

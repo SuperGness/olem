@@ -539,6 +539,63 @@ fn migration_preserves_global_product_settings_and_ids() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_detects_apps_commands_and_extensions_outside_process_path() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let tools = home.join("开发工具/Custom Tools");
+    for path in [
+        "local/Programs/Antigravity IDE/Antigravity IDE.exe",
+        "local/Programs/DeepSeek Harness/DeepSeek Harness.exe",
+        "npm/claude.cmd",
+        "standalone/codex.exe",
+        "managed/pi.cmd",
+        "plugins/tencent-cloud.coding-copilot-1.0/package.json",
+        "kimi/bin/kimi.exe",
+        "npm/qodercli.cmd",
+    ] {
+        let file = tools.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "{}").unwrap();
+    }
+    let run = |args: &[&str]| -> Value {
+        let out = command(home)
+            .env("LOCALAPPDATA", tools.join("local"))
+            .env("NPM_CONFIG_PREFIX", tools.join("npm"))
+            .env("CODEX_INSTALL_DIR", tools.join("standalone"))
+            .env("PI_MANAGED_BIN_DIR", tools.join("managed"))
+            .env("VSCODE_EXTENSIONS", tools.join("plugins"))
+            .env("KIMI_INSTALL_DIR", tools.join("kimi"))
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let doctor = run(&["doctor", "--global"]);
+    let plan = run(&["setup", "--yes", "--dry-run"]);
+    for id in [
+        "agy",
+        "dsh",
+        "claude",
+        "codex",
+        "pi",
+        "codebuddy",
+        "kimi",
+        "qoder",
+    ] {
+        assert_eq!(single_host(&doctor["hosts"], id)["detected"], true, "{id}");
+        single_host(&plan["reports"], id);
+    }
+    assert!(!home.join(REGISTRY).exists());
+}
+
 #[test]
 fn automatic_detection_and_managed_only_leave_other_hosts_alone() {
     let dir = tempdir().unwrap();

@@ -134,7 +134,7 @@ impl Manager {
             bail!("请通过原安装工具更新程序。{hint}");
         }
         let version = version_id(version)?;
-        let tmp = tempfile::tempdir()?;
+        let tmp = olem_proto::TempDirGuard::new("olem-dl")?;
         let binary = tmp.path().join(EXE);
         let report = update::run_update(&update::UpdateOptions {
             repo: update::DEFAULT_REPO.into(),
@@ -235,7 +235,7 @@ impl Manager {
             selection.previous = None;
             self.stage_selection(&mut tx, &selection)?;
         }
-        let trash = tempfile::tempdir_in(self.root.join("versions"))?;
+        let trash = olem_proto::TempDirGuard::new_in(self.root.join("versions"), "olem-trash")?;
         tx.commit_then(|| {
             fs::rename(dir, trash.path().join("removed"))
                 .context("无法删除版本，请先关闭正在使用它的进程")?;

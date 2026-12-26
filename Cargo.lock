@@ -2180,7 +2180,6 @@ dependencies = [
  "shlex 2.0.1",
  "tempfile",
  "tokio",
- "toml_edit",
  "zip",
 ]
 

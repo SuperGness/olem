@@ -58,7 +58,12 @@ fn version(command: &mut Command, timeout_seconds: u64) -> Result<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn application(home: &Path, name: &str) -> Option<PathBuf> {
+fn application(home: &Path, id: &str) -> Option<PathBuf> {
+    let name = match id {
+        "agy" => "Antigravity",
+        "dsh" => "DeepSeek Harness",
+        _ => return None,
+    };
     let system = (olem_proto::user_home_dir().as_deref() == Some(home))
         .then(|| PathBuf::from("/Applications"));
     std::iter::once(home.join("Applications"))
@@ -68,19 +73,7 @@ fn application(home: &Path, name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn application(home: &Path, name: &str) -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join("AppData/Local"));
-    let system = ["ProgramFiles", "ProgramFiles(x86)"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from);
-    std::iter::once(local.join("Programs"))
-        .chain(system)
-        .map(|dir| dir.join(name).join(format!("{name}.exe")))
-        .find(|exe| exe.is_file())
-}
+use installer::windows::application;
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn application(_home: &Path, _name: &str) -> Option<PathBuf> {
@@ -171,13 +164,13 @@ fn plugin_installation(installed: &Installations) -> Option<HostInstallation> {
     })
 }
 
-fn cli(search: &[PathBuf], id: &str) -> Option<PathBuf> {
+fn cli<'a>(search: impl Iterator<Item = &'a PathBuf>, id: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let suffixes = [".exe", ".cmd", ".bat", ".com"];
     #[cfg(not(windows))]
     let suffixes = [""];
     let mut bundled = None;
-    for dir in search.iter().filter(|dir| dir.is_absolute()) {
+    for dir in search.filter(|dir| dir.is_absolute()) {
         for suffix in suffixes {
             let path = dir.join(format!("{id}{suffix}"));
             if !path.is_file() {
@@ -197,36 +190,52 @@ fn cli(search: &[PathBuf], id: &str) -> Option<PathBuf> {
 impl Manager {
     fn host_installation(&self, id: &str) -> Option<HostInstallation> {
         let home = &self.paths.home_dir;
-        let app = match id {
-            "agy" => application(home, "Antigravity"),
-            "dsh" => application(home, "DeepSeek Harness"),
-            _ => None,
-        };
-        if let Some(path) = app {
+        if let Some(path) = application(home, id) {
             let version = application_version(&path);
             return Some(HostInstallation::new(path, version));
         }
-        let path = cli(&self.search, id)?;
-        let version = self.cli_version(&path);
+        let search = self.search.iter();
+        #[cfg(windows)]
+        let extra = installer::windows::command_dirs(home, id);
+        #[cfg(windows)]
+        let search = search.chain(&extra);
+        let path = cli(search, id)?;
+        let version = self.cli_version(id, &path);
         Some(HostInstallation::new(path, version))
     }
 
-    fn client_installation(&self, installed: &Installations) -> Option<HostInstallation> {
+    fn client_installation(&self, id: &str, installed: &Installations) -> Option<HostInstallation> {
         if let Some(path) = &installed.application {
             Some(HostInstallation::new(
                 path.clone(),
                 application_version(path),
             ))
         } else if let Some(path) = &installed.cli {
-            Some(HostInstallation::new(path.clone(), self.cli_version(path)))
+            Some(HostInstallation::new(
+                path.clone(),
+                self.cli_version(id, path),
+            ))
         } else {
             plugin_installation(installed)
         }
     }
 
-    fn cli_version(&self, path: &Path) -> Result<String> {
+    fn cli_version(&self, id: &str, path: &Path) -> Result<String> {
         // 从访达启动时，npm 启动脚本所需的 node 可能不在系统 PATH 中。
-        let search = std::env::join_paths(self.search.iter().filter(|dir| dir.is_absolute()))
+        let mut dirs: Vec<PathBuf> = self
+            .search
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .cloned()
+            .collect();
+        #[cfg(not(windows))]
+        let _ = id;
+        #[cfg(windows)]
+        dirs.extend(installer::windows::command_dirs(&self.paths.home_dir, id));
+        if let Some(parent) = path.parent().filter(|dir| dir.is_absolute()) {
+            dirs.push(parent.to_owned());
+        }
+        let search = std::env::join_paths(dirs.iter())
             .context("宿主命令的搜索路径无效")?;
         version(
             Command::new(path)
@@ -266,7 +275,7 @@ impl Manager {
                 .map(|spec| {
                     (
                         spec.product,
-                        scope.spawn(move || self.client_installation(&spec.installations)),
+                        scope.spawn(move || self.client_installation(spec.product, &spec.installations)),
                     )
                 })
                 .collect::<Vec<_>>();

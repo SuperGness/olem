@@ -136,8 +136,8 @@ fn dsh_servers(dir: &Path) -> Result<Vec<Server>> {
             .context("DSH 配置缺少 command")?;
         let args = block
             .lines()
-            .filter_map(|s| s.trim().strip_prefix("- \"")?.strip_suffix('"'))
-            .map(String::from)
+            .filter_map(|s| s.trim().strip_prefix("- "))
+            .filter_map(|s| serde_json::from_str::<String>(s).ok())
             .collect();
         servers.push(Server {
             command: serde_json::from_str(command)?,
@@ -178,18 +178,11 @@ fn servers(paths: &GlobalHostPaths, id: &str) -> Result<Vec<Server>> {
             return Ok(vec![]);
         };
         let raw = std::str::from_utf8(&data)?;
-        let doc = raw
-            .parse::<toml_edit::DocumentMut>()
-            .with_context(|| format!("请检查 {} 的 TOML 格式", path.display()))?;
-        if doc
-            .get("mcp_servers")
-            .and_then(|servers| servers.get("olem"))
-            .is_none()
-        {
+        let Some((command, args)) = installer::codex_toml_olem_server(raw)
+            .with_context(|| format!("请检查 {} 的 TOML 格式或 [mcp_servers.olem] 启动命令", path.display()))?
+        else {
             return Ok(vec![]);
-        }
-        let (command, args) = installer::codex_toml_extract_olem_cmd_args(raw)
-            .context("Codex 中有同名服务，无法识别启动命令")?;
+        };
         return Ok(vec![Server { command, args }]);
     }
     let config = match id {

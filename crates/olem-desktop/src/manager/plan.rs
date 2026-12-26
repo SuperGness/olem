@@ -28,7 +28,7 @@ impl Request {
 pub(super) struct Replacement {
     version: String,
     source: PathBuf,
-    _download: Option<std::sync::Arc<tempfile::TempDir>>,
+    _download: Option<std::sync::Arc<olem_proto::TempDirGuard>>,
 }
 impl PartialEq for Replacement {
     fn eq(&self, other: &Self) -> bool {
@@ -43,7 +43,7 @@ pub(super) type Inputs = BTreeMap<PathBuf, Option<Vec<u8>>>;
 /// home containing only the global files for this host. We publish the differences
 /// through the same checked transaction as the CLI's own installer.
 struct Mirror {
-    _temp: tempfile::TempDir,
+    _temp: olem_proto::TempDirGuard,
     paths: GlobalHostPaths,
     entry: PathBuf,
     files: BTreeMap<PathBuf, PathBuf>,
@@ -51,15 +51,7 @@ struct Mirror {
 
 impl Mirror {
     fn new(real: &GlobalHostPaths, entry: PathBuf, id: &str, inputs: &mut Inputs) -> Result<Self> {
-        let builder = tempfile::Builder::new();
-        #[cfg(unix)]
-        let builder = {
-            let mut builder = builder;
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-            builder
-        };
-        let temp = builder.tempdir()?;
+        let temp = olem_proto::TempDirGuard::new("olem-mirror")?;
         let paths = GlobalHostPaths::under_home(temp.path());
         let real_dir = real.config_dir(id);
         let dir = paths.config_dir(id);
@@ -278,7 +270,7 @@ impl Manager {
         &self,
         version: String,
         source: PathBuf,
-        tmp: Option<tempfile::TempDir>,
+        tmp: Option<olem_proto::TempDirGuard>,
     ) -> Result<Preview> {
         self.preview(Request::Switch(Replacement {
             version,
@@ -490,7 +482,7 @@ impl Manager {
     fn activate(&self, preview: &Preview) -> Result<()> {
         if let Request::Switch(replacement) = &preview.request {
             let binary = preview.entry.clone();
-            let old = tempfile::tempdir_in(&self.root)?;
+            let old = olem_proto::TempDirGuard::new_in(&self.root, "olem-backup")?;
             let backup = old.path().join(EXE);
             let existed = binary.try_exists()?;
             if existed {
@@ -685,7 +677,7 @@ impl Manager {
             !dir.contains([':', '\n', '\r']),
             "程序目录含有 PATH 不支持的字符"
         );
-        let quoted = shlex::try_quote(dir)?;
+        let quoted = olem_proto::quote_shell_arg_for_platform(dir, false);
         let line = if shell == Some("fish") {
             format!("fish_add_path --move --prepend {quoted}")
         } else {

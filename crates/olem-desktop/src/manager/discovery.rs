@@ -122,15 +122,40 @@ pub(super) fn resolve(path: &Path) -> Result<PathBuf> {
 /// files so full stdout/stderr pipes cannot deadlock the wait loop.
 pub(super) fn run(cmd: &mut Command, seconds: u64) -> Result<Output> {
     use std::io::{Seek, SeekFrom};
-    let mut out = tempfile::tempfile()?;
-    let mut err = tempfile::tempfile()?;
+    let scratch = olem_proto::TempDirGuard::new("olem-probe")?;
+    let mut out = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(scratch.path().join("stdout"))?;
+    let mut err = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(scratch.path().join("stderr"))?;
     olem_proto::configure_no_window_std(cmd, false);
+    let out_clone = out.try_clone()?;
+    let err_clone = match err.try_clone() {
+        Ok(file) => file,
+        Err(error) => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            return Err(error).context("无法准备宿主探测输出文件");
+        }
+    };
     cmd.stdin(Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(err.try_clone()?);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("无法运行 {}", Path::new(cmd.get_program()).display()))?;
+        .stdout(out_clone)
+        .stderr(err_clone);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            return Err(error).with_context(|| {
+                format!("无法运行 {}", Path::new(cmd.get_program()).display())
+            });
+        }
+    };
+    // Release Command-owned handles before the scratch directory is dropped on Windows.
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
