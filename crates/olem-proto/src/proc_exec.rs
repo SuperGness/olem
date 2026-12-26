@@ -53,6 +53,83 @@ pub fn shell_exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+/// Splits a POSIX shell command line into words, respecting single quotes,
+/// double quotes (with `\"`, `\\`, `\$`, `` \` ``, and line continuations), and
+/// backslash escapes outside quotes. Returns `None` on unclosed quotes or a
+/// trailing lone backslash.
+pub fn split_posix_shell_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(c);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                in_word = true;
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let next = chars.next()?;
+                            match next {
+                                '\n' => {}
+                                '"' | '\\' | '$' | '`' => current.push(next),
+                                other => {
+                                    current.push('\\');
+                                    current.push(other);
+                                }
+                            }
+                        }
+                        other => current.push(other),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                let next = chars.next()?;
+                if next != '\n' {
+                    in_word = true;
+                    current.push(next);
+                }
+            }
+            other => {
+                in_word = true;
+                current.push(other);
+            }
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    Some(words)
+}
+
 /// Quote one argument for the shell that will execute a verification command.
 pub fn quote_shell_arg(arg: &str) -> String {
     quote_shell_arg_for_platform(arg, cfg!(windows))
@@ -743,11 +820,25 @@ pub fn run_bounded(
         max_stream_bytes,
         tx.clone(),
     );
+    let stdin_broken_pipe = stdin_bytes
+        .as_ref()
+        .map(|_| std::sync::Arc::new(std::sync::Mutex::new(None::<anyhow::Error>)));
     if let Some(bytes) = stdin_bytes {
         pending += 1;
+        let bp = std::sync::Arc::clone(stdin_broken_pipe.as_ref().unwrap());
         let mut stdin = child.stdin.take().unwrap();
         std::thread::spawn(move || {
-            let result = stdin.write_all(&bytes).context("stdin");
+            let result = match stdin.write_all(&bytes) {
+                Ok(()) => Ok(()),
+                // Early child exit closes the pipe: keep the real error when the child
+                // failed, and surface it when exit 0 would otherwise hide lost input.
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                    *bp.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(anyhow::Error::new(err).context("stdin"));
+                    Ok(())
+                }
+                Err(err) => Err(err).context("stdin"),
+            };
             drop(stdin);
             let _ = tx.send(result);
         });
@@ -799,6 +890,13 @@ pub fn run_bounded(
     if let Some(exit) = status {
         if let Some(error) = failure {
             return Err(error).with_context(|| format!("stage=child_io program={program} {exit}"));
+        }
+        if exit.success()
+            && let Some(bp_err) = stdin_broken_pipe
+                .as_ref()
+                .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+        {
+            return Err(bp_err).with_context(|| format!("stage=child_io program={program} {exit}"));
         }
         anyhow::ensure!(
             drained,
@@ -1133,5 +1231,38 @@ mod reparse_tests {
         let unc = build_mount_point_reparse_buffer(Path::new(r"\\?\UNC\srv\share\nm")).unwrap();
         let unc_sub_len = u16::from_le_bytes(unc[10..12].try_into().unwrap()) as usize;
         assert_eq!(unc_sub_len, r"\??\UNC\srv\share\nm".len() * 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_ignores_broken_pipe_and_preserves_child_stderr_and_status() {
+        let mut cmd = StdCommand::new("sh");
+        cmd.args(["-c", "echo real-child-error >&2; exit 7"]);
+        let out = run_bounded(
+            &mut cmd,
+            Duration::from_secs(5),
+            64 * 1024,
+            Some(vec![b'x'; 256 * 1024]),
+        )
+        .expect("BrokenPipe on stdin must not mask child exit status");
+        assert_eq!(out.exit_code, 7);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("real-child-error"));
+    }
+
+    #[test]
+    fn split_posix_shell_words_handles_quotes_escapes_and_errors() {
+        assert_eq!(
+            split_posix_shell_words("olem verify --root '/tmp/my repo' --cmd \"echo \\\"hi\\\"\""),
+            Some(vec![
+                "olem".into(),
+                "verify".into(),
+                "--root".into(),
+                "/tmp/my repo".into(),
+                "--cmd".into(),
+                "echo \"hi\"".into(),
+            ])
+        );
+        assert_eq!(split_posix_shell_words("unclosed 'quote"), None);
+        assert_eq!(split_posix_shell_words("trailing\\"), None);
     }
 }

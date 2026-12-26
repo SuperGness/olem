@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::cmp::Ordering;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -523,7 +523,12 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
     if let Some(curl) = find_executable_in_path("curl") {
         let mut cmd = Command::new(&curl);
         cmd.args([
+            "-q",
             "-fsSLI",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -536,10 +541,14 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
             "%{url_effective}",
             &latest_url,
         ]);
-        olem_proto::configure_no_window_std(&mut cmd, false);
-        let out = cmd.output();
+        let out = olem_proto::proc_exec::run_bounded(
+            &mut cmd,
+            std::time::Duration::from_secs(40),
+            64 * 1024,
+            None,
+        );
         match out {
-            Ok(o) if o.status.success() => {
+            Ok(o) if !o.timed_out && o.success => {
                 let effective = String::from_utf8_lossy(&o.stdout);
                 if let Some(tag) = extract_tag_from_redirect_url(&effective) {
                     return SemVer::parse(&tag).with_context(|| {
@@ -562,6 +571,7 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
         let mut cmd = Command::new(&wget);
         cmd.args([
             "--server-response",
+            "--https-only",
             "--max-redirect=5",
             "--timeout=15",
             "-O",
@@ -569,8 +579,14 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
             &latest_url,
         ]);
         olem_proto::configure_no_window_std(&mut cmd, false);
-        let out = cmd.output();
-        if let Ok(o) = out {
+        if let Ok(o) = olem_proto::proc_exec::run_bounded(
+            &mut cmd,
+            std::time::Duration::from_secs(40),
+            64 * 1024,
+            None,
+        ) && !o.timed_out
+            && o.success
+        {
             let stderr = String::from_utf8_lossy(&o.stderr);
             if let Some(loc) = stderr
                 .lines()
@@ -625,7 +641,12 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
     if let Some(curl) = find_executable_in_path("curl") {
         cmd = Command::new(curl);
         cmd.args([
+            "-q",
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -643,7 +664,7 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
         ]);
         token = github_auth_token();
         if token.is_some() {
-            cmd.args(["-K", "-"]).stdin(Stdio::piped());
+            cmd.args(["-K", "-"]);
         }
         cmd.arg(url);
     } else {
@@ -652,7 +673,7 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
             let wget = find_executable_in_path("wget")
                 .context("neither 'curl' nor 'wget' was found in PATH")?;
             cmd = Command::new(wget);
-            cmd.args(["-q", "--timeout=30"]);
+            cmd.args(["-q", "--https-only", "--timeout=30"]);
             if let Some(path) = dest {
                 cmd.args(["--tries=3", "-O"]).arg(path);
             } else {
@@ -687,35 +708,47 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
             cmd.args(["-NoProfile", "-Command", &script]);
         }
     }
-    olem_proto::configure_no_window_std(&mut cmd, false);
     let agent = cmd.get_program().to_string_lossy().into_owned();
-    cmd.stdout(if dest.is_some() {
-        Stdio::null()
+    let stdin_bytes = match token {
+        Some(secret) => {
+            anyhow::ensure!(
+                !secret.contains(['\r', '\n']),
+                "GitHub auth token must not contain CR/LF characters"
+            );
+            let escaped = secret.replace('\\', "\\\\").replace('"', "\\\"");
+            Some(format!("header = \"Authorization: Bearer {escaped}\"\n").into_bytes())
+        }
+        None => None,
+    };
+    let wall_secs = if dest.is_some() { 210 } else { 45 };
+    let max_bytes = if dest.is_some() {
+        64 * 1024
     } else {
-        Stdio::piped()
-    })
-    .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to run {agent} for {url}"))?;
-    // Pass the header on stdin so command-line diagnostics cannot expose the credential.
-    let header = token
-        .map(|secret| {
-            writeln!(
-                child.stdin.take().expect("curl has piped stdin"),
-                "header = \"Authorization: Bearer {secret}\""
-            )
-        })
-        .transpose();
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+        4 * 1024 * 1024
+    };
+    let output = olem_proto::proc_exec::run_bounded(
+        &mut cmd,
+        std::time::Duration::from_secs(wall_secs),
+        max_bytes,
+        stdin_bytes,
+    )
+    .with_context(|| format!("failed to run {agent} for {url}"))?;
+    if output.timed_out {
+        bail!("{agent} timed out after {wall_secs}s fetching {url}");
+    }
+    if output.truncated_bytes > 0 && dest.is_none() {
         bail!(
-            "{agent} failed to fetch {url} ({}): {}",
-            output.status,
+            "{agent} response for {url} exceeded {max_bytes} bytes (truncated {} bytes)",
+            output.truncated_bytes
+        );
+    }
+    if !output.success {
+        bail!(
+            "{agent} failed to fetch {url} (exit {}): {}",
+            output.exit_code,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    header.context("failed to supply GitHub authorization to curl")?;
     Ok(output.stdout)
 }
 

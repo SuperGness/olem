@@ -62,7 +62,8 @@ pub use git::{
     is_user_home_dir, is_user_home_dir_with_home, non_git_workspaces_root, normalize_canon_path,
     olem_cache_root, parse_file_uri_or_path, parse_file_uri_str_for_platform, paths_eq_platform,
     query_file_os_identity, remove_file_with_windows_retry, rename_with_windows_retry,
-    strip_prefix_platform, strip_windows_verbatim_prefix, strip_windows_verbatim_prefix_str,
+    strip_prefix_platform, strip_prefix_platform_str, strip_windows_verbatim_prefix,
+    strip_windows_verbatim_prefix_str,
     terminate_pid_gracefully, try_lock_file, try_normalize_canon_path, user_home_dir,
     write_bytes_atomic, write_json_atomic,
 };
@@ -81,9 +82,9 @@ pub use license::{
 pub use proc_exec::create_windows_junction;
 pub use proc_exec::{
     BoundedOutput, JobQuotaLimits, ProcessTreeGuard, capture_client_toolchain_env,
-    configure_no_window_std, configure_no_window_tokio, release_process_freed_memory,
-    resolve_windows_command_program, run_command_bounded_sync, run_command_bounded_sync_with_stdin,
-    spawn_detached_daemon,
+    configure_no_window_std, configure_no_window_tokio, quote_shell_arg_for_platform,
+    release_process_freed_memory, resolve_windows_command_program, run_command_bounded_sync,
+    run_command_bounded_sync_with_stdin, spawn_detached_daemon, split_posix_shell_words,
 };
 pub use protocol::*;
 pub use sensitive::is_sensitive_path;

@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Strips Windows Win32 verbatim prefixes (`\\?\C:\...` and `\\?\UNC\server\share`) from a path string.
+/// Strips Windows Win32 verbatim prefixes (`\\?\C:\...`, `\\?\UNC\server\share`,
+/// `//?/C:/...`, and `//?/UNC/server/share`) from a path string.
 pub fn strip_windows_verbatim_prefix_str(s: &str) -> Option<String> {
     if s.as_bytes()
         .get(..8)
@@ -16,13 +17,39 @@ pub fn strip_windows_verbatim_prefix_str(s: &str) -> Option<String> {
     {
         return Some(format!(r"\\{}", &s[8..]));
     }
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"//?/UNC/"))
+    {
+        return Some(format!("//{}", &s[8..]));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
         let bytes = rest.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             return Some(rest.to_string());
         }
     }
     None
+}
+
+/// Strips `prefix` from a slash-normalized path string, case-insensitively on Windows.
+pub fn strip_prefix_platform_str<'a>(
+    path: &'a str,
+    prefix: &str,
+    windows: bool,
+) -> Option<&'a str> {
+    if windows {
+        if path.len() >= prefix.len()
+            && path.is_char_boundary(prefix.len())
+            && path[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            Some(&path[prefix.len()..])
+        } else {
+            None
+        }
+    } else {
+        path.strip_prefix(prefix)
+    }
 }
 
 /// Use slash separators for paths read from the filesystem. On Unix a
@@ -1078,13 +1105,34 @@ fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
 /// Keep the returned guard for the duration of the lease. Contention returns None.
 /// Unlike daemon and transaction locks, a plain lease never writes to the lock file.
 pub fn try_lock_file(path: &Path) -> Result<Option<LeaderLock>> {
-    let file = open_lock_file(path)?;
-    let acquired =
-        try_lock_exclusive(&file).with_context(|| format!("failed to lock {}", path.display()))?;
-    Ok(acquired.then(|| LeaderLock {
-        file,
-        path: path.to_owned(),
-    }))
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    for _ in 0..4 {
+        let file = open_lock_file(path)?;
+        let acquired = try_lock_exclusive(&file)
+            .with_context(|| format!("failed to lock {}", path.display()))?;
+        if !acquired {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            let fd_meta = file.metadata()?;
+            match fs::metadata(path) {
+                Ok(path_meta)
+                    if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("failed to stat {}", path.display()));
+                }
+            }
+        }
+        return Ok(Some(LeaderLock {
+            file,
+            path: path.to_owned(),
+        }));
+    }
+    Ok(None)
 }
 
 /// Exclusive OS lock. Daemon and transaction owners also record a diagnostic PID.

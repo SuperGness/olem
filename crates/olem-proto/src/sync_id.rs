@@ -136,6 +136,11 @@ impl TempDirGuard {
         self.keep = true;
         self.path.clone()
     }
+
+    pub fn close(mut self) -> std::io::Result<()> {
+        self.keep = true;
+        fs::remove_dir_all(&self.path)
+    }
 }
 
 impl Drop for TempDirGuard {
