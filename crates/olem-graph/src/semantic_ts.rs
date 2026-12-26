@@ -121,9 +121,30 @@ struct ParsedTsFile {
     grammar: GrammarId,
     exports: Vec<TsExport>,
     imports: Vec<ModuleClause>,
+    /// Maps local binding name -> `(clause_idx, binding_idx)` into `self.imports`.
+    imports_by_local: HashMap<String, Vec<(usize, usize)>>,
     reexports: Vec<ModuleClause>,
     usages: Vec<TsUsage>,
     type_facts: TsTypeFacts,
+}
+
+fn build_imports_index(imports: &[ModuleClause]) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut index: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (ci, clause) in imports.iter().enumerate() {
+        for (bi, binding) in clause.names.iter().enumerate() {
+            index.entry(binding.local.clone()).or_default().push((ci, bi));
+        }
+    }
+    index
+}
+
+fn methods_for<'a>(methods: &'a [TsMethod], owner: &str, name: &str) -> &'a [TsMethod] {
+    let start = methods.partition_point(|m| (m.owner.as_str(), m.name.as_str()) < (owner, name));
+    let len = methods[start..]
+        .iter()
+        .take_while(|m| m.owner == owner && m.name == name)
+        .count();
+    &methods[start..start + len]
 }
 
 /// Strips JSONC `//` comments, `/* ... */` block comments, and trailing commas outside strings.
@@ -1124,12 +1145,15 @@ fn conditional_exit(mut node: Node<'_>, owner: usize) -> Option<usize> {
     None
 }
 
-fn imported_call_ref(name: &str, imports: &[ModuleClause]) -> Option<String> {
-    imports.iter().enumerate().find_map(|(index, clause)| {
-        clause.names.iter().find_map(|binding| {
-            (binding.local == name && binding.imported != "*")
-                .then(|| format!("@factory:{index}:{}", binding.imported))
-        })
+fn imported_call_ref(
+    name: &str,
+    imports: &[ModuleClause],
+    imports_by_local: &HashMap<String, Vec<(usize, usize)>>,
+) -> Option<String> {
+    let hits = imports_by_local.get(name)?;
+    hits.iter().find_map(|&(ci, bi)| {
+        let binding = &imports[ci].names[bi];
+        (binding.imported != "*").then(|| format!("@factory:{ci}:{}", binding.imported))
     })
 }
 
@@ -1157,17 +1181,15 @@ fn namespace_call_ref(
     member: &str,
     source: &str,
     imports: &[ModuleClause],
+    imports_by_local: &HashMap<String, Vec<(usize, usize)>>,
 ) -> Option<String> {
     if object.kind() != "identifier" {
         return None;
     }
     let name = text(object, source);
-    imports.iter().enumerate().find_map(|(index, clause)| {
-        clause
-            .names
-            .iter()
-            .any(|binding| binding.local == name && binding.imported == "*")
-            .then(|| format!("@factory:{index}:{member}"))
+    let hits = imports_by_local.get(name)?;
+    hits.iter().find_map(|&(ci, bi)| {
+        (imports[ci].names[bi].imported == "*").then(|| format!("@factory:{ci}:{member}"))
     })
 }
 
@@ -1180,6 +1202,7 @@ struct ExpressionContext<'a> {
     facts: &'a TsTypeFacts,
     updates: &'a Bindings,
     imports: &'a [ModuleClause],
+    imports_by_local: &'a HashMap<String, Vec<(usize, usize)>>,
 }
 
 fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize) -> Vec<String> {
@@ -1191,6 +1214,7 @@ fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize
         facts,
         updates,
         imports,
+        imports_by_local,
     } = ctx;
     if depth > 12 {
         return Vec::new();
@@ -1204,9 +1228,7 @@ fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize
                 .unwrap_or_else(|| {
                     if facts.types.contains_key(name)
                         || facts.aliases.contains_key(name)
-                        || imports
-                            .iter()
-                            .any(|clause| clause.names.iter().any(|b| b.local == name))
+                        || imports_by_local.contains_key(name)
                     {
                         vec![name.to_owned()]
                     } else {
@@ -1227,32 +1249,29 @@ fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize
             if let Some((object, member)) = member_access(function, source) {
                 let owners = expression_type_refs(object, ctx, depth + 1);
                 if is_di_member(&member)
-                    && !facts
-                        .methods
+                    && !owners
                         .iter()
-                        .any(|m| m.name == member && owners.contains(&m.owner))
+                        .any(|owner| !methods_for(&facts.methods, owner, &member).is_empty())
                 {
-                    let di_types = di_call_types(node, source, facts, imports);
+                    let di_types = di_call_types(node, source, facts, imports_by_local);
                     if !di_types.is_empty() {
                         return di_types;
                     }
                 }
-                if let Some(factory) = namespace_call_ref(object, &member, source, imports) {
+                if let Some(factory) =
+                    namespace_call_ref(object, &member, source, imports, imports_by_local)
+                {
                     vec![factory]
                 } else {
                     let mut returns = Vec::new();
                     for owner in owners {
-                        let methods = facts
-                            .methods
-                            .iter()
-                            .filter(|m| m.owner == owner && m.name == member);
-                        let mut found = false;
-                        for method in methods {
-                            found = true;
-                            returns.extend(method.return_types.iter().cloned());
-                        }
-                        if !found {
+                        let methods = methods_for(&facts.methods, &owner, &member);
+                        if methods.is_empty() {
                             returns.push(format!("@member:{owner}:{member}"));
+                        } else {
+                            for method in methods {
+                                returns.extend(method.return_types.iter().cloned());
+                            }
                         }
                     }
                     returns
@@ -1262,7 +1281,9 @@ fn expression_type_refs(node: Node<'_>, ctx: ExpressionContext<'_>, depth: usize
                 if let Some(returns) = facts.factories.get(name) {
                     returns.clone()
                 } else {
-                    imported_call_ref(name, imports).into_iter().collect()
+                    imported_call_ref(name, imports, imports_by_local)
+                        .into_iter()
+                        .collect()
                 }
             } else {
                 Vec::new()
@@ -1356,7 +1377,7 @@ fn di_call_types(
     node: Node<'_>,
     source: &str,
     facts: &TsTypeFacts,
-    imports: &[ModuleClause],
+    imports_by_local: &HashMap<String, Vec<(usize, usize)>>,
 ) -> Vec<String> {
     let mut types = node
         .child_by_field_name("type_arguments")
@@ -1373,9 +1394,7 @@ fn di_call_types(
                 let name = text(token, source);
                 if facts.types.contains_key(name)
                     || facts.aliases.contains_key(name)
-                    || imports
-                        .iter()
-                        .any(|clause| clause.names.iter().any(|binding| binding.local == name))
+                    || imports_by_local.contains_key(name)
                 {
                     types.push(name.to_owned());
                 }
@@ -1779,6 +1798,7 @@ fn parse_ts_file(grammar: GrammarId, source: &str, scope: ResolutionScope) -> Pa
             signature: method.signature.clone(),
             visible: false,
         }));
+    file.imports_by_local = build_imports_index(&file.imports);
     file.usages = collect_usages(tree.root_node(), source, &mut file, scope);
     file
 }
@@ -1890,6 +1910,7 @@ impl ParsedTsFile {
             grammar,
             exports: Vec::new(),
             imports: Vec::new(),
+            imports_by_local: HashMap::new(),
             reexports: Vec::new(),
             usages: Vec::new(),
             type_facts: TsTypeFacts::default(),
@@ -2370,6 +2391,7 @@ fn collect_usages(
     resolution: ResolutionScope,
 ) -> Vec<TsUsage> {
     let imports = &file.imports;
+    let imports_by_local = &file.imports_by_local;
     let facts = &file.type_facts;
     let mut candidates =
         (resolution == ResolutionScope::Candidates).then(|| ts_candidate_bindings(source, imports));
@@ -2556,6 +2578,7 @@ fn collect_usages(
                                 facts,
                                 updates: &updates,
                                 imports,
+                                imports_by_local,
                             },
                             0,
                         );
@@ -2587,6 +2610,7 @@ fn collect_usages(
                             facts,
                             updates: &updates,
                             imports,
+                            imports_by_local,
                         },
                         0,
                     );
@@ -2658,12 +2682,10 @@ fn collect_usages(
                     let object = text(receiver, source);
                     if (object == "this"
                         && class.is_some_and(|owner| {
-                            facts
-                                .methods
-                                .iter()
-                                .any(|m| m.owner == owner && m.name == member)
+                            !methods_for(&facts.methods, owner, &member).is_empty()
                         }))
-                        || namespace_call_ref(receiver, &member, source, imports).is_some()
+                        || namespace_call_ref(receiver, &member, source, imports, imports_by_local)
+                            .is_some()
                     {
                         usage(&format!("{object}.{member}"), EdgeKind::Calls);
                     } else {
@@ -2823,6 +2845,7 @@ fn collect_usages(
                 facts,
                 updates: &updates,
                 imports,
+                imports_by_local,
             },
             0,
         );
@@ -2853,6 +2876,7 @@ fn collect_usages(
                 facts,
                 updates: &updates,
                 imports,
+                imports_by_local,
             };
             if let Some(target) = bindings.dispatch(scope, func, |scope, value| {
                 ts_candidate_target(
@@ -3144,11 +3168,12 @@ impl<'a> TypeResolver<'a> {
             return external;
         }
         let local = name.split('.').next().unwrap_or(name);
-        file.imports.iter().any(|clause| {
-            clause.names.iter().any(|binding| binding.local == local)
-                && !self
+        file.imports_by_local.get(local).is_some_and(|hits| {
+            hits.iter().any(|&(ci, _)| {
+                !self
                     .modules
-                    .contains_key(&(path, clause.specifier.as_str()))
+                    .contains_key(&(path, file.imports[ci].specifier.as_str()))
+            })
         })
     }
 
@@ -3246,21 +3271,22 @@ impl<'a> TypeResolver<'a> {
             let (local, member) = name
                 .split_once('.')
                 .map_or((name, None), |(n, m)| (n, Some(m)));
-            for clause in &file.imports {
-                let Some(binding) = clause
-                    .names
-                    .iter()
-                    .find(|b| b.local == local && (b.imported == "*") == member.is_some())
-                else {
-                    continue;
-                };
-                if let Some((target, via)) = self.modules.get(&(path, clause.specifier.as_str()))
-                    && let Some((origin, symbol, _, _)) =
-                        resolve(target, member.unwrap_or(&binding.imported), via)
-                {
-                    self.expand(&origin, &symbol, resolve, depth + 1, out);
+            if let Some(hits) = file.imports_by_local.get(local) {
+                for &(ci, bi) in hits {
+                    let clause = &file.imports[ci];
+                    let binding = &clause.names[bi];
+                    if (binding.imported == "*") != member.is_some() {
+                        continue;
+                    }
+                    if let Some((target, via)) =
+                        self.modules.get(&(path, clause.specifier.as_str()))
+                        && let Some((origin, symbol, _, _)) =
+                            resolve(target, member.unwrap_or(&binding.imported), via)
+                    {
+                        self.expand(&origin, &symbol, resolve, depth + 1, out);
+                    }
+                    break;
                 }
-                break;
             }
         }
     }

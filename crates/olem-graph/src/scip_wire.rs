@@ -68,16 +68,6 @@ pub struct ScipRelationship {
     pub is_type_definition: bool,
 }
 
-// Direct callers can inspect complete documents before a broken record. On-disk
-// indexing uses decode_index_into directly and publishes only a complete index.
-pub fn decode_scip_index(buf: &[u8]) -> ScipIndex {
-    let mut index = ScipIndex::default();
-    if let Err(error) = decode_index_into(buf, &mut index) {
-        olem_proto::log_daemon_event("warn", "scip_decode_incomplete", &format!("{error:#}"));
-    }
-    index
-}
-
 fn decode_index_into(mut buf: &[u8], index: &mut ScipIndex) -> Result<()> {
     while !buf.is_empty() {
         if let (2, Bytes(doc)) = read_field(&mut buf)? {

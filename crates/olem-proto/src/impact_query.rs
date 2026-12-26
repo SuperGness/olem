@@ -313,6 +313,10 @@ impl<'a> ImpactQueries<'a> {
         self.has_scoped || !self.global.is_empty()
     }
 
+    pub(crate) fn scoped_file_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.scoped.keys().copied()
+    }
+
     pub(crate) fn single_file(&self) -> Option<u32> {
         (self.global.is_empty() && self.scoped.len() == 1)
             .then(|| *self.scoped.keys().next().unwrap())

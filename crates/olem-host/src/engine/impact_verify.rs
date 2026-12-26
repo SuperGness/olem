@@ -950,14 +950,16 @@ impl OlemEngine {
         let mut query_syms = BTreeSet::new();
         let mut query_files: BTreeSet<String> = req.paths.iter().cloned().collect();
         let mut scoped_files = BTreeSet::new();
-        for target in &resp.analysis.as_ref().unwrap().targets {
-            if olem_proto::impact_query::ScopedSymbol::parse(&target.query).is_some() {
-                for candidate in &target.candidates {
-                    query_syms.insert(candidate.symbol.clone());
-                    scoped_files.insert(candidate.file.as_str());
+        if let Some(analysis) = resp.analysis.as_ref() {
+            for target in &analysis.targets {
+                if olem_proto::impact_query::ScopedSymbol::parse(&target.query).is_some() {
+                    for candidate in &target.candidates {
+                        query_syms.insert(candidate.symbol.clone());
+                        scoped_files.insert(candidate.file.as_str());
+                    }
+                } else {
+                    query_syms.insert(target.query.clone());
                 }
-            } else {
-                query_syms.insert(target.query.clone());
             }
         }
         query_files.extend(scoped_files.iter().copied().map(str::to_owned));

@@ -328,43 +328,35 @@ fn select(
     let tail = olem_proto::symbol_tail_name(&requested);
     let tail_filter = (!requested.is_empty()).then_some(tail);
     for graph in graphs {
-        graph.visit_sources(file_filter, |arena, exports, _| {
-            if defs.len() > MAX_CANDIDATES || exports.is_empty() {
-                return;
+        graph.visit_exports_by_tail(file_filter, tail_filter, |arena, ex| {
+            if defs.len() > MAX_CANDIDATES {
+                return false;
             }
-            let tail_id = tail_filter.and_then(|name| arena.lookup_tail_id(name));
-            if tail_filter.is_some() && tail_id.is_none() {
-                return;
+            let file = arena.file_str(ex.file);
+            if id.is_some_and(|key| {
+                !key.strip_prefix(file)
+                    .is_some_and(|rest| rest.starts_with('#'))
+            }) || !in_scope(file)
+                || !requested.is_empty() && !qualified_match(arena.sym_str(ex.sym), &requested)
+            {
+                return true;
             }
-            for ex in exports {
-                if tail_id.is_some_and(|id| arena.sym_tail_id(ex.sym) != id) {
-                    continue;
-                }
-                let file = arena.file_str(ex.file);
-                if id.is_some_and(|key| {
-                    !key.strip_prefix(file)
-                        .is_some_and(|rest| rest.starts_with('#'))
-                }) || !in_scope(file)
-                    || !requested.is_empty() && !qualified_match(arena.sym_str(ex.sym), &requested)
-                {
-                    continue;
-                }
-                if revision.is_some_and(|(line, hash)| {
-                    ex.line != line
-                        || arena.sym_str(ex.sym) != raw_name
-                        || arena.slice(ex.hash_off, ex.hash_len) != hash
-                }) || signature.is_some_and(|s| s != arena.slice(ex.sig_off, ex.sig_len))
-                {
-                    continue;
-                }
-                let c = candidate(arena, ex);
-                if id.is_none_or(|i| i == c.id) {
-                    defs.push(c);
-                    if defs.len() > MAX_CANDIDATES {
-                        break;
-                    }
+            if revision.is_some_and(|(line, hash)| {
+                ex.line != line
+                    || arena.sym_str(ex.sym) != raw_name
+                    || arena.slice(ex.hash_off, ex.hash_len) != hash
+            }) || signature.is_some_and(|s| s != arena.slice(ex.sig_off, ex.sig_len))
+            {
+                return true;
+            }
+            let c = candidate(arena, ex);
+            if id.is_none_or(|i| i == c.id) {
+                defs.push(c);
+                if defs.len() > MAX_CANDIDATES {
+                    return false;
                 }
             }
+            true
         });
     }
     // Private functions and compiler-only definitions can be present as

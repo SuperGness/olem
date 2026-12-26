@@ -504,9 +504,12 @@ fn java_find_method<'a>(
         let Some(owner) = by_fqn.get(owner_name).copied() else {
             continue;
         };
-        for method in owner.methods.iter().filter(|method| {
-            method.name == method_name && java_method_accepts_arity(method, arguments.len())
-        }) {
+        let start = owner.methods.partition_point(|m| m.name.as_str() < method_name);
+        for method in owner.methods[start..]
+            .iter()
+            .take_while(|method| method.name == method_name)
+            .filter(|method| java_method_accepts_arity(method, arguments.len()))
+        {
             let signature = match method.parameter_types.as_slice() {
                 [] => Cow::Borrowed(""),
                 [ty] if !ty.is_empty() => Cow::Borrowed(ty.as_str()),
@@ -550,10 +553,14 @@ fn java_find_signature<'a>(
         let Some(owner) = by_fqn.get(owner_name).copied() else {
             continue;
         };
+        let start = owner.methods.partition_point(|method| {
+            (method.name.as_str(), method.parameter_types.as_slice())
+                < (method_name, parameter_types)
+        });
         if let Some(method) = owner
             .methods
-            .iter()
-            .find(|method| method.name == method_name && method.parameter_types == parameter_types)
+            .get(start)
+            .filter(|method| method.name == method_name && method.parameter_types == parameter_types)
         {
             return Some((owner, method));
         }
@@ -630,6 +637,7 @@ fn collect_java_type_decl(
             });
         }
     }
+    methods.sort_by(|a, b| (&a.name, &a.parameter_types).cmp(&(&b.name, &b.parameter_types)));
     parsed.types.push(JavaTypeInfo {
         file: parsed.rel.clone(),
         simple_name: simple,
@@ -950,10 +958,13 @@ fn resolve(
                     let constructor = call_targets
                         .get(&(pf.rel.as_str(), call.call_span))
                         .map(|((_, method), _)| *method);
+                    let ctor_idx = tt
+                        .methods
+                        .partition_point(|method| method.name.as_str() < tt.simple_name.as_str());
                     let has_declared_constructor = tt
                         .methods
-                        .iter()
-                        .any(|method| method.name == tt.simple_name);
+                        .get(ctor_idx)
+                        .is_some_and(|method| method.name == tt.simple_name);
                     if constructor.is_none() && has_declared_constructor {
                         continue;
                     }

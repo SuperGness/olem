@@ -104,7 +104,8 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
             }
             continue;
         };
-        let spans = collect_symbol_spans_with_tree(file.grammar, source, &tree);
+        let mut spans = collect_symbol_spans_with_tree(file.grammar, source, &tree);
+        spans.sort_by_key(|span| (span.start_byte, std::cmp::Reverse(span.end_byte)));
         let configured = configured_sources.contains(file.rel_path.as_str());
         walk_preorder(tree.root_node(), |node, _| {
             if is_call_node(node, file.grammar) {
@@ -146,17 +147,28 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
         &mut edges,
     )?;
 
+    let declared_from: HashSet<(&str, usize, String)> = config
+        .contracts
+        .iter()
+        .map(|decl| {
+            (
+                decl.from.file.as_str(),
+                decl.from.line,
+                comparable_symbol(&decl.from.symbol),
+            )
+        })
+        .collect();
+    let route_trie = RouteTrie::build(&routes, |r| (&r.method, &r.path));
+    let openapi_trie = RouteTrie::build(&openapi, |op| (&op.method, &op.path));
+
     for call in all_calls {
         let Some(request) = call.request.as_ref() else {
             continue;
         };
         // An explicit mapping at this call site takes precedence and prevents a second,
         // path-only guess from linking the same call to another service.
-        if config.contracts.iter().any(|decl| {
-            decl.from.file == call.file
-                && same_symbol(&decl.from.symbol, &call.symbol)
-                && decl.from.line == call.line
-        }) {
+        if declared_from.contains(&(call.file.as_str(), call.line, comparable_symbol(&call.symbol)))
+        {
             continue;
         }
         // An absolute URL carries a client origin. The route decorators indexed here do not
@@ -164,17 +176,18 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
         if request.origin.is_some() {
             continue;
         }
-        let matches: Vec<_> = routes
-            .iter()
-            .filter(|route| {
-                route.method == request.method && paths_match(&route.path, &request.path)
-            })
-            .collect();
+        let matches = route_trie.find(&request.method, &request.path);
         if matches.is_empty() {
             continue;
         }
-        let operation_ids = openapi_operation_ids(&openapi, request);
-        let operation_id = (operation_ids.len() == 1).then(|| operation_ids[0].as_str());
+        let mut operation_ids: Vec<&str> = openapi_trie
+            .find(&request.method, &request.path)
+            .into_iter()
+            .map(|op| op.operation_id.as_str())
+            .collect();
+        operation_ids.sort_unstable();
+        operation_ids.dedup();
+        let operation_id = (operation_ids.len() == 1).then(|| operation_ids[0]);
         let detail = contract_http_detail(request, operation_id);
         let source = if matches.len() == 1 {
             EdgeSource::SyntaxInferred
@@ -467,15 +480,20 @@ fn is_call_node(node: Node<'_>, grammar: GrammarId) -> bool {
 }
 
 fn enclosing_symbol(spans: &[SymbolSpan], byte: usize, grammar: GrammarId) -> String {
-    spans
+    let is_fn = |span: &SymbolSpan| {
+        matches!(
+            span.kind.as_str(),
+            "function" | "method" | "function_declaration" | "method_definition" | "lambda"
+        )
+    };
+    debug_assert!(spans.windows(2).all(|w| {
+        (w[0].start_byte, std::cmp::Reverse(w[0].end_byte))
+            <= (w[1].start_byte, std::cmp::Reverse(w[1].end_byte))
+    }));
+    let limit = spans.partition_point(|span| span.start_byte <= byte);
+    spans[..limit]
         .iter()
-        .filter(|span| span.start_byte <= byte && byte < span.end_byte)
-        .filter(|span| {
-            matches!(
-                span.kind.as_str(),
-                "function" | "method" | "function_declaration" | "method_definition" | "lambda"
-            )
-        })
+        .filter(|span| span.start_byte <= byte && byte < span.end_byte && is_fn(span))
         .min_by_key(|span| span.end_byte.saturating_sub(span.start_byte))
         .map(|span| output_symbol(&span.qualified_name, grammar))
         .unwrap_or_else(|| "<module>".into())
@@ -1221,17 +1239,92 @@ fn collect_openapi_operations(
     operations
 }
 
-fn openapi_operation_ids(operations: &[OpenApiOperation], request: &HttpRequest) -> Vec<String> {
-    let mut ids: Vec<_> = operations
-        .iter()
-        .filter(|operation| {
-            operation.method == request.method && paths_match(&operation.path, &request.path)
-        })
-        .map(|operation| operation.operation_id.clone())
-        .collect();
-    ids.sort();
-    ids.dedup();
-    ids
+struct RouteTrieNode<'a, T> {
+    literals: HashMap<&'a str, usize>,
+    wildcard: Option<usize>,
+    values: Vec<&'a T>,
+}
+
+impl<T> Default for RouteTrieNode<'_, T> {
+    fn default() -> Self {
+        Self {
+            literals: HashMap::new(),
+            wildcard: None,
+            values: Vec::new(),
+        }
+    }
+}
+
+struct RouteTrie<'a, T> {
+    roots: HashMap<(&'a str, usize), usize>,
+    nodes: Vec<RouteTrieNode<'a, T>>,
+}
+
+impl<'a, T> RouteTrie<'a, T> {
+    fn build(items: &'a [T], key: impl Fn(&'a T) -> (&'a str, &'a str)) -> Self {
+        let mut trie = Self {
+            roots: HashMap::new(),
+            nodes: Vec::new(),
+        };
+        for item in items {
+            let (method, path) = key(item);
+            let segs: Vec<&str> = path.split('/').collect();
+            let root = *trie.roots.entry((method, segs.len())).or_insert_with(|| {
+                let id = trie.nodes.len();
+                trie.nodes.push(RouteTrieNode::default());
+                id
+            });
+            let mut cur = root;
+            for seg in segs {
+                if seg == "{}" {
+                    let nxt = trie.nodes[cur].wildcard.unwrap_or_else(|| {
+                        let id = trie.nodes.len();
+                        trie.nodes.push(RouteTrieNode::default());
+                        trie.nodes[cur].wildcard = Some(id);
+                        id
+                    });
+                    cur = nxt;
+                } else {
+                    let nxt = trie.nodes[cur].literals.get(seg).copied().unwrap_or_else(|| {
+                        let id = trie.nodes.len();
+                        trie.nodes.push(RouteTrieNode::default());
+                        trie.nodes[cur].literals.insert(seg, id);
+                        id
+                    });
+                    cur = nxt;
+                }
+            }
+            trie.nodes[cur].values.push(item);
+        }
+        trie
+    }
+
+    fn find(&self, method: &str, path: &str) -> Vec<&'a T> {
+        let segs: Vec<&str> = path.split('/').collect();
+        let Some(&root) = self.roots.get(&(method, segs.len())) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        self.visit(root, &segs, 0, &mut out);
+        out
+    }
+
+    fn visit(&self, node_id: usize, segs: &[&str], idx: usize, out: &mut Vec<&'a T>) {
+        let node = &self.nodes[node_id];
+        if idx == segs.len() {
+            out.extend_from_slice(&node.values);
+            return;
+        }
+        let seg = segs[idx];
+        if let Some(&child) = node.literals.get(seg) {
+            self.visit(child, segs, idx + 1, out);
+        }
+        if !seg.is_empty()
+            && let Some(child) = node.wildcard
+        {
+            self.visit(child, segs, idx + 1, out);
+        }
+    }
 }
 
 fn contract_http_detail(request: &HttpRequest, operation_id: Option<&str>) -> String {
@@ -1259,13 +1352,46 @@ fn add_declared_contracts(
         .iter()
         .map(|file| (file.rel_path.as_str(), file))
         .collect();
+    let mut calls_by_loc: HashMap<(&str, usize), Vec<&CallSite>> = HashMap::new();
+    for call in calls {
+        calls_by_loc
+            .entry((call.file.as_str(), call.line))
+            .or_default()
+            .push(call);
+    }
+    let mut openapi_by_id: HashMap<&str, Vec<&OpenApiOperation>> = HashMap::new();
+    for op in openapi {
+        openapi_by_id
+            .entry(op.operation_id.as_str())
+            .or_default()
+            .push(op);
+    }
+    let mut spans_by_file: HashMap<&str, Vec<SymbolSpan>> = HashMap::new();
+    let mut target_files: Vec<&str> = config
+        .contracts
+        .iter()
+        .map(|d| d.to.file.as_str())
+        .collect();
+    target_files.sort_unstable();
+    target_files.dedup();
+    for target_path in target_files {
+        if let (Some(target_file), Some(target_source)) =
+            (file_by_path.get(target_path), sources.get(target_path))
+        {
+            spans_by_file.insert(
+                target_path,
+                crate::outline::collect_symbol_spans(target_file.grammar, target_source),
+            );
+        }
+    }
     for declaration in &config.contracts {
-        let call = calls
-            .iter()
-            .find(|call| {
-                call.file == declaration.from.file
-                    && call.line == declaration.from.line
-                    && same_symbol(&call.symbol, &declaration.from.symbol)
+        let call = calls_by_loc
+            .get(&(declaration.from.file.as_str(), declaration.from.line))
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .copied()
+                    .find(|call| same_symbol(&call.symbol, &declaration.from.symbol))
             })
             .with_context(|| {
                 format!(
@@ -1279,11 +1405,10 @@ fn add_declared_contracts(
         let target_file = file_by_path
             .get(declaration.to.file.as_str())
             .context("contract target file disappeared from safe workspace walk")?;
-        let target_source = sources
-            .get(&declaration.to.file)
+        let spans = spans_by_file
+            .get(declaration.to.file.as_str())
             .with_context(|| format!("contract target was not read: {}", declaration.to.file))?;
-        let spans = crate::outline::collect_symbol_spans(target_file.grammar, target_source);
-        let targets: Vec<_> = strict_symbol_spans(&spans, &declaration.to.symbol)
+        let targets: Vec<_> = strict_symbol_spans(spans, &declaration.to.symbol)
             .into_iter()
             .collect();
         ensure!(
@@ -1296,10 +1421,11 @@ fn add_declared_contracts(
         let detail = if let Some(request) = &call.request {
             if let Some(operation_id) = declaration.operation_id.as_deref() {
                 ensure!(
-                    openapi.iter().any(|operation| {
-                        operation.operation_id == operation_id
-                            && operation.method == request.method
-                            && paths_match(&operation.path, &request.path)
+                    openapi_by_id.get(operation_id).is_some_and(|ops| {
+                        ops.iter().any(|operation| {
+                            operation.method == request.method
+                                && paths_match(&operation.path, &request.path)
+                        })
                     }),
                     "contract {} operation_id is not present for {} {} in an OpenAPI JSON file",
                     declaration.name,
@@ -1319,9 +1445,7 @@ fn add_declared_contracts(
         } else {
             if let Some(operation_id) = declaration.operation_id.as_deref() {
                 ensure!(
-                    openapi
-                        .iter()
-                        .any(|operation| operation.operation_id == operation_id),
+                    openapi_by_id.contains_key(operation_id),
                     "contract {} operation_id was not found in an OpenAPI JSON file",
                     declaration.name
                 );
@@ -1752,5 +1876,33 @@ def unknown(): pass
             r#"{"contracts":[{"name":"rpc:x","from":{"file":"producer.ts","symbol":"publish","line":1},"to":{"file":"../outside.py","symbol":"consume"}}]}"#,
         );
         assert!(index_contracts(dir.path()).is_err());
+    }
+
+    #[test]
+    fn route_trie_matches_literal_and_param_segments_identically_to_paths_match() {
+        let routes = vec![
+            ("GET", "/api/users/{}/orders"),
+            ("GET", "/api/users/me/orders"),
+            ("POST", "/api/items/{}"),
+        ];
+        let trie = RouteTrie::build(&routes, |r| (r.0, r.1));
+        for (method, req) in [
+            ("GET", "/api/users/42/orders"),
+            ("GET", "/api/users/me/orders"),
+            ("GET", "/api/users//orders"),
+            ("GET", "/api/users/42/orders/extra"),
+            ("POST", "/api/items/abc"),
+            ("DELETE", "/api/items/abc"),
+        ] {
+            let mut got: Vec<_> = trie.find(method, req).into_iter().copied().collect();
+            got.sort_unstable();
+            let mut expected: Vec<_> = routes
+                .iter()
+                .copied()
+                .filter(|r| r.0 == method && paths_match(r.1, req))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "mismatch for {method} {req}");
+        }
     }
 }

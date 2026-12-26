@@ -174,7 +174,7 @@ fn discover_affected_tests(
             if stem == "index" {
                 // Directory imports such as './' need not mention any name.
                 modules.extend(["import", "export", "require"]);
-            } else {
+            } else if !stem.is_empty() {
                 modules.insert(stem);
             }
         }
@@ -204,7 +204,7 @@ fn discover_affected_tests(
         // Exact aliases are cheap to resolve once. Common wildcard mappings
         // such as @/* -> src/* already preserve the target module name.
         for (alias, targets) in &tsconfig.paths {
-            if !alias.contains('*') {
+            if !alias.contains('*') && !alias.is_empty() {
                 if crate::semantic_ts::resolve_ts_module_specifier("", alias, &tsconfig, &known)
                     .is_some_and(|(path, _)| touched_files.contains(&path))
                 {
@@ -229,19 +229,22 @@ fn discover_affected_tests(
         needles.union(&modules).copied(),
         None,
     );
+    let needles_ac = olem_proto::aho_corasick::MultiPatternMatcher::new(needles.iter().copied());
+    let modules_ac = (!modules.is_empty())
+        .then(|| olem_proto::aho_corasick::MultiPatternMatcher::new(modules.iter().copied()));
     let matching_test = |entry: &WalkedFileEntry| {
         let rel = norm_rel_path_cow(&entry.rel_path);
         if !is_test_target(&rel) || found.contains(rel.as_ref()) {
             return None;
         }
         let module_import = is_ts_source_file(&rel) && !touched_files.is_empty();
-        let terms = if module_import && !modules.is_empty() {
-            &modules
+        let matcher = if module_import {
+            modules_ac.as_ref().unwrap_or(&needles_ac)
         } else {
-            &needles
+            &needles_ac
         };
         match try_load_search_text(&entry.abs_path) {
-            Ok(Some(text)) if terms.iter().any(|n| text.contains(n)) => {
+            Ok(Some(text)) if matcher.is_match(text.as_bytes()) => {
                 let (linked, complete) = if module_import {
                     let matched = |specifier: &str| {
                         crate::semantic_ts::resolve_ts_module_specifier(
@@ -776,24 +779,25 @@ fn code_references(
     let mut start = 0;
     let mut line = 0;
     let mut unknown = false;
+    let names_ac = olem_proto::aho_corasick::MultiPatternMatcher::new(names.iter().copied());
     let blocks = crate::outline::extract_sfc_script_blocks(source);
     for block in blocks.iter().map(Some).chain([None]) {
         let end = block.map_or(source.len(), |b| b.body_start_byte);
         let mut template = &source[start..end];
         while let Some((before, rest)) = template.split_once(open) {
             line += memchr::memchr_iter(b'\n', before.as_bytes()).count();
-            unknown |= names.iter().any(|n| before.contains(n));
+            unknown |= names_ac.is_match(before.as_bytes());
             let Some((expr, after)) = rest.split_once(close) else {
                 unknown = true;
                 break;
             };
-            if names.iter().any(|n| expr.contains(n)) {
+            if names_ac.is_match(expr.as_bytes()) {
                 scan(GrammarId::TypeScript, expr, line);
             }
             line += memchr::memchr_iter(b'\n', expr.as_bytes()).count();
             template = after;
         }
-        unknown |= names.iter().any(|n| template.contains(n));
+        unknown |= names_ac.is_match(template.as_bytes());
         if let Some(block) = block {
             let code = &source[block.body_start_byte..block.body_end_byte];
             scan(block.grammar, code, block.start_line_offset);
@@ -884,6 +888,7 @@ fn audit_unresolved_lexical_callsites(
         }
     }
 
+    let tails_ac = olem_proto::aho_corasick::MultiPatternMatcher::new(tails.iter().copied());
     let mut matched_files = 0;
     let hits = &mut response.unresolved_lexical_hits;
     for idx in 0..candidates.as_ref().map_or(walked.len(), Vec::len) {
@@ -907,7 +912,7 @@ fn audit_unresolved_lexical_callsites(
                 continue;
             }
         };
-        if !tails.iter().any(|&t| text.contains(t)) {
+        if !tails_ac.is_match(text.as_bytes()) {
             continue;
         }
         matched_files += 1;

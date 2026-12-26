@@ -2808,13 +2808,6 @@ fn db_semantic_save_segments(
     // Upsert parent manifest FIRST (ON CONFLICT DO UPDATE, never INSERT OR REPLACE) so FK holds.
     db_semantic_upsert_manifest(conn, entry, now)?;
     if let Some(blob) = legacy_blob {
-        if std::env::var_os("OLEM_DEBUG_CSR_BLOB").is_some() {
-            eprintln!(
-                "legacy_csr_blob bytes={} decode={:?}",
-                blob.len(),
-                CsrSemanticGraph::decode(blob).err()
-            );
-        }
         conn.prepare_cached(
             "INSERT INTO semantic_csr_snapshots(worktree_id, lang, config_hash, tree_stamp, edge_count, export_count, csr_blob, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)

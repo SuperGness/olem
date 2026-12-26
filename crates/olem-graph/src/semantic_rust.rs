@@ -2361,9 +2361,17 @@ fn resolve_rust_links(
     let mut by_unit_mod_item = HashMap::<(&str, &str, &str), Option<DefRef>>::new();
     let mut by_qualified: HashMap<&str, Vec<DefRef>> = HashMap::new();
     let mut by_name: HashMap<&str, Vec<DefRef>> = HashMap::new();
+    let mut methods_by_file: HashMap<(u32, &str), Vec<DefRef>> = HashMap::new();
+    let mut methods_by_mod: HashMap<(&str, &str, &str), Vec<DefRef>> = HashMap::new();
+    let mut methods_by_owner: HashMap<(u32, &str, &str), Vec<DefRef>> = HashMap::new();
+    // Keep one spare entry because a caller's own method is removed at resolution time.
+    const UNIT_METHOD_CANDIDATE_CAP: usize = 6;
+    let mut unit_methods_capped: HashMap<(&str, &str), Vec<DefRef>> = HashMap::new();
+    let mut pub_fn_by_pkg: HashMap<(&str, &str), Vec<DefRef>> = HashMap::new();
 
     for (fi, (_, ext)) in extracted_files.iter().enumerate() {
         let unit_s: &str = &ext.unit_id;
+        let pkg_s: &str = &ext.pkg_dir;
         for (di, d) in ext.defs.iter().enumerate() {
             let d_name = d.name.as_ref();
             if needed_tails_opt
@@ -2392,6 +2400,40 @@ fn resolve_rust_links(
                 by_qualified.entry(q).or_default().push(dr);
             }
             by_name.entry(d_name).or_default().push(dr);
+            if d.takes_self {
+                methods_by_file.entry((fi as u32, d_name)).or_default().push(dr);
+                methods_by_mod.entry((unit_s, mpath, d_name)).or_default().push(dr);
+                let owner = d.qualified_str().split("::").next().unwrap();
+                methods_by_owner
+                    .entry((fi as u32, owner, d_name))
+                    .or_default()
+                    .push(dr);
+                let capped = unit_methods_capped.entry((unit_s, d_name)).or_default();
+                if capped.len() < UNIT_METHOD_CANDIDATE_CAP {
+                    capped.push(dr);
+                }
+            }
+            if d.kind == RustItemKind::Fn && d.is_pub && d.qualified.is_none() {
+                let fns = pub_fn_by_pkg.entry((pkg_s, d_name)).or_default();
+                // Keep several definitions per file so same-file ambiguity remains visible,
+                // while bounding the index to two definitions from each of three files.
+                let file_count = fns
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, prev)| {
+                        fns[..*index]
+                            .iter()
+                            .all(|earlier| earlier.file_idx != prev.file_idx)
+                    })
+                    .count();
+                let same_file_count = fns
+                    .iter()
+                    .filter(|prev| prev.file_idx == dr.file_idx)
+                    .count();
+                if (file_count < 3 || same_file_count > 0) && same_file_count < 2 {
+                    fns.push(dr);
+                }
+            }
         }
     }
 
@@ -2844,30 +2886,37 @@ fn resolve_rust_links(
                     // An untyped receiver cannot be resolved by uniqueness in a subset.
                     continue;
                 }
-                let candidates = ids
-                    .iter()
-                    .copied()
-                    .filter(|&dr| definition(dr).takes_self && !recursive(dr));
-                let scoped: Vec<_> = candidates
-                    .clone()
-                    .filter(|&dr| {
-                        let file = file_of(dr);
+                let mut scoped = Vec::new();
+                if let Some(list) = methods_by_file.get(&(file_idx as u32, callee)) {
+                    scoped.extend(list.iter().copied().filter(|&dr| !recursive(dr)));
+                }
+                if let Some(list) = methods_by_mod.get(&(caller_unit, call_mod, callee)) {
+                    scoped.extend(list.iter().copied().filter(|&dr| !recursive(dr)));
+                }
+                for (owner, path) in alias_map {
+                    if let Some(target) = resolve(path)
+                        && let Some(list) = methods_by_owner.get(&(target.file_idx, owner, callee))
+                    {
+                        scoped.extend(list.iter().copied().filter(|&dr| !recursive(dr)));
+                    }
+                }
+                if !glob_mods.is_empty() {
+                    let candidates = ids
+                        .iter()
+                        .copied()
+                        .filter(|&dr| definition(dr).takes_self && !recursive(dr));
+                    for dr in candidates {
                         let def = definition(dr);
-                        if dr.file_idx as usize == file_idx
-                            || (file.unit_id.as_ref() == caller_unit
-                                && file.def_mod_path_str(def) == call_mod)
-                        {
-                            return true;
-                        }
                         let owner = def.qualified_str().split("::").next().unwrap();
-                        let matches_owner =
-                            |path: &str| resolve(path).is_some_and(|id| id.file_idx == dr.file_idx);
-                        alias_map.get(owner).is_some_and(|path| matches_owner(path))
-                            || glob_mods
-                                .iter()
-                                .any(|gm| matches_owner(&format!("{gm}::{owner}")))
-                    })
-                    .collect();
+                        if glob_mods.iter().any(|gm| {
+                            resolve(&format!("{gm}::{owner}")).is_some_and(|id| id.file_idx == dr.file_idx)
+                        }) {
+                            scoped.push(dr);
+                        }
+                    }
+                }
+                scoped.sort_unstable_by_key(|dr| (dr.file_idx, dr.def_idx));
+                scoped.dedup_by_key(|dr| (dr.file_idx, dr.def_idx));
 
                 if let [target] = scoped.as_slice() {
                     emit(
@@ -2900,18 +2949,29 @@ fn resolve_rust_links(
                     continue;
                 }
 
-                let unit: Vec<_> = candidates
-                    .clone()
-                    .filter(|&dr| file_of(dr).unit_id.as_ref() == caller_unit)
-                    .take(5)
+                let capped_candidates = unit_methods_capped
+                    .get(&(caller_unit, callee))
+                    .is_some_and(|candidates| candidates.len() == UNIT_METHOD_CANDIDATE_CAP);
+                let unit: Vec<_> = unit_methods_capped
+                    .get(&(caller_unit, callee))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&dr| !recursive(dr))
                     .collect();
+                // A full candidate bucket may have hidden additional definitions. Do
+                // not turn the incomplete post-filter set into a false unique edge.
                 match unit.as_slice() {
-                    [dr] => emit(
+                    [dr] if !capped_candidates => emit(
                         *dr,
                         EdgeSource::SyntaxInferred,
                         format!("rust_unique_method:.{callee}"),
                     ),
-                    [] if !glob_mods.is_empty() => {
+                    [] if !capped_candidates && !glob_mods.is_empty() => {
+                        let candidates = ids
+                            .iter()
+                            .copied()
+                            .filter(|&dr| definition(dr).takes_self && !recursive(dr));
                         if let Some(dr) = nearest(candidates, |_| 0) {
                             emit(
                                 dr,
@@ -2920,7 +2980,7 @@ fn resolve_rust_links(
                             );
                         }
                     }
-                    choices if choices.len() <= 4 => {
+                    choices if !capped_candidates && choices.len() <= 4 => {
                         for &dr in choices {
                             emit(
                                 dr,
@@ -3013,14 +3073,9 @@ fn resolve_rust_links(
                     EdgeSource::SyntaxInferred,
                     format!("rust_mod_call:{call_mod}::{callee}"),
                 );
-            } else if complete && let Some(ids) = by_name.get(callee) {
+            } else if complete && let Some(ids) = pub_fn_by_pkg.get(&(caller_pkg_dir, callee)) {
                 let public = ids.iter().copied().filter(|&dr| {
-                    let def = definition(dr);
-                    dr.file_idx as usize != file_idx
-                        && def.kind == RustItemKind::Fn
-                        && def.is_pub
-                        && file_of(dr).pkg_dir.as_ref() == caller_pkg_dir
-                        && def.qualified.is_none()
+                    dr.file_idx as usize != file_idx && !recursive(dr)
                 });
                 if let Some(dr) = nearest(public, |_| 0) {
                     emit(

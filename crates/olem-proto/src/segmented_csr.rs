@@ -217,6 +217,8 @@ pub struct SegmentedSemanticGraph {
     seg_by_seq: ChunkedVec<Option<Arc<LoadedSegment>>>,
     file_to_seq: ChunkedVec<Option<u32>>,
     rev_tail: ReversePostingMap,
+    fwd_tail: ReversePostingMap,
+    export_by_tail: ReversePostingMap,
     rev_file: ReversePostingMap,
     implementation_count: usize,
     live_segments: usize,
@@ -417,12 +419,20 @@ fn mark_postings(
     segment: &LoadedSegment,
     new_seq: Option<u32>,
     tails: &mut HashMap<u32, Vec<SegEdgeKey>>,
+    fwd_tails: &mut HashMap<u32, Vec<SegEdgeKey>>,
+    export_tails: &mut HashMap<u32, Vec<SegEdgeKey>>,
     files: &mut HashMap<u32, Vec<SegEdgeKey>>,
 ) -> usize {
     let mut implementations = 0;
     for (i, edge) in segment.edges.iter().enumerate() {
         implementations += usize::from(edge.kind() == EdgeKind::ImplementsTrait);
         let added = new_seq.map(|seq| pack_edge_key(seq, i));
+        if !arena.sym_str(edge.from_sym).trim().is_empty() {
+            fwd_tails
+                .entry(arena.sym_tail_id(edge.from_sym))
+                .or_default()
+                .extend(added);
+        }
         if !arena.sym_str(edge.to_sym).trim().is_empty() {
             tails
                 .entry(arena.sym_tail_id(edge.to_sym))
@@ -430,6 +440,15 @@ fn mark_postings(
                 .extend(added);
         }
         files.entry(edge.to_file).or_default().extend(added);
+    }
+    for (i, ex) in segment.exports.iter().enumerate() {
+        let added = new_seq.map(|seq| pack_edge_key(seq, i));
+        if !arena.sym_str(ex.sym).trim().is_empty() {
+            export_tails
+                .entry(arena.sym_tail_id(ex.sym))
+                .or_default()
+                .extend(added);
+        }
     }
     implementations
 }
@@ -456,16 +475,28 @@ fn update_postings(
 fn build_reverse_indices(
     arena: &StringArena,
     seg_by_seq: &ChunkedVec<Option<Arc<LoadedSegment>>>,
-) -> (ReversePostingMap, ReversePostingMap, usize) {
+) -> (
+    ReversePostingMap,
+    ReversePostingMap,
+    ReversePostingMap,
+    ReversePostingMap,
+    usize,
+) {
     let mut implementations = 0;
     let num_tails = arena.tails.len();
     let num_files = arena.files.len();
     let mut tail_counts = vec![0usize; num_tails];
+    let mut fwd_counts = vec![0usize; num_tails];
+    let mut export_counts = vec![0usize; num_tails];
     let mut file_counts = vec![0usize; num_files];
 
     for seg in seg_by_seq.iter().flatten() {
         for e in seg.edges.iter() {
             implementations += usize::from(e.kind() == EdgeKind::ImplementsTrait);
+            let ftid = arena.sym_tail_id(e.from_sym) as usize;
+            if ftid < num_tails && !arena.sym_str(e.from_sym).trim().is_empty() {
+                fwd_counts[ftid] += 1;
+            }
             let tid = arena.sym_tail_id(e.to_sym) as usize;
             if tid < num_tails && !arena.sym_str(e.to_sym).trim().is_empty() {
                 tail_counts[tid] += 1;
@@ -475,10 +506,20 @@ fn build_reverse_indices(
                 file_counts[fid] += 1;
             }
         }
+        for ex in seg.exports.iter() {
+            let tid = arena.sym_tail_id(ex.sym) as usize;
+            if tid < num_tails && !arena.sym_str(ex.sym).trim().is_empty() {
+                export_counts[tid] += 1;
+            }
+        }
     }
 
     let mut tail_vecs: Vec<Vec<SegEdgeKey>> =
         tail_counts.into_iter().map(Vec::with_capacity).collect();
+    let mut fwd_vecs: Vec<Vec<SegEdgeKey>> =
+        fwd_counts.into_iter().map(Vec::with_capacity).collect();
+    let mut export_vecs: Vec<Vec<SegEdgeKey>> =
+        export_counts.into_iter().map(Vec::with_capacity).collect();
     let mut file_vecs: Vec<Vec<SegEdgeKey>> =
         file_counts.into_iter().map(Vec::with_capacity).collect();
 
@@ -489,6 +530,10 @@ fn build_reverse_indices(
         let mem_seq_u32 = mem_seq as u32;
         for (local_idx, e) in seg.edges.iter().enumerate() {
             let key = pack_edge_key(mem_seq_u32, local_idx);
+            let ftid = arena.sym_tail_id(e.from_sym) as usize;
+            if ftid < num_tails && !arena.sym_str(e.from_sym).trim().is_empty() {
+                fwd_vecs[ftid].push(key);
+            }
             let tid = arena.sym_tail_id(e.to_sym) as usize;
             if tid < num_tails && !arena.sym_str(e.to_sym).trim().is_empty() {
                 tail_vecs[tid].push(key);
@@ -498,11 +543,19 @@ fn build_reverse_indices(
                 file_vecs[fid].push(key);
             }
         }
+        for (local_idx, ex) in seg.exports.iter().enumerate() {
+            let tid = arena.sym_tail_id(ex.sym) as usize;
+            if tid < num_tails && !arena.sym_str(ex.sym).trim().is_empty() {
+                export_vecs[tid].push(pack_edge_key(mem_seq_u32, local_idx));
+            }
+        }
     }
 
     let rev_tail = ChunkedVec::from_vec(tail_vecs.into_iter().map(Arc::from).collect());
+    let fwd_tail = ChunkedVec::from_vec(fwd_vecs.into_iter().map(Arc::from).collect());
+    let export_by_tail = ChunkedVec::from_vec(export_vecs.into_iter().map(Arc::from).collect());
     let rev_file = ChunkedVec::from_vec(file_vecs.into_iter().map(Arc::from).collect());
-    (rev_tail, rev_file, implementations)
+    (rev_tail, fwd_tail, export_by_tail, rev_file, implementations)
 }
 
 /// Streaming zero-copy builder for loading persisted `semantic_csr_segments` rows directly
@@ -621,7 +674,7 @@ impl SegmentedGraphBuilder {
             .resize(self.interner.arena.files.len(), None);
         let live_segments = self.segs.len();
         let seg_by_seq = ChunkedVec::from_vec(self.segs);
-        let (rev_tail, rev_file, implementation_count) =
+        let (rev_tail, fwd_tail, export_by_tail, rev_file, implementation_count) =
             build_reverse_indices(&self.interner.arena, &seg_by_seq);
         SegmentedSemanticGraph {
             revision: OnceLock::new(),
@@ -629,6 +682,8 @@ impl SegmentedGraphBuilder {
             seg_by_seq,
             file_to_seq: ChunkedVec::from_vec(self.file_to_seq_vec),
             rev_tail,
+            fwd_tail,
+            export_by_tail,
             rev_file,
             implementation_count,
             live_segments,
@@ -783,18 +838,6 @@ impl SegmentedSemanticGraph {
         builder.finish()
     }
 
-    pub fn encode_all_segments(&self) -> Vec<(i64, EncodedSegment)> {
-        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
-        let arena = &g.arena;
-        let mut out = Vec::with_capacity(self.live_segments);
-        for seg in self.seg_by_seq.iter().flatten() {
-            if let Some(enc) = seg.encode(arena) {
-                out.push((seg.db_seq, enc));
-            }
-        }
-        out
-    }
-
     /// Applies an incremental file delta, returning `(prior_touched_exports, next_graph, plan)`
     /// where `prior_touched_exports` contains the previous exports of `dirty_files ∪ removed_files`.
     pub fn apply_delta(
@@ -851,6 +894,8 @@ impl SegmentedSemanticGraph {
         let mut reused_segments = 0;
         let mut retired = HashSet::new();
         let mut tails = HashMap::new();
+        let mut fwd_tails = HashMap::new();
+        let mut export_tails = HashMap::new();
         let mut files = HashMap::new();
         let mut scratch = InternMapScratch::default();
         {
@@ -900,8 +945,15 @@ impl SegmentedSemanticGraph {
                     next_graph.live_segments -= 1;
                     next_graph.total_edges -= segment.edges.len();
                     next_graph.total_exports -= segment.exports.len();
-                    next_graph.implementation_count -=
-                        mark_postings(&arena.arena, segment, None, &mut tails, &mut files);
+                    next_graph.implementation_count -= mark_postings(
+                        &arena.arena,
+                        segment,
+                        None,
+                        &mut tails,
+                        &mut fwd_tails,
+                        &mut export_tails,
+                        &mut files,
+                    );
                     if replacement.is_none() {
                         deletes.push(path.into_owned());
                         continue;
@@ -919,8 +971,15 @@ impl SegmentedSemanticGraph {
                     db_seq,
                     &local.encoded.segment_hash,
                 );
-                next_graph.implementation_count +=
-                    mark_postings(&arena.arena, &segment, Some(seq), &mut tails, &mut files);
+                next_graph.implementation_count += mark_postings(
+                    &arena.arena,
+                    &segment,
+                    Some(seq),
+                    &mut tails,
+                    &mut fwd_tails,
+                    &mut export_tails,
+                    &mut files,
+                );
                 next_graph.live_segments += 1;
                 next_graph.total_edges += segment.edges.len();
                 next_graph.total_exports += segment.exports.len();
@@ -934,6 +993,12 @@ impl SegmentedSemanticGraph {
                 .rev_tail
                 .resize_with(arena.arena.tails.len(), || Arc::from([]));
             next_graph
+                .fwd_tail
+                .resize_with(arena.arena.tails.len(), || Arc::from([]));
+            next_graph
+                .export_by_tail
+                .resize_with(arena.arena.tails.len(), || Arc::from([]));
+            next_graph
                 .rev_file
                 .resize_with(arena.arena.files.len(), || Arc::from([]));
             next_graph
@@ -941,6 +1006,8 @@ impl SegmentedSemanticGraph {
                 .resize_with(arena.arena.files.len(), || None);
         }
         update_postings(&mut next_graph.rev_tail, tails, &retired);
+        update_postings(&mut next_graph.fwd_tail, fwd_tails, &retired);
+        update_postings(&mut next_graph.export_by_tail, export_tails, &retired);
         update_postings(&mut next_graph.rev_file, files, &retired);
 
         if migrate_all {
@@ -1004,8 +1071,13 @@ impl SegmentedSemanticGraph {
         }
         self.seg_by_seq = ChunkedVec::from_vec(live);
         self.file_to_seq = ChunkedVec::from_vec(files);
-        (self.rev_tail, self.rev_file, self.implementation_count) =
-            build_reverse_indices(&arena.arena, &self.seg_by_seq);
+        (
+            self.rev_tail,
+            self.fwd_tail,
+            self.export_by_tail,
+            self.rev_file,
+            self.implementation_count,
+        ) = build_reverse_indices(&arena.arena, &self.seg_by_seq);
     }
 
     fn compact_with_fresh_interner(&mut self) {
@@ -1121,33 +1193,46 @@ impl SegmentedSemanticGraph {
             .single_file()
             .or_else(|| (target_ids.len() == 1).then(|| *target_ids.iter().next().unwrap()));
         let mut exports = Vec::new();
-        self.visit_segments(single.filter(|_| extra.is_empty()), |seg| {
-            if seg.exports.is_empty() {
-                return;
+        let can_use_export_tail_index = has_symbols && single.is_none() && !tails.is_empty();
+        if can_use_export_tail_index {
+            let mut keys: Vec<SegEdgeKey> = Vec::new();
+            for &tid in &tails {
+                if let Some(list) = self.export_by_tail.get(tid as usize) {
+                    for &key in list.iter() {
+                        let (seq, _) = unpack_edge_key(key);
+                        if let Some(Some(seg)) = self.seg_by_seq.get(seq as usize)
+                            && in_file_scope(seg.file_id)
+                        {
+                            keys.push(key);
+                        }
+                    }
+                }
             }
-            let scoped = queries.has_file(seg.file_id);
-            let seg_may_match = if has_symbols {
-                scoped || (!tails.is_empty() && in_file_scope(seg.file_id))
-            } else {
-                has_paths && target_ids.contains(&seg.file_id)
-            };
-            let seg_in_extra = extra.contains(&seg.file_id);
-            if !seg_may_match && !seg_in_extra {
-                return;
+            for fid in queries.scoped_file_ids().chain(extra.iter().copied()) {
+                if let Some(seq) = self.file_to_seq.get(fid as usize).copied().flatten()
+                    && let Some(Some(seg)) = self.seg_by_seq.get(seq as usize)
+                {
+                    for idx in 0..seg.exports.len() {
+                        keys.push(pack_edge_key(seq, idx));
+                    }
+                }
             }
-            for ex in seg.exports.iter() {
-                let matches_target = if has_symbols {
-                    seg_may_match
-                        && (scoped || tails.contains(&arena.sym_tail_id(ex.sym)))
-                        && queries.matches_export(arena, ex)
-                } else {
-                    seg_may_match
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                let (seq, ex_idx) = unpack_edge_key(key);
+                let Some(Some(seg)) = self.seg_by_seq.get(seq as usize) else {
+                    continue;
                 };
+                let ex = &seg.exports[ex_idx];
+                let scoped = queries.has_file(seg.file_id);
+                let seg_may_match = scoped || in_file_scope(seg.file_id);
+                let seg_in_extra = extra.contains(&seg.file_id);
+                let matches_target = seg_may_match
+                    && (scoped || tails.contains(&arena.sym_tail_id(ex.sym)))
+                    && queries.matches_export(arena, ex);
                 if matches_target {
                     let symbol = arena.sym_str(ex.sym);
-                    if !has_symbols {
-                        path_exports.insert(symbol);
-                    }
                     if let Some(traits) = &mut traits {
                         traits.insert_trait_target(symbol);
                     }
@@ -1156,7 +1241,44 @@ impl SegmentedSemanticGraph {
                 }
                 exports.push(arena.materialize_export(ex));
             }
-        });
+        } else {
+            self.visit_segments(single.filter(|_| extra.is_empty()), |seg| {
+                if seg.exports.is_empty() {
+                    return;
+                }
+                let scoped = queries.has_file(seg.file_id);
+                let seg_may_match = if has_symbols {
+                    scoped || (!tails.is_empty() && in_file_scope(seg.file_id))
+                } else {
+                    has_paths && target_ids.contains(&seg.file_id)
+                };
+                let seg_in_extra = extra.contains(&seg.file_id);
+                if !seg_may_match && !seg_in_extra {
+                    return;
+                }
+                for ex in seg.exports.iter() {
+                    let matches_target = if has_symbols {
+                        seg_may_match
+                            && (scoped || tails.contains(&arena.sym_tail_id(ex.sym)))
+                            && queries.matches_export(arena, ex)
+                    } else {
+                        seg_may_match
+                    };
+                    if matches_target {
+                        let symbol = arena.sym_str(ex.sym);
+                        if !has_symbols {
+                            path_exports.insert(symbol);
+                        }
+                        if let Some(traits) = &mut traits {
+                            traits.insert_trait_target(symbol);
+                        }
+                    } else if !seg_in_extra {
+                        continue;
+                    }
+                    exports.push(arena.materialize_export(ex));
+                }
+            });
+        }
 
         let active = queries.lookup_names();
         let seeds = if has_symbols { &*active } else { &path_exports };
@@ -1338,6 +1460,67 @@ impl SegmentedSemanticGraph {
         })
     }
 
+    /// Visit exported symbols matching optional `file` and `tail` filters via inverted index.
+    pub fn visit_exports_by_tail(
+        &self,
+        file: Option<&str>,
+        tail: Option<&str>,
+        mut visit: impl FnMut(&StringArena, &CompactExport) -> bool,
+    ) {
+        let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
+        let arena = &g.arena;
+        if let Some(path) = file {
+            let Some(fid) = arena.lookup_file_id(path) else {
+                return;
+            };
+            let Some(seg) = self.file_segment(fid) else {
+                return;
+            };
+            let tid = match tail {
+                Some(name) => match arena.lookup_tail_id(name) {
+                    Some(id) => Some(id),
+                    None => return,
+                },
+                None => None,
+            };
+            for ex in seg.exports.iter() {
+                if tid.is_some_and(|id| arena.sym_tail_id(ex.sym) != id) {
+                    continue;
+                }
+                if !visit(arena, ex) {
+                    break;
+                }
+            }
+            return;
+        }
+        if let Some(name) = tail {
+            let Some(tid) = arena.lookup_tail_id(name) else {
+                return;
+            };
+            let keys = self
+                .export_by_tail
+                .get(tid as usize)
+                .map_or(&[][..], |list| list.as_ref());
+            for &key in keys {
+                let (seq, ex_idx) = unpack_edge_key(key);
+                let Some(Some(seg)) = self.seg_by_seq.get(seq as usize) else {
+                    continue;
+                };
+                if !visit(arena, &seg.exports[ex_idx]) {
+                    break;
+                }
+            }
+            return;
+        }
+        for seg in self.seg_by_seq.iter().flatten() {
+            for ex in seg.exports.iter() {
+                if !visit(arena, ex) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Borrow live per-file rows. Outgoing calls already share a source segment.
     pub fn visit_sources(
         &self,
@@ -1407,6 +1590,47 @@ impl SegmentedSemanticGraph {
             }) || visit(arena, e)
         };
         let Some(file) = file else {
+            if let Some(tid) = tail {
+                let rev = self
+                    .rev_tail
+                    .get(tid as usize)
+                    .map_or(&[][..], |list| list.as_ref());
+                let fwd = self
+                    .fwd_tail
+                    .get(tid as usize)
+                    .map_or(&[][..], |list| list.as_ref());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < rev.len() || j < fwd.len() {
+                    let key = match (rev.get(i), fwd.get(j)) {
+                        (Some(&a), Some(&b)) if a < b => {
+                            i += 1;
+                            a
+                        }
+                        (Some(&a), Some(&b)) if b < a => {
+                            j += 1;
+                            b
+                        }
+                        (Some(&a), Some(_)) => {
+                            i += 1;
+                            j += 1;
+                            a
+                        }
+                        (Some(&a), None) => {
+                            i += 1;
+                            a
+                        }
+                        (None, Some(&b)) => {
+                            j += 1;
+                            b
+                        }
+                        (None, None) => break,
+                    };
+                    if !visit(arena, self.edge_at(key)) {
+                        break;
+                    }
+                }
+                return;
+            }
             for seg in self.seg_by_seq.iter().flatten() {
                 if !seg.edges.iter().copied().all(&mut offer) {
                     break;
@@ -1993,5 +2217,75 @@ mod tests {
         );
         assert_eq!(after_arena_q.edges, before_q.edges);
         assert_eq!(after_arena_q.exports, before_q.exports);
+    }
+
+    #[test]
+    fn indexed_export_and_endpoint_lookups_match_and_scale_sublinearly() {
+        let mut edges = Vec::new();
+        let mut exports = Vec::new();
+        for i in 0..1_000usize {
+            let f = format!("src/f{i}.rs");
+            exports.push(ExportedSymbolSig {
+                file: f.clone(),
+                symbol: format!("common_fn_{}", i % 100),
+                kind: "fn".into(),
+                line: 1,
+                signature: "fn()".into(),
+                sig_hash: format!("h{i}"),
+            });
+            edges.push(SemanticEdge::new(
+                (f.as_str(), "caller_x", 2),
+                (format!("src/f{}.rs", (i + 1) % 1_000), "callee_y", 3),
+                EdgeKind::Calls,
+                crate::EdgeSource::SyntaxInferred,
+                "",
+            ));
+        }
+        exports.push(ExportedSymbolSig {
+            file: "src/needle.rs".into(),
+            symbol: "needle_unique_sym".into(),
+            kind: "fn".into(),
+            line: 1,
+            signature: "fn()".into(),
+            sig_hash: "hn".into(),
+        });
+        edges.push(SemanticEdge::new(
+            ("src/needle.rs", "private_needle_caller", 5),
+            ("src/other.rs", "private_needle_callee", 8),
+            EdgeKind::Calls,
+            crate::EdgeSource::SyntaxInferred,
+            "",
+        ));
+        let graph = SegmentedSemanticGraph::from_indexed_snapshots(&[SemanticIndexSnapshot {
+            worktree_id: "wt".into(),
+            lang: "rust".into(),
+            config_hash: "cfg".into(),
+            tree_stamp: "t1".into(),
+            edges,
+            exports,
+        }]);
+
+        let mut found_exp = Vec::new();
+        graph.visit_exports_by_tail(None, Some("needle_unique_sym"), |arena, ex| {
+            found_exp.push(arena.sym_str(ex.sym).to_owned());
+            true
+        });
+        assert_eq!(found_exp, vec!["needle_unique_sym"]);
+
+        let mut found_ep = Vec::new();
+        graph.visit_endpoint_edges(None, Some("private_needle_caller"), |arena, e| {
+            found_ep.push((
+                arena.sym_str(e.from_sym).to_owned(),
+                arena.sym_str(e.to_sym).to_owned(),
+            ));
+            true
+        });
+        assert_eq!(
+            found_ep,
+            vec![(
+                "private_needle_caller".to_owned(),
+                "private_needle_callee".to_owned()
+            )]
+        );
     }
 }

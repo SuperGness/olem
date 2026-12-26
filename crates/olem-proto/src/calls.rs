@@ -93,39 +93,53 @@ impl Default for CallQuery {
 impl ImpactRequest {
     pub fn validate_calls(&self) -> Result<()> {
         let Some(q) = &self.calls else { return Ok(()) };
+        const CALLS_EX: &str = r#"{"symbols":["my_fn"],"calls":{"direction":"callers","depth":2}}"#;
         ensure!(
             self.symbols.len() <= 1
                 && (self.symbols.first().is_some_and(|s| !s.trim().is_empty())
                     || q.symbol_id.is_some()),
-            "call queries need one symbol or symbol_id"
+            "[E_INVALID_CALLS] call queries need exactly one non-empty 'symbols' entry or 'calls.symbol_id' (got symbols={:?}). Example: {CALLS_EX}",
+            self.symbols
         );
         ensure!(
             !self.run_checks
                 && self.line.is_none()
                 && self.var.is_none()
                 && self.error_hint.is_none(),
-            "calls cannot be combined with checks, slicing or error_hint"
+            "[E_INVALID_CALLS] 'calls' cannot be combined with 'run_checks', 'line', 'var', or 'error_hint'. Example: {CALLS_EX}"
         );
-        ensure!((1..=16).contains(&q.depth), "depth must be 1..16");
-        ensure!((1..=512).contains(&q.limit), "limit must be 1..512");
+        ensure!(
+            (1..=16).contains(&q.depth),
+            "[E_INVALID_CALLS] calls.depth must be in 1..=16 (got {}). Example: {CALLS_EX}",
+            q.depth
+        );
+        ensure!(
+            (1..=512).contains(&q.limit),
+            "[E_INVALID_CALLS] calls.limit must be in 1..=512 (got {}). Example: {CALLS_EX}",
+            q.limit
+        );
         ensure!(
             !q.compact || q.format != CallFormat::Detailed,
-            "compact conflicts with detailed format"
+            "[E_INVALID_CALLS] calls.compact=true conflicts with calls.format=\"detailed\". Example: {CALLS_EX}"
         );
-        ensure!(q.max_tokens != Some(0), "max_tokens must be positive");
+        ensure!(
+            q.max_tokens != Some(0),
+            "[E_INVALID_CALLS] calls.max_tokens must be >= 1 (got 0). Omit it for the default"
+        );
         ensure!(
             (q.cursor.is_none() && !q.include_total) || (q.to.is_none() && q.to_id.is_none()),
-            "cursor and include_total are not supported for call paths"
+            "[E_INVALID_CALLS] calls.cursor and calls.include_total are not supported for path queries ('to'/'to_id')"
         );
         ensure!(
             q.to.is_some()
                 || q.to_id.is_some()
                 || (q.to_file.is_none() && q.to_signature.is_none()),
-            "to_file and to_signature require a destination"
+            "[E_INVALID_CALLS] calls.to_file and calls.to_signature require calls.to or calls.to_id"
         );
         ensure!(
             q.to.is_none() && q.to_id.is_none() || q.direction == CallDirection::Callees,
-            "call paths require direction=callees"
+            "[E_INVALID_CALLS] call path queries ('to'/'to_id') require calls.direction=\"callees\" (got {:?})",
+            q.direction
         );
         for value in q
             .scope
@@ -139,7 +153,10 @@ impl ImpactRequest {
             .chain(&q.to_signature)
             .chain(&q.symbol_id)
         {
-            ensure!(!value.trim().is_empty(), "call selectors must not be empty");
+            ensure!(
+                !value.trim().is_empty(),
+                "[E_INVALID_CALLS] call selectors must not be empty or whitespace-only. Example: {CALLS_EX}"
+            );
         }
         Ok(())
     }
@@ -421,8 +438,14 @@ impl ImpactResponse {
             .max_tokens
             .map_or(cap, |tokens| cap.min(tokens.saturating_mul(4)));
         let compact = query.compact || query.format == CallFormat::Compact;
-        let analysis = self.analysis.as_mut().expect("call analysis");
-        let traversal = self.traversal.as_mut().expect("call traversal");
+        let analysis = self
+            .analysis
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing call analysis in ImpactResponse"))?;
+        let traversal = self
+            .traversal
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing call traversal in ImpactResponse"))?;
         const TOO_SMALL: &str =
             "call query metadata exceeds the output budget, narrow the selector";
         let found_path = traversal.path_found == Some(true);
@@ -554,7 +577,7 @@ fn long_stale_file_samples_are_dropped_before_call_evidence() {
 
 #[cfg(test)]
 fn check_call_json_budgets() {
-    let mut response = ImpactResponse {
+    let response = ImpactResponse {
         analysis: Some(CallAnalysis {
             scan_complete: true,
             inferred_calls: 1,
@@ -577,22 +600,30 @@ fn check_call_json_budgets() {
         ..Default::default()
     };
     let enc = tiktoken::encoding::o200k_base();
-    let full = response
-        .call_json(usize::MAX, &CallQuery::default())
-        .unwrap();
-    let limit = full.len().div_ceil(4);
-    assert!(enc.count(&full) > limit);
-    let limited = response
-        .call_json(
-            usize::MAX,
-            &CallQuery {
-                max_tokens: Some(limit),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(enc.count(&limited) <= limit);
-    assert!(limited.contains("output_budget"));
+    let mut numbered = response.clone();
+    let args: Vec<_> = (0..40).map(|i| format!("x_{i}")).collect();
+    numbered.traversal.as_mut().unwrap().edges[0].source_line =
+        Some(format!("calc({});", args.join(", ")));
+    // Numbered identifiers cost more tokens than their average byte length suggests.
+    for (mut page, budget) in [(response, None), (numbered, Some(209))] {
+        let full = page.call_json(usize::MAX, &CallQuery::default()).unwrap();
+        let limit = budget.unwrap_or_else(|| full.len().div_ceil(4));
+        assert!(full.len() <= limit * 4);
+        assert!(enc.count(&full) > limit);
+        let query = CallQuery {
+            max_tokens: Some(limit),
+            ..Default::default()
+        };
+        let direct = page.clone().call_json(usize::MAX, &query).unwrap();
+        let script = page
+            .call_json_for_script(usize::MAX, &query, &full)
+            .unwrap();
+        for limited in [direct, script] {
+            assert!(enc.count(&limited) <= limit);
+            assert!(limited.len() <= limit * 4);
+            assert!(limited.contains("output_budget"));
+        }
+    }
 }
 
 #[derive(Serialize)]

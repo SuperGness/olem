@@ -2,6 +2,7 @@
 #[path = "../../test-support/cache.rs"]
 mod test_cache;
 
+pub mod aho_corasick;
 pub mod arena_csr;
 pub mod binary;
 mod calls;
