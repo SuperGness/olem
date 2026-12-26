@@ -1652,8 +1652,11 @@ async fn async_main(command: Commands) -> Result<()> {
                 let daemon_log_path = repo.daemon_log_path();
                 let daemon_log = diagnostic_log_tail(&daemon_log_path);
                 let live_status = DaemonClient::send(&sock, &DaemonRequest::Status).await;
+                let daemon_lock_pid = repo.read_daemon_lock_pid();
+                let db_size_bytes = std::fs::metadata(repo.db_path()).ok().map(|m| m.len());
+                let daemon_online = matches!(live_status, Ok(DaemonResponse::Status { .. }));
                 let daemon_error = match &live_status {
-                    Err(err) => Some(format!("{err:#}")),
+                    Err(err) => Some(olem_proto::format_concise_error(err)),
                     Ok(DaemonResponse::Error { message }) => Some(message.clone()),
                     _ => None,
                 };
@@ -1663,8 +1666,10 @@ async fn async_main(command: Commands) -> Result<()> {
                         "repo_id": repo.repo_id,
                         "worktree_root": repo.worktree_root,
                         "socket_path": sock,
-                        "daemon_online": live_status.is_ok(),
+                        "daemon_online": daemon_online,
+                        "daemon_lock_pid": daemon_lock_pid,
                         "daemon_error": daemon_error,
+                        "db_size_bytes": db_size_bytes,
                         "tx_lock_held": lock_probe.as_ref().ok(),
                         "tx_lock_error": lock_probe.as_ref().err().map(ToString::to_string),
                         "latest_issue": latest_issue,
@@ -1685,8 +1690,13 @@ async fn async_main(command: Commands) -> Result<()> {
                         };
                         match DaemonClient::send(&sock, &req).await {
                             Ok(resp) => resp,
-                            Err(_) => {
-                                let engine = OlemEngine::open(&root)?;
+                            Err(daemon_err) => {
+                                let engine = OlemEngine::open(&root).with_context(|| {
+                                    format!(
+                                        "daemon query failed ({}) and direct open failed",
+                                        olem_proto::format_concise_error(&daemon_err)
+                                    )
+                                })?;
                                 let op_res = engine.get_operation(&op_id).await;
                                 engine.shutdown().await;
                                 match op_res {
@@ -1704,15 +1714,18 @@ async fn async_main(command: Commands) -> Result<()> {
                                         in_progress: false,
                                         response: None,
                                     },
-                                    Err(err) => DaemonResponse::Error {
-                                        message: err.to_string(),
-                                    },
+                                    Err(err) => {
+                                        anyhow::bail!("{}", olem_proto::format_concise_error(&err));
+                                    }
                                 }
                             }
                         }
                     }
                     None => DaemonClient::send(&sock, &DaemonRequest::Status).await?,
                 };
+                if let DaemonResponse::Error { message } = resp {
+                    anyhow::bail!("{message}");
+                }
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         }

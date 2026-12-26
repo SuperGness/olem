@@ -1061,10 +1061,6 @@ impl OlemEngine {
         self.explore_metrics.active_scans.load(Ordering::Relaxed)
     }
 
-    pub fn cancelled_explore_scans(&self) -> u64 {
-        self.explore_metrics.cancelled_scans.load(Ordering::Relaxed)
-    }
-
     pub fn explore_io_parse_stats(&self) -> ExploreIoParseStats {
         fn usage<K, V>(cache: &Mutex<ByteLru<K, V>>) -> (usize, usize) {
             let guard = cache.lock();
@@ -1092,9 +1088,9 @@ impl OlemEngine {
     }
 
     pub fn validate_worktree_root(&self, candidate: &Path) -> Result<PathBuf> {
-        let canon = olem_proto::try_normalize_canon_path(candidate).map_err(|_| {
+        let canon = olem_proto::try_normalize_canon_path(candidate).map_err(|err| {
             anyhow::anyhow!(
-                "worktree_root '{}' does not exist or cannot be resolved",
+                "worktree_root '{}' does not exist or cannot be resolved: {err}",
                 candidate.display()
             )
         })?;

@@ -1,4 +1,6 @@
 use anyhow::{Context, Result};
+use olem_firewall::redact_secrets;
+use olem_proto::encoding::truncate_chars;
 use olem_proto::json_frame::{Framing, encode_jsonrpc_frame};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -101,8 +103,14 @@ fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+fn safe_rpc_detail(raw: &str) -> String {
+    truncate_chars(&redact_secrets(raw).0, 1_000, "…")
+}
+
 struct ActiveCall {
     id: Value,
+    tool_name: String,
+    started_at: std::time::Instant,
     task: AbortHandle,
     framing: Framing,
     bytes: usize,
@@ -137,15 +145,27 @@ async fn finish_call(
         Ok((_, McpCallOutcome::Ok(text))) => result(call.id, text, false),
         Ok((_, McpCallOutcome::ToolError(text))) => result(call.id, text, true),
         Err(err) => {
-            eprintln!(
-                "[olem] stage=tool_call task={task_id} panic={}",
-                err.is_panic()
+            let elapsed_ms = call.started_at.elapsed().as_millis();
+            let raw_detail = if err.is_panic() {
+                olem_proto::panic_payload_message(err.into_panic().as_ref())
+            } else {
+                err.to_string()
+            };
+            let detail = safe_rpc_detail(&raw_detail);
+            olem_proto::log_daemon_event(
+                "error",
+                "mcp_tool_panic",
+                &format!(
+                    "tool={} id={} elapsed_ms={elapsed_ms} error={detail}",
+                    call.tool_name, call.id
+                ),
             );
             jsonrpc_err(
                 call.id,
                 -32603,
                 format!(
-                    "stage=tool_call task={task_id} stopped unexpectedly. Check operation status before retrying writes."
+                    "stage=tool_call tool={} task={task_id} stopped unexpectedly ({detail}). Check operation status before retrying writes.",
+                    call.tool_name
                 ),
             )
         }
@@ -366,10 +386,19 @@ where
                         {
                             Ok(instructions) => instructions,
                             Err(err) => {
+                                let task_id = err.id();
+                                let detail = if err.is_panic() {
+                                    olem_proto::panic_payload_message(err.into_panic().as_ref())
+                                } else {
+                                    err.to_string()
+                                };
                                 break 'reply jsonrpc_err(
                                     id,
                                     -32603,
-                                    format!("stage=initialize task={} failed", err.id()),
+                                    format!(
+                                        "stage=initialize task={task_id} failed: {}",
+                                        safe_rpc_detail(&detail)
+                                    ),
                                 );
                             }
                         };
@@ -391,7 +420,16 @@ where
                 "tools/call" => {
                     let mut params_map = match params {
                         Value::Object(m) => m,
-                        _ => Map::new(),
+                        other => {
+                            break 'reply jsonrpc_err(
+                                id,
+                                -32602,
+                                format!(
+                                    "tools/call params must be a JSON object, got {}",
+                                    safe_rpc_detail(&other.to_string())
+                                ),
+                            );
+                        }
                     };
                     let Some(tool_name) = params_map.remove("name").and_then(|v| match v {
                         Value::String(s) if !s.trim().is_empty() => Some(s),
@@ -447,10 +485,13 @@ where
                     }
                     let srv = Arc::clone(&server);
                     let guard = server.acquire_in_flight();
+                    let call_tool_name = tool_name.clone();
                     let task = jobs
                         .spawn(async move { srv.call_tool(&tool_name, args, Some(&meta)).await });
                     calls.push(ActiveCall {
                         id,
+                        tool_name: call_tool_name,
+                        started_at: std::time::Instant::now(),
                         task,
                         framing,
                         bytes: raw.len(),

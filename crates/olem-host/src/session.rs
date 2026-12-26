@@ -4,7 +4,7 @@ use olem_proto::{ApplyResponse, HostKind, ReadContext, RepoIdentity, TxLock, Ver
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -85,6 +85,10 @@ impl State {
     }
 }
 
+fn lock_reset_file(file: &fs::File) -> std::io::Result<()> {
+    file.lock()
+}
+
 // A context reset affects the entire conversation, including reads from
 // linked worktrees. It must reach MCP even if the progress lock is busy.
 fn publish_reset(path: &Path, retired: bool) -> Result<()> {
@@ -93,21 +97,53 @@ fn publish_reset(path: &Path, retired: bool) -> Result<()> {
     } else {
         olem_proto::next_unique_id("")
     };
-    // The first read reserves this file. Updating it in place also works
-    // when the directory no longer allows creating temporary files.
-    fs::create_dir_all(path.parent().unwrap())
-        .and_then(|()| fs::write(path, token))
-        .with_context(|| ResetFailed(path.to_owned()))
-}
-
-fn read_reset(path: &Path) -> Result<String> {
-    // Reserve a writable marker before omitting source. Append only when
-    // initializing an empty file, so a concurrent retirement is not erased.
     let open = || {
         fs::File::options()
             .read(true)
-            .append(true)
+            .write(true)
             .create(true)
+            .truncate(false)
+            .open(path)
+    };
+    let mut file = match open() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(path.parent().unwrap()).and_then(|()| open())
+        }
+        result => result,
+    }
+    .with_context(|| ResetFailed(path.to_owned()))?;
+    lock_reset_file(&file).with_context(|| ResetFailed(path.to_owned()))?;
+    file.set_len(0)
+        .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
+        .and_then(|()| file.write_all(token.as_bytes()))
+        .and_then(|()| file.flush())
+        .with_context(|| ResetFailed(path.to_owned()))
+}
+
+fn read_branch(path: &Path) -> Result<Option<String>> {
+    let mut file = match fs::File::options().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("open branch {}", path.display())),
+    };
+    file.lock_shared()
+        .with_context(|| format!("lock branch {}", path.display()))?;
+    let mut token = String::new();
+    file.read_to_string(&mut token)
+        .with_context(|| format!("read branch {}", path.display()))?;
+    Ok(Some(token))
+}
+
+fn read_reset(path: &Path) -> Result<String> {
+    // Reserve a writable marker before omitting source. Hold an exclusive file lock
+    // across read and lazy initialization so concurrent publish_reset cannot cause
+    // empty reads or concatenated tokens.
+    let open = || {
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
             .open(path)
     };
     let mut file = match open() {
@@ -117,12 +153,16 @@ fn read_reset(path: &Path) -> Result<String> {
         result => result,
     }
     .with_context(|| format!("open context reset {}", path.display()))?;
+    lock_reset_file(&file).with_context(|| format!("lock context reset {}", path.display()))?;
     let mut token = String::new();
     file.read_to_string(&mut token)
         .with_context(|| format!("read {}", path.display()))?;
     if token.is_empty() {
         token = olem_proto::next_unique_id("");
-        file.write_all(token.as_bytes())
+        file.set_len(0)
+            .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
+            .and_then(|()| file.write_all(token.as_bytes()))
+            .and_then(|()| file.flush())
             .with_context(|| format!("initialize {}", path.display()))?;
     }
     Ok(token)
@@ -261,15 +301,14 @@ impl Session {
         // A branch switch must discard the previous digest even when its
         // progress update timed out. Apply it on the next successful access.
         let branch = self.reads.with_extension("branch");
-        match fs::read_to_string(&branch) {
-            Ok(token) if state.branch.as_deref().unwrap_or("") != token => {
+        match read_branch(&branch)? {
+            Some(token) if state.branch.as_deref().unwrap_or("") != token => {
                 state.invalidate();
                 state.entries.clear();
                 state.branch = Some(token);
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => state.branch = None,
-            Err(e) => return Err(e).with_context(|| format!("read {}", branch.display())),
+            Some(_) => {}
+            None => state.branch = None,
         }
         Ok(state)
     }
@@ -735,5 +774,32 @@ mod tests {
         a.record(old, None, "late").unwrap();
         assert_eq!(a.start(StartKind::Restore).unwrap(), "");
         assert_eq!(b.start(StartKind::Restore).unwrap(), "foreign");
+    }
+
+    #[test]
+    fn session_reset_concurrent_publish_retire_never_loses_retired_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = std::sync::Arc::new(tmp.path().join("marker"));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = std::sync::Arc::clone(&path);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..50 {
+                    let tok = read_reset(&p).unwrap();
+                    assert!(
+                        tok == "retired" || (tok.len() == 24 && tok.bytes().all(|b| b.is_ascii_hexdigit())),
+                        "corrupted reset token: {tok:?}"
+                    );
+                }
+            }));
+        }
+        for _ in 0..20 {
+            publish_reset(&path, false).unwrap();
+        }
+        publish_reset(&path, true).unwrap();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(read_reset(&path).unwrap(), "retired");
     }
 }

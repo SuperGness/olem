@@ -291,7 +291,10 @@ impl OlemEngine {
             .kv_get(format!("op:{op_id}"))
             .await
             .map_err(|err| {
-                anyhow::anyhow!("failed to read SQLite operation receipt for op_id={op_id}: {err}")
+                anyhow::anyhow!(
+                    "failed to read SQLite operation receipt for op_id={op_id}: {}",
+                    olem_proto::format_concise_error(&err)
+                )
             })?;
         parse_op_rec(op_id, raw.as_deref())
     }
@@ -299,7 +302,8 @@ impl OlemEngine {
     async fn read_sqlite_fingerprint(&self, key: &str, op_id: &str) -> Result<Option<String>> {
         self.store.kv_get(key).await.map_err(|err| {
             anyhow::anyhow!(
-                "failed to read SQLite edit fingerprint index '{key}' for op_id={op_id}: {err}"
+                "failed to read SQLite edit fingerprint index '{key}' for op_id={op_id}: {}",
+                olem_proto::format_concise_error(&err)
             )
         })
     }

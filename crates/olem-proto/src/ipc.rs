@@ -358,11 +358,12 @@ pub struct IpcListener {
 #[cfg(unix)]
 impl Drop for IpcListener {
     fn drop(&mut self) {
-        // Unlink while the companion lock is still held.
+        // Keep the companion lock file inode stable across restarts so concurrent
+        // stale-socket sweepers never acquire a lock on an unlinked inode and
+        // unlink a newly started daemon's live socket.
         if is_socket(&self.endpoint) {
             let _ = std::fs::remove_file(&self.endpoint);
         }
-        let _ = std::fs::remove_file(endpoint_lock_path(&self.endpoint));
     }
 }
 
@@ -526,7 +527,6 @@ fn remove_stale_socket(endpoint: &Path) -> bool {
     if std::fs::remove_file(endpoint).is_err() {
         return false;
     }
-    let _ = std::fs::remove_file(path);
     true
 }
 
@@ -718,24 +718,6 @@ pub fn send_daemon_sync_cancellable(
         }
     }
     Ok(response)
-}
-
-/// Fire-and-forget synchronous IPC notification used by `<12ms` PreCompact hooks.
-pub fn send_daemon_oneway_sync(endpoint: &Path, req: &DaemonRequest, timeout: Duration) {
-    let send = || -> Result<()> {
-        let frame = encode_framed_ipc_request(req)?;
-        let mut stream = connect_sync(endpoint, Instant::now() + timeout, None)?;
-        stream.write_all(&frame)?;
-        stream.flush()?;
-        Ok(())
-    };
-    if let Err(err) = send() {
-        crate::log_daemon_event(
-            "warn",
-            "ipc_notification_failed",
-            &format!("endpoint={} error={err:#}", endpoint.display()),
-        );
-    }
 }
 
 #[cfg(windows)]
@@ -1258,5 +1240,27 @@ mod tests {
             format!("{err:#}").contains("cancelled"),
             "expected cancellation error, got: {err:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_socket_cleanup_cannot_delete_replacement_live_socket() {
+        let tmp = crate::TempDirGuard::new("ipc-race").unwrap();
+        let endpoint = tmp.path().join("d.sock");
+        let lock_path = endpoint_lock_path(&endpoint);
+        for _ in 0..50 {
+            let listener_a = IpcListener::bind(&endpoint).unwrap();
+            // Simulate a concurrent sweeper holding an fd to the lock file before A drops.
+            let stale_fd = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            drop(listener_a);
+            let _listener_c = IpcListener::bind(&endpoint).unwrap();
+            // Lockfile inode must remain identical so stale_fd cannot bypass C's exclusive lock.
+            assert!(stale_fd.try_lock().is_err());
+            assert!(endpoint_exists(&endpoint));
+        }
     }
 }

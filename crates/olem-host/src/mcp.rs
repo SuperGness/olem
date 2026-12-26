@@ -39,28 +39,6 @@ const MAX_WORKSPACE_RUNTIMES: usize = 8;
 const WORKSPACE_RUNTIME_IDLE: Duration = Duration::from_secs(300);
 const WORKSPACE_CHECK_CACHE_TTL: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FollowupRpcBatchStats {
-    pub batch1_calls: u64,
-    pub batch1_micros: u64,
-    pub batch2_calls: u64,
-    pub batch2_micros: u64,
-}
-
-static FOLLOWUP_BATCH1_CALLS: AtomicU64 = AtomicU64::new(0);
-static FOLLOWUP_BATCH1_MICROS: AtomicU64 = AtomicU64::new(0);
-static FOLLOWUP_BATCH2_CALLS: AtomicU64 = AtomicU64::new(0);
-static FOLLOWUP_BATCH2_MICROS: AtomicU64 = AtomicU64::new(0);
-
-pub fn followup_rpc_batch_stats() -> FollowupRpcBatchStats {
-    FollowupRpcBatchStats {
-        batch1_calls: FOLLOWUP_BATCH1_CALLS.load(Ordering::Relaxed),
-        batch1_micros: FOLLOWUP_BATCH1_MICROS.load(Ordering::Relaxed),
-        batch2_calls: FOLLOWUP_BATCH2_CALLS.load(Ordering::Relaxed),
-        batch2_micros: FOLLOWUP_BATCH2_MICROS.load(Ordering::Relaxed),
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BinarySignature {
     pub modified: Option<SystemTime>,
@@ -4108,7 +4086,7 @@ impl DynamicDaemonRouter {
         Fut: std::future::Future<Output = Result<T>> + Send + 'static,
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
+        let root_display = {
             let mut requests = self.requests.lock();
             anyhow::ensure!(!requests.closed, "workspace router is shutting down");
             requests.tasks.retain(|task| !task.is_finished());
@@ -4119,6 +4097,7 @@ impl DynamicDaemonRouter {
                 drained: self.drained.clone(),
             };
             let router = self.clone();
+            let root_display = root.clone();
             requests.tasks.push(tokio::spawn(async move {
                 let (_in_flight, _guard) = (in_flight_guard, guard);
                 let res = match router.runtime_for(&root).await {
@@ -4127,9 +4106,14 @@ impl DynamicDaemonRouter {
                 };
                 let _ = tx.send(res);
             }));
-        }
-        rx.await
-            .map_err(|_| anyhow::anyhow!("workspace request task failed"))?
+            root_display
+        };
+        rx.await.map_err(|recv_err| {
+            anyhow::anyhow!(
+                "workspace request task failed for '{}': {recv_err}",
+                root_display.display()
+            )
+        })?
     }
 
     fn workspace_lock_for(&self, root: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -4250,7 +4234,22 @@ impl DynamicDaemonRouter {
             let endpoint = repo.socket_path();
             match DaemonClient::send(&endpoint, &DaemonRequest::Ping).await? {
                 DaemonResponse::Pong { repo_id, .. } if repo_id == repo.repo_id => {}
-                _ => anyhow::bail!("daemon endpoint does not match workspace repository identity"),
+                DaemonResponse::Pong {
+                    repo_id,
+                    worktree_root,
+                    ..
+                } => anyhow::bail!(
+                    "daemon endpoint {} belongs to repo_id={repo_id} ({}) instead of expected repo_id={} ({})",
+                    endpoint.display(),
+                    worktree_root.display(),
+                    repo.repo_id,
+                    repo.worktree_root.display()
+                ),
+                other => anyhow::bail!(
+                    "daemon endpoint {} returned unexpected ping response for {}: {other:?}",
+                    endpoint.display(),
+                    repo.worktree_root.display()
+                ),
             }
             let session_id = format!("{}:{}", self.session_id, next_mcp_session_id());
             let attach = DaemonRequest::AttachSession {
@@ -4384,6 +4383,18 @@ fn map_arg_paths(args: &mut JsonObject, mut map: impl FnMut(&Path) -> Option<Str
                         visit(path, false);
                     }
                 }
+            }
+        }
+    }
+    if let Some(Value::Object(calls)) = args.get_mut("calls") {
+        for key in ["to_file", "toFile"] {
+            if let Some(to_file) = calls.get_mut(key) {
+                visit(to_file, false);
+            }
+        }
+        if let Some(Value::Array(scope)) = calls.get_mut("scope") {
+            for item in scope {
+                visit(item, false);
             }
         }
     }
@@ -4584,30 +4595,6 @@ impl OlemMcpServer {
             followup_batch1_calls: Arc::default(),
             followup_batch2_calls: Arc::default(),
         }
-    }
-
-    pub fn via_daemon(root: PathBuf, socket_path: PathBuf) -> Self {
-        Self::via_daemon_with_options(
-            root,
-            socket_path,
-            next_mcp_session_id(),
-            OlemMode::Full,
-            HostKind::Auto,
-        )
-    }
-
-    pub fn via_daemon_with_session(
-        root: PathBuf,
-        socket_path: PathBuf,
-        session_id: String,
-    ) -> Self {
-        Self::via_daemon_with_options(
-            root,
-            socket_path,
-            session_id,
-            OlemMode::Full,
-            HostKind::Auto,
-        )
     }
 
     pub fn via_daemon_with_options(
@@ -4837,17 +4824,11 @@ impl OlemMcpServer {
                 defer_session_commit: true,
                 ..Default::default()
             };
-            let t0 = Instant::now();
             let result = self.prepare_followup_batch(root, req).await;
-            let elapsed_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
             if batch_idx == 0 {
                 self.followup_batch1_calls.fetch_add(1, Ordering::Relaxed);
-                FOLLOWUP_BATCH1_CALLS.fetch_add(1, Ordering::Relaxed);
-                FOLLOWUP_BATCH1_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
             } else {
                 self.followup_batch2_calls.fetch_add(1, Ordering::Relaxed);
-                FOLLOWUP_BATCH2_CALLS.fetch_add(1, Ordering::Relaxed);
-                FOLLOWUP_BATCH2_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
             }
             let (response, pending) = match result {
                 Ok(batch) => batch,
@@ -5412,7 +5393,9 @@ impl OlemMcpServer {
                     McpCallOutcome::Ok(text)
                 }
             }
-            Err(err) => McpCallOutcome::ToolError(redact_secrets(&err.to_string()).0),
+            Err(err) => {
+                McpCallOutcome::ToolError(redact_secrets(&olem_proto::format_concise_error(&err)).0)
+            }
         }
     }
 }
@@ -5466,10 +5449,6 @@ async fn open_direct_engine(root: PathBuf) -> Result<OlemEngine> {
     .await?
 }
 
-pub async fn run_stdio_mcp(root: &Path, direct: bool, olem_bin: Option<&Path>) -> Result<()> {
-    run_stdio_mcp_with_options(root, direct, olem_bin, OlemMode::Full, HostKind::Auto).await
-}
-
 pub async fn run_stdio_mcp_with_options(
     root: &Path,
     direct: bool,
@@ -5487,39 +5466,76 @@ pub async fn run_stdio_mcp_with_options(
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_exe().ok());
 
-    if !direct
-        && let Some(ref bin) = exe_watch
-        && DaemonClient::ensure_running(bin, &repo.worktree_root, &repo.socket_path())
-            .await
-            .is_ok()
-    {
-        let session_id = next_mcp_session_id();
-        let client_pid = Some(std::process::id());
-        let _ = DaemonClient::send(
-            &repo.socket_path(),
-            &DaemonRequest::AttachSession {
-                session_id: session_id.clone(),
-                worktree_root: repo.worktree_root.clone(),
-                client_pid,
-            },
-        )
-        .await;
-        let srv = Arc::new(OlemMcpServer::via_daemon_managed(
-            repo.worktree_root.clone(),
-            repo.socket_path(),
-            Some(bin.clone()),
-            session_id.clone(),
-            client_pid,
-            mode,
-            host,
-        ));
-        let res = serve_with_binary_watcher(srv, exe_watch).await;
-        let _ = DaemonClient::send(
-            &repo.socket_path(),
-            &DaemonRequest::DetachSession { session_id },
-        )
-        .await;
-        return res;
+    if !direct && let Some(ref bin) = exe_watch {
+        match DaemonClient::ensure_running(bin, &repo.worktree_root, &repo.socket_path()).await {
+            Ok(()) => {
+                let session_id = next_mcp_session_id();
+                let client_pid = Some(std::process::id());
+                if let Err(err) = DaemonClient::send(
+                    &repo.socket_path(),
+                    &DaemonRequest::AttachSession {
+                        session_id: session_id.clone(),
+                        worktree_root: repo.worktree_root.clone(),
+                        client_pid,
+                    },
+                )
+                .await
+                {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "mcp_attach_session_failed",
+                        &format!(
+                            "worktree={} error={}",
+                            repo.worktree_root.display(),
+                            olem_proto::format_concise_error(&err)
+                        ),
+                    );
+                }
+                let srv = Arc::new(OlemMcpServer::via_daemon_managed(
+                    repo.worktree_root.clone(),
+                    repo.socket_path(),
+                    Some(bin.clone()),
+                    session_id.clone(),
+                    client_pid,
+                    mode,
+                    host,
+                ));
+                let res = serve_with_binary_watcher(srv, exe_watch).await;
+                if let Err(err) = DaemonClient::send(
+                    &repo.socket_path(),
+                    &DaemonRequest::DetachSession { session_id },
+                )
+                .await
+                {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "mcp_detach_session_failed",
+                        &format!(
+                            "worktree={} error={}",
+                            repo.worktree_root.display(),
+                            olem_proto::format_concise_error(&err)
+                        ),
+                    );
+                }
+                return res;
+            }
+            Err(err) => {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "mcp_daemon_fallback_direct",
+                    &format!(
+                        "worktree={} error={}",
+                        repo.worktree_root.display(),
+                        olem_proto::format_concise_error(&err)
+                    ),
+                );
+                eprintln!(
+                    "[olem] daemon unavailable for {}, falling back to direct mode: {}",
+                    repo.worktree_root.display(),
+                    olem_proto::format_concise_error(&err)
+                );
+            }
+        }
     }
 
     if mode != OlemMode::Lite {
@@ -5531,36 +5547,6 @@ pub async fn run_stdio_mcp_with_options(
         host,
     ));
     serve_with_binary_watcher(server, exe_watch).await
-}
-
-pub async fn run_stdio_mcp_global(
-    default_root: &Path,
-    direct: bool,
-    olem_bin: Option<&Path>,
-    mode: OlemMode,
-    host: HostKind,
-) -> Result<()> {
-    run_stdio_mcp_global_with_options(default_root, false, direct, olem_bin, mode, host).await
-}
-
-pub async fn run_stdio_mcp_global_with_options(
-    default_root: &Path,
-    explicit_default_root: bool,
-    direct: bool,
-    olem_bin: Option<&Path>,
-    mode: OlemMode,
-    host: HostKind,
-) -> Result<()> {
-    run_stdio_mcp_global_with_rules(
-        default_root,
-        explicit_default_root,
-        direct,
-        olem_bin,
-        mode,
-        host,
-        None,
-    )
-    .await
 }
 
 /// Global clients without a SessionStart hook can request workflow guidance at initialize.

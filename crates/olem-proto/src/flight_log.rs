@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const FLIGHT_RING_CAP: usize = 256;
 const FLIGHT_LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
+const FLIGHT_LOG_ROTATE_RETRY_BYTES: u64 = 256 * 1024;
 
 static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 static DISK_READ_FILES: AtomicU64 = AtomicU64::new(0);
@@ -249,6 +250,56 @@ pub struct FlightEntry {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io: Option<DiskIoCounters>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+}
+
+/// Formats an `anyhow::Error` cause chain into a concise, deduplicated single line
+/// so root OS/SQLite/IPC causes are never lost across boundaries.
+pub fn format_concise_error(err: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in err.chain() {
+        let s = cause.to_string();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(prev) = parts.last_mut() {
+            if *prev == trimmed
+                || prev.contains(trimmed)
+                || (trimmed.starts_with("Error code ") && trimmed.ends_with(prev.as_str()))
+            {
+                continue;
+            }
+            if trimmed.starts_with(prev.as_str()) {
+                *prev = trimmed.to_string();
+                continue;
+            }
+        }
+        parts.push(trimmed.to_string());
+    }
+    if parts.is_empty() {
+        err.to_string()
+    } else {
+        parts.join(": ")
+    }
+}
+
+/// Extracts a human-readable message from a caught panic payload.
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_string())
 }
 #[derive(Default)]
 struct FlightState {
@@ -256,6 +307,7 @@ struct FlightState {
     log_path: Option<PathBuf>,
     log_file: Option<File>,
     log_bytes: u64,
+    next_rotate_retry_bytes: u64,
 }
 
 static FLIGHT_RECORDER: OnceLock<Lock<FlightState>> = OnceLock::new();
@@ -289,6 +341,7 @@ pub fn init_flight_log_file(path: impl AsRef<Path>) -> std::io::Result<()> {
     state.log_path = Some(path);
     state.log_file = Some(file);
     state.log_bytes = size;
+    state.next_rotate_retry_bytes = 0;
     Ok(())
 }
 
@@ -298,20 +351,38 @@ fn append_jsonl_locked(state: &mut FlightState, mut line: String) {
     };
     line.push('\n');
     let result = (|| -> std::io::Result<()> {
-        if state.log_bytes >= FLIGHT_LOG_ROTATE_BYTES {
+        if state.log_bytes >= FLIGHT_LOG_ROTATE_BYTES
+            && state.log_bytes >= state.next_rotate_retry_bytes
+        {
             state.log_file.take();
             match fs::rename(path, path.with_extension("jsonl.1")) {
-                Ok(()) => state.log_bytes = 0,
-                Err(_) => {
-                    // If rename fails (e.g. Windows handle contention or directory permissions),
-                    // truncate or continue appending instead of failing every future log record.
-                    let reopened = OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(path)?;
-                    state.log_file = Some(reopened);
+                Ok(()) => {
                     state.log_bytes = 0;
+                    state.next_rotate_retry_bytes = 0;
+                }
+                Err(rename_err) => {
+                    // Never truncate and destroy incident history if rotation fails
+                    // (e.g. Windows handle contention). Try a PID-qualified backup,
+                    // otherwise keep appending and warn on stderr.
+                    let alt = path.with_extension(format!("jsonl.{}.1", std::process::id()));
+                    match fs::rename(path, &alt) {
+                        Ok(()) => {
+                            state.log_bytes = 0;
+                            state.next_rotate_retry_bytes = 0;
+                        }
+                        Err(alt_err) => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "flight_log_rotate_failed path={} rename_err={rename_err} alt_err={alt_err}; continuing append without truncating",
+                                path.display()
+                            );
+                            state.next_rotate_retry_bytes = state
+                                .log_bytes
+                                .saturating_add(FLIGHT_LOG_ROTATE_RETRY_BYTES);
+                        }
+                    }
+                    let reopened = OpenOptions::new().create(true).append(true).open(path)?;
+                    state.log_file = Some(reopened);
                 }
             }
         }
@@ -475,5 +546,19 @@ mod tests {
 
         let proc_delta = snapshot_disk_io().delta_since(proc_before);
         assert!(proc_delta.read_bytes >= 70 * 1024 * 1024 + 512);
+    }
+
+    #[test]
+    fn format_concise_error_preserves_full_cause_chain_and_panic_message() {
+        let root = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        let wrapped = anyhow::Error::new(root)
+            .context("open sqlite db")
+            .context("startup failed");
+        let concise = format_concise_error(&wrapped);
+        assert!(concise.contains("startup failed"), "{concise}");
+        assert!(concise.contains("open sqlite db"), "{concise}");
+        assert!(concise.contains("access denied"), "{concise}");
+        let msg: Box<dyn std::any::Any + Send> = Box::new("boom!");
+        assert_eq!(panic_payload_message(msg.as_ref()), "boom!");
     }
 }

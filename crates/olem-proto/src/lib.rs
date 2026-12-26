@@ -51,10 +51,10 @@ pub use arena_csr::{
 pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};
 pub use flight_log::{
     DiskIoBucket, DiskIoCounters, DiskIoThreadGuard, FlightEntry, attach_disk_io_bucket,
-    current_disk_io_bucket, init_flight_log_file, log_daemon_event, next_req_id, now_epoch_ms,
-    recent_flights, record_disk_read, record_disk_skip_binary, record_disk_skip_oversize,
-    record_disk_write, record_flight, snapshot_disk_io, spawn_blocking_with_disk_io,
-    with_request_disk_io,
+    current_disk_io_bucket, format_concise_error, init_flight_log_file, log_daemon_event,
+    next_req_id, now_epoch_ms, panic_payload_message, recent_flights, record_disk_read,
+    record_disk_skip_binary, record_disk_skip_oversize, record_disk_write, record_flight,
+    snapshot_disk_io, spawn_blocking_with_disk_io, with_request_disk_io,
 };
 pub use git::{
     DaemonDiscoveryRecord, LeaderLock, ProcessIdentity, RepoIdentity, TxLock,
@@ -72,7 +72,7 @@ pub use git::{
 pub use grammar::GrammarId;
 pub use ipc::{
     IpcListener, IpcStream, MAX_IPC_REQUEST_BYTES, MAX_IPC_RESPONSE_BYTES, cleanup_endpoint_file,
-    endpoint_exists, read_ipc_frame_async, read_ipc_frame_sync, send_daemon_oneway_sync,
+    endpoint_exists, read_ipc_frame_async, read_ipc_frame_sync,
     send_daemon_sync, send_daemon_sync_cancellable, sweep_stale_ipc_endpoints,
     write_ipc_frame_async, write_ipc_frame_sync,
 };

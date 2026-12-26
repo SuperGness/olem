@@ -358,13 +358,7 @@ fn timeout_for_request(req: &DaemonRequest) -> Duration {
     Duration::from_secs(request_policy(req).1)
 }
 
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic payload".to_string())
-}
+use olem_proto::{format_concise_error, panic_payload_message};
 
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
@@ -491,6 +485,19 @@ impl DaemonServer {
                 &format!("{}: {err}", log_path.display()),
             );
         }
+    let started_at = Instant::now();
+        log_daemon_event(
+            "info",
+            "daemon_started",
+            &format!(
+                "pid={} version={} protocol={} socket={} worktree={}",
+                std::process::id(),
+                env!("CARGO_PKG_VERSION"),
+                DAEMON_PROTOCOL_VERSION,
+                self.socket_path.display(),
+                self.engine.repo.worktree_root.display(),
+            ),
+        );
         match self.engine.recover_journals_locked().await {
             Ok(notes) => {
                 for note in notes {
@@ -622,6 +629,16 @@ impl DaemonServer {
             log_daemon_event("warn", "daemon_maintenance_failed", &err.to_string());
         }
         engine.shutdown().await;
+        log_daemon_event(
+            "info",
+            "daemon_stopped",
+            &format!(
+                "pid={} uptime_ms={} worktree={}",
+                self_pid,
+                started_at.elapsed().as_millis(),
+                engine.repo.worktree_root.display(),
+            ),
+        );
         drop(listener);
         Ok(())
     }
@@ -771,14 +788,20 @@ async fn verify_committed_operation(
                 DaemonResponse::Verify(report)
             }
             Err(err) => DaemonResponse::Error {
-                message: with_verify_warning(err.to_string(), warning),
+                message: with_verify_warning(olem_proto::format_concise_error(&err), warning),
             },
         }
     });
     match task.await {
         Ok(response) => response,
         Err(err) => {
-            let message = format!("verify worker panicked: {err}");
+            let detail = if err.is_panic() {
+                olem_proto::panic_payload_message(err.into_panic().as_ref())
+            } else {
+                err.to_string()
+            };
+            let message = format!("verify worker panicked: {detail}");
+            log_daemon_event("error", "verify_worker_panic", &format!("op_id={id} {message}"));
             let warning = engine
                 .finish_op_verify(&id, start, None, Some(message.clone()))
                 .await;
@@ -1208,6 +1231,11 @@ async fn handle_connection(
                             | RequestAdmissionClass::HeavyCallbackEligible
                     )
                 {
+                    log_daemon_event(
+                        "warn",
+                        "callback_only_rejected",
+                        &format!("req_id={req_id} tool={flight_tool}"),
+                    );
                     write_busy_and_close(
                         &mut write_half,
                         "daemon busy: connection limit reached; retry shortly",
@@ -1221,8 +1249,26 @@ async fn handle_connection(
                     .await
                 {
                     PermitAcquireOutcome::Acquired(p) => p,
-                    PermitAcquireOutcome::ClientDisconnected => return Ok(()),
+                    PermitAcquireOutcome::ClientDisconnected => {
+                        log_daemon_event(
+                            "info",
+                            "client_disconnected",
+                            &format!(
+                                "req_id={req_id} tool={flight_tool} stage=admission_wait wait_ms={}",
+                                req_started.elapsed().as_millis()
+                            ),
+                        );
+                        return Ok(());
+                    }
                     PermitAcquireOutcome::Busy(msg) => {
+                        log_daemon_event(
+                            "warn",
+                            "daemon_busy",
+                            &format!(
+                                "req_id={req_id} tool={flight_tool} wait_ms={} msg={msg}",
+                                req_started.elapsed().as_millis()
+                            ),
+                        );
                         write_busy_and_close(&mut write_half, msg).await?;
                         break;
                     }
@@ -1234,9 +1280,22 @@ async fn handle_connection(
                 .await
                 {
                     Ok(Some(response)) => response,
-                    Ok(None) => break,
+                    Ok(None) => {
+                        log_daemon_event(
+                            "info",
+                            "client_disconnected",
+                            &format!(
+                                "req_id={req_id} tool={flight_tool} stage=dispatch dur_ms={}",
+                                req_started.elapsed().as_millis()
+                            ),
+                        );
+                        break;
+                    }
                     Err(error) => DaemonResponse::Error {
-                        message: error.to_string(),
+                        message: format!(
+                            "[req_id={req_id}] {}",
+                            olem_proto::format_concise_error(&error)
+                        ),
                     },
                 }
             }
@@ -1286,8 +1345,18 @@ async fn handle_connection(
                 status: status.into(),
                 dur_ms,
                 shape: flight_shape,
-                error_code,
+                error_code: error_code.clone(),
                 io,
+                pid: Some(std::process::id()),
+                session_id: None,
+                stage: None,
+                queue_wait_ms: None,
+                error_detail: match &response {
+                    DaemonResponse::Error { message } => {
+                        Some(olem_firewall::redact_secrets(message).0)
+                    }
+                    _ => None,
+                },
             });
         }
 
@@ -1309,35 +1378,6 @@ async fn handle_connection(
         }
     }
     Ok(())
-}
-
-fn format_concise_error(err: &anyhow::Error) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for cause in err.chain() {
-        let s = cause.to_string();
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(prev) = parts.last_mut() {
-            if *prev == trimmed
-                || prev.contains(trimmed)
-                || (trimmed.starts_with("Error code ") && trimmed.ends_with(prev.as_str()))
-            {
-                continue;
-            }
-            if trimmed.starts_with(prev.as_str()) {
-                *prev = trimmed.to_string();
-                continue;
-            }
-        }
-        parts.push(trimmed.to_string());
-    }
-    if parts.is_empty() {
-        err.to_string()
-    } else {
-        parts.join(": ")
-    }
 }
 
 fn summarize_flight_error(raw: &str) -> String {
@@ -1395,7 +1435,11 @@ fn classify_flight_outcome(
             };
             (status, failure, None)
         }
-        DaemonResponse::Error { message } => ("error", Some(summarize_flight_error(message)), None),
+        DaemonResponse::Error { message } => (
+            "error",
+            Some(summarize_flight_error(strip_req_id_prefix(message))),
+            None,
+        ),
         DaemonResponse::Apply(result)
         | DaemonResponse::ApplyCommitted {
             response: result, ..
@@ -1430,6 +1474,18 @@ fn classify_flight_outcome(
             ("error", Some(code), None)
         }
         _ => ("ok", None, None),
+    }
+}
+
+fn strip_req_id_prefix(msg: &str) -> &str {
+    if let Some(rest) = msg.strip_prefix("[req_id=")
+        && let Some((digits, tail)) = rest.split_once("] ")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        tail
+    } else {
+        msg
     }
 }
 
@@ -2312,11 +2368,23 @@ impl DaemonSessionClient {
             tokio::time::timeout_at(deadline, self.send_with_recovery(&request))
                 .await
                 .map_err(|_| {
-                    anyhow::anyhow!(
-                        "daemon request timed out after {}s on {}",
+                    let (label, op_id) = request_flight_label(&request);
+                    let base = format!(
+                        "daemon request '{label}' timed out after {}s on {}",
                         timeout.as_secs(),
                         self.socket_path.display()
-                    )
+                    );
+                    if let DaemonRequest::Verify(_) | DaemonRequest::ApplyCommit { .. } = &*request {
+                        let action = op_id.as_deref().map_or_else(
+                            || "check the running command before retrying".to_owned(),
+                            |id| format!("check `olem status --op {id}` before retrying"),
+                        );
+                        let message = format!("{label} outcome unknown after timeout: {base}. {action}");
+                        log_daemon_event("warn", "verify_response_lost", &message);
+                        anyhow::anyhow!(base).context(UnconfirmedVerify(message))
+                    } else {
+                        anyhow::anyhow!(base)
+                    }
                 })??;
         if let Some(DaemonRequest::ExploreSessionAck {
             session_id, token, ..
