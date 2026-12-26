@@ -48,9 +48,8 @@ impl Default for Preferences {
 }
 impl Preferences {
     fn save(&self, root: &Path) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.persist(root.join("preferences.json"))?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        olem_proto::write_bytes_atomic(&root.join("preferences.json"), &bytes)?;
         Ok(())
     }
 }
@@ -254,10 +253,11 @@ fn report_data(snapshot: &Snapshot, query: &Query, path: &Path) -> Result<Data> 
     } else {
         Arc::new(snapshot.report(query.period.range(query.custom)?)?)
     };
-    let today = snapshot
-        .report(Period::Today.range(None)?)?
-        .totals
-        .net_saved_tokens;
+    let today = overview
+        .daily
+        .iter()
+        .find(|day| day.date == Local::now().date_naive())
+        .and_then(|day| day.totals.net_saved_tokens);
     let time = snapshot
         .refreshed_at
         .map(|t| t.format("%m-%d %H:%M").to_string())
@@ -271,16 +271,31 @@ fn report_data(snapshot: &Snapshot, query: &Query, path: &Path) -> Result<Data> 
     })
 }
 
+fn coalesce_query(requests: &Receiver<Query>, mut query: Query) -> Query {
+    // 筛选条件变化很快时只保留最新查询，避免后台计算已经过期的报表。
+    // 清理操作是有副作用的，遇到它就立即处理，不能跨过它继续合并。
+    if query.clear_through.is_none() {
+        while let Ok(next) = requests.try_recv() {
+            let is_clear = next.clear_through.is_some();
+            query = next;
+            if is_clear {
+                break;
+            }
+        }
+    }
+    query
+}
+
 fn history_worker(path: PathBuf, requests: Receiver<Query>, out: Sender<Answer>, waker: Waker) {
     let mut db = None;
     let mut cached = None;
     let mut last = None;
     loop {
         let mut query = match requests.recv_timeout(Duration::from_secs(300)) {
-            Ok(q) => q,
+            Ok(q) => coalesce_query(&requests, q),
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => match last.take() {
-                Some(q) => q,
+                Some(q) => coalesce_query(&requests, q),
                 None => continue,
             },
         };
@@ -339,6 +354,7 @@ pub enum HostDraft {
 pub struct Desktop {
     pub root: PathBuf,
     pub prefs: Preferences,
+    saved_prefs: Preferences,
     pub page: Page,
     pub state: State,
     pub busy: Option<&'static str>,
@@ -384,6 +400,7 @@ impl Desktop {
         };
         Ok(Self {
             root,
+            saved_prefs: prefs.clone(),
             prefs,
             page: Page::Home,
             state: State::default(),
@@ -429,12 +446,15 @@ impl Desktop {
         self.progress = Progress::Idle;
         self.query(true, None);
     }
-    pub fn save(&mut self, old: Preferences) {
-        if self.prefs != old
-            && let Err(e) = self.prefs.save(&self.root)
-        {
-            self.prefs = old;
-            self.error(format!("保存偏好失败。{e:#}"))
+    pub fn save(&mut self) {
+        if self.prefs == self.saved_prefs {
+            return;
+        }
+        if let Err(e) = self.prefs.save(&self.root) {
+            self.prefs = self.saved_prefs.clone();
+            self.error(format!("保存偏好失败。{e:#}"));
+        } else {
+            self.saved_prefs = self.prefs.clone();
         }
     }
     pub fn error(&mut self, msg: impl Into<String>) {
@@ -621,6 +641,30 @@ impl Drop for Desktop {
             let _ = job.join();
         }
     }
+}
+
+#[test]
+fn coalesce_query_skips_stale_filters_but_keeps_clear_barriers() {
+    fn query(id: u64, clear_through: Option<NaiveDate>) -> Query {
+        Query {
+            id,
+            period: Period::Week,
+            custom: None,
+            projects: Vec::new(),
+            refresh: false,
+            clear_through,
+        }
+    }
+
+    let (send, requests) = mpsc::channel();
+    send.send(query(2, None)).unwrap();
+    send.send(query(3, Some(NaiveDate::MIN))).unwrap();
+    send.send(query(4, None)).unwrap();
+
+    let first = coalesce_query(&requests, query(1, None));
+    assert_eq!(first.id, 3);
+    assert_eq!(requests.try_recv().unwrap().id, 4);
+    assert!(requests.try_recv().is_err());
 }
 
 #[test]

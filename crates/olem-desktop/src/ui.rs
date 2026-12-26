@@ -14,7 +14,7 @@ use cpui::{
     IconName as Icon, Key, Shortcut, Sizing, Theme, Ui,
 };
 use olem_desktop::usage::{Coverage, Day, Report, Totals};
-use std::{fmt::Display, path::PathBuf, time::Duration};
+use std::{fmt::Display, path::PathBuf, sync::LazyLock, time::Duration};
 
 const CONTENT_MAX: f32 = 780.;
 const HEADER_H: f32 = 60.;
@@ -301,6 +301,9 @@ fn theme(dark: bool) -> Theme {
             .with_radius(8.)
     }
 }
+
+static LIGHT_THEME: LazyLock<Theme> = LazyLock::new(|| theme(false));
+static DARK_THEME: LazyLock<Theme> = LazyLock::new(|| theme(true));
 fn icon_button(ui: &mut Ui<'_>, icon: Icon, label: &str) -> bool {
     ui.button(label)
         .icon(icon)
@@ -442,8 +445,7 @@ impl Desktop {
         }
     }
     pub fn draw(&mut self, ui: &mut Ui<'_>) {
-        let old = self.prefs.clone();
-        ui.set_themes(theme(false), theme(true));
+        ui.set_themes(*LIGHT_THEME, *DARK_THEME);
         let t = Palette::new(ui.theme().is_dark());
         self.files(ui);
         self.shortcuts(ui);
@@ -481,7 +483,7 @@ impl Desktop {
         });
         self.dialogs(ui, t);
         versions::notes_dialog(ui, t, &mut self.updates);
-        self.save(old);
+        self.save();
     }
 
     fn header(&mut self, ui: &mut Ui<'_>, t: Palette, pad: f32) {

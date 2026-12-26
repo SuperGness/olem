@@ -47,9 +47,8 @@ impl Cache {
             checked_at,
             catalog: catalog.clone(),
         };
-        let mut file = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut file, &cache)?;
-        file.persist(root.join(CACHE_FILE))?;
+        let bytes = serde_json::to_vec(&cache)?;
+        olem_proto::write_bytes_atomic(&root.join(CACHE_FILE), &bytes)?;
         Ok(())
     }
 

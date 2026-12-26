@@ -187,6 +187,32 @@ mod tests {
     }
 
     #[test]
+    fn markdown_links_keep_balanced_parentheses_and_exclude_titles() {
+        let blocks = parse(r#"[说明](https://example.org/a_(b) "标题")。"#);
+        let Content::Text(_, spans) = &blocks[0].content else {
+            panic!()
+        };
+        assert_eq!(spans[0].text, "说明");
+        assert_eq!(spans[0].link.as_deref(), Some("https://example.org/a_(b)"));
+        assert_eq!(spans[1].text, "。");
+        assert!(spans[1].link.is_none());
+    }
+
+    #[test]
+    fn underscores_in_names_and_bare_urls_remain_literal() {
+        let url = "https://example.org/olem_linux_x86_64.tar.gz";
+        let blocks = parse(&format!("abc_def_ghi {url} _说明_"));
+        let Content::Text(_, spans) = &blocks[0].content else {
+            panic!()
+        };
+        assert_eq!(spans[0].text, "abc_def_ghi ");
+        assert!(!spans[0].emphasis);
+        assert_eq!(spans[1].text, url);
+        assert_eq!(spans[1].link.as_deref(), Some(url));
+        assert!(spans.iter().any(|s| s.emphasis && s.text == "说明"));
+    }
+
+    #[test]
     fn code_blocks_preserve_markdown_and_indentation() {
         let blocks = parse("```bash\r\n# **安装**\r\n  olem update\r\n```\r\n\r\n---");
         assert!(matches!(&blocks[0].content, Content::Code(s) if s == "# **安装**\n  olem update"));

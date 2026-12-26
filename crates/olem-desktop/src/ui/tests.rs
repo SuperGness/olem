@@ -965,10 +965,9 @@ fn preferences_show_database_size_and_confirm_only_full_cleanup() {
 fn preferences_survive_reopening() {
     let tmp = tempfile::tempdir().unwrap();
     let mut d = Desktop::new(tmp.path().into()).unwrap();
-    let before = d.prefs.clone();
-    assert!(before.stay);
+    assert!(d.prefs.stay);
     d.prefs.stay = false;
-    d.save(before);
+    d.save();
     let loaded = Desktop::new(tmp.path().into()).unwrap();
     assert!(!loaded.prefs.stay);
     assert!(

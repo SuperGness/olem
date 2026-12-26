@@ -21,8 +21,6 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-shlex.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
@@ -34,3 +32,4 @@ rquickjs = { workspace = true, features = ["bindgen"] }
 ctor.workspace = true
 png = "0.18"
 ruzstd = "0.9"
+tempfile.workspace = true
