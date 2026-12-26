@@ -78,10 +78,11 @@ pub fn run(root: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
     execute(root, &mut cmd, &format!("svn {operation}"), limit)
 }
 
-pub fn xml<T: serde::de::DeserializeOwned>(root: &Path, args: &[&str]) -> Result<T> {
+pub fn xml_doc(root: &Path, args: &[&str]) -> Result<crate::xml::XmlNode> {
     let bytes = run(root, args, XML_LIMIT)?;
-    quick_xml::de::from_reader(bytes.as_slice())
-        .with_context(|| format!("invalid XML from svn {}", args[0]))
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("non-UTF-8 XML from svn {}", args[0]))?;
+    crate::xml::parse_xml(text).with_context(|| format!("invalid XML from svn {}", args[0]))
 }
 
 /// The directory's BASE revision need not advance after committing a child.
@@ -102,29 +103,47 @@ pub fn local_revision(root: &Path) -> Result<u64> {
         .with_context(|| format!("invalid svnversion output: {text}"))
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Debug)]
 pub struct WorkingCopy {
-    #[serde(rename = "@revision")]
     pub base: u64,
     pub url: String,
-    #[serde(rename = "relative-url")]
     relative_url: String,
     pub repository: Repository,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Debug)]
 pub struct Repository {
     pub uuid: String,
 }
 
 impl WorkingCopy {
     pub fn open(root: &Path) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct Info {
-            entry: WorkingCopy,
-        }
-        let info: Info = xml(root, &["info", "--xml", "--", "."])?;
-        Ok(info.entry)
+        let doc = xml_doc(root, &["info", "--xml", "--", "."])?;
+        let entry = doc.child("entry").context("missing <entry> in svn info")?;
+        let base = entry
+            .attr("revision")
+            .context("missing revision attribute in svn info")?
+            .parse()
+            .context("invalid revision attribute in svn info")?;
+        let url = entry
+            .child_text("url")
+            .context("missing <url> in svn info")?
+            .to_owned();
+        let relative_url = entry
+            .child_text("relative-url")
+            .context("missing <relative-url> in svn info")?
+            .to_owned();
+        let uuid = entry
+            .child("repository")
+            .and_then(|r| r.child_text("uuid"))
+            .context("missing <repository><uuid> in svn info")?
+            .to_owned();
+        Ok(Self {
+            base,
+            url,
+            relative_url,
+            repository: Repository { uuid },
+        })
     }
 
     pub fn prefix(&self) -> Result<String> {
@@ -214,51 +233,57 @@ pub fn decode_url_path(value: &str) -> Result<String> {
     String::from_utf8(path).context("invalid UTF-8 in SVN URL")
 }
 
-#[derive(Deserialize)]
-struct Status {
-    #[serde(default, rename = "target")]
-    targets: Vec<Entries>,
-    #[serde(default, rename = "changelist")]
-    changelists: Vec<Entries>,
-}
-
-#[derive(Deserialize)]
-struct Entries {
-    #[serde(default, rename = "entry")]
-    entries: Vec<Entry>,
-}
-
-#[derive(Deserialize)]
 struct Entry {
-    #[serde(rename = "@path")]
     path: String,
-    #[serde(rename = "wc-status")]
     status: WcStatus,
 }
 
-#[derive(Deserialize)]
 struct WcStatus {
-    #[serde(rename = "@item")]
     item: String,
-    #[serde(rename = "@props")]
     props: String,
-    #[serde(default, rename = "@tree-conflicted")]
     conflict: bool,
 }
 
-impl Status {
-    fn entries(self) -> impl Iterator<Item = Entry> {
-        self.targets
-            .into_iter()
-            .chain(self.changelists)
-            .flat_map(|group| group.entries)
+fn parse_status_entries(doc: &crate::xml::XmlNode) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for group in doc
+        .children_named("target")
+        .chain(doc.children_named("changelist"))
+    {
+        for entry in group.children_named("entry") {
+            let path = entry
+                .attr("path")
+                .context("missing @path in svn status <entry>")?
+                .to_owned();
+            let ws = entry
+                .child("wc-status")
+                .context("missing <wc-status> in svn status <entry>")?;
+            let item = ws
+                .attr("item")
+                .context("missing @item in svn status <wc-status>")?
+                .to_owned();
+            let props = ws
+                .attr("props")
+                .context("missing @props in svn status <wc-status>")?
+                .to_owned();
+            let conflict = ws.attr("tree-conflicted") == Some("true");
+            out.push(Entry {
+                path,
+                status: WcStatus {
+                    item,
+                    props,
+                    conflict,
+                },
+            });
+        }
     }
+    Ok(out)
 }
 
 /// Local only. `--verbose` includes unchanged files and directories even when
 /// ignore rules hide them from the verification walk.
 pub(crate) fn tracked_paths(root: &Path) -> Result<Vec<String>> {
-    let status: Status = xml(
+    let doc = xml_doc(
         root,
         &[
             "status",
@@ -269,8 +294,8 @@ pub(crate) fn tracked_paths(root: &Path) -> Result<Vec<String>> {
             ".",
         ],
     )?;
-    status
-        .entries()
+    parse_status_entries(&doc)?
+        .into_iter()
         .filter(|entry| {
             !matches!(
                 entry.status.item.as_str(),
@@ -282,8 +307,8 @@ pub(crate) fn tracked_paths(root: &Path) -> Result<Vec<String>> {
 }
 
 fn changed_entries(root: &Path) -> Result<impl Iterator<Item = Entry>> {
-    let status: Status = xml(root, &["status", "--xml", "--ignore-externals", "--", "."])?;
-    Ok(status.entries().filter(|entry| {
+    let doc = xml_doc(root, &["status", "--xml", "--ignore-externals", "--", "."])?;
+    Ok(parse_status_entries(&doc)?.into_iter().filter(|entry| {
         let s = &entry.status;
         !matches!(s.item.as_str(), "ignored" | "external")
             && (!matches!(s.item.as_str(), "normal" | "none")

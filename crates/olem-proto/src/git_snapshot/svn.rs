@@ -1,7 +1,6 @@
 use super::{SnapshotFile, is_sensitive_git_path, normalize_path};
 use crate::svn::{self, WorkingCopy};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,33 +12,11 @@ pub(super) struct Tree {
     pub revision: u64,
 }
 
-#[derive(Deserialize)]
-struct Info {
-    #[serde(default, rename = "entry")]
-    entries: Vec<Entry>,
-}
-
-#[derive(Deserialize)]
 struct Entry {
-    #[serde(rename = "@kind")]
     kind: String,
-    #[serde(rename = "@size")]
     size: Option<u64>,
     url: String,
-    #[serde(rename = "relative-url")]
     relative_url: String,
-}
-
-#[derive(Deserialize)]
-struct Properties {
-    #[serde(default, rename = "target")]
-    targets: Vec<Target>,
-}
-
-#[derive(Deserialize)]
-struct Target {
-    #[serde(rename = "@path")]
-    path: String,
 }
 
 // Keep each command below platform argument limits without starting a process per file.
@@ -94,10 +71,35 @@ impl Tree {
             |targets| {
                 let mut args = vec!["info", "--xml", "-R", "-r", &rev, "--"];
                 args.extend(targets.iter().map(String::as_str));
-                let info: Info = svn::xml(root, &args)?;
+                let info_doc = svn::xml_doc(root, &args)?;
+                let mut entries = Vec::new();
+                for node in info_doc.children_named("entry") {
+                    let kind = node
+                        .attr("kind")
+                        .context("missing @kind in svn info <entry>")?
+                        .to_owned();
+                    let size = node
+                        .attr("size")
+                        .map(|s| s.parse::<u64>().context("invalid @size in svn info <entry>"))
+                        .transpose()?;
+                    let url = node
+                        .child_text("url")
+                        .context("missing <url> in svn info <entry>")?
+                        .to_owned();
+                    let relative_url = node
+                        .child_text("relative-url")
+                        .context("missing <relative-url> in svn info <entry>")?
+                        .to_owned();
+                    entries.push(Entry {
+                        kind,
+                        size,
+                        url,
+                        relative_url,
+                    });
+                }
                 let mut present = Vec::new();
                 let mut regular = Vec::new();
-                for entry in info.entries {
+                for entry in entries {
                     let full = svn::decode_url_path(
                         entry
                             .relative_url
@@ -129,8 +131,11 @@ impl Tree {
                 );
                 let mut args = vec!["propget", "svn:special", "--xml", "-R", "-r", &rev, "--"];
                 args.extend(present.iter().map(String::as_str));
-                let props: Properties = svn::xml(root, &args)?;
-                let special: HashSet<_> = props.targets.into_iter().map(|t| t.path).collect();
+                let props_doc = svn::xml_doc(root, &args)?;
+                let special: HashSet<_> = props_doc
+                    .children_named("target")
+                    .filter_map(|t| t.attr("path").map(str::to_owned))
+                    .collect();
                 for (path, entry) in regular {
                     if special.contains(&entry.url) {
                         continue;

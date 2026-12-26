@@ -40,6 +40,7 @@ mod test_git;
 mod test_semantic;
 pub mod toml_fields;
 pub mod workspace_filter;
+pub mod xml;
 
 pub use arena_csr::{
     CompactEdge, CompactExport, CsrSemanticGraph, EncodedSegment, ReadOnlyMmap, SegmentedDeltaPlan,

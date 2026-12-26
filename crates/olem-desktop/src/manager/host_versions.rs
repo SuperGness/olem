@@ -121,19 +121,25 @@ struct PluginManifest {
 
 fn plugin_version(path: &Path) -> Result<Option<Version>> {
     let file = BufReader::new(File::open(path)?);
-    let manifest: PluginManifest = if path.extension().is_some_and(|ext| ext == "jar") {
+    let version = if path.extension().is_some_and(|ext| ext == "jar") {
         let mut jar = zip::ZipArchive::new(file)?;
         let descriptor = match jar.by_name("META-INF/plugin.xml") {
             Ok(entry) => entry,
             Err(zip::result::ZipError::FileNotFound) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        quick_xml::de::from_reader(BufReader::new(descriptor.take(4 * 1024 * 1024)))?
+        let mut xml = String::new();
+        descriptor.take(4 * 1024 * 1024).read_to_string(&mut xml)?;
+        let doc = olem_proto::xml::parse_xml(&xml).context("无法解析 META-INF/plugin.xml")?;
+        doc.child_text("version")
+            .context("META-INF/plugin.xml 缺少 <version>")?
+            .to_owned()
     } else {
-        serde_json::from_reader(file)?
+        let manifest: PluginManifest = serde_json::from_reader(file)?;
+        manifest.version
     };
     Ok(Some(
-        Version::parse(manifest.version.trim()).context("无法识别插件版本号")?,
+        Version::parse(version.trim()).context("无法识别插件版本号")?,
     ))
 }
 

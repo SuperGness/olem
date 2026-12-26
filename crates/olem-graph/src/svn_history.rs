@@ -62,12 +62,7 @@ pub(crate) fn fetch(
     to: u64,
     peg: u64,
 ) -> Result<Vec<Revision>> {
-    #[derive(Deserialize)]
-    struct Log {
-        #[serde(rename = "logentry", default)]
-        entries: Vec<Revision>,
-    }
-    let mut log: Log = svn::xml(
+    let doc = svn::xml_doc(
         root,
         &[
             "log",
@@ -83,14 +78,44 @@ pub(crate) fn fetch(
             &wc.target("", peg),
         ],
     )?;
+    let mut entries = Vec::new();
+    for node in doc.children_named("logentry") {
+        let number = node
+            .attr("revision")
+            .context("missing @revision on SVN <logentry>")?
+            .parse()
+            .context("invalid @revision on SVN <logentry>")?;
+        let mut items = Vec::new();
+        if let Some(paths_node) = node.child("paths") {
+            for p in paths_node.children_named("path") {
+                items.push(Change {
+                    action: p
+                        .attr("action")
+                        .context("missing @action on SVN <path>")?
+                        .to_owned(),
+                    kind: p.attr("kind").unwrap_or_default().to_owned(),
+                    path: p.text.clone(),
+                });
+            }
+        }
+        entries.push(Revision {
+            number,
+            author: node.child_text("author").unwrap_or_default().to_owned(),
+            date: node.child_text("date").unwrap_or_default().to_owned(),
+            msg: node.child_text("msg").unwrap_or_default().to_owned(),
+            paths: Paths { items },
+            file_count: 0,
+            starts_history: false,
+        });
+    }
     ensure!(
-        log.entries.len() <= COCHANGE_MAX_COMMITS,
+        entries.len() <= COCHANGE_MAX_COMMITS,
         "SVN log exceeded the revision limit"
     );
     // SVN returns all changed repository paths, even for a subtree checkout.
     let project = wc.prefix()?;
     let prefix = format!("{}/", project.trim_end_matches('/'));
-    for entry in &mut log.entries {
+    for entry in &mut entries {
         ensure!(
             (from.min(to)..=from.max(to)).contains(&entry.number),
             "SVN log returned an out-of-range revision"
@@ -120,7 +145,7 @@ pub(crate) fn fetch(
             true
         });
     }
-    Ok(log.entries)
+    Ok(entries)
 }
 
 impl History {
