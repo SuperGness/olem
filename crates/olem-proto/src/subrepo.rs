@@ -46,10 +46,6 @@ impl ContainerTopology {
         self.subrepos.iter().filter(|s| s.vcs == VcsKind::Git)
     }
 
-    pub fn is_unmanaged_top_dir(&self, name: &str) -> bool {
-        self.unmanaged_top_dirs.iter().any(|d| d == name)
-    }
-
     /// Finds the deepest discovered subrepo enclosing `rel` (slash or backslash separated) and
     /// returns `(&subrepo, path_relative_to_subrepo)`.
     pub fn subrepo_for_rel_path(&self, rel: &str) -> Option<(&DiscoveredSubrepo, String)> {
@@ -165,12 +161,6 @@ fn empty_topology() -> Arc<ContainerTopology> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(ContainerTopology::default())))
 }
 
-/// Invalidates cached container topology for `root` (useful in tests after mutating subrepos).
-pub fn invalidate_container_topology_cache(root: &Path) {
-    let canon = normalize_canon_path(root);
-    topology_cache().lock().remove(&canon);
-}
-
 /// Lazily discovers nested VCS subrepos (depth 1–2) inside a non-VCS container workspace.
 ///
 /// - Returns immediately with an empty topology if `root` itself has a VCS marker (O(1) fast path).
@@ -244,14 +234,6 @@ fn scan_container_topology_uncached(root: &Path) -> ContainerTopology {
         topology.unmanaged_top_dirs.clear();
     }
     topology
-}
-
-/// Discovers direct manifest-bearing project roots (depth 1–2) under `root`, deduplicated and sorted.
-pub fn discover_nested_manifest_roots(root: &Path) -> Vec<(String, &'static str)> {
-    try_discover_nested_manifest_roots(root).unwrap_or_else(|error| {
-        eprintln!("stage=discover_projects root={root:?} error={error:#}");
-        Vec::new()
-    })
 }
 
 /// Full verification requires a complete list, including any projects beyond

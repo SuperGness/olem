@@ -30,9 +30,11 @@ windows-sys.workspace = true
 # These tests spawn the CLI and share a bounded worker pool.
 [package.metadata.olem.test.code_mode_sandbox]
 build-bin = "olem-cli:olem"
+build-features = ["test-hooks"]
 test-threads = 1
 
 [dev-dependencies]
 ctor.workspace = true
 rquickjs.workspace = true
 tempfile.workspace = true
+olem-sandbox = { workspace = true, features = ["test-hooks"] }

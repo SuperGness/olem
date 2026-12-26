@@ -26,6 +26,9 @@ pkg-fmt = "zip"
 name = "olem"
 path = "src/main.rs"
 
+[features]
+test-hooks = ["olem-sandbox/test-hooks"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

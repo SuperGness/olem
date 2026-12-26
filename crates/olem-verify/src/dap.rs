@@ -1391,44 +1391,21 @@ fn parse_cpp_diagnostic_line(trimmed: &str) -> Option<(String, usize)> {
     None
 }
 
-fn strip_windows_verbatim(p: &str) -> std::borrow::Cow<'_, str> {
-    let Some(rest) = p.strip_prefix("//?/") else {
-        return p.into();
-    };
-    if rest
-        .get(..4)
-        .is_some_and(|s| s.eq_ignore_ascii_case("UNC/"))
-    {
-        format!("//{}", &rest[4..]).into()
-    } else {
-        rest.into()
-    }
-}
-
-fn strip_prefix_platform_slash<'a>(path: &'a str, prefix: &str, windows: bool) -> Option<&'a str> {
-    if windows {
-        if path.len() >= prefix.len()
-            && path.is_char_boundary(prefix.len())
-            && path[..prefix.len()].eq_ignore_ascii_case(prefix)
-        {
-            Some(&path[prefix.len()..])
-        } else {
-            None
-        }
-    } else {
-        path.strip_prefix(prefix)
-    }
-}
-
 fn normalize_frame_path(raw: &str, snap_path: &Path) -> String {
     let decoded = olem_proto::git::parse_file_uri_str_for_platform(raw, cfg!(windows));
     let raw_slash = super::request_path(snap_path, decoded.as_deref().unwrap_or(raw.trim()));
-    let cleaned_cow = strip_windows_verbatim(&raw_slash);
-    let cleaned = cleaned_cow.trim_start_matches("./");
+    let cleaned_owned = olem_proto::strip_windows_verbatim_prefix_str(&raw_slash);
+    let cleaned = cleaned_owned
+        .as_deref()
+        .unwrap_or(&raw_slash)
+        .trim_start_matches("./");
     let snap_slash = olem_proto::git::slash_path(snap_path);
-    let snap_clean_cow = strip_windows_verbatim(&snap_slash);
-    let snap_clean = snap_clean_cow.trim_end_matches('/');
-    strip_prefix_platform_slash(cleaned, snap_clean, cfg!(windows))
+    let snap_clean_owned = olem_proto::strip_windows_verbatim_prefix_str(&snap_slash);
+    let snap_clean = snap_clean_owned
+        .as_deref()
+        .unwrap_or(&snap_slash)
+        .trim_end_matches('/');
+    olem_proto::strip_prefix_platform_str(cleaned, snap_clean, cfg!(windows))
         .and_then(|r| r.strip_prefix('/'))
         .unwrap_or(cleaned)
         .to_string()
@@ -1444,9 +1421,12 @@ fn is_workspace_source(norm_path: &str, snap_path: &Path) -> bool {
         && norm_path.as_bytes()[2] == b'/';
     if Path::new(norm_path).is_absolute() || is_win_abs {
         let snap_slash = olem_proto::git::slash_path(snap_path);
-        let snap_clean_cow = strip_windows_verbatim(&snap_slash);
-        let snap_clean = snap_clean_cow.trim_end_matches('/');
-        return strip_prefix_platform_slash(norm_path, snap_clean, cfg!(windows))
+        let snap_clean_owned = olem_proto::strip_windows_verbatim_prefix_str(&snap_slash);
+        let snap_clean = snap_clean_owned
+            .as_deref()
+            .unwrap_or(&snap_slash)
+            .trim_end_matches('/');
+        return olem_proto::strip_prefix_platform_str(norm_path, snap_clean, cfg!(windows))
             .is_some_and(|r| r.is_empty() || r.starts_with('/'))
             || olem_proto::strip_prefix_platform(Path::new(norm_path), snap_path).is_some();
     }
@@ -2160,15 +2140,16 @@ mod tests {
     #[test]
     fn windows_dap_helpers_handle_unc_uri_msvc_go_and_cmd_quoting() {
         assert_eq!(
-            strip_windows_verbatim("//?/UNC/server/share/repo/src/lib.rs"),
-            "//server/share/repo/src/lib.rs"
+            olem_proto::strip_windows_verbatim_prefix_str("//?/UNC/server/share/repo/src/lib.rs")
+                .as_deref(),
+            Some("//server/share/repo/src/lib.rs")
         );
         assert_eq!(
-            strip_windows_verbatim("//?/C:/repo/src/lib.rs"),
-            "C:/repo/src/lib.rs"
+            olem_proto::strip_windows_verbatim_prefix_str("//?/C:/repo/src/lib.rs").as_deref(),
+            Some("C:/repo/src/lib.rs")
         );
         assert_eq!(
-            strip_prefix_platform_slash("c:/Repo/src/lib.rs", "C:/repo", true),
+            olem_proto::strip_prefix_platform_str("c:/Repo/src/lib.rs", "C:/repo", true),
             Some("/src/lib.rs")
         );
         assert_eq!(

@@ -1451,8 +1451,15 @@ fn run_script(
         // Capture intrinsics before user code and keep the interrupt armed
         // through serialization and exception message getters.
         bridge.eval_armed.store(true, Ordering::Release);
-        let serializer = ctx.eval::<Function<'_>, _>(BOUNDED_SERIALIZER)
-            .map_err(|_| ("failed to initialize bounded serializer".to_owned(), false))?;
+        let serializer = ctx
+            .eval::<Function<'_>, _>(BOUNDED_SERIALIZER)
+            .map_err(|err| {
+                let detail = ctx.catch();
+                (
+                    format!("failed to initialize bounded serializer: {err} ({detail:?})"),
+                    false,
+                )
+            })?;
         ctx.eval::<Value<'_>, _>(code).and_then(|value| {
             if value.is_promise() {
                 return Err(throw_js_error(
@@ -1482,7 +1489,7 @@ fn run_script(
 }
 
 fn sdk_result<'js>(ctx: &Ctx<'js>, result: Result<String>) -> rquickjs::Result<Value<'js>> {
-    let json = result.map_err(|e| throw_js_error(ctx, e))?;
+    let json = result.map_err(|e| throw_js_error(ctx, olem_proto::format_concise_error(&e)))?;
     ctx.json_parse(json)
 }
 
@@ -1805,7 +1812,9 @@ fn install_readonly_sdk<'js>(
         ),
     )?;
 
-    // Only the quota and process termination tests can request these hooks.
+    // Test hooks are available in debug builds and through the explicit test-hooks
+    // feature used by release-mode host integration tests, never by normal releases.
+    #[cfg(any(debug_assertions, test, feature = "test-hooks"))]
     if std::env::var("OLEM_SANDBOX_TEST_HOOKS").ok().as_deref() == Some("1") {
         let b = Arc::clone(bridge);
         olem.set(

@@ -17,6 +17,7 @@ struct Target {
 #[derive(Default)]
 struct TestSetup {
     build: Option<(String, String)>,
+    build_features: Vec<String>,
     threads: Option<std::num::NonZeroUsize>,
 }
 
@@ -50,6 +51,28 @@ fn test_setups(raw: &str) -> Result<HashMap<String, TestSetup>> {
                     );
                 }
                 setup.build = Some((package.to_owned(), bin.to_owned()));
+            }
+            "build-features" => {
+                let features = toml_fields::array_items(value)
+                    .map(|raw| {
+                        let feature = toml_fields::string(raw)
+                            .context("build-features items must be strings")?;
+                        anyhow::ensure!(
+                            !feature.is_empty()
+                                && !feature.starts_with('-')
+                                && feature
+                                    .chars()
+                                    .all(|c| { c.is_alphanumeric() || matches!(c, '-' | '_') }),
+                            "invalid Cargo feature in {section}.build-features"
+                        );
+                        Ok(feature)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                anyhow::ensure!(
+                    !features.is_empty(),
+                    "{section}.build-features expects a nonempty array"
+                );
+                setup.build_features = features;
             }
             "test-threads" => {
                 setup.threads = Some(value.parse().with_context(|| {
@@ -204,7 +227,15 @@ impl Package {
             let setup = self.setups.get(&target.selector);
             let mut cmd = String::new();
             if let Some((package, bin)) = setup.and_then(|s| s.build.as_ref()) {
-                cmd.push_str(&format!("cargo build -p {package} --bin {bin} && "));
+                cmd.push_str(&format!("cargo build -p {package} --bin {bin}"));
+                if let Some(features) = setup
+                    .map(|s| s.build_features.as_slice())
+                    .filter(|features| !features.is_empty())
+                {
+                    cmd.push_str(" --features ");
+                    cmd.push_str(&quote_shell_arg(&features.join(",")));
+                }
+                cmd.push_str(" && ");
             }
             cmd.push_str(&self.command);
             cmd.push(' ');
@@ -346,7 +377,7 @@ mod setup_tests {
     fn setup_applies_only_to_the_named_test_and_preserves_filters() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let raw = "[package]\nname='example'\n[package.metadata.olem.test.client]\nbuild-bin='demo-cli:demo'\ntest-threads=1\n";
+        let raw = "[package]\nname='example'\n[package.metadata.olem.test.client]\nbuild-bin='demo-cli:demo'\nbuild-features=['test-hooks']\ntest-threads=1\n";
         std::fs::write(root.join("Cargo.toml"), raw).unwrap();
         std::fs::create_dir_all(root.join("tests/client")).unwrap();
         std::fs::write(root.join("tests/client/main.rs"), "mod smoke;").unwrap();
@@ -356,11 +387,11 @@ mod setup_tests {
         for (path, want) in [
             (
                 "tests/client/main.rs",
-                "cargo build -p demo-cli --bin demo && cargo test --test client -- --test-threads=1",
+                "cargo build -p demo-cli --bin demo --features test-hooks && cargo test --test client -- --test-threads=1",
             ),
             (
                 "tests/client/smoke.rs",
-                "cargo build -p demo-cli --bin demo && cargo test --test client smoke:: -- --test-threads=1",
+                "cargo build -p demo-cli --bin demo --features test-hooks && cargo test --test client smoke:: -- --test-threads=1",
             ),
             ("tests/other.rs", "cargo test --test other"),
         ] {
@@ -368,5 +399,6 @@ mod setup_tests {
         }
         assert!(test_setups(&raw.replace("demo-cli:demo", "demo-cli:demo && other")).is_err());
         assert!(test_setups(&raw.replace("threads=1", "threads=0")).is_err());
+        assert!(test_setups(&raw.replace("test-hooks", "bad feature")).is_err());
     }
 }

@@ -170,6 +170,13 @@ fn current_verify_env_fingerprint() -> String {
                 || k.starts_with("RUSTC")
                 || k.starts_with("RUSTDOC")
                 || k.starts_with("OLEM_VERIFY_")
+                || (k.starts_with("GO") && !k.starts_with("GOOGLE_"))
+                || k.starts_with("CGO_")
+                || k.starts_with("UV_")
+                || k.starts_with("GRADLE_")
+                || k.starts_with("MAVEN_")
+                || k.starts_with("DOTNET_")
+                || k.starts_with("CMAKE_")
                 || matches!(
                     k.as_str(),
                     "RUSTFLAGS"
@@ -178,6 +185,11 @@ fn current_verify_env_fingerprint() -> String {
                         | "NODE_OPTIONS"
                         | "PYTEST_ADDOPTS"
                         | "PYTHONPATH"
+                        | "VIRTUAL_ENV"
+                        | "JAVA_HOME"
+                        | "CC"
+                        | "CXX"
+                        | "CFLAGS"
                 )
         })
         .collect();

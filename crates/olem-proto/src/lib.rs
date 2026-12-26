@@ -93,7 +93,6 @@ pub use redact::regex_is_match;
 pub use sensitive::is_sensitive_path;
 pub use subrepo::{
     ContainerTopology, DiscoveredSubrepo, detect_manifest_toolchain, discover_container_topology,
-    discover_nested_manifest_roots, invalidate_container_topology_cache,
     try_discover_nested_manifest_roots,
 };
 pub use sync_id::{Lock, RwLock, TempDirGuard, next_unique_id};

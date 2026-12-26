@@ -53,14 +53,6 @@ const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MAX_CONCURRENT_SNAPSHOTS: usize = 4;
 const MAX_STREAM_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
-static VERIFY_FSWATCH_FASTPATH_HITS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Returns how many `olem_verify` runs skipped redundant pre/post full-tree walks via `fswatch`.
-pub fn verify_fswatch_fastpath_hits() -> u64 {
-    VERIFY_FSWATCH_FASTPATH_HITS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 fn snapshot_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_SNAPSHOTS)))
@@ -153,8 +145,7 @@ pub async fn run_verify(
     run_verify_with_hook(root, request, store, None).await
 }
 
-/// The host can lend existing outlines to automatic mutation selection. No
-/// cache implementation or new wire fields are required by standalone users.
+/// Reuse outlines already parsed by the host when a large source has no usable excerpt.
 pub async fn run_verify_with_outlines(
     root: &Path,
     request: &VerifyRequest,
@@ -709,7 +700,6 @@ async fn run_verify_with_hook_inner(
                         .and_then(|seq| olem_graph::verify_watch_window_clean(&r, seq))
                         == Some(true);
                 let drift = if fast_clean {
-                    VERIFY_FSWATCH_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     None
                 } else {
                     let post = collect_worktree_stamps(&r, &keys)?;
@@ -2321,14 +2311,26 @@ fn plan_go_verify(request: &VerifyRequest) -> VerifySubPlan {
 fn parse_go_test_count(raw_output: &str) -> Option<usize> {
     let (mut pkg_lines, mut all_empty) = (0usize, true);
     for t in raw_output.lines().map(str::trim_start) {
-        if !["ok", "?", "FAIL"].iter().any(|p| {
+        let rest = ["ok", "?", "FAIL"].iter().find_map(|p| {
             t.strip_prefix(p)
-                .is_some_and(|r| r.starts_with(char::is_whitespace))
-        }) {
+                .filter(|r| r.starts_with(char::is_whitespace))
+        });
+        let Some(rest) = rest else {
+            continue;
+        };
+        let is_empty_marker = t.contains("[no test files]") || t.contains("[no tests to run]");
+        // Match real `go test` package summaries (tab-separated status or empty marker)
+        // rather than arbitrary stdout log lines like "ok cache warmed in 2ms".
+        let is_pkg_summary = is_empty_marker
+            || t.contains('\t')
+                && (rest.contains("(cached)")
+                    || rest.trim().ends_with('s')
+                    || rest.contains("coverage:"));
+        if !is_pkg_summary {
             continue;
         }
         pkg_lines += 1;
-        if !(t.contains("[no test files]") || t.contains("[no tests to run]")) {
+        if !is_empty_marker {
             all_empty = false;
         }
     }
@@ -2367,10 +2369,42 @@ fn hash_verify_plan_id(request: &VerifyRequest, plan: &VerifyPlan) -> String {
     if request.mode == Some(olem_proto::OlemMode::Full) {
         h.update(b"mode:full\0");
     }
+    h.update(
+        format!(
+            "mutate:{:?}\0rules:{}\0net:{}\0",
+            request.mutate, request.rules, request.allow_network
+        )
+        .as_bytes(),
+    );
     if let Some(ref sub) = plan.work_subdir {
         h.update(b"subdir:");
         h.update(sub.to_string_lossy().as_bytes());
         h.update(&[0]);
+    }
+    for sub in &plan.subplans {
+        h.update(b"sub:");
+        h.update(sub.toolchain.as_bytes());
+        h.update(&[0]);
+        if let Some(ref dir) = sub.work_subdir {
+            h.update(b"sub_dir:");
+            h.update(dir.to_string_lossy().as_bytes());
+            h.update(&[0]);
+        }
+        for (tag, item) in sub
+            .commands
+            .iter()
+            .map(|c| (b"cmd:".as_slice(), c.as_str()))
+            .chain(
+                sub.fallback_commands
+                    .iter()
+                    .map(|c| (b"fb:".as_slice(), c.as_str())),
+            )
+        {
+            h.update(tag);
+            h.update(item.as_bytes());
+            h.update(&[0]);
+        }
+        h.update(b"end_sub\0");
     }
     for (tag, item) in plan
         .commands()
@@ -3534,10 +3568,13 @@ fn test_result_counts(line: &str, reporter: &str) -> Option<usize> {
 
 fn parse_node_test_count(raw_output: &str) -> Option<usize> {
     let (mut node_total, mut skipped, mut saw_tap_empty) = (None::<usize>, 0usize, false);
-    let (mut mocha_passing, mut mocha_failing) = (None, 0usize);
+    let (mut mocha_passing, mut mocha_failing) = (0usize, 0usize);
+    let (mut saw_mocha_passing, mut saw_mocha_failing) = (false, false);
+    let (mut summary_total, mut saw_no_tests) = (None::<usize>, false);
     for line in raw_output.lines().map(str::trim) {
         if line.contains("No tests found") || line.contains("No test files found") {
-            return Some(0);
+            saw_no_tests = true;
+            continue;
         }
         if let Some(rest) = line
             .strip_prefix("Tests:")
@@ -3552,7 +3589,8 @@ fn parse_node_test_count(raw_output: &str) -> Option<usize> {
                     .ok()
             })
         {
-            return Some(n);
+            summary_total = Some(summary_total.unwrap_or(0).saturating_add(n));
+            continue;
         }
         let mut words = line.split_whitespace();
         match (words.next(), words.next()) {
@@ -3567,17 +3605,31 @@ fn parse_node_test_count(raw_output: &str) -> Option<usize> {
                 }
             }
             (Some("1..0"), None) => saw_tap_empty = true,
-            (Some(n), Some("passing")) => mocha_passing = n.parse().ok().or(mocha_passing),
-            (Some(n), Some("failing")) => mocha_failing = n.parse().unwrap_or(mocha_failing),
+            (Some(n), Some("passing")) => {
+                if let Ok(n) = n.parse::<usize>() {
+                    mocha_passing = mocha_passing.saturating_add(n);
+                    saw_mocha_passing = true;
+                }
+            }
+            (Some(n), Some("failing")) => {
+                if let Ok(n) = n.parse::<usize>() {
+                    mocha_failing = mocha_failing.saturating_add(n);
+                    saw_mocha_failing = true;
+                }
+            }
             _ => {}
         }
     }
-    if let Some(total) = node_total {
+    if let Some(total) = summary_total {
+        Some(total)
+    } else if let Some(total) = node_total {
         Some(total.saturating_sub(skipped))
-    } else if saw_tap_empty {
+    } else if saw_mocha_passing || saw_mocha_failing {
+        Some(mocha_passing.saturating_add(mocha_failing))
+    } else if saw_no_tests || saw_tap_empty {
         Some(0)
     } else {
-        mocha_passing.map(|p: usize| p.saturating_add(mocha_failing))
+        None
     }
 }
 
@@ -3593,6 +3645,27 @@ fn summary_number(line: &str, label: &str) -> Option<usize> {
 
 // A command can run the same framework in several projects. Read summaries
 // backwards so skipped counts belong to the immediately preceding unittest run.
+fn is_pytest_summary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with("===") && trimmed.ends_with("===") {
+        return true;
+    }
+    if let Some((_, tail)) = trimmed.rsplit_once(" in ") {
+        let dur = tail
+            .trim()
+            .trim_end_matches('=')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        return dur.ends_with('s')
+            && dur.len() > 1
+            && dur[..dur.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    false
+}
+
 fn python_test_counts<'a>(runner: &'a str, output: &'a str) -> impl Iterator<Item = usize> + 'a {
     let mut skipped = 0;
     let mut empty_pytest = false;
@@ -3604,6 +3677,9 @@ fn python_test_counts<'a>(runner: &'a str, output: &'a str) -> impl Iterator<Ite
             }
             if line.contains("collected 0 items") {
                 return (!std::mem::take(&mut empty_pytest)).then_some(0);
+            }
+            if !is_pytest_summary_line(line) {
+                return None;
             }
             return test_result_counts(line, "pytest");
         }
@@ -3924,6 +4000,7 @@ fn parse_maven_test_count(raw_output: &str) -> Option<usize> {
 
 fn parse_gradle_test_count(raw_output: &str) -> Option<usize> {
     let mut no_source = false;
+    let mut total: Option<usize> = None;
     for line in raw_output.lines() {
         no_source |=
             line.contains(":test NO-SOURCE") || line.contains("No tests found for given includes");
@@ -3936,11 +4013,11 @@ fn parse_gradle_test_count(raw_output: &str) -> Option<usize> {
                     .split_once(" skipped")
                     .and_then(|(prefix, _)| prefix.split_whitespace().next_back()?.parse().ok())
                     .unwrap_or(0);
-                return Some(n.saturating_sub(skipped));
+                total = Some(total.unwrap_or(0).saturating_add(n.saturating_sub(skipped)));
             }
         }
     }
-    no_source.then_some(0)
+    total.or_else(|| no_source.then_some(0))
 }
 
 fn parse_ctest_test_count(raw_output: &str) -> Option<usize> {
@@ -4772,10 +4849,17 @@ fn plan_cargo_verify(
             ));
             continue;
         }
+        let candidate_ac = (!any_reexported && !candidate_symbols.is_empty()).then(|| {
+            olem_proto::aho_corasick::MultiPatternMatcher::new(
+                candidate_symbols.iter().map(String::as_str),
+            )
+        });
         for (test_name, test_path) in &pkg.integration_tests {
             if any_reexported
-                || fs::read_to_string(pkg_dir.join(test_path))
-                    .is_ok_and(|src| candidate_symbols.iter().any(|s| src.contains(s)))
+                || candidate_ac.as_ref().is_some_and(|ac| {
+                    fs::read_to_string(pkg_dir.join(test_path))
+                        .is_ok_and(|src| ac.is_match(src.as_bytes()))
+                })
             {
                 tests.insert(test_name.clone());
             }
@@ -12373,6 +12457,77 @@ mod tests {
                 .uncovered_scope
                 .iter()
                 .any(|scope| scope.contains("no configured verification rule executed"))
+        );
+    }
+
+    #[test]
+    fn pytest_stdout_word_passed_cannot_turn_zero_executed_into_pass() {
+        let out = "collected 5 items / 5 deselected / 0 selected\n\
+                   plugin: 3 passed validation\n\
+                   === 5 deselected in 0.01s ===";
+        let counts: Vec<usize> = python_test_counts("pytest", out).collect();
+        assert_eq!(counts, vec![0]);
+    }
+
+    #[test]
+    fn node_stdout_no_tests_found_and_multi_workspace_totals() {
+        let out_a = "console.log: No tests found in cache\nTests:       42 passed, 42 total\n";
+        assert_eq!(parse_node_test_count(out_a), Some(42));
+        let out_b = "Tests: 0 passed, 2 skipped, 2 total\nTests: 15 passed, 15 total\n";
+        assert_eq!(parse_node_test_count(out_b), Some(15));
+    }
+
+
+    #[test]
+    fn node_stdout_no_tests_does_not_mask_mocha_and_sums_workspaces() {
+        let out = "No tests found in package-a\n2 passing\n1 failing\nNo test files found in package-b\n3 passing\n";
+        assert_eq!(parse_node_test_count(out), Some(6));
+    }
+    #[test]
+    fn go_stdout_ok_prefix_cannot_mask_no_test_files() {
+        let out = "ok cache warmed in 2ms\n?   example.com/pkg\t[no test files]\n";
+        assert_eq!(parse_go_test_count(out), Some(0));
+    }
+
+    #[test]
+    fn gradle_multi_module_sums_all_subprojects() {
+        let out = "5 tests completed, 5 skipped\n12 tests completed, 0 failed\n";
+        assert_eq!(parse_gradle_test_count(out), Some(12));
+    }
+
+    #[test]
+    fn plan_id_distinguishes_subplan_work_subdirs_and_mutate_flag() {
+        let req_a = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            mutate: Some(true),
+            ..Default::default()
+        };
+        let req_b = VerifyRequest {
+            mode: Some(olem_proto::OlemMode::Full),
+            mutate: Some(false),
+            ..Default::default()
+        };
+        let mk_sub = |dir: &str| VerifySubPlan {
+            toolchain: "node".into(),
+            work_subdir: Some(PathBuf::from(dir)),
+            commands: vec!["npm test".into()],
+            fallback_commands: Vec::new(),
+            fallback_uncovered: Vec::new(),
+            selection_rationale: String::new(),
+            uncovered_scope: Vec::new(),
+            python_target_lists: Vec::new(),
+        };
+        let plan1 = VerifyPlan::from_subplans(vec![mk_sub("pkg_a"), mk_sub("pkg_b")], Vec::new())
+            .expect("plan1");
+        let plan2 = VerifyPlan::from_subplans(vec![mk_sub("pkg_a"), mk_sub("pkg_c")], Vec::new())
+            .expect("plan2");
+        assert_ne!(
+            hash_verify_plan_id(&req_a, &plan1),
+            hash_verify_plan_id(&req_a, &plan2)
+        );
+        assert_ne!(
+            hash_verify_plan_id(&req_a, &plan1),
+            hash_verify_plan_id(&req_b, &plan1)
         );
     }
 }
