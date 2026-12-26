@@ -205,9 +205,11 @@ fn normalize_worktree_root_aliases(args: &mut JsonObject) {
     }
 }
 
-const TARGET_FIELDS: [&str; 3] = ["target", "old_string", "old_text"];
-const REPLACEMENT_FIELDS: [&str; 3] = ["replacement", "new_string", "new_text"];
-const REV_FIELDS: [&str; 3] = ["rev", "revision", "hash"];
+const EDIT_ALIASES: [[&str; 3]; 3] = [
+    ["target", "old_string", "old_text"],
+    ["replacement", "new_string", "new_text"],
+    ["rev", "revision", "hash"],
+];
 
 fn normalize_edit_fields(obj: &mut JsonObject) {
     for [key, a, b] in EDIT_ALIASES {
@@ -626,16 +628,47 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
         _ => ex,
     };
     check_keys(obj, allowed, &format!("queries[{i}] ({kind})"), example)?;
-    if matches!(kind, "lexical" | "regex" | "ast")
-        && obj
-            .get("pattern")
-            .and_then(Value::as_str)
-            .is_some_and(|p| p.trim().is_empty())
+    if matches!(kind, "lexical" | "regex" | "ast") {
+        match obj.get("pattern") {
+            Some(Value::String(p)) if p.trim().is_empty() => {
+                return Err(fail_fast_err(
+                    "E_EMPTY_PATTERN",
+                    &format!(
+                        "queries[{i}].pattern is empty; an empty {kind} pattern matches every line"
+                    ),
+                    ex,
+                ));
+            }
+            Some(Value::String(_)) => {}
+            Some(other) => {
+                return Err(fail_fast_err(
+                    "E_INVALID_TYPE",
+                    &format!("queries[{i}].pattern must be a non-empty string, got {other}"),
+                    ex,
+                ));
+            }
+            None => {
+                return Err(fail_fast_err(
+                    "E_MISSING_PATTERN",
+                    &format!("queries[{i}] ({kind}) is missing required string field 'pattern'"),
+                    ex,
+                ));
+            }
+        }
+    }
+    if matches!(kind, "lexical" | "regex")
+        && let Some(mode) = obj.get("output_mode").filter(|v| !v.is_null())
+        && !matches!(
+            mode.as_str(),
+            Some("content" | "files_with_matches" | "count")
+        )
     {
         return Err(fail_fast_err(
-            "E_EMPTY_PATTERN",
-            &format!("queries[{i}].pattern is empty; an empty {kind} pattern matches every line"),
-            ex,
+            "E_INVALID_OUTPUT_MODE",
+            &format!(
+                "queries[{i}].output_mode must be \"content\", \"files_with_matches\", or \"count\" (got {mode})"
+            ),
+            r#"{"kind":"lexical","pattern":"foo","output_mode":"files_with_matches"}"#,
         ));
     }
     if matches!(kind, "lexical" | "regex" | "ast" | "files")
@@ -646,6 +679,26 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
             &format!("queries[{i}].max_results must be >= 1; omit it for the default"),
             ex,
         ));
+    }
+    if kind == "spill" {
+        if obj
+            .get("spill_id")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err(fail_fast_err(
+                "E_INVALID_SPILL_ID",
+                &format!("queries[{i}] (spill) requires a non-empty string 'spill_id'"),
+                ex,
+            ));
+        }
+        if obj.get("limit").and_then(Value::as_u64) == Some(0) {
+            return Err(fail_fast_err(
+                "E_INVALID_LIMIT",
+                &format!("queries[{i}].limit must be >= 1; omit it for the default"),
+                ex,
+            ));
+        }
     }
     if kind == "outline" {
         let paths = obj.get("paths").and_then(Value::as_array).ok_or_else(|| {
@@ -662,22 +715,69 @@ fn prepare_search(i: usize, q: &mut Value, outline_count: &mut usize) -> Result<
         check_outline_paths(paths, &format!("queries[{i}].paths"))?;
         *outline_count += paths.len();
     }
-    if matches!(kind, "git" | "svn") && !obj.contains_key("args") {
-        return Err(fail_fast_err(
-            "E_INVALID_QUERY",
-            &format!("queries[{i}] ({kind}) requires 'args' starting with a read-only subcommand"),
-            ex,
-        ));
+    if matches!(kind, "git" | "svn") {
+        match obj.get("args") {
+            Some(Value::String(s)) if !s.trim().is_empty() => {}
+            Some(Value::Array(_)) => {
+                return Err(fail_fast_err(
+                    "E_INVALID_TYPE",
+                    &format!(
+                        "queries[{i}].args ({kind}) must be a single space-separated string, not an array (e.g. \"diff --stat\")"
+                    ),
+                    ex,
+                ));
+            }
+            Some(other) => {
+                return Err(fail_fast_err(
+                    "E_INVALID_QUERY",
+                    &format!(
+                        "queries[{i}].args ({kind}) must be a non-empty string starting with a read-only subcommand (got {other})"
+                    ),
+                    ex,
+                ));
+            }
+            None => {
+                return Err(fail_fast_err(
+                    "E_INVALID_QUERY",
+                    &format!(
+                        "queries[{i}] ({kind}) requires 'args' starting with a read-only subcommand"
+                    ),
+                    ex,
+                ));
+            }
+        }
     }
     Ok(())
 }
 
 fn prepare_explore(args: &mut JsonObject) -> Result<()> {
     const EX: &str = olem_proto::query_args::EXPLORE_EXAMPLE;
+    for field in ["queries", "read_files", "outline_paths", "read_slices"] {
+        match args.get(field) {
+            Some(Value::Null) => {
+                args.remove(field);
+            }
+            Some(val) if !val.is_array() => {
+                return Err(fail_fast_err(
+                    "E_INVALID_TYPE",
+                    &format!("'{field}' must be a JSON array, got {val}"),
+                    EX,
+                ));
+            }
+            _ => {}
+        }
+    }
     if args.get("path").is_some_and(Value::is_null) {
         args.remove("path");
     }
     apply_outer_path(args);
+    if args.contains_key("path") {
+        return Err(fail_fast_err(
+            "E_INVALID_FIELD",
+            "top-level 'path' only scopes unscoped lexical/regex/ast/files/outline queries (or a bare read when no queries/read_files are set); put paths inside the relevant query or remove top-level 'path'",
+            EX,
+        ));
+    }
     let mut outline_count = 0;
     prepare_queries(args, QuerySource::Mcp, |i, q| {
         prepare_search(i, q, &mut outline_count)
@@ -696,7 +796,6 @@ fn prepare_explore(args: &mut JsonObject) -> Result<()> {
             "max_inline_bytes",
             "worktree_root",
             "warp_grep",
-            "internal_peek",
         ],
         "olem_explore",
         EX,
@@ -772,6 +871,18 @@ fn prepare_impact(args: &mut JsonObject) -> Result<()> {
         "olem_impact",
         EX,
     )?;
+    for key in ["symbols", "paths"] {
+        if let Some(val) = args.get(key)
+            && !val.is_null()
+            && !val.is_array()
+        {
+            return Err(fail_fast_err(
+                "E_INVALID_TYPE",
+                &format!("olem_impact '{key}' must be a JSON array of strings, got {val}"),
+                EX,
+            ));
+        }
+    }
     let syms_len = array_len(args, "symbols");
     let paths_len = array_len(args, "paths");
     let has_hint = args
@@ -785,7 +896,7 @@ fn prepare_impact(args: &mut JsonObject) -> Result<()> {
     {
         return Err(fail_fast_err(
             "E_EMPTY_IMPACT_TARGET",
-            "olem_impact requires at least one of 'symbols', 'paths', or 'error_hint'",
+            "olem_impact requires at least one of 'symbols', 'paths', 'error_hint', or 'calls'",
             EX,
         ));
     }
@@ -876,11 +987,31 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         }
         "olem_verify" => {
             const EX: &str = r#"{"scope":"affected","changed_files":["src/lib.rs"]}"#;
-            args.remove("run_checks");
+            if args.contains_key("run_checks") {
+                return Err(fail_fast_err(
+                    "E_UNKNOWN_FIELD",
+                    "unknown field 'run_checks' in olem_verify ('run_checks' belongs on olem_impact, not olem_verify)",
+                    EX,
+                ));
+            }
             discard_output_limits(args);
             normalize_verify_lists(args);
+            for key in ["scope", "allow_network", "rules", "mutate"] {
+                if args.get(key).is_some_and(Value::is_null) {
+                    args.remove(key);
+                }
+            }
             if let Some(scope) = args.get_mut("scope") {
                 normalize_scope(scope);
+                if !matches!(scope.as_str(), Some("affected" | "full")) {
+                    return Err(fail_fast_err(
+                        "E_INVALID_VERIFY_SCOPE",
+                        &format!(
+                            "olem_verify 'scope' must be \"affected\" or \"full\" (got {scope})"
+                        ),
+                        EX,
+                    ));
+                }
             }
             check_keys(
                 args,
@@ -896,7 +1027,20 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
                 "olem_verify",
                 EX,
             )?;
-            if let Some(v) = args.get("allow_network") {
+            for list_key in ["commands", "changed_files"] {
+                if let Some(Value::Array(items)) = args.get(list_key)
+                    && let Some(idx) = items
+                        .iter()
+                        .position(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+                {
+                    return Err(fail_fast_err(
+                        "E_INVALID_FIELD",
+                        &format!("olem_verify {list_key}[{idx}] must be a non-empty string"),
+                        EX,
+                    ));
+                }
+            }
+            if let Some(v) = args.get("allow_network").filter(|v| !v.is_null()) {
                 match v.as_bool() {
                     Some(false) => {}
                     Some(true) => {
@@ -5899,19 +6043,11 @@ mod tests {
         assert!(
             matches!(one(json!({"kind":"ast","args":"foo","pattern":"foo($$$A)","max_results":20})), Q::Ast { pattern, .. } if pattern == "foo($$$A)")
         );
-        assert!(matches!(
-            one(json!({"kind":"git","args":"log --oneline","max_results":20})),
-            Q::Git { .. }
-        ));
         assert!(
             matches!(one(json!({"kind":"git","query":"status"})), Q::Git { args } if args == "status")
         );
-        assert!(matches!(
-            one(json!({"kind":"git","args":"status","max_bytes":8000})),
-            Q::Git { .. }
-        ));
         assert!(
-            matches!(one(json!({"kind":"outline","path":"a.rs","max_results":1})), Q::Outline { paths } if paths == ["a.rs"])
+            matches!(one(json!({"kind":"outline","path":"a.rs"})), Q::Outline { paths } if paths == ["a.rs"])
         );
         assert!(matches!(
             one(json!({"kind":"spill","spill_id":"s","query":"err","offset":1,"limit":2})),
@@ -5931,13 +6067,22 @@ mod tests {
             json!({"kind":"spill","spill_id":"s","pattern":"a","query":"b"}),
             json!({"kind":"regex","pattern":"a","paths":["x","y"]}),
             json!({"kind":"git","args":"log","path":"src"}),
+            json!({"kind":"git","args":"log --oneline","max_results":20}),
+            json!({"kind":"git","args":"status","max_bytes":8000}),
+            json!({"kind":"outline","path":"a.rs","max_results":1}),
             json!({"kind":"lexical","pattern":"a","bogus":1}),
         ] {
             let err = prep_explore(bad).unwrap_err().to_string();
             assert!(err.contains("E_UNKNOWN_FIELD"), "{err}");
         }
         let mut v = call_args(json!({"run_checks":true,"scope":"affected"}));
-        validate_and_prepare_mcp_args("olem_verify", &mut v).unwrap();
+        let verr = validate_and_prepare_mcp_args("olem_verify", &mut v)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            verr.contains("E_UNKNOWN_FIELD") && verr.contains("olem_impact"),
+            "{verr}"
+        );
         let mut a = call_args(json!({"edits":[{"path":"a.rs","overwrite":true,"rev":"abc123"}]}));
         let err = validate_and_prepare_mcp_args("olem_apply", &mut a)
             .unwrap_err()
@@ -9923,6 +10068,16 @@ export function outer(c:any){dynamic(c);}"#,
             olem_proto::ExploreQuery::Outline { paths } if paths == &["src/lib.rs"]
         ));
 
+        let mut exp_null = call_args(json!({
+            "queries": null,
+            "read_files": null,
+            "outline_paths": null,
+            "read_slices": null
+        }));
+        validate_and_prepare_mcp_args("olem_explore", &mut exp_null).unwrap();
+        let exp_n: ExploreRequest = serde_json::from_value(Value::Object(exp_null)).unwrap();
+        assert!(exp_n.queries.is_empty() && exp_n.read_files.is_empty());
+
         let mut imp_null = call_args(json!({
             "symbols": null,
             "symbol": "my_fn",
@@ -10223,6 +10378,52 @@ export function outer(c:any){dynamic(c);}"#,
             residual_out.contains("=== Unresolved Lexical Candidates (1) ===")
                 && residual_out.contains("src/macro_hidden.rs:L4:"),
             "must surface macro-hidden call site in Unresolved Lexical Candidates:\n{residual_out}"
+        );
+    }
+
+    #[test]
+    fn fail_fast_api_validation_catches_common_misuse_and_respects_schema_budget() {
+        // 1. mode: "replace_blocks" with line-range blocks must expand cleanly to replace_lines.
+        let mut edit = call_args(json!({
+            "edits": [{
+                "path": "src/lib.rs",
+                "mode": "replace_blocks",
+                "rev": "abc123",
+                "blocks": [{"start_line": 1, "end_line": 2, "replacement": "fn x() {}"}]
+            }]
+        }));
+        validate_and_prepare_mcp_args("olem_apply", &mut edit).unwrap();
+        let req: ApplyRequest = serde_json::from_value(Value::Object(edit)).unwrap();
+        assert_eq!(req.edits.len(), 1);
+
+        // 2. git array args gives explicit space-separated string guidance.
+        let mut git_arr = call_args(json!({
+            "queries": [{"kind": "git", "args": ["diff", "--stat"]}]
+        }));
+        let err = validate_and_prepare_mcp_args("olem_explore", &mut git_arr)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("E_INVALID_TYPE") && err.contains("space-separated"),
+            "{err}"
+        );
+
+        // 3. internal_peek is rejected from external MCP callers.
+        let mut peek = call_args(json!({
+            "read_files": ["src/lib.rs"],
+            "internal_peek": true
+        }));
+        let err = validate_and_prepare_mcp_args("olem_explore", &mut peek)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("E_UNKNOWN_FIELD"), "{err}");
+
+        // 4. tools/list schema stays within the 2,700-byte hard budget.
+        let defs = tool_definitions_with_options(OlemMode::Full, false, false);
+        let schema_bytes = serde_json::to_vec(&defs).unwrap().len();
+        assert!(
+            schema_bytes <= 2700,
+            "tools/list schema bytes {schema_bytes} exceeded 2700"
         );
     }
 }

@@ -863,7 +863,10 @@ fn expand_outline_dirs(docs: &ExploreDocuments, paths: Vec<String>) -> (Vec<Stri
         };
         let mut found: Vec<(usize, String)> = Vec::new();
         if let Some(tree) = &docs.snapshot {
-            let base = dir.strip_prefix(&docs.root).unwrap();
+            let Ok(base) = dir.strip_prefix(&docs.root) else {
+                out.push(p);
+                continue;
+            };
             for entry in tree.under(&olem_proto::git::slash_path(base)) {
                 let path = Path::new(&entry.path);
                 let Ok(rel) = path.strip_prefix(base) else {
@@ -1239,8 +1242,12 @@ impl SessionReadPlan {
                     continue;
                 }
                 let path = Path::new(&slice.path);
-                let canon = documents.canonical_paths.lock()[path].clone();
-                let doc = Arc::clone(&documents.files.lock().by_path[&canon]);
+                let Some(canon) = documents.canonical_paths.lock().get(path).cloned() else {
+                    continue;
+                };
+                let Some(doc) = documents.files.lock().by_path.get(&canon).cloned() else {
+                    continue;
+                };
                 let key = documents.read_key(canon, &doc);
                 let (start_line, end_line) = (slice.start_line, slice.end_line);
                 if slice.cache_hit {

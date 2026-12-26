@@ -222,7 +222,9 @@ pub fn normalize_query(obj: &mut Object, source: QuerySource) {
         "lexical" | "regex" | "ast" | "files" => {
             let (ast, files) = (kind == "ast", kind == "files");
             take_alias(obj, "pattern", "query");
-            take_alias(obj, "pattern", "args");
+            if sdk {
+                take_alias(obj, "pattern", "args");
+            }
             take_alias(obj, "max_results", "limit");
             take_alias(obj, "path", "file");
             take_alias(obj, "path", "dir");
@@ -272,7 +274,9 @@ pub fn normalize_query(obj: &mut Object, source: QuerySource) {
                 for alias in ["query", "pattern", "cmd", "command"] {
                     take_alias(obj, "args", alias);
                 }
-                obj.remove("max_bytes");
+                if sdk {
+                    obj.remove("max_bytes");
+                }
                 for key in ["max_output_bytes", "max_output_tokens", "max_tokens"] {
                     if obj
                         .get(key)
@@ -284,7 +288,9 @@ pub fn normalize_query(obj: &mut Object, source: QuerySource) {
             } else {
                 normalize_list(obj, "paths", &["path", "file"], &["files"], false);
             }
-            obj.remove("max_results");
+            if sdk {
+                obj.remove("max_results");
+            }
             if sdk
                 || obj
                     .get("limit")
