@@ -91,8 +91,8 @@ async fn discovery_can_read_cached_sessions_without_changing_provider_totals_or_
         "gain-jsonl-v2:pi:{}",
         olem_proto::normalize_canon_path(&path).display()
     );
-    // 保持文件和时间戳不变，分别模拟未识别 Magpie 和 Windows 命令的旧缓存。
-    for previous in ["discovery", "discovery_v2"] {
+    // 保持文件和时间戳不变，模拟先前版本保留的调用统计。
+    for previous in ["discovery", "discovery_v2", "discovery_v3"] {
         let store = olem_store::StoreHandle::open(repo.db_path()).unwrap();
         let mut watermark = store
             .load_log_watermark(key.clone())
@@ -108,7 +108,7 @@ async fn discovery_can_read_cached_sessions_without_changing_provider_totals_or_
         let mut old = cache
             .as_object_mut()
             .unwrap()
-            .remove("discovery_v3")
+            .remove("discovery_v4")
             .unwrap();
         old["counts"]["direct_olem_calls"] = json!(0);
         old["counts"]["native_candidates"]["read"] = json!(0);

@@ -40,7 +40,6 @@ rusqlite.workspace = true
 ruzstd = "0.9"
 serde.workspace = true
 serde_json.workspace = true
-shlex.workspace = true
 tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]

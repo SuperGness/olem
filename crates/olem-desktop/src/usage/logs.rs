@@ -1,7 +1,7 @@
 //! Per-file daily counters. No messages, arguments or session paths go into history.
 use super::*;
 use chrono::{DateTime, Local};
-use olem_cli::statistics::{decode_arguments, mcp_root, olem_call, standalone_bash_command};
+use olem_cli::statistics::{decode_arguments, mcp_root, olem_call};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Component, Path};
 
 pub(super) use olem_cli::statistics::sessions::Source;
-use olem_cli::statistics::sessions::dsh_frames;
+use olem_cli::statistics::sessions::{CallIds, dsh_frames};
 
 pub(super) type Roots = BTreeMap<PathBuf, String>;
 
@@ -104,19 +104,23 @@ pub(super) fn sync(
         repos,
         matches: HashMap::new(),
     };
-    let mut visited = HashSet::new();
-    let mut unreadable = HashSet::new();
+    let mut by_host = BTreeMap::<Source, Vec<PathBuf>>::new();
     for (host, root) in directories {
+        by_host.entry(host).or_default().push(root);
+    }
+    let mut unreadable = HashSet::new();
+    for (host, roots) in by_host {
         let status = statuses.entry(host.name().to_owned()).or_default();
-        let mut pending = vec![root.clone()];
-        while let Some(dir) = pending.pop() {
-            if dir == root && !visited.insert((host.name(), olem_proto::normalize_canon_path(&dir)))
-            {
+        let mut visited = HashSet::new();
+        let mut files = Vec::new();
+        let mut pending: Vec<_> = roots.into_iter().rev().map(|dir| (dir, true)).collect();
+        while let Some((dir, is_root)) = pending.pop() {
+            if is_root && !visited.insert(olem_proto::normalize_canon_path(&dir)) {
                 continue;
             }
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
-                Err(e) if e.kind() == ErrorKind::NotFound && dir == root => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound && is_root => continue,
                 Err(e) => {
                     unavailable(host, status, issues, e);
                     continue;
@@ -131,18 +135,22 @@ pub(super) fn sync(
                     }
                 };
                 if kind.is_dir() {
-                    pending.push(path);
+                    pending.push((path, false));
                 } else if kind.is_file() && host.accepts(&path) {
-                    let id = log_id(host, &path);
-                    match sync_file(tx, host, &path, &id, &scope, &mut resolver, cleared) {
-                        Ok(()) => (),
-                        Err(error) if error.is::<std::io::Error>() => {
-                            unreadable.insert(id);
-                            unavailable(host, status, issues, error)
-                        }
-                        Err(error) => return Err(error),
-                    }
+                    files.push(path);
                 }
+            }
+        }
+        host.dedup_rollouts(&mut files);
+        for path in files {
+            let id = log_id(host, &path);
+            match sync_file(tx, host, &path, &id, &scope, &mut resolver, cleared) {
+                Ok(()) => (),
+                Err(error) if error.is::<std::io::Error>() => {
+                    unreadable.insert(id);
+                    unavailable(host, status, issues, error)
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -181,15 +189,7 @@ fn unavailable(
 }
 
 fn log_id(host: Source, path: &Path) -> String {
-    // Codex 归档时保留同一个 rollout 文件名。
-    let key = if host == Source::Jsonl(JsonlHost::Codex)
-        && let Some(name) = path.file_name()
-        && name.to_string_lossy().starts_with("rollout-")
-    {
-        name
-    } else {
-        path.as_os_str()
-    };
+    let key = host.log_key(path);
     format!(
         "{}-{}",
         host.name(),
@@ -207,8 +207,14 @@ fn sync_file(
     cleared: &[(NaiveDate, NaiveDate)],
 ) -> Result<()> {
     let meta = path.metadata()?;
+    // 旧版漏计了 Codex 的工具完成事件，仅重读受影响的会话。
+    let format = if host == Source::Jsonl(JsonlHost::Codex) {
+        "codex-items"
+    } else {
+        "git-roots"
+    };
     let stamp = format!(
-        "git-roots:{scope}:{}:{:?}:{:?}",
+        "{format}:{scope}:{}:{:?}:{:?}",
         meta.len(),
         meta.modified()?,
         olem_proto::query_file_os_identity(path)
@@ -342,7 +348,7 @@ fn scan_file(
 ) -> Result<FileScan> {
     let mut scan = FileScan::default();
     let mut cwd = PathBuf::new();
-    let mut seen = HashSet::new();
+    let mut ids = CallIds::default();
     let mut steps = Vec::<(u64, Record)>::new();
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
@@ -383,10 +389,15 @@ fn scan_file(
             steps.push((index, record));
             continue;
         }
-        scan.merge(record, resolver, cleared, &mut seen);
+        scan.merge(record, resolver, cleared, &mut ids);
     }
     for (_, record) in steps {
-        scan.merge(record, resolver, cleared, &mut seen);
+        scan.merge(record, resolver, cleared, &mut ids);
+    }
+    for (date, tool) in ids.unassigned() {
+        if let Some(date) = date {
+            scan.count(*date, None, tool.clone());
+        }
     }
     Ok(scan)
 }
@@ -397,39 +408,39 @@ impl FileScan {
         record: Record,
         resolver: &mut Resolver<'_>,
         cleared: &[(NaiveDate, NaiveDate)],
-        seen: &mut HashSet<String>,
+        ids: &mut CallIds<(Option<NaiveDate>, String)>,
     ) {
         self.status.malformed += record.malformed;
         let Some(date) = record.date else {
             self.status.missing_timestamp += record.calls.len();
             return;
         };
-        if cleared
-            .iter()
-            .any(|&(start, end)| start <= date && date <= end)
-        {
-            return;
+        // 已清理的请求仍需参与去重，避免次日的完成记录重新计入。
+        let date = (!cleared.iter().any(|&(a, b)| a <= date && date <= b)).then_some(date);
+        if let Some(date) = date {
+            // 没有调用的日期也要留下，用来区分零调用和没有日志。
+            self.days.entry(date).or_default();
         }
-        // 没有调用的日期也要留下，用来区分零调用和没有日志。
-        let day = self.days.entry(date).or_default();
         for call in record.calls {
-            if let Some(id) = call.id
-                && !seen.insert(id)
-            {
+            let Some((Some(day), tool)) = ids.resolve(call.id, &call.path, (date, call.tool))
+            else {
                 continue;
-            }
+            };
             let project = resolver
                 .matches
                 .entry(call.path)
                 .or_insert_with_key(|path| match_root(resolver.roots, resolver.repos, path));
-            if project.is_none() {
-                self.status.missing_workspace += 1;
-            }
-            *day.calls
-                .entry(project.clone().unwrap_or_default())
-                .or_default() += 1;
-            *day.usage.tools.entry(call.tool).or_default() += 1;
+            self.count(day, project.clone(), tool);
         }
+    }
+
+    fn count(&mut self, date: NaiveDate, project: Option<String>, tool: String) {
+        let day = self.days.entry(date).or_default();
+        if project.is_none() {
+            self.status.missing_workspace += 1;
+        }
+        *day.calls.entry(project.unwrap_or_default()).or_default() += 1;
+        *day.usage.tools.entry(tool).or_default() += 1;
     }
 }
 
@@ -493,42 +504,7 @@ fn request(cwd: &Path, name: &str, args: &Value) -> serde_json::Result<Option<(P
     Ok(Some((dir, tool)))
 }
 
-// Stop at the child command. In particular, --root in an exec child or quoted
-// verify --cmd value belongs to that command and cannot redirect attribution.
 fn cli_call(command: &str) -> Option<(String, Option<String>)> {
-    let command = standalone_bash_command(command)?;
-    if !command.contains("olem") {
-        return None;
-    }
-    let mut words = shlex::split(command)?.into_iter();
-    let exe = words.next()?;
-    if !matches!(exe.rsplit(['/', '\\']).next()?, "olem" | "olem.exe") {
-        return None;
-    }
-    let subcommand = words.next()?;
-    if !matches!(
-        subcommand.as_str(),
-        "explore" | "apply" | "verify" | "exec" | "exec-slice"
-    ) {
-        return None;
-    }
-    let mut root = None;
-    while let Some(word) = words.next() {
-        if word == "--" || !word.starts_with('-') {
-            break;
-        }
-        if word == "--root" {
-            root = Some(words.next()?);
-        } else if let Some(value) = word.strip_prefix("--root=") {
-            root = Some(value.to_owned());
-        } else if !word.contains('=')
-            && !matches!(word.as_str(), "--rules" | "--local" | "--allow-network")
-        {
-            if subcommand == "exec" && word != "--cwd" {
-                break;
-            }
-            words.next()?;
-        }
-    }
+    let (subcommand, root) = olem_cli::statistics::parse_olem_cli_call(command)?;
     Some((format!("olem_{}", subcommand.replace('-', "_")), root))
 }

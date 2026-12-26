@@ -285,6 +285,126 @@ fn structured_calls_are_counted_per_host_tool_and_worktree() -> Result<()> {
 }
 
 #[test]
+fn codex_completed_requests_refresh_old_counts_and_keep_the_original_request_day() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = repo(tmp.path(), "a")?;
+    let b = repo(tmp.path(), "b")?;
+    let dir = tmp.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let file = dir.join("rollout-test.jsonl");
+    let today = Local::now().date_naive();
+    let yesterday = today.pred_opt().unwrap();
+    let time = noon(today).to_rfc3339();
+    let before = noon(yesterday);
+    let completed = |id: &str, server: &str, tool: &str, args: Value| {
+        json!({"timestamp":time, "type":"event_msg", "payload":{"type":"item_completed",
+            "item":{"type":"McpToolCall", "id":id, "server":server, "tool":tool,
+            "arguments":args, "status":"completed", "result":{"tool":"olem_apply"}}}})
+    };
+    let mut previous = completed("previous", "olem", "olem_verify", json!({}));
+    previous["payload"]["started_at_ms"] = json!(before.timestamp_millis());
+    let mut started = completed("started", "olem", "olem_verify", json!({}));
+    started["payload"]["type"] = json!("item_started");
+    let mut failed = completed("failed", "olem", "olem_impact", json!("{}"));
+    failed["payload"]["item"]["status"] = json!("failed");
+    let forwarded =
+        json!({"name":"olem__olem_apply", "arguments":json!({"cwd":b.worktree_root}).to_string()});
+    let events = [
+        json!({"type":"session_meta", "payload":{"cwd":a.worktree_root}}),
+        json!({"timestamp":before.to_rfc3339(), "type":"response_item", "payload":{
+            "type":"function_call", "name":"olem_explore", "call_id":"both", "arguments":"{}"}}),
+        completed("both", "olem", "olem_explore", json!({})),
+        previous,
+        started,
+        failed,
+        completed("forwarded", "magpie", "call_tool", forwarded),
+        completed("foreign", "other", "olem_verify", json!({})),
+        completed("broken", "olem", "olem_verify", json!("{")),
+        json!({"timestamp":time, "type":"event_msg", "payload":{
+            "type":"mcp_tool_call_end", "call_id":"legacy", "invocation":{
+                "server":"olem", "tool":"olem_code_mode", "arguments":{"cwd":b.worktree_root}}}}),
+        json!({"timestamp":time, "type":"response_item", "payload":{
+            "type":"function_call", "namespace":"mcp__other", "name":"olem_verify", "arguments":"{}"}}),
+    ];
+    write_events(&file, &events)?;
+    let path = tmp.path().join("history.db");
+    let mut history = History::open(&path)?;
+    let sync = |h: &mut History| {
+        h.sync(
+            projects(&[&a, &b]),
+            vec![(logs::Source::Jsonl(JsonlHost::Codex), dir.clone())],
+        )
+    };
+    sync(&mut history)?;
+    // 模拟旧版已缓存零次调用，文件本身及其修改时间均不变。
+    Connection::open(&path)?.execute_batch(
+        "UPDATE log_files SET stamp='git-roots'||substr(stamp,instr(stamp, ':'));
+         UPDATE log_days SET calls='{}', usage='{}';",
+    )?;
+    for _ in 0..2 {
+        let snapshot = sync(&mut history)?;
+        let report = snapshot.report(single(today))?;
+        assert_eq!(report.totals.by_host["codex"], 3);
+        assert_eq!(report.hosts[0].malformed, 1);
+        assert_eq!(report.projects[0].totals.calls, Some(1));
+        assert_eq!(report.projects[1].totals.calls, Some(2));
+        for tool in ["olem_impact", "olem_apply", "olem_code_mode"] {
+            assert_eq!(
+                report.tools.iter().find(|t| t.name == tool).unwrap().calls,
+                Some(1)
+            );
+        }
+        assert_eq!(snapshot.report(single(yesterday))?.totals.calls, Some(2));
+    }
+    history.clear(single(yesterday))?;
+    write_events(&file, &events)?;
+    assert_eq!(
+        sync(&mut history)?.report(DateRange::All)?.totals.calls,
+        Some(3)
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_pairs_the_request_day_with_the_execution_directory() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = repo(tmp.path(), "project")?;
+    let today = Local::now().date_naive();
+    let yesterday = today.pred_opt().unwrap();
+    let events = [
+        json!({"timestamp":noon(yesterday), "type":"response_item", "payload":{
+            "type":"function_call", "name":"exec_command", "call_id":"cli",
+            "arguments":{"cmd":"olem verify"}}}),
+        json!({"timestamp":noon(today), "type":"event_msg", "payload":{"type":"item_completed",
+            "item":{"type":"CommandExecution", "id":"cli", "command":["sh", "-c", "olem verify"],
+                "source":"agent", "cwd":project.worktree_root}}}),
+    ];
+    let sessions = tmp.path().join("sessions");
+    let archive = tmp.path().join("archived_sessions");
+    fs::create_dir(&sessions)?;
+    fs::create_dir(&archive)?;
+    write_events(&archive.join("rollout-test.jsonl"), &events[..1])?;
+    let mut history = History::open(&tmp.path().join("history.db"))?;
+    let codex = logs::Source::Jsonl(JsonlHost::Codex);
+    let dirs = vec![(codex, sessions.clone()), (codex, archive)];
+    let partial = history
+        .sync(projects(&[&project]), dirs.clone())?
+        .report(single(yesterday))?;
+    assert_eq!(partial.hosts[0].calls, Some(1));
+    assert_eq!(partial.hosts[0].unassigned, 1);
+    assert_eq!(partial.hosts[0].missing_workspace, 1);
+    assert!(partial.projects[0].totals.calls.is_none());
+
+    write_events(&sessions.join("rollout-test.jsonl"), &events)?;
+    let snapshot = history.sync(projects(&[&project]), dirs)?;
+    let report = snapshot.report(single(yesterday))?;
+    assert_eq!(report.projects[0].totals.calls, Some(1));
+    assert_eq!(report.hosts[0].missing_workspace, 0);
+    assert_eq!(snapshot.report(single(today))?.totals.calls, Some(0));
+    Ok(())
+}
+
+#[test]
 fn missing_inputs_are_reported_and_do_not_create_store_or_artificial_zeros() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let project = repo(tmp.path(), "absent")?;
@@ -541,5 +661,64 @@ fn discovers_existing_git_stores_on_first_sync_and_updates_cached_linked_worktre
         20
     );
     assert!(!unrelated.join(".git/olem").exists());
+    Ok(())
+}
+
+#[test]
+fn usage_clear_range_recomputes_file_status_to_complete() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path().join("proj");
+    std::fs::create_dir_all(&project)?;
+    let mut history = History::open(&tmp.path().join("usage.db"))?;
+    let day1 = chrono::NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+    let day2 = chrono::NaiveDate::from_ymd_opt(2026, 1, 11).unwrap();
+    let log_dir = tmp.path().join("claude");
+    std::fs::create_dir_all(&log_dir)?;
+    let log_file = log_dir.join("session.jsonl");
+    let valid_line = serde_json::json!({
+        "type": "assistant",
+        "timestamp": "2026-01-11T10:00:00Z",
+        "cwd": project,
+        "message": {
+            "content": [{"type":"tool_use","id":"1","name":"mcp__olem__olem_explore","input":{}}]
+        }
+    });
+    std::fs::write(&log_file, format!("not valid json\n{valid_line}\n"))?;
+    let _ = history.sync(
+        projects(&[]),
+        vec![(logs::Source::Jsonl(JsonlHost::Claude), log_dir.clone())],
+    )?;
+    let populated: i64 = rusqlite::Connection::open(tmp.path().join("usage.db"))?
+        .query_row("SELECT COUNT(*) FROM log_files WHERE stamp != ''", [], |r| r.get(0))?;
+    assert_eq!(populated, 1);
+    let _ = history.clear(DateRange::Between {
+        start: day1,
+        end: day1,
+    })?;
+    // Clearing invalidates the file stamp. A rescan must restore the status and keep day2.
+    let rescanned = history.sync(
+        projects(&[]),
+        vec![(logs::Source::Jsonl(JsonlHost::Claude), log_dir.clone())],
+    )?;
+    assert!(rescanned.hosts["claude"].status.files_read >= 1);
+    let db = rusqlite::Connection::open(tmp.path().join("usage.db"))?;
+    let refreshed: i64 = db.query_row(
+        "SELECT COUNT(*) FROM log_files WHERE stamp != ''",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(refreshed, 1);
+    let day2_rows: i64 = db.query_row(
+        "SELECT COUNT(*) FROM log_days WHERE day=?1",
+        [day2.to_string()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(day2_rows, 1);
+    assert!(
+        rescanned
+            .cleared
+            .iter()
+            .any(|(start, end)| *start == day1 && *end == day1)
+    );
     Ok(())
 }

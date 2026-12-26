@@ -127,22 +127,9 @@ impl JsonlHost {
         mut visit: impl FnMut(&Value, &str, &Value),
     ) -> serde_json::Result<()> {
         let kind = event["type"].as_str().unwrap_or_default();
-        let payload = &event["payload"];
         let message = &event["message"];
         let (tag, arguments) = match self {
-            Self::Codex if kind == "response_item" && payload["type"] == "function_call" => {
-                if let Some(name) = payload["name"].as_str() {
-                    let parsed;
-                    let args = if let Some(encoded) = payload["arguments"].as_str() {
-                        parsed = serde_json::from_str::<Value>(encoded)?;
-                        &parsed
-                    } else {
-                        &payload["arguments"]
-                    };
-                    visit(&payload["call_id"], name, args);
-                }
-                return Ok(());
-            }
+            Self::Codex => return sessions::codex::requests(event, visit),
             Self::Claude if kind == "assistant" => ("tool_use", "input"),
             Self::Pi if kind == "message" && message["role"] == "assistant" => {
                 ("toolCall", "arguments")
@@ -256,10 +243,15 @@ impl TokenUsage {
                 }
                 (v.pointer("/message/usage"), true)
             }
-            JsonlHost::Claude => (
-                v.pointer("/message/usage").or_else(|| v.get("usage")),
-                event == Some("assistant"),
-            ),
+            JsonlHost::Claude => {
+                if matches!(event, Some("result" | "summary" | "system" | "user")) {
+                    return Ok(());
+                }
+                (
+                    v.pointer("/message/usage").or_else(|| v.get("usage")),
+                    event == Some("assistant"),
+                )
+            }
             JsonlHost::Codex => (
                 v.pointer("/payload/info/last_token_usage")
                     .or_else(|| v.get("usage")),
@@ -301,7 +293,9 @@ impl TokenUsage {
                         "output_tokens",
                     )
                 };
-                if u.get(read).is_none() && u.get(write).is_none() {
+                if u.get(read).and_then(Value::as_u64).is_none()
+                    && u.get(write).and_then(Value::as_u64).is_none()
+                {
                     self.missing += 1;
                     return Ok(());
                 }
@@ -316,5 +310,226 @@ impl TokenUsage {
             cache_create,
             output,
         })
+    }
+}
+
+fn looks_like_windows_command(input: &str) -> bool {
+    input.split_whitespace().any(|word| {
+        let word = word.trim_matches(['\'', '"']);
+        let bytes = word.as_bytes();
+        let drive_path = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        word.to_ascii_lowercase().ends_with(".exe")
+            || drive_path
+            || word.starts_with("\\\\")
+            || word.starts_with(".\\")
+            || word.starts_with("..\\")
+    })
+}
+
+fn split_windows_command_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut in_word = false;
+    for ch in input.chars() {
+        match ch {
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(ch);
+                in_word = true;
+            }
+            ch if quote == Some(ch) => quote = None,
+            ' ' | '\t' | '\n' | '\r' if quote.is_none() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            ch => {
+                current.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        words.push(current);
+    }
+    Some(words)
+}
+
+/// Parses a standalone `olem explore|apply|verify|exec|exec-slice` shell command line
+/// without instantiating the full clap command tree. Stops flag scanning before the
+/// child command so `--root` inside `exec` or quoted `verify --cmd` cannot redirect attribution.
+pub fn parse_olem_cli_call(command: &str) -> Option<(String, Option<String>)> {
+    let command = standalone_bash_command(command)?;
+    if !command.contains("olem") {
+        return None;
+    }
+    let words = if looks_like_windows_command(command) {
+        split_windows_command_words(command)?
+    } else {
+        olem_proto::split_posix_shell_words(command)?
+    };
+    let mut words = words.into_iter();
+    let exe = words.next()?;
+    let executable = exe.rsplit(['/', '\\']).next()?;
+    if !executable.eq_ignore_ascii_case("olem") && !executable.eq_ignore_ascii_case("olem.exe") {
+        return None;
+    }
+    let subcommand = words.next()?;
+    if !matches!(
+        subcommand.as_str(),
+        "explore" | "apply" | "verify" | "exec" | "exec-slice"
+    ) {
+        return None;
+    }
+    let mut root = None;
+    while let Some(word) = words.next() {
+        if word == "--" || !word.starts_with('-') {
+            break;
+        }
+        if word == "--root" {
+            root = Some(words.next()?);
+            continue;
+        }
+        if let Some(value) = word.strip_prefix("--root=") {
+            root = Some(value.to_owned());
+            continue;
+        }
+        let option = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+        let value_flag = match subcommand.as_str() {
+            "explore" => matches!(
+                option,
+                "--git-ref"
+                    | "--svn-rev"
+                    | "--svn"
+                    | "--read"
+                    | "--files"
+                    | "--lexical"
+                    | "--regex"
+                    | "--ast"
+                    | "--lang"
+                    | "--outline"
+                    | "--spill-id"
+                    | "--spill-query"
+                    | "--spill-offset"
+                    | "--spill-limit"
+            ),
+            "apply" => option == "--request-json",
+            "verify" => matches!(option, "--scope" | "--changed" | "--cmd"),
+            "exec" => option == "--cwd",
+            "exec-slice" => matches!(option, "--path" | "--line" | "--var"),
+            _ => false,
+        };
+        let boolean_flag = match subcommand.as_str() {
+            "verify" => matches!(option, "--rules" | "--local" | "--allow-network"),
+            _ => false,
+        };
+        if value_flag {
+            if !word.contains('=') {
+                words.next()?;
+            }
+        } else if !boolean_flag {
+            // Everything after the first unknown exec/verify option belongs to
+            // the child command or a different CLI invocation.
+            break;
+        }
+    }
+    Some((subcommand, root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn windows_cli_paths_preserve_backslashes_and_root_attribution() {
+        assert_eq!(
+            parse_olem_cli_call(r#"C:\Users\alice\.local\bin\olem.exe verify --root C:\work\repo"#),
+            Some(("verify".to_string(), Some(r#"C:\work\repo"#.to_string())))
+        );
+        assert_eq!(
+            parse_olem_cli_call(r#""C:\work\olem.exe" verify --root "C:\work\repo\""#),
+            Some(("verify".to_string(), Some(r#"C:\work\repo\"#.to_string())))
+        );
+        assert_eq!(
+            parse_olem_cli_call(r#".\olem.exe explore --root ..\repo"#),
+            Some(("explore".to_string(), Some(r#"..\repo"#.to_string())))
+        );
+        assert_eq!(
+            parse_olem_cli_call(r#"\\server\share\olem.exe verify --root \\server\share\repo"#),
+            Some((
+                "verify".to_string(),
+                Some(r#"\\server\share\repo"#.to_string()),
+            ))
+        );
+    }
+
+    #[test]
+    fn posix_escapes_and_leading_options_keep_root_attribution() {
+        assert_eq!(
+            parse_olem_cli_call(r#"olem verify --scope affected --root /tmp/repo"#),
+            Some(("verify".to_string(), Some("/tmp/repo".to_string())))
+        );
+        assert_eq!(
+            parse_olem_cli_call(r#"olem verify --root /tmp/repo\ with\ spaces"#),
+            Some((
+                "verify".to_string(),
+                Some("/tmp/repo with spaces".to_string()),
+            ))
+        );
+        assert_eq!(
+            parse_olem_cli_call(r#"olem verify --cmd "cargo test" --root /tmp/repo"#),
+            Some(("verify".to_string(), Some("/tmp/repo".to_string())))
+        );
+        assert_eq!(
+            parse_olem_cli_call(r#"olem verify --cmd=pytest --root /tmp/repo"#),
+            Some(("verify".to_string(), Some("/tmp/repo".to_string())))
+        );
+    }
+
+    #[test]
+    fn exec_child_flags_do_not_override_the_outer_root() {
+        assert_eq!(
+            parse_olem_cli_call("olem exec --local --root /child -- cargo test"),
+            Some(("exec".to_string(), None))
+        );
+        assert_eq!(
+            parse_olem_cli_call("olem exec --cwd /tmp --root /repo cargo test --root /child"),
+            Some(("exec".to_string(), Some("/repo".to_string())))
+        );
+    }
+
+    #[test]
+    fn claude_jsonl_ignores_result_summary_double_count_and_null_cache_fields() {
+        let mut usage = TokenUsage::default();
+        usage
+            .observe(
+                JsonlHost::Claude,
+                &json!({"type":"assistant","message":{"usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":200,"cache_creation_input_tokens":0}}}),
+            )
+            .unwrap();
+        usage
+            .observe(
+                JsonlHost::Claude,
+                &json!({"type":"result","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":200,"cache_creation_input_tokens":0}}),
+            )
+            .unwrap();
+        usage
+            .observe(
+                JsonlHost::Claude,
+                &json!({"type":"assistant","message":{"usage":{"input_tokens":80,"output_tokens":40,"cache_read_input_tokens":null,"cache_creation_input_tokens":null}}}),
+            )
+            .unwrap();
+        assert_eq!(usage.input, 100);
+        assert_eq!(usage.output, 50);
+        assert_eq!(usage.cache_read, 200);
+        assert_eq!(usage.missing, 1);
     }
 }

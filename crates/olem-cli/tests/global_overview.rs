@@ -207,6 +207,73 @@ async fn global_gain_sums_each_worktree_once_and_scans_a_multi_project_session_o
     assert!(!home.join("cache/projects").exists());
 }
 
+#[test]
+fn codex_completed_calls_survive_archiving_and_share_ids_with_function_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (root, linked) = worktrees(home);
+    let sessions = home.join("codex/sessions");
+    let archive = home.join("codex/archived_sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let path = sessions.join("rollout-test.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    let header = json!({"type":"session_meta", "payload":{"cwd":root}});
+    writeln!(file, "{header}").unwrap();
+    for i in 0..33 {
+        let event = json!({"timestamp":now, "type":"event_msg", "payload":{
+            "type":"item_completed", "item":{"type":"McpToolCall", "id":format!("call_{i}"),
+            "server":"olem", "tool":"olem_explore", "arguments":{"cwd":linked},
+            "status":"completed", "result":{"content":"not_for_metrics"}}
+        }});
+        writeln!(file, "{event}").unwrap();
+    }
+    drop(file);
+    let report = global(home, "gain", &[&root, &linked]);
+    let calls = |report: &Value| report["discovery"]["hosts"]["codex"]["direct_olem_calls"].clone();
+    assert_eq!(calls(&report), 33);
+    assert_eq!(
+        row(&report, &linked)["coverage"]["codex"]["direct_olem_calls"],
+        33
+    );
+    assert!(!report.to_string().contains("not_for_metrics"));
+
+    let direct = json!({"timestamp":now, "type":"response_item", "payload":{
+        "type":"function_call", "namespace":"mcp__olem", "name":"olem_explore",
+        "call_id":"call_0", "arguments":json!({"cwd":linked}).to_string()
+    }});
+    let mixed = format!("{direct}\n{}", fs::read_to_string(&path).unwrap());
+    fs::write(&path, mixed).unwrap();
+    assert_eq!(calls(&global(home, "gain", &[&root, &linked])), 33);
+    fs::copy(&path, archive.join("rollout-test.jsonl")).unwrap();
+    assert_eq!(calls(&global(home, "gain", &[&root, &linked])), 33);
+    // 同一会话在两个目录都有副本时，短副本不应遮住后续调用。
+    fs::write(&path, format!("{direct}\n")).unwrap();
+    assert_eq!(calls(&global(home, "gain", &[&root, &linked])), 33);
+    let scoped = command(home)
+        .args(["gain", "--discover", "--json", "--root"])
+        .arg(&linked)
+        .arg("--codex-dir")
+        .arg(&sessions)
+        .output()
+        .unwrap();
+    assert!(scoped.status.success(), "{scoped:?}");
+    assert_eq!(calls(&serde_json::from_slice(&scoped.stdout).unwrap()), 1);
+    fs::remove_file(&path).unwrap();
+    fs::write(
+        sessions.join("rollout-another.jsonl"),
+        format!("{direct}\n"),
+    )
+    .unwrap();
+    let report = global(home, "gain", &[&root, &linked]);
+    assert_eq!(calls(&report), 34);
+    assert_eq!(report["discovery"]["hosts"]["codex"]["session_files"], 2);
+}
+
 #[tokio::test]
 async fn discovery_reads_dsh_frames_and_recomputes_antigravity_calls_after_rewind() {
     use ruzstd::encoding::{CompressionLevel, compress_to_vec};

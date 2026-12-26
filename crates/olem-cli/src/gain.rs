@@ -316,19 +316,11 @@ impl GainReport {
                     .filter(|p| p.exists())
             })
             .or_else(|| home_path(".claude/projects").filter(|p| p.exists()));
-        let sessions = |dir: PathBuf| {
-            let sub = dir.join("sessions");
-            if sub.exists() {
-                Some(sub)
-            } else {
-                dir.exists().then_some(dir)
-            }
-        };
         let codex_dir = opts
             .codex_dir
             .clone()
-            .or_else(|| env_dir("CODEX_HOME").and_then(sessions))
-            .or_else(|| home_path(".codex").and_then(sessions));
+            .or_else(|| env_dir("CODEX_HOME").filter(|p| p.exists()))
+            .or_else(|| home_path(".codex").filter(|p| p.exists()));
         let dsh_dir = opts
             .dsh_dir
             .clone()
@@ -351,10 +343,18 @@ impl GainReport {
             }
         };
         if let Some(dir) = claude_dir {
-            record(parse_jsonl_logs(&dir, JsonlHost::Claude, store, discovery.as_mut()).await?);
+            record(parse_jsonl_logs(&[&dir], JsonlHost::Claude, store, discovery.as_mut()).await?);
         }
         if let Some(dir) = codex_dir {
-            record(parse_jsonl_logs(&dir, JsonlHost::Codex, store, discovery.as_mut()).await?);
+            let sessions = dir.join("sessions");
+            let archived = dir.join("archived_sessions");
+            let dirs: &[&Path] =
+                if opts.codex_dir.is_none() && (sessions.is_dir() || archived.is_dir()) {
+                    &[&sessions, &archived]
+                } else {
+                    &[&dir]
+                };
+            record(parse_jsonl_logs(dirs, JsonlHost::Codex, store, discovery.as_mut()).await?);
         }
         if let Some(dir) = dsh_dir {
             record(parse_dsh_logs_cached(&dir, store).await?);
@@ -379,7 +379,7 @@ impl GainReport {
         if let Some(dir) = pi_dir {
             let sessions = dir.join("sessions");
             let root = if sessions.is_dir() { &sessions } else { &dir };
-            record(parse_jsonl_logs(root, JsonlHost::Pi, store, discovery.as_mut()).await?);
+            record(parse_jsonl_logs(&[root], JsonlHost::Pi, store, discovery.as_mut()).await?);
         }
         let agy_dirs = if let Some(dir) = &opts.agy_dir {
             vec![dir.clone()]
@@ -613,14 +613,17 @@ fn file_content_guards(path: &Path, size: u64) -> Option<[String; 2]> {
 
 #[derive(Serialize, Deserialize)]
 struct JsonlCache {
+    // 旧缓存未标记用量统计规则。版本 0 仍适用于 Codex。
+    #[serde(default)]
+    usage_version: u8,
     stamp: JsonlStamp,
     guards: [String; 2],
     committed: TokenUsage,
     terminal: TokenUsage,
-    // v2 漏计了 Get-Content 和 rg.exe。更新调用分类，保留宿主用量缓存。
+    // v3 未统计 Codex 的工具完成事件。保留宿主用量，重新计算调用次数。
     #[serde(
         default,
-        rename = "discovery_v3",
+        rename = "discovery_v4",
         skip_serializing_if = "Option::is_none"
     )]
     discovery: Option<discover::CachedCoverage>,
@@ -655,6 +658,11 @@ async fn cached_jsonl_usage(
 ) -> Result<TokenUsage> {
     let path = olem_proto::try_normalize_canon_path(path)?;
     let source_key = format!("gain-jsonl-v2:{}:{}", host.name(), path.to_string_lossy());
+    // Claude 不再重复统计汇总事件，Claude 和 Pi 均排除缓存字段全为空的记录。
+    let usage_version = match host {
+        JsonlHost::Claude | JsonlHost::Pi => 1,
+        JsonlHost::Codex => 0,
+    };
     let mut file = File::open(&path)?;
     let stamp = jsonl_stamp(&path, &file.metadata()?);
     let mut offset = 0;
@@ -664,6 +672,7 @@ async fn cached_jsonl_usage(
     let mut session =
         discovery.and_then(|report| report.session(Source::Jsonl(host), stamp.modified_ns));
     if let Some((saved_offset, cache)) = load_usage_state::<JsonlCache>(store, &source_key).await
+        && cache.usage_version == usage_version
         && (session.is_none() || (cache.stamp == stamp && cache.discovery.is_some()))
         && cache.stamp.identity == stamp.identity
         && saved_offset <= cache.stamp.size
@@ -710,6 +719,7 @@ async fn cached_jsonl_usage(
         let guards = jsonl_guards(&mut file, stamp.size)?;
         if jsonl_stamp(&path, &file.metadata()?) == stamp {
             let cache = JsonlCache {
+                usage_version,
                 stamp: stamp.clone(),
                 guards,
                 committed,
@@ -766,7 +776,7 @@ impl UsageScan {
 }
 
 async fn parse_jsonl_logs(
-    dir: &Path,
+    dirs: &[&Path],
     host: JsonlHost,
     store: Option<&StoreHandle>,
     mut discovery: Option<&mut Discovery>,
@@ -785,7 +795,12 @@ async fn parse_jsonl_logs(
             "Pi JSONL assistant entries without usage.cacheRead/cacheWrite",
         ),
     };
-    let files = collect_files_matching(dir, depth, &|p| Source::Jsonl(host).accepts(p));
+    let source = Source::Jsonl(host);
+    let mut files: Vec<_> = dirs
+        .iter()
+        .flat_map(|dir| collect_files_matching(dir, depth, &|p| source.accepts(p)))
+        .collect();
+    source.dedup_rollouts(&mut files);
     let mut scan = UsageScan::default();
     for path in &files {
         match cached_jsonl_usage(path, host, store, discovery.as_deref_mut()).await {
@@ -2486,10 +2501,60 @@ mod tests {
             let usage = serde_json::json!({"usage":{"cache_read_input_tokens":count}});
             fs::write(logs.path().join(name), usage.to_string()).unwrap();
         }
-        let error = parse_jsonl_logs(logs.path(), JsonlHost::Claude, None, None)
+        let error = parse_jsonl_logs(&[logs.path()], JsonlHost::Claude, None, None)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("cache read token total overflow"));
+    }
+
+    #[tokio::test]
+    async fn stale_usage_totals_are_rebuilt_before_reuse_or_append() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("olem.db")).unwrap();
+        for (host, valid, ignored) in [
+            (
+                JsonlHost::Claude,
+                r#"{"type":"assistant","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":5}}}"#,
+                r#"{"type":"result","usage":{"input_tokens":100,"cache_read_input_tokens":5}}"#,
+            ),
+            (
+                JsonlHost::Pi,
+                r#"{"type":"message","message":{"role":"assistant","usage":{"input":100,"cacheRead":5}}}"#,
+                r#"{"type":"message","message":{"role":"assistant","usage":{"input":100,"cacheRead":null}}}"#,
+            ),
+        ] {
+            for append in [false, true] {
+                let path = dir.path().join(format!("{}-{append}.jsonl", host.name()));
+                fs::write(&path, format!("{valid}\n{ignored}\n{ignored}")).unwrap();
+                let path = olem_proto::try_normalize_canon_path(&path).unwrap();
+                let key = format!("gain-jsonl-v2:{}:{}", host.name(), path.display());
+                cached_jsonl_usage(&path, host, Some(&store), None)
+                    .await
+                    .unwrap();
+                let mut old = store.load_log_watermark(&key).await.unwrap().unwrap();
+                let mut data: Value = serde_json::from_str(&old.state_json).unwrap();
+                data.as_object_mut().unwrap().remove("usage_version");
+                data["committed"]["input"] = Value::from(200);
+                data["terminal"]["input"] = Value::from(100);
+                old.state_json = data.to_string();
+                store.save_log_watermark(old).await.unwrap();
+                if append {
+                    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                    writeln!(file, "\n{valid}").unwrap();
+                }
+                let expected = cached_jsonl_usage(&path, host, None, None).await.unwrap();
+                assert_eq!(expected.input, if append { 200 } else { 100 });
+                let actual = cached_jsonl_usage(&path, host, Some(&store), None)
+                    .await
+                    .unwrap();
+                assert_eq!(actual, expected, "{host:?} append={append}");
+                let saved = store.load_log_watermark(&key).await.unwrap().unwrap();
+                let state: Value = serde_json::from_str(&saved.state_json).unwrap();
+                assert_eq!(state["committed"]["input"], expected.input);
+                assert_eq!(state["terminal"]["input"], 0);
+            }
+        }
+        store.shutdown().await;
     }
 
     #[tokio::test]
@@ -2518,7 +2583,7 @@ mod tests {
         .unwrap();
 
         async fn scan(dir: &Path, store: Option<&StoreHandle>) -> [u64; 8] {
-            let (m, miss) = parse_jsonl_logs(dir, JsonlHost::Claude, store, None)
+            let (m, miss) = parse_jsonl_logs(&[dir], JsonlHost::Claude, store, None)
                 .await
                 .unwrap();
             [

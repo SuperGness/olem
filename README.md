@@ -495,6 +495,8 @@ Magpie 还会通过 `--global --projects-stdin` 传入资源库中的项目目�
 
 `--discover` 筛选最近 7 天内 Claude Code、Codex CLI、Pi、Antigravity 和 DeepSeek Harness 的工具请求。默认只统计当前工作树。全局模式在同一轮日志扫描中把每个请求归到最近的已知项目根目录，遇到未登记的嵌套 Git 仓库时不会计入上级项目。`unmatched_workspace` 记录未匹配到已知项目的请求数。Olem 命令行显式指定的 `--root` 和 MCP 请求指定的项目目录优先于会话目录。相对路径从工具的工作目录解析。统计只读取日志，不执行其中的命令，也不展开 Shell 变量。
 
+Olem 默认扫描 Codex 的 `sessions/` 和 `archived_sessions/`。用 `--codex-dir` 指定目录时，只扫描该目录及其子目录。同一会话中，调用 ID 相同的请求和完成记录只计一次。只有完成记录时，优先使用其中的开始时间。
+
 Antigravity 只统计对话回退后保留的模型请求，排除检查点。DeepSeek Harness 从 `sessions/` 下的 `.jsonl` 和 `.jsonl.zstd` 文件读取 `tool/call`。缺少工作目录或时间的请求分别计入 `missing_workspace` 和 `missing_timestamp`，不参与占比计算。
 
 `direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。单独执行的 `rg --files src` 和 `rg.exe Upload src` 计入 `native_candidates.search`，`Get-Content src/Upload.tsx` 计入 `native_candidates.read`。安装依赖、管道和组合命令不计入这些候选操作。

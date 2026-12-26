@@ -161,6 +161,9 @@ impl History {
         tx.execute("INSERT OR IGNORE INTO cleared VALUES (?1,?2)", dates)?;
         tx.execute("DELETE FROM counters WHERE day BETWEEN ?1 AND ?2", dates)?;
         tx.execute("DELETE FROM log_days WHERE day BETWEEN ?1 AND ?2", dates)?;
+        // Invalidate cached per-file stamps without deleting rows referenced by
+        // remaining `log_days` entries, so the next scan recomputes coverage status.
+        tx.execute("UPDATE log_files SET stamp = ''", [])?;
         tx.commit()?;
         self.snapshot()
     }
