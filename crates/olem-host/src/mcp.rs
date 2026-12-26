@@ -210,8 +210,7 @@ const REPLACEMENT_FIELDS: [&str; 3] = ["replacement", "new_string", "new_text"];
 const REV_FIELDS: [&str; 3] = ["rev", "revision", "hash"];
 
 fn normalize_edit_fields(obj: &mut JsonObject) {
-    take_alias(obj, "path", "file");
-    for [key, a, b] in [TARGET_FIELDS, REPLACEMENT_FIELDS, REV_FIELDS] {
+    for [key, a, b] in EDIT_ALIASES {
         take_alias(obj, key, a);
         take_alias(obj, key, b);
     }
@@ -275,25 +274,12 @@ fn lift_edit_verify(args: &mut JsonObject) -> Result<()> {
     Ok(())
 }
 
-fn prepare_line_block(
-    has_outer_rev: bool,
-    block: &mut JsonObject,
-    i: usize,
-    j: usize,
-) -> Result<bool> {
-    for [key, a, b] in [REV_FIELDS, REPLACEMENT_FIELDS] {
-        take_alias(block, key, a);
-        take_alias(block, key, b);
-        anyhow::ensure!(
-            !block.contains_key(a) && !block.contains_key(b),
-            "[E_CONFLICTING_EDIT_MODE] edits[{i}].blocks[{j}] has conflicting values for '{key}', '{a}' or '{b}': pass '{key}' once"
-        );
-    }
+fn is_line_block(has_outer_rev: bool, block: &JsonObject) -> bool {
     let versioned = match block.get("rev") {
         None | Some(Value::Null) => has_outer_rev,
         Some(v) => v.as_str().is_some_and(|s| !s.trim().is_empty()),
     };
-    Ok(versioned
+    versioned
         && block.keys().all(|k| {
             matches!(
                 k.as_str(),
@@ -302,16 +288,7 @@ fn prepare_line_block(
         })
         && block.get("start_line").is_some_and(Value::is_u64)
         && block.get("end_line").is_some_and(Value::is_u64)
-        && block.get("replacement").is_some_and(Value::is_string))
-}
-
-fn has_text_target(block: &Value) -> bool {
-    TARGET_FIELDS.iter().any(|k| {
-        block
-            .get(*k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    })
+        && block.get("replacement").is_some_and(Value::is_string)
 }
 
 fn prepare_edit(edit: &mut Value, i: usize) -> Result<bool> {
@@ -322,6 +299,7 @@ fn prepare_edit(edit: &mut Value, i: usize) -> Result<bool> {
             APPLY_EXAMPLE,
         )
     })?;
+    take_alias(obj, "path", "file");
     normalize_edit_fields(obj);
     let has = |keys: &[&str]| keys.iter().any(|key| obj.contains_key(*key));
     let has_anchor = has(&["start_line", "end_line", "target", "symbol", "blocks"]);
@@ -454,7 +432,6 @@ fn prepare_edit(edit: &mut Value, i: usize) -> Result<bool> {
         })?;
     let mut has_lines = false;
     for (j, bval) in entries.iter_mut().enumerate() {
-        let has_target = has_text_target(bval);
         let bobj = bval.as_object_mut().ok_or_else(|| {
             fail_fast_err(
                 "E_INVALID_BLOCK",
@@ -464,8 +441,19 @@ fn prepare_edit(edit: &mut Value, i: usize) -> Result<bool> {
         })?;
         const BLOCK_EXAMPLE: &str =
             r#"{"path":"src/lib.rs","blocks":[{"target":"old text","replacement":"new text"}]}"#;
-        if !has_target {
-            if allow_lines && prepare_line_block(has_outer_rev, bobj, i, j)? {
+        normalize_edit_fields(bobj);
+        for [key, a, b] in EDIT_ALIASES {
+            anyhow::ensure!(
+                !bobj.contains_key(a) && !bobj.contains_key(b),
+                "[E_CONFLICTING_EDIT_MODE] edits[{i}].blocks[{j}] has conflicting values for '{key}', '{a}' or '{b}': pass '{key}' once"
+            );
+        }
+        if bobj
+            .get("target")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            if allow_lines && is_line_block(has_outer_rev, bobj) {
                 has_lines = true;
                 continue;
             }
@@ -482,16 +470,25 @@ fn prepare_edit(edit: &mut Value, i: usize) -> Result<bool> {
                 BLOCK_EXAMPLE,
             ));
         }
-        let has_rep = REPLACEMENT_FIELDS
-            .iter()
-            .any(|k| bobj.get(*k).is_some_and(Value::is_string));
-        if !has_rep {
+        if !bobj.get("replacement").is_some_and(Value::is_string) {
             return Err(fail_fast_err(
                 "E_MISSING_BLOCK_REPLACEMENT",
                 &format!("edits[{i}].blocks[{j}] is missing required string field 'replacement'"),
                 BLOCK_EXAMPLE,
             ));
         }
+        check_keys(
+            bobj,
+            &[
+                "target",
+                "replacement",
+                "replace_all",
+                "start_line",
+                "end_line",
+            ],
+            &format!("edits[{i}].blocks[{j}]"),
+            BLOCK_EXAMPLE,
+        )?;
     }
     Ok(has_lines)
 }
@@ -503,7 +500,7 @@ fn expand_line_blocks(edits: &mut Vec<Value>) {
     for mut edit in edits.drain(..) {
         let first = out.len();
         if let Some(Value::Array(blocks)) = edit.get_mut("blocks") {
-            out.extend(blocks.extract_if(.., |block| !has_text_target(block)));
+            out.extend(blocks.extract_if(.., |block| block.get("target").is_none()));
         }
         if first != out.len() {
             if let Some(Value::String(rev)) = edit.get_mut("rev") {
@@ -512,7 +509,13 @@ fn expand_line_blocks(edits: &mut Vec<Value>) {
             for line in &mut out[first..] {
                 line["path"] = edit["path"].clone();
                 if let Some(mode) = edit.get("mode") {
-                    line["mode"] = mode.clone();
+                    // Line-range blocks expanded from a `mode: "replace_blocks"` edit
+                    // have no `target`/`blocks`; map their mode to `replace_lines`.
+                    line["mode"] = if mode.as_str() == Some("replace_blocks") {
+                        Value::String("replace_lines".into())
+                    } else {
+                        mode.clone()
+                    };
                 }
                 if let Some(rev) = line["rev"].as_str() {
                     line["rev"] = Value::String(rev.trim().to_owned());
@@ -5752,6 +5755,47 @@ mod tests {
             validate_and_prepare_mcp_args("olem_explore", &mut args).unwrap();
             assert_eq!(args["queries"][0]["args"], "diff -- src/lib.rs");
             assert_eq!(args["read_files"], json!(["README.md"]));
+        }
+    }
+
+    #[test]
+    fn text_block_aliases_are_normalized_before_validation_and_line_expansion() {
+        let mut args = call_args(json!({"edits":[{
+            "path":"a.rs", "rev":"abc123", "blocks":[
+                {"old_string":"one", "new_string":"two", "replace_all":true},
+                {"start_line":1, "end_line":2, "new_text":"header"},
+                {"old_text":"three", "new_text":"", "start_line":3},
+                {"target":"four", "old_string":"four", "new_string":"five"}
+            ]
+        }]}));
+        validate_and_prepare_mcp_args("olem_apply", &mut args).unwrap();
+        assert_eq!(args["edits"][0]["replacement"], "header");
+        assert_eq!(
+            args["edits"][1]["blocks"],
+            json!([
+                {"target":"one", "replacement":"two", "replace_all":true},
+                {"target":"three", "replacement":"", "start_line":3},
+                {"target":"four", "replacement":"five"}
+            ])
+        );
+        let req: ApplyRequest = serde_json::from_value(Value::Object(args)).unwrap();
+        assert_eq!(req.edits.len(), 2);
+    }
+
+    #[test]
+    fn text_blocks_reject_unknown_fields_and_conflicting_aliases() {
+        for extra in [
+            json!({"old_text":"other"}),
+            json!({"new_string":"other"}),
+            json!({"new_text":"other"}),
+            json!({"content":"other"}),
+            json!({"typo":true}),
+        ] {
+            let mut block = call_args(json!({"target":"before", "replacement":"after"}));
+            block.extend(call_args(extra));
+            let mut args = call_args(json!({"edits":[{"path":"a.rs", "blocks":[block]}]}));
+            let error = validate_and_prepare_mcp_args("olem_apply", &mut args).unwrap_err();
+            assert!(error.to_string().contains("edits[0].blocks[0]"), "{error}");
         }
     }
 

@@ -83,7 +83,18 @@ fn resolve_sidecar(
 }
 
 fn load_sidecar_from_config(path: &Path, allow_remote: bool) -> Option<SidecarConfig> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            olem_proto::log_daemon_event(
+                "warn",
+                "sidecar_config_read_failed",
+                &format!("path={} error={err}", path.display()),
+            );
+            return None;
+        }
+    };
     let mut endpoint = None;
     let mut backend = SidecarBackend::OpenAiCompatible;
     let mut model = "olem-fast-apply".to_string();
@@ -99,17 +110,34 @@ fn load_sidecar_from_config(path: &Path, allow_remote: bool) -> Option<SidecarCo
         }
         match key {
             "endpoint" | "url" => endpoint = Some(val.to_string()),
-            "backend" => backend = SidecarBackend::from_str_lossy(val),
+            "backend" => {
+                if !matches!(
+                    val.to_ascii_lowercase().as_str(),
+                    "openai" | "openai_compatible" | "openai-compatible" | "ollama" | "lmstudio" | "vllm" | "sglang" | "mlx" | "mlx-lm" | "mlx_lm" | "mindie" | "mind_ie" | "morph" | "relace"
+                ) {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "sidecar_config_unknown_backend",
+                        &format!("path={} backend={val:?}; defaulting to OpenAiCompatible", path.display()),
+                    );
+                }
+                backend = SidecarBackend::from_str_lossy(val);
+            }
             "model" => model = val.to_string(),
             "api_key" => api_key = Some(val.to_string()),
-            "timeout_ms" => {
-                if let Ok(ms) = val.parse::<u64>()
-                    && ms >= 200
-                {
-                    timeout_ms = ms;
-                }
-            }
-            _ => {}
+            "timeout_ms" => match val.parse::<u64>() {
+                Ok(ms) if ms >= 200 => timeout_ms = ms,
+                _ => olem_proto::log_daemon_event(
+                    "warn",
+                    "sidecar_config_invalid_timeout",
+                    &format!("path={} timeout_ms={val:?} (expected integer >= 200); using {DEFAULT_REQUEST_TIMEOUT_MS}ms", path.display()),
+                ),
+            },
+            other => olem_proto::log_daemon_event(
+                "warn",
+                "sidecar_config_unknown_key",
+                &format!("path={} key={other:?}", path.display()),
+            ),
         }
     }
     endpoint.map(|ep| SidecarConfig {

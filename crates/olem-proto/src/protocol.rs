@@ -634,18 +634,30 @@ impl<'de> Deserialize<'de> for FileEdit {
                 "cannot combine outer replace_all with 'blocks'; set replace_all inside the corresponding blocks[i] entry",
             ));
         }
-        if (has_bounds && !flat_block && mode != "replace_lines")
-            || (raw.replace_all && !flat_block)
-            || (raw.rev.is_some()
-                && !matches!(
-                    mode,
-                    "replace_lines" | "replace_blocks" | "replace_symbol_body"
-                ))
-            || (raw.overwrite && !matches!(mode, "create_file" | "create"))
+        if has_bounds && !flat_block && mode != "replace_lines" {
+            return Err(invalid(&format!(
+                "start_line/end_line cannot be used with mode='{mode}'; use line-range edits (without symbol/create) or move bounds into blocks[i]"
+            )));
+        }
+        if raw.replace_all && !flat_block {
+            return Err(invalid(&format!(
+                "replace_all cannot be used with mode='{mode}'; use replace_all with target or inside blocks[i]"
+            )));
+        }
+        if raw.rev.is_some()
+            && !matches!(
+                mode,
+                "replace_lines" | "replace_blocks" | "replace_symbol_body"
+            )
         {
-            return Err(invalid(
-                "use rev with line-range, symbol, or target/blocks edits, replace_all with target/blocks[i], and overwrite with create",
-            ));
+            return Err(invalid(&format!(
+                "rev cannot be used with mode='{mode}'; use rev with replace_lines, replace_blocks, or replace_symbol_body"
+            )));
+        }
+        if raw.overwrite && !matches!(mode, "create_file" | "create") {
+            return Err(invalid(&format!(
+                "overwrite cannot be used with mode='{mode}'; use overwrite with create/create_file"
+            )));
         }
         let edit = match mode {
             "replace_blocks" => {

@@ -254,11 +254,10 @@ impl DecodedFile {
             ));
         }
 
-        let normalized_lf = if lf_text.as_bytes().contains(&b'\r') {
-            Cow::Owned(lf_text.replace("\r\n", "\n"))
-        } else {
-            Cow::Borrowed(lf_text)
-        };
+        // Callers pass LF-normalized text from `DecodedFile::from_bytes` or `normalize_lf`.
+        // Re-running `replace("\r\n", "\n")` here would silently destroy a literal bare `\r`
+        // that originally preceded `\r\n` (e.g. `a\r\r\nb\r\n` decoded as `a\r\nb\n`).
+        let normalized_lf = Cow::Borrowed(lf_text);
 
         let with_endings = if let Some(ref original) = self.raw_mixed_text {
             Cow::Owned(reconstruct_mixed_endings(
@@ -482,5 +481,13 @@ mod tests {
         let err = read_regular_file(&fifo).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn decoded_file_crlf_roundtrip_preserves_bare_cr_before_crlf() {
+        let raw = b"a\r\r\nb\r\n";
+        let decoded = DecodedFile::from_bytes(raw);
+        let roundtrip = decoded.try_encode_text(&decoded.text).unwrap();
+        assert_eq!(roundtrip, raw);
     }
 }

@@ -753,13 +753,6 @@ pub fn list_committed_journals(tx_dir: &Path) -> Result<Vec<(PathBuf, TxCommitte
 pub fn apply_edits(root: &Path, request: &ApplyRequest) -> Result<ApplyResponse> {
     Ok(apply_edits_with_tx_and_hook(root, None, request, None)?.response)
 }
-pub fn apply_edits_with_tx(
-    root: &Path,
-    tx_dir: Option<&Path>,
-    request: &ApplyRequest,
-) -> Result<ApplyResponse> {
-    Ok(apply_edits_with_tx_and_hook(root, tx_dir, request, None)?.response)
-}
 pub fn apply_edits_with_tx_and_hook(
     root: &Path,
     tx_dir: Option<&Path>,
@@ -791,27 +784,21 @@ impl StagedFile {
     fn stage(
         root: &Path,
         rel_path: &str,
+        abs_path: PathBuf,
         mut edits: &[&FileEdit],
-        ignore: &olem_proto::WorkspaceIgnoreConfig,
         sidecar: &SidecarRequest,
     ) -> Result<Self> {
         let create = match edits[0] {
             FileEdit::CreateFile { overwrite, .. } => Some(*overwrite),
             _ => None,
         };
-        let abs_path = resolve_target_path(root, rel_path, create.is_some())?;
-        anyhow::ensure!(
-            !is_sensitive_path(&abs_path),
-            "refusing to edit sensitive credential file '{rel_path}'"
-        );
-        if let Some(dir) = olem_proto::protected_edit_ancestor_dir(root, &abs_path, Some(ignore)) {
-            anyhow::bail!(
-                "refusing to edit file '{rel_path}' inside ignored/non-source directory '{dir}'"
-            );
-        }
         let existed_before = abs_path
             .try_exists()
             .with_context(|| format!("cannot inspect '{rel_path}'"))?;
+        anyhow::ensure!(
+            existed_before || create.is_some(),
+            "target file '{rel_path}' does not exist"
+        );
         let (original_bytes, original_mode, decoded, original_hash) = if existed_before {
             anyhow::ensure!(
                 create != Some(false),
@@ -967,7 +954,8 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
         )
     })?;
     let mut failed_files = Vec::new();
-    let mut groups = Vec::<(&String, Vec<&FileEdit>)>::new();
+    let ignore = olem_proto::load_workspace_ignore_config(&canon_root);
+    let mut groups = Vec::<(&String, PathBuf, Vec<&FileEdit>)>::new();
     let mut group_by_path = std::collections::HashMap::new();
     for edit in &request.edits {
         let rel_path = match edit {
@@ -979,41 +967,40 @@ pub fn prepare_edits(root: &Path, request: &ApplyRequest) -> Result<PreparedAppl
             | FileEdit::CreateFile { path, .. }
             | FileEdit::FastApplyDraft { path, .. } => path,
         };
-        // Path comparison folds repeated separators and interior dots. Reject directory
-        // spellings first so "file/" cannot inherit the validation of "file".
-        if matches!(
-            rel_path.rsplit(std::path::is_separator).next(),
-            Some("" | "." | "..")
-        ) {
-            failed_files.push(FailedFileEdit {
-                path: rel_path.clone(),
-                error: format!("edit path '{rel_path}' must name a file"),
-                ast_diagnostic: None,
-            });
-            continue;
-        }
-        let path = Path::new(rel_path);
-        let key = path.strip_prefix(".").unwrap_or(path);
+        // Resolve each spelling before grouping. For a symlink, link/..
+        // refers to the parent of the link's destination.
+        let abs_path = match resolve_edit_target(&canon_root, rel_path, &ignore) {
+            Ok(path) => path,
+            Err(error) => {
+                failed_files.push(FailedFileEdit {
+                    path: rel_path.clone(),
+                    error: format!("{error:#}"),
+                    ast_diagnostic: None,
+                });
+                continue;
+            }
+        };
+        #[cfg(not(windows))]
+        let key = abs_path.clone();
         #[cfg(windows)]
-        let key = PathBuf::from(key.as_os_str().to_ascii_lowercase());
+        let key = PathBuf::from(abs_path.as_os_str().to_ascii_lowercase());
         let index = group_by_path.entry(key).or_insert_with(|| {
-            groups.push((rel_path, Vec::new()));
+            groups.push((rel_path, abs_path, Vec::new()));
             groups.len() - 1
         });
-        groups[*index].1.push(edit);
+        groups[*index].2.push(edit);
     }
 
     let mut prepared_owned = Vec::with_capacity(groups.len());
-    let ignore = olem_proto::load_workspace_ignore_config(&canon_root);
     let sidecar = SidecarRequest::new();
-    for (rel_path, file_edits) in groups {
+    for (rel_path, abs_path, file_edits) in groups {
         let failure = |error| FailedFileEdit {
             path: rel_path.clone(),
             error,
             ast_diagnostic: None,
         };
         let mut staged_file =
-            match StagedFile::stage(&canon_root, rel_path, &file_edits, &ignore, &sidecar) {
+            match StagedFile::stage(&canon_root, rel_path, abs_path, &file_edits, &sidecar) {
                 Ok(file) => file,
                 Err(error) => {
                     failed_files.push(failure(format!("{error:#}")));
@@ -1510,6 +1497,33 @@ fn apply_unix_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
         let _ = (file, mode);
         Ok(())
     }
+}
+
+fn resolve_edit_target(
+    root: &Path,
+    rel_path: &str,
+    ignore: &olem_proto::WorkspaceIgnoreConfig,
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !matches!(
+            rel_path.rsplit(std::path::is_separator).next(),
+            Some("" | "." | "..")
+        ),
+        "edit path '{rel_path}' must name a file"
+    );
+    // Follow-up edits can target a file being created by the same request.
+    // Staging checks that the first edit for a missing file is a create.
+    let abs_path = resolve_target_path(root, rel_path, true)?;
+    anyhow::ensure!(
+        !is_sensitive_path(&abs_path),
+        "refusing to edit sensitive credential file '{rel_path}'"
+    );
+    if let Some(dir) = olem_proto::protected_edit_ancestor_dir(root, &abs_path, Some(ignore)) {
+        anyhow::bail!(
+            "refusing to edit file '{rel_path}' inside ignored/non-source directory '{dir}'"
+        );
+    }
+    Ok(abs_path)
 }
 
 fn resolve_target_path(canon_root: &Path, rel: &str, allow_missing: bool) -> Result<PathBuf> {
@@ -2124,12 +2138,79 @@ fn resolve_block_spans(
     );
 }
 
+fn try_batch_exact_blocks(file: &mut StagedFile, blocks: &[TextBlock]) -> bool {
+    // A single edit per line keeps the other exact matches and their line
+    // bounds intact. Let the sequential path handle all other cases, including
+    // errors, so it can report the first failing block in request order.
+    if blocks.len() < 2
+        || blocks.iter().any(|b| {
+            b.validate().is_err() || b.target.contains('\n') || b.replacement.contains('\n')
+        })
+    {
+        return false;
+    }
+    let matcher = olem_proto::aho_corasick::MultiPatternMatcher::new(
+        blocks.iter().map(|b| b.target.as_bytes()),
+    );
+    let mut seen = vec![false; blocks.len()];
+    let mut edits = Vec::with_capacity(blocks.len());
+    let mut last_line = 0;
+    let mut independent = true;
+    let mut updated = String::new();
+    matcher.find_all(file.current_text.as_bytes(), |idx, start, end| {
+        if !independent {
+            return;
+        }
+        let block = &blocks[idx];
+        let line = file.byte_offset_to_line(start);
+        if block.start_line.is_some_and(|lo| line < lo)
+            || block.end_line.is_some_and(|hi| line > hi)
+        {
+            return;
+        }
+        // Matches arrive in end-offset order. Keep at most one hit per
+        // block, even for replace_all, until we know the batch is safe.
+        if line == last_line || seen[idx] {
+            independent = false;
+            return;
+        }
+        seen[idx] = true;
+        last_line = line;
+        // A later target can appear inside the replacement or across either
+        // boundary, including the join left by a deletion.
+        let (lo, hi) = file.line_bounds_to_byte_range(Some(line), Some(line));
+        updated.clear();
+        updated.push_str(&file.current_text[lo..start]);
+        updated.push_str(&block.replacement);
+        updated.push_str(&file.current_text[end..hi]);
+        matcher.find_all(updated.as_bytes(), |other, _, _| {
+            if other > idx {
+                independent = false;
+            }
+        });
+        edits.push((start, end, idx));
+    });
+    if !independent || edits.len() != blocks.len() {
+        return false;
+    }
+    file.replace_ranges_batch(edits.iter().map(|&(start, end, idx)| Replacement {
+        start,
+        end,
+        text: &blocks[idx].replacement,
+        append_lf: false,
+    }));
+    true
+}
+
 fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Result<()> {
     anyhow::ensure!(
         !blocks.is_empty(),
         "empty blocks list for '{}'",
         file.rel_path
     );
+    if try_batch_exact_blocks(file, blocks) {
+        return Ok(());
+    }
     for (idx, block) in blocks.iter().enumerate() {
         block
             .validate()
@@ -2137,7 +2218,7 @@ fn apply_block_replacements(file: &mut StagedFile, blocks: &[TextBlock]) -> Resu
         let target = normalize_lf(&block.target);
         let replacement = normalize_lf(&block.replacement);
         let hits = resolve_block_spans(file, idx, block, &target)?;
-        // Tolerant matches span entire lines. Only the last line can lack LF.
+        // Tolerant matches span entire lines. Preserve the terminator unless replacement supplies one.
         let preserve_lf = hits.tolerant && !replacement.ends_with('\n');
         let text_len = file.current_text.len();
         let final_lf = file.current_text.ends_with('\n');
@@ -3137,6 +3218,81 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), "third\n");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_groups_resolve_symlinks_before_parent_components() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::os::unix::fs::symlink("src/nested", root.join("link")).unwrap();
+        for path in ["a.txt", "src/a.txt"] {
+            fs::write(root.join(path), "first second\n").unwrap();
+        }
+        let result = run_edits(
+            root,
+            vec![
+                replace("a.txt", "first", "root", None),
+                replace("link/../a.txt", "second", "nested", None),
+                replace("src/a.txt", "nested", "src", None),
+            ],
+        );
+        assert_eq!(result.edit_status, EditStatus::Committed, "{result:?}");
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "root second\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/a.txt")).unwrap(),
+            "first src\n"
+        );
+    }
+
+    #[test]
+    fn edit_groups_reject_invalid_aliases_and_stage_creates_before_followups() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project/workspace");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let result = apply_edits(
+            &root,
+            &ApplyRequest {
+                edits: vec![
+                    FileEdit::CreateFile {
+                        path: "src/new/a.txt".into(),
+                        create: "first\n".into(),
+                        overwrite: false,
+                    },
+                    replace("src/../src/new/./a.txt", "first", "second", None),
+                    replace("../../src/new/a.txt", "second", "third", None),
+                    replace("src/new/b.txt", "first", "second", None),
+                    FileEdit::CreateFile {
+                        path: "./src/new/b.txt".into(),
+                        create: "too late\n".into(),
+                        overwrite: false,
+                    },
+                ],
+                best_effort: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            result.edit_status,
+            EditStatus::PartiallyCommitted,
+            "{result:?}"
+        );
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.failed_files.len(), 2);
+        assert_eq!(result.failed_files[0].path, "../../src/new/a.txt");
+        assert!(result.failed_files[0].error.contains("escapes workspace"));
+        assert!(result.failed_files[1].error.contains("does not exist"));
+        assert_eq!(
+            fs::read_to_string(root.join("src/new/a.txt")).unwrap(),
+            "second\n"
+        );
+        assert!(!root.join("src/new/b.txt").exists());
     }
 
     #[cfg(unix)]
@@ -4750,5 +4906,175 @@ fn bottom_test() {
             );
             assert_eq!(fs::read_to_string(&p).unwrap(), body);
         }
+    }
+
+    #[test]
+    fn prepare_edits_merges_dot_segment_aliased_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("src/a.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fn a() {}\nfn b() {}\n").unwrap();
+        let req = ApplyRequest {
+            edits: vec![
+                FileEdit::ReplaceBlocks {
+                    path: "src/a.rs".into(),
+                    blocks: vec![TextBlock {
+                        target: "fn a() {}".into(),
+                        replacement: "fn a1() {}".into(),
+                        replace_all: false,
+                        start_line: None,
+                        end_line: None,
+                    }],
+                    rev: None,
+                },
+                FileEdit::ReplaceBlocks {
+                    path: "src/../src/a.rs".into(),
+                    blocks: vec![TextBlock {
+                        target: "fn b() {}".into(),
+                        replacement: "fn b1() {}".into(),
+                        replace_all: false,
+                        start_line: None,
+                        end_line: None,
+                    }],
+                    rev: None,
+                },
+            ],
+            best_effort: false,
+            verify: None,
+            op_id: None,
+            worktree_root: None,
+        };
+        let res = apply_edits(tmp.path(), &req).unwrap();
+        assert!(res.failed_files.is_empty(), "{:?}", res.failed_files);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "fn a1() {}\nfn b1() {}\n"
+        );
+    }
+
+    #[test]
+    fn exact_blocks_detect_new_ambiguity_and_leave_the_file_unchanged() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        for src in ["old mid", "old\nmid"] {
+            fs::write(&path, src).unwrap();
+            let result = run_edits(
+                dir.path(),
+                vec![blocks(
+                    "a.txt",
+                    vec![blk("old", "mid", None, None), blk("mid", "new", None, None)],
+                    None,
+                )],
+            );
+            assert_eq!(
+                result.edit_status,
+                EditStatus::AbortedConflict,
+                "{result:?}"
+            );
+            assert!(
+                result.failed_files[0]
+                    .error
+                    .contains("matched 2 occurrences")
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), src);
+        }
+    }
+
+    #[test]
+    fn exact_blocks_replace_matches_created_by_earlier_edits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        for (src, edits, expected) in [
+            ("old mid", vec![("old", "mid")], "new new"),
+            ("old\nmid", vec![("  old ", "mid")], "new\nnew"),
+            ("mXd\nmid", vec![("X", "i")], "new\nnew"),
+            ("miXd\nmid", vec![("X", "")], "new\nnew"),
+            ("XYY\nmid", vec![("X", "m"), ("YY", "id")], "new\nnew"),
+        ] {
+            fs::write(&path, src).unwrap();
+            let mut batch: Vec<_> = edits
+                .into_iter()
+                .map(|(from, to)| blk(from, to, None, None))
+                .collect();
+            batch.push(TextBlock {
+                replace_all: true,
+                ..blk("mid", "new", None, None)
+            });
+            let result = run_edits(dir.path(), vec![blocks("a.txt", batch, None)]);
+            assert_eq!(result.edit_status, EditStatus::Committed, "{result:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn exact_blocks_resolve_line_bounds_after_prior_line_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "prefix\nmid A\nmid B\n").unwrap();
+        let result = run_edits(
+            dir.path(),
+            vec![blocks(
+                "a.txt",
+                vec![
+                    blk("prefix", "one\ntwo", None, None),
+                    blk("mid", "new", Some(3), Some(3)),
+                ],
+                None,
+            )],
+        );
+        assert_eq!(result.edit_status, EditStatus::Committed, "{result:?}");
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "one\ntwo\nnew A\nmid B\n"
+        );
+    }
+
+    #[test]
+    fn batched_500_block_replacements_match_sequential_and_scale() {
+        let n_lines = 5_000usize;
+        let mut src = String::new();
+        let mut expected = String::new();
+        for i in 0..n_lines {
+            src.push_str(&format!("const V{i}: i32 = {i};\n"));
+            let value = if i % 9 == 0 && i / 9 < 500 {
+                i + 10_000
+            } else {
+                i
+            };
+            expected.push_str(&format!("const V{i}: i32 = {value};\n"));
+        }
+        let blocks: Vec<TextBlock> = (0..500)
+            .map(|k| {
+                let i = k * 9;
+                TextBlock {
+                    target: format!("const V{i}: i32 = {i};"),
+                    replacement: format!("const V{i}: i32 = {};", i + 10_000),
+                    replace_all: false,
+                    start_line: None,
+                    end_line: None,
+                }
+            })
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big.rs");
+        fs::write(&path, &src).unwrap();
+        let req = ApplyRequest {
+            edits: vec![FileEdit::ReplaceBlocks {
+                path: "big.rs".into(),
+                blocks,
+                rev: None,
+            }],
+            best_effort: false,
+            verify: None,
+            op_id: None,
+            worktree_root: None,
+        };
+        let started = std::time::Instant::now();
+        let res = apply_edits(tmp.path(), &req).unwrap();
+        let elapsed = started.elapsed();
+        assert!(res.failed_files.is_empty(), "{:?}", res.failed_files);
+        let out = fs::read_to_string(&path).unwrap();
+        assert_eq!(out, expected);
+        assert!(elapsed.as_secs() < 5, "500-block batch took {elapsed:?}");
     }
 }

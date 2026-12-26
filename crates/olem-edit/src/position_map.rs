@@ -349,3 +349,32 @@ impl PositionMap {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_map_batch_matches_sequential_on_delete_then_adjacent_insert() {
+        // `record_replacements_batch` is defined to match sequential edits applied in reverse order.
+        let mut seq = PositionMap::new(30);
+        seq.record_replace(15, 15, 3);
+        seq.record_replace(10, 15, 0);
+
+        let mut batch = PositionMap::new(30);
+        batch.record_replacements_batch([(10, 15, 0), (15, 15, 3)]);
+
+        for offset in 0..=18 {
+            assert_eq!(
+                batch.map_current_error_to_original(offset, offset),
+                seq.map_current_error_to_original(offset, offset),
+                "point mismatch at offset {offset}"
+            );
+            assert_eq!(
+                batch.map_current_error_to_original(offset, offset + 1),
+                seq.map_current_error_to_original(offset, offset + 1),
+                "range mismatch at offset {offset}"
+            );
+        }
+    }
+}
