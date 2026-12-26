@@ -359,9 +359,9 @@ enum Commands {
         root: PathBuf,
         #[arg(long, value_parser = choices::<VerifyScope>(["affected", "full"]), default_value = "affected")]
         scope: VerifyScope,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         changed: Vec<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         cmd: Vec<String>,
         /// Also run trusted project rules from olem.verify.json.
         #[arg(long)]
@@ -675,12 +675,32 @@ fn run_sync_command(command: Commands) -> Result<()> {
         } => {
             let repo = discover_repo(&root);
             let abs = repo.worktree_root.join(&path);
-            let bytes = olem_proto::read_regular_file(&abs)
-                .with_context(|| format!("failed to read {}", abs.display()))?;
+            let canon_root = olem_proto::normalize_canon_path(&repo.worktree_root);
+            let canon_abs = olem_proto::normalize_canon_path(&abs);
+            let rel = olem_proto::strip_prefix_platform(&canon_abs, &canon_root)
+                .with_context(|| {
+                    format!(
+                        "exec-slice path '{}' escapes workspace root '{}'",
+                        path,
+                        repo.worktree_root.display()
+                    )
+                })?;
+            let rel_str = olem_proto::git::slash_path(&rel);
+            anyhow::ensure!(
+                !olem_proto::is_sensitive_path(&canon_abs),
+                "exec-slice refused sensitive path '{rel_str}'"
+            );
+            let bytes = olem_proto::read_regular_file(&canon_abs)
+                .with_context(|| format!("failed to read {}", canon_abs.display()))?;
             let text = DecodedFile::decode_text(&bytes);
-            let grammar = GrammarId::from_path(&abs);
-            let slice =
-                olem_graph::backward_slice(&path, grammar, &text, line.get(), var.as_deref())?;
+            let grammar = GrammarId::from_path(&canon_abs);
+            let mut slice =
+                olem_graph::backward_slice(&rel_str, grammar, &text, line.get(), var.as_deref())?;
+            let texts: Vec<String> = slice.lines.iter().map(|l| l.text.clone()).collect();
+            let redacted = olem_firewall::redact_line_texts(&texts);
+            for (entry, safe) in slice.lines.iter_mut().zip(redacted) {
+                entry.text = safe;
+            }
             println!("{}", serde_json::to_string_pretty(&slice)?);
             Ok(())
         }

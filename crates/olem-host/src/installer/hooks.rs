@@ -228,9 +228,20 @@ fn matched_inputs<'a>(matcher: &str, inputs: &[&'a str]) -> Result<Vec<&'a str>>
     {
         matched.retain(|input| matcher.split('|').any(|name| name == *input));
     } else {
-        let re = regex::Regex::new(matcher)
-            .with_context(|| format!("invalid hook matcher {matcher:?}"))?;
-        matched.retain(|input| re.is_match(input));
+        if inputs.is_empty() {
+            olem_proto::regex_is_match(matcher, "")
+                .with_context(|| format!("invalid hook matcher {matcher:?}"))?;
+            return Ok(Vec::new());
+        }
+        let mut keep = Vec::with_capacity(matched.len());
+        for input in matched {
+            if olem_proto::regex_is_match(matcher, input)
+                .with_context(|| format!("invalid hook matcher {matcher:?}"))?
+            {
+                keep.push(input);
+            }
+        }
+        matched = keep;
     }
     Ok(matched)
 }

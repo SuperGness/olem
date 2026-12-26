@@ -56,22 +56,54 @@ fn context_cache_key(rel_path: &str) -> String {
 }
 
 fn needs_context(path: &str, text: &str) -> bool {
-    // A clipped search hit can start in the middle of a credential assignment.
-    text.starts_with('…')
-        || (text.starts_with(|c: char| c.is_whitespace() || c == '-')
-            && matches!(
-                GrammarId::from_path(Path::new(path)),
-                GrammarId::PlainText | GrammarId::Yaml
-            ))
-        || text
-            .trim_start()
-            .as_bytes()
-            .get(..16)
-            .is_some_and(|prefix| {
-                prefix
-                    .iter()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._~+/=-".contains(b))
-            })
+    let stripped = text
+        .strip_prefix(['+', '-'])
+        .unwrap_or(text)
+        .trim();
+    let grammar = GrammarId::from_path(Path::new(path));
+    let block_format = matches!(
+        grammar,
+        GrammarId::Markdown
+            | GrammarId::Json
+            | GrammarId::Yaml
+            | GrammarId::Toml
+            | GrammarId::PlainText
+    );
+    let patch_path = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("diff") || ext.eq_ignore_ascii_case("patch"));
+    // A clipped search hit can start in the middle of a credential assignment,
+    // a PEM body, or a diff-added secret line.
+    if text.starts_with('…')
+        || (block_format && text.starts_with(['-', '+']))
+        || (patch_path && text.starts_with(['+', '-']))
+        || is_base64_key_body_text(stripped)
+        || is_short_pem_tail(stripped)
+        || is_wrapped_secret_candidate(stripped)
+        || ((stripped.starts_with("Proc-Type:") || stripped.starts_with("DEK-Info:"))
+            && is_pem_continuation_line(stripped))
+    {
+        return true;
+    }
+    // Indented continuation values are meaningful in block-oriented formats.
+    // Ordinary code indentation is excluded to avoid reading the whole file for every hit.
+    block_format && text.starts_with(|c: char| c.is_whitespace())
+}
+
+fn is_short_pem_tail(text: &str) -> bool {
+    text.len() >= 4
+        && text.ends_with('=')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+}
+
+fn is_wrapped_secret_candidate(text: &str) -> bool {
+    text.len() >= 16
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-.~".contains(&b))
 }
 
 fn is_base64_key_body_text(text: &str) -> bool {
@@ -107,8 +139,9 @@ impl ContextRedactor {
                             } else {
                                 safe.clone()
                             };
-                        } else if is_base64_key_body_text(&m.text)
-                            && file.private_key_lines.binary_search(&m.line).is_ok()
+                        } else if is_base64_key_body_text(
+                            m.text.strip_prefix(['+', '-']).unwrap_or(&m.text),
+                        ) && file.private_key_lines.binary_search(&m.line).is_ok()
                         {
                             m.text = crate::REDACTED_MARKER.to_owned();
                         }
@@ -343,5 +376,27 @@ mod tests {
         let redacted = ContextRedactor::redact_lines_in_memory("cfg.yaml", doc, &offsets, 3, 5);
         assert!(!redacted.contains("top-secret-block-token"), "{redacted}");
         assert!(redacted.contains("5|fn b() {}"), "{redacted}");
+    }
+
+    #[test]
+    fn context_redactor_catches_short_pem_tail_and_diff_added_secret() {
+        let pem = "-----BEGIN PRIVATE KEY-----\n\
+                   MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n\
+                   9k3zQ8==\n\
+                   -----END PRIVATE KEY-----\n";
+        let pem_offsets = vec![0, 28, 79, 88];
+        let out = ContextRedactor::redact_lines_in_memory("key.txt", pem, &pem_offsets, 3, 3);
+        assert!(!out.contains("9k3zQ8=="), "{out}");
+        assert!(needs_context("diff.patch", "+  s3cr3t99"));
+        assert!(needs_context("config.toml", "9k3zQ8=="));
+        assert!(needs_context("config.yaml", "  arbitrary continuation value"));
+        assert!(!needs_context("lib.rs", "    let value = compute();"));
+        assert!(needs_context("config.yaml", "- list-secret-value"));
+        let short_pem = ["MIIEvQIBADAN", "BgkqhkiG9w0=="].concat();
+        assert!(needs_context("main.rs", &short_pem));
+        assert!(needs_context("main.rs", "exampleValue1234567890"));
+        assert!(needs_context("notes.txt", "my_secret_bearer_token"));
+        assert!(needs_context("notes.txt", "tok_live.1234567890abcdef"));
+        assert!(needs_context("config.PATCH", "+ added-secret"));
     }
 }

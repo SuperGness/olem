@@ -1,17 +1,16 @@
 use olem_proto::{FIREWALL_SPILL_THRESHOLD_BYTES, FIREWALL_SUMMARY_TARGET_BYTES};
 use olem_store::StoreHandle;
-use regex::Regex;
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 mod context;
 mod diagnostics;
 pub use context::ContextRedactor;
 pub use olem_proto::redact::{
-    LogTailContext, REDACTED_MARKER, normalize_ansi_and_cr, redact_line_in_context,
-    redact_line_texts, redact_secrets, redact_secrets_cow, redact_secrets_keep_lines,
-    redact_secrets_keep_lines_cow, redact_tail_with_context,
+    LogTailContext, REDACTED_MARKER, normalize_ansi_and_cr, redact_line_texts, redact_secrets,
+    redact_secrets_cow, redact_secrets_keep_lines, redact_secrets_keep_lines_cow,
+    redact_tail_with_context,
 };
 pub const MAX_SINGLE_LINE_CHARS: usize = 360;
 
@@ -39,11 +38,6 @@ fn clip_line(line: &str, max_chars: usize) -> Cow<'_, str> {
         .skip(char_count.saturating_sub(tail_chars))
         .collect();
     Cow::Owned(format!("{head} ...[clipped {clipped} chars]... {tail}"))
-}
-
-/// Applies `clip_long_line` across every line of a multi-line payload.
-pub fn clip_long_lines(input: &str, max_chars: usize) -> String {
-    clip_long_lines_cow(input, max_chars).into_owned()
 }
 
 fn clip_long_lines_cow(input: &str, max_chars: usize) -> Cow<'_, str> {
@@ -388,30 +382,58 @@ pub async fn process_output(
 const MIN_SIMILAR_RUN_LINES: usize = 5;
 const MIN_SIMILAR_KEY_LEN: usize = 16;
 
-static HEX_PREFIXED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"0x[0-9a-fA-F]+").unwrap());
-static HEX_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{8,}\b").unwrap());
-static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]+").unwrap());
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
 
 fn similarity_key(line: &str) -> Cow<'_, str> {
-    if !line.bytes().any(|b| b.is_ascii_digit()) {
+    let bytes = line.as_bytes();
+    if !bytes.iter().any(|b| b.is_ascii_digit()) {
         return Cow::Borrowed(line);
     }
-    let step1 = HEX_PREFIXED.replace_all(line, "0x#");
-    let step2 = HEX_TOKEN.replace_all(&step1, |caps: &regex::Captures| {
-        let tok = &caps[0];
-        if tok.bytes().any(|b| b.is_ascii_digit()) {
-            "#".to_string()
-        } else {
-            tok.to_string()
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // 0x[0-9a-fA-F]+ -> 0x#
+        if bytes[i] == b'0'
+            && bytes.get(i + 1) == Some(&b'x')
+            && bytes.get(i + 2).is_some_and(|b| b.is_ascii_hexdigit())
+        {
+            out.push_str("0x#");
+            i += 2;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
         }
-    });
-    match DIGITS.replace_all(&step2, "#") {
-        Cow::Owned(s) => Cow::Owned(s),
-        Cow::Borrowed(_) => match step2 {
-            Cow::Owned(s) => Cow::Owned(s),
-            Cow::Borrowed(_) => step1,
-        },
+        // \b[0-9a-fA-F]{8,}\b containing at least one digit -> #
+        if bytes[i].is_ascii_hexdigit() && (i == 0 || !is_word_byte(bytes[i - 1])) {
+            let mut end = i;
+            let mut has_digit = false;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                has_digit |= bytes[end].is_ascii_digit();
+                end += 1;
+            }
+            let at_end = end == bytes.len() || !is_word_byte(bytes[end]);
+            if at_end && end - i >= 8 && has_digit {
+                out.push('#');
+                i = end;
+                continue;
+            }
+        }
+        // [0-9]+ -> #
+        if bytes[i].is_ascii_digit() {
+            out.push('#');
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    Cow::Owned(out)
 }
 
 /// Folds runs of >= 5 consecutive near-identical lines (equal after numeric/hex templating)

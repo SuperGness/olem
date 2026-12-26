@@ -11,4 +11,3 @@ doctest = false
 anyhow.workspace = true
 olem-proto.workspace = true
 olem-store.workspace = true
-regex.workspace = true

@@ -1520,6 +1520,26 @@ fn scrub_git_output_sensitive_files(raw: &str, redacted_paths: &Mutex<Vec<String
     out
 }
 
+fn scrub_check_ignore_output(raw: &str, redacted_paths: &Mutex<Vec<String>>) -> (String, bool) {
+    let de_ansi = strip_ansi_sequences(raw);
+    let mut out = String::with_capacity(de_ansi.len());
+    let mut redacted = false;
+    for line in de_ansi.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let candidate = trimmed
+            .rsplit_once('\t')
+            .map_or(trimmed, |(_, path)| path)
+            .trim();
+        if !candidate.is_empty() && is_sensitive_git_rel_path(candidate) {
+            record_redacted_git_path(redacted_paths, candidate);
+            redacted = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    (out, redacted)
+}
+
 /// Arguments left after consuming all options and their values.
 #[derive(Clone, Copy)]
 struct GitOperand {
@@ -2187,9 +2207,7 @@ fn git_status_line_has_sensitive_path(line: &str) -> Option<String> {
 
 fn truncate_vcs_output(mut text: String, limit: usize, suffix: &str) -> String {
     // A clipped token can be too short for the host's redactor to recognize.
-    if text.len() > limit
-        && let std::borrow::Cow::Owned(safe) = olem_proto::redact::redact_secrets_cow(&text).0
-    {
+    if let std::borrow::Cow::Owned(safe) = olem_proto::redact::redact_secrets_cow(&text).0 {
         text = safe;
     }
     if text.len() > limit {
@@ -2558,9 +2576,14 @@ fn execute_readonly_git_on_repo(
         ));
     }
     if sub == "check-ignore" {
-        combined = strip_ansi_sequences(&combined).into_owned();
+        let (scrubbed, redacted) = scrub_check_ignore_output(&combined, redacted_paths);
+        combined = scrubbed;
         if combined.trim().is_empty() && out.truncated_bytes == 0 {
-            combined = "(no paths ignored)".to_string();
+            combined = if redacted {
+                format!("[{}]", olem_proto::redact::REDACTED_MARKER)
+            } else {
+                "(no paths ignored)".to_string()
+            };
         }
     } else {
         combined = scrub_git_output_sensitive_files(&combined, redacted_paths);
@@ -5465,6 +5488,44 @@ pub fn after_tests_dedup() {}
         let output = bounded_git_output(text);
         assert!(!output.contains("ghp_"));
         assert!(output.contains("truncated"));
+    }
+
+    #[test]
+    fn vcs_output_redacts_short_credentials_before_returning() {
+        let token: String = [115u8, 107, 45, 112, 114, 111, 106, 45]
+            .into_iter()
+            .chain((0..24).map(|_| b'a'))
+            .map(char::from)
+            .collect();
+        let text = format!("commit message Authorization: Bearer {token}");
+        let output = bounded_git_output(text);
+        assert!(!output.contains(&token), "{output}");
+        assert!(
+            output.contains(olem_proto::redact::REDACTED_MARKER),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn check_ignore_output_scrubs_sensitive_paths() {
+        let redacted = Mutex::new(Vec::new());
+        let output = scrub_git_output_sensitive_files(".env\nsrc/lib.rs\n", &redacted);
+        assert!(!output.contains(".env"), "{output}");
+        assert!(output.contains("src/lib.rs"), "{output}");
+        assert_eq!(redacted.lock().unwrap().as_slice(), &[".env".to_string()]);
+    }
+
+    #[test]
+    fn check_ignore_output_scrubs_sensitive_paths_with_spaces() {
+        let redacted = Mutex::new(Vec::new());
+        let (output, did_redact) = scrub_check_ignore_output(
+            "my dir/.env\nmy dir/notes.txt\nsource\tmy dir/.ssh/id_rsa with space\n",
+            &redacted,
+        );
+        assert!(did_redact);
+        assert!(!output.contains(".env"), "{output}");
+        assert!(!output.contains("id_rsa"), "{output}");
+        assert!(output.contains("my dir/notes.txt"), "{output}");
     }
 
     #[test]

@@ -1,39 +1,93 @@
 //! Recognize diagnostic records in sanitized text. Keep one borrowed example per group.
 use super::clip_line;
-use regex::Regex;
 use std::fmt::Write as _;
-use std::sync::LazyLock;
 
 const HEADER: &str = "--- Diagnostics ---";
 const MAX_GROUPS: usize = 16;
 
-static TYPESCRIPT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:.+(?:\([0-9]+,[0-9]+\): |:[0-9]+:[0-9]+ - ))?error (TS[0-9]+): .+").unwrap()
-});
-static ESLINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[0-9]+:[0-9]+\s+(error|warning)\s+(.+?)(?:\s{2,}([@a-zA-Z0-9_./-]+))?$").unwrap()
-});
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
 
 fn typescript(line: &str) -> Option<&str> {
-    if !line.contains("error TS") {
-        return None;
+    const MARKER: &str = "error TS";
+    for (offset, _) in line.match_indices(MARKER) {
+        let prefix = &line[..offset];
+        let after_err = &line[offset + MARKER.len()..];
+        let Some((code, rest)) = after_err.split_once(": ") else {
+            continue;
+        };
+        if !is_digits(code) || rest.is_empty() {
+            continue;
+        }
+        if !prefix.is_empty() {
+            let valid_paren = prefix
+                .strip_suffix("): ")
+                .and_then(|s| s.rsplit_once('('))
+                .is_some_and(|(file, pos)| {
+                    !file.is_empty()
+                        && pos
+                            .split_once(',')
+                            .is_some_and(|(l, c)| is_digits(l) && is_digits(c))
+                });
+            let valid_colon = prefix.strip_suffix(" - ").and_then(|s| {
+                let (file, c) = s.rsplit_once(':')?;
+                let (file, l) = file.rsplit_once(':')?;
+                Some(!file.is_empty() && is_digits(l) && is_digits(c))
+            }) == Some(true);
+            if !valid_paren && !valid_colon {
+                continue;
+            }
+        }
+        let start = offset + "error ".len();
+        return Some(&line[start..start + 2 + code.len()]);
     }
-    Some(TYPESCRIPT.captures(line)?.get(1)?.as_str())
+    None
 }
 
 fn eslint(line: &str) -> Option<(bool, &str)> {
-    if !line.as_bytes().first()?.is_ascii_digit()
-        || !line.contains(':')
-        || !(line.contains("error") || line.contains("warning"))
-    {
+    let (pos, rest) = line.split_once(|c: char| c.is_ascii_whitespace())?;
+    let (row, col) = pos.split_once(':')?;
+    if !is_digits(row) || !is_digits(col) {
         return None;
     }
-    let captures = ESLINT.captures(line)?;
-    // Parsing errors have no rule ID. Keep the actual message as their key.
-    Some((
-        &captures[1] == "warning",
-        captures.get(3).or_else(|| captures.get(2))?.as_str(),
-    ))
+    let rest = rest.trim_start();
+    let (warning, after_sev) = if let Some(r) = rest.strip_prefix("error") {
+        (false, r)
+    } else if let Some(r) = rest.strip_prefix("warning") {
+        (true, r)
+    } else {
+        return None;
+    };
+    let body = after_sev
+        .strip_prefix(|c: char| c.is_ascii_whitespace())?
+        .trim_start();
+    if body.is_empty() {
+        return None;
+    }
+    let rule = body
+        .rsplit_once("  ")
+        .and_then(|(msg, tail)| {
+            let rule = tail.trim_start();
+            (!msg.trim().is_empty()
+                && !rule.is_empty()
+                && rule.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'@' | b'_' | b'.' | b'/' | b'-')
+                }))
+            .then_some(rule)
+        })
+        .or_else(|| {
+            body.rsplit_once('\t').and_then(|(msg, tail)| {
+                let rule = tail.trim_start();
+                (!msg.trim().is_empty()
+                    && !rule.is_empty()
+                    && rule.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'@' | b'_' | b'.' | b'/' | b'-')
+                    }))
+                .then_some(rule)
+            })
+        });
+    Some((warning, rule.unwrap_or(body)))
 }
 
 fn pytest_node(line: &str) -> Option<&str> {
@@ -332,6 +386,26 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(fold_similar_runs(&progress).1, 18);
+    }
+
+    #[test]
+    fn diagnostics_allow_paths_containing_typescript_marker_and_tab_rules() {
+        assert_eq!(
+            typescript("src/error TS docs.ts(1,2): error TS1234: bad type"),
+            Some("TS1234")
+        );
+        assert_eq!(
+            typescript("src/file.ts(1,2): error TS1234: message mentions error TS9999: later text"),
+            Some("TS1234")
+        );
+        assert_eq!(
+            eslint("12:2\terror\tUnexpected console statement\tno-console"),
+            Some((false, "no-console"))
+        );
+        assert_eq!(
+            eslint("12:2\terror\tUnexpected   token\tno-undef"),
+            Some((false, "no-undef"))
+        );
     }
 
     #[test]

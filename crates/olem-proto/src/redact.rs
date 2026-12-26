@@ -39,7 +39,6 @@ const SECRET_WORDS: &str = r"api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|aws_
 
 struct Patterns {
     pem_block: Regex,
-    pem_truncated: Regex,
     url_credentials: Regex,
     direct_token_prefilter: Regex,
     direct_tokens: Vec<Regex>,
@@ -70,19 +69,32 @@ fn prefilter() -> &'static Regex {
     })
 }
 
+fn pem_pattern() -> Regex {
+    // Only cross real or JSON-escaped line breaks followed by PEM content.
+    // A diff can mix removed, added and unchanged lines within a single key.
+    let newline = r"(?:\r?\n|(?:\\r)?\\n)";
+    let gap = format!(r"(?:[ \t]*{newline}[+-]?[ \t]*)+");
+    let header = r#"(?:Proc-Type|DEK-Info):[^\r\n\\"']*"#;
+    let data = r"(?:[A-Za-z0-9+/]|\\/)";
+    let complete =
+        format!(r"(?:{gap}(?:{header}|{data}+={{0,2}}))*{gap}-----END [A-Z0-9 ]*PRIVATE KEY-----");
+    // Require a delimiter after a truncated block so a source identifier on
+    // the next line cannot be mistaken for part of the last base64 line.
+    let truncated = format!(
+        r#"(?:{gap}(?:{header}|{data}{{8,}}={{0,2}}|{data}{{2,}}={{1,2}}))+([ \t]*(?:{newline}|["']|$))"#
+    );
+    Regex::new(&format!(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:{complete}|{truncated})?"
+    ))
+    .unwrap()
+}
+
 fn patterns() -> &'static Patterns {
     static PATS: OnceLock<Patterns> = OnceLock::new();
     PATS.get_or_init(|| Patterns {
-        pem_block: Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-        )
-        .unwrap(),
-        pem_truncated: Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[ \t]*\r?\n[ \t]*(?:[A-Za-z0-9+/]{8,}={0,2}|[A-Za-z0-9+/]{2,}={1,2})[ \t]*)*",
-        )
-        .unwrap(),
+        pem_block: pem_pattern(),
         url_credentials: Regex::new(
-            r#"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@"'<>]*:)([^@\s/"'<>]{1,128})(@)"#,
+            r#"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@"'<>]*:)([^@\s/"'<>]{1,4096})(@)"#,
         )
         .unwrap(),
         direct_token_prefilter: Regex::new(
@@ -550,12 +562,14 @@ fn replace_regex_lazy<'a>(
     }
 }
 
-fn marker_with_lines(matched: &str, keep_lines: bool) -> String {
+fn marker_with_lines(matched: &str, keep_lines: bool, diff_mode: bool) -> String {
     let mut marker = REDACTED_MARKER.to_owned();
     if keep_lines {
         for line in matched.split('\n').skip(1) {
             marker.push('\n');
-            if !line.trim().is_empty() {
+            let (prefix, body) = split_diff_prefix(diff_mode, line);
+            marker.push_str(prefix);
+            if !body.trim().is_empty() {
                 marker.push_str(REDACTED_MARKER);
             }
         }
@@ -566,6 +580,8 @@ fn marker_with_lines(matched: &str, keep_lines: bool) -> String {
 /// Tracks multi-line secret redaction state across evicted middle lines of an exec stream so
 /// secrets split across the head/tail truncation boundary are still redacted without leaking
 /// synthetic context lines (`Bearer`, `password: |`, `@@ -1 +1 @@`, PEM headers) into output.
+const MAX_HIDDEN_FRAGMENT_BYTES: usize = 4096;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LogTailContext {
     diff_mode: bool,
@@ -573,25 +589,69 @@ pub struct LogTailContext {
     yaml_block: YamlBlock,
     trailing_bearer: bool,
     hidden_fragment: bool,
+    partial_line: String,
 }
 
 impl LogTailContext {
     fn is_empty(&self) -> bool {
-        !self.diff_mode && !self.in_pem && self.yaml_block.key.is_none() && !self.trailing_bearer
+        !self.diff_mode
+            && !self.in_pem
+            && self.yaml_block.key.is_none()
+            && !self.trailing_bearer
+            && (self.hidden_fragment || self.partial_line.is_empty())
+    }
+
+    fn keep_fragment_tail(text: &str) -> String {
+        let start = text.ceil_char_boundary(text.len().saturating_sub(MAX_HIDDEN_FRAGMENT_BYTES));
+        text[start..].to_owned()
     }
 
     /// One discarded line or line fragment from a bounded process stream.
     pub fn observe_evicted_bytes(&mut self, bytes: &[u8]) {
-        let raw = String::from_utf8_lossy(bytes);
-        if bytes.ends_with(b"\n") {
-            if !std::mem::take(&mut self.hidden_fragment) {
-                self.observe_evicted_line(&raw);
+        const OVERLAP: usize = 256;
+        let complete = bytes.ends_with(b"\n");
+        if self.hidden_fragment {
+            let raw = String::from_utf8_lossy(bytes);
+            let mut line = std::mem::take(&mut self.partial_line);
+            line.push_str(&raw);
+            let clean = normalize_ansi_and_cr(&line);
+            if complete {
+                self.hidden_fragment = false;
+                self.observe_evicted_line(clean.as_ref());
+                self.partial_line.clear();
+            } else {
+                self.partial_line = Self::keep_fragment_tail(clean.as_ref());
             }
-        } else if !self.hidden_fragment {
-            // A long value may be split across several pipe reads. Its suffix
-            // has no key of its own, so keep the decision until the next LF.
-            self.hidden_fragment = is_credential_prompt(&raw)
-                || redact_tail_with_context(self, &raw).contains(REDACTED_MARKER);
+            return;
+        }
+        let raw = String::from_utf8_lossy(bytes);
+        let combined = if self.partial_line.is_empty() {
+            raw
+        } else {
+            let mut line = std::mem::take(&mut self.partial_line);
+            line.push_str(&raw);
+            Cow::Owned(line)
+        };
+        if complete {
+            self.observe_evicted_line(&combined);
+            return;
+        }
+
+        // Scan the entire new fragment before retaining just enough of its end
+        // to recognize an assignment that crosses the next read boundary.
+        let clean = normalize_ansi_and_cr(&combined);
+        self.hidden_fragment = is_credential_prompt(&clean)
+            || clean
+                .rsplit_once(['"', '\''])
+                .is_some_and(|(label, _)| is_credential_prompt(label))
+            || redact_tail_with_context(self, clean.as_ref()).contains(REDACTED_MARKER);
+        if self.hidden_fragment {
+            // Keep only a bounded suffix. The complete line is replayed when the
+            // next fragment arrives, so state is derived from the real line boundary.
+            self.partial_line = Self::keep_fragment_tail(clean.as_ref());
+        } else {
+        let start = clean.ceil_char_boundary(clean.len().saturating_sub(OVERLAP));
+        self.partial_line = Self::keep_fragment_tail(&clean[start..]);
         }
     }
 
@@ -607,8 +667,9 @@ impl LogTailContext {
             self.trailing_bearer = false;
             return;
         }
+        let (_, body) = split_diff_prefix(self.diff_mode, full_body);
         if self.in_pem {
-            let trimmed = full_body.trim();
+            let trimmed = body.trim();
             if trimmed.contains("-----END") || !is_pem_continuation_line(trimmed) {
                 self.in_pem = false;
             }
@@ -622,7 +683,6 @@ impl LogTailContext {
             self.trailing_bearer = ends_with_bearer_word(trimmed_end);
         }
 
-        let (_, body) = split_diff_prefix(self.diff_mode, full_body);
         self.yaml_block.payload(body);
     }
 }
@@ -664,6 +724,7 @@ fn is_credential_prompt(text: &str) -> bool {
     patterns().secret_word.is_match(key) && !is_non_secret_key_name(key)
 }
 
+
 fn ends_with_bearer_word(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 6 {
@@ -677,18 +738,33 @@ fn ends_with_bearer_word(s: &str) -> bool {
 }
 
 /// Seed the redactor with the state at the head of the retained tail.
-/// Line-preserving redaction lets us discard the prefix without inspecting replacement text.
+/// Discard synthetic context lines and any evicted part of the first real line.
 pub fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
     let clean = normalize_ansi_and_cr(tail);
     let mut tail = clean.as_ref();
     let mut output = String::new();
+    let mut ctx = ctx.clone();
     if ctx.hidden_fragment && !tail.is_empty() {
+        // The first retained line is the continuation of the hidden fragment.
+        // Hide it unconditionally, then replay the complete line only to update
+        // the state machine for the following visible lines.
+        let first_end = tail.find('\n').map_or(tail.len(), |i| i + 1);
+        let first = &tail[..first_end];
         output.push_str(REDACTED_MARKER);
-        let Some((_, rest)) = tail.split_once('\n') else {
+        let has_newline = first.ends_with('\n');
+        if has_newline {
+            output.push('\n');
+        }
+        let mut full_line = std::mem::take(&mut ctx.partial_line);
+        full_line.push_str(first);
+        ctx.hidden_fragment = false;
+        if has_newline {
+            ctx.observe_evicted_line(&full_line);
+        }
+        if first_end == tail.len() {
             return output;
-        };
-        output.push('\n');
-        tail = rest;
+        }
+        tail = &tail[first_end..];
     }
     if ctx.is_empty() || tail.is_empty() {
         output.push_str(&redact_secrets_cow(tail).0);
@@ -699,7 +775,7 @@ pub fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
         body.push_str("@@ -1 +1 @@\n");
     }
     if ctx.in_pem {
-        body.push_str("-----BEGIN PRIVATE KEY-----\n");
+        body.push_str("-----BEGIN RSA PRIVATE KEY-----\n");
     } else if let Some((indent, indicator)) = ctx.yaml_block.key {
         body.extend(std::iter::repeat_n(
             ' ',
@@ -715,9 +791,27 @@ pub fn redact_tail_with_context(ctx: &LogTailContext, tail: &str) -> String {
         body.push_str("Bearer\n");
     }
     let prefix_lines = body.lines().count();
+    let partial_line = if ctx.hidden_fragment {
+        ""
+    } else {
+        ctx.partial_line.as_str()
+    };
+    body.push_str(partial_line);
     body.push_str(tail);
     let (safe, _) = redact_secrets_keep_lines_cow(&body);
-    output.extend(safe.split_inclusive('\n').skip(prefix_lines));
+    let mut visible = safe.split_inclusive('\n').skip(prefix_lines);
+    if let Some(first) = visible.next() {
+        if let Some(suffix) = first.strip_prefix(partial_line) {
+            output.push_str(suffix);
+        } else {
+            // A replacement overlaps the cut, so its original byte offset is lost.
+            output.push_str(REDACTED_MARKER);
+            if first.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+    }
+    output.extend(visible);
     output
 }
 
@@ -816,12 +910,15 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
     let mut cur: Cow<str> = Cow::Borrowed(input);
 
     if cur.contains("-----BEGIN") {
-        for rx in [&pats.pem_block, &pats.pem_truncated] {
-            cur = replace_regex(rx, cur, |caps| {
-                count += 1;
-                marker_with_lines(&caps[0], keep_lines)
-            });
-        }
+        let diff_mode = keep_lines && cur.lines().any(is_diff_header);
+        cur = replace_regex(&pats.pem_block, cur, |caps| {
+            count += 1;
+            let delimiter = caps.get(1).map_or("", |m| m.as_str());
+            let block = &caps[0][..caps[0].len() - delimiter.len()];
+            let mut marker = marker_with_lines(block, keep_lines, diff_mode);
+            marker.push_str(delimiter);
+            marker
+        });
     }
     if cur.contains("://") {
         cur = replace_regex_lazy(&pats.url_credentials, cur, |caps| {
@@ -837,7 +934,7 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         for rx in &pats.direct_tokens {
             cur = replace_regex(rx, cur, |caps| {
                 count += 1;
-                marker_with_lines(&caps[0], keep_lines)
+                marker_with_lines(&caps[0], keep_lines, false)
             });
         }
         cur = replace_regex_lazy(&pats.bearer, cur, |caps| {
@@ -849,7 +946,7 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
                 return None;
             }
             count += 1;
-            Some(marker_with_lines(&caps[0], keep_lines))
+            Some(marker_with_lines(&caps[0], keep_lines, false))
         });
     }
     if pats.auth_prefilter.is_match(&cur) {
@@ -1015,31 +1112,10 @@ pub fn redact_line_texts<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
     }
 }
 
-/// Re-redacts a match line using up to `context` preceding file lines, so values that belong to
-/// a multi-line secret (YAML block scalars, list items) are caught. Returns the replacement text
-/// only when the context-aware pass changes the line.
-pub fn redact_line_in_context<S: AsRef<str>>(
-    lines: &[S],
-    line_no: usize,
-    context: usize,
-) -> Option<String> {
-    if line_no == 0 || line_no > lines.len() {
-        return None;
-    }
-    let start = line_no.saturating_sub(context + 1);
-    let mut window = String::new();
-    for (i, line) in lines[start..line_no].iter().enumerate() {
-        if i > 0 {
-            window.push('\n');
-        }
-        window.push_str(line.as_ref());
-    }
-    let (redacted, count) = redact_secrets_keep_lines_cow(&window);
-    if count == 0 {
-        return None;
-    }
-    let last = redacted.rsplit('\n').next()?;
-    (last != lines[line_no - 1].as_ref()).then(|| last.to_string())
+/// Matches an arbitrary regex using `olem-proto`'s `regex` dependency so downstream crates
+/// like `olem-host` do not need a direct `regex` dependency for rare user-supplied patterns.
+pub fn regex_is_match(pattern: &str, text: &str) -> Result<bool, regex::Error> {
+    Ok(Regex::new(pattern)?.is_match(text))
 }
 
 #[cfg(test)]
@@ -1151,5 +1227,208 @@ headers.Authorization = f"Bearer {token}";"#;
         );
         assert_eq!(n, 0);
         assert_eq!(out, input);
+    }
+
+    #[test]
+    fn pem_block_does_not_wipe_source_code_between_literal_markers() {
+        let input = "const BEGIN = \"-----BEGIN PRIVATE KEY-----\";\n\
+                     fn important_business_logic() { return 42; }\n\
+                     const END = \"-----END PRIVATE KEY-----\";\n";
+        for redact in [redact_secrets, redact_secrets_keep_lines] {
+            let (out, _) = redact(input);
+            assert!(out.contains("fn important_business_logic()"), "{out}");
+        }
+    }
+
+    #[test]
+    fn pem_diff_keeps_neighboring_lines_and_hunk_prefixes() {
+        let input = "@@ -1,6 +1,6 @@\n before\n -----BEGIN PRIVATE KEY-----\n-RemovedData1234==\n+AddedData56789==\n SharedDataabcd==\n -----END PRIVATE KEY-----\n after\n";
+        let (compact, count) = redact_secrets(input);
+        assert_eq!(count, 1);
+        assert_eq!(
+            compact,
+            format!("@@ -1,6 +1,6 @@\n before\n {REDACTED_MARKER}\n after\n")
+        );
+        let (numbered, count) = redact_secrets_keep_lines(input);
+        assert_eq!(count, 1);
+        assert_eq!(
+            numbered,
+            format!(
+                "@@ -1,6 +1,6 @@\n before\n {0}\n-{0}\n+{0}\n {0}\n {0}\n after\n",
+                REDACTED_MARKER
+            )
+        );
+    }
+
+    #[test]
+    fn escaped_pem_keeps_other_json_fields() {
+        for newline in [r"\n", r"\r\n"] {
+            for end in ["-----END RSA PRIVATE KEY-----", ""] {
+                let body = [
+                    "-----BEGIN RSA PRIVATE KEY-----",
+                    "Proc-Type: 4,ENCRYPTED",
+                    "DEK-Info: AES-128-CBC,01234567",
+                    "",
+                    "ExampleData123==",
+                    end,
+                ]
+                .join(newline);
+                let input = format!(r#"{{"blob":"{body}","port":8080}}"#);
+                for redact in [redact_secrets, redact_secrets_keep_lines] {
+                    let (safe, count) = redact(&input);
+                    assert_eq!(count, 1, "{safe}");
+                    let json: serde_json::Value = serde_json::from_str(&safe).unwrap();
+                    assert_eq!(json["port"], 8080);
+                    assert_eq!(json["blob"].as_str().unwrap().trim_end(), REDACTED_MARKER);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_pem_in_diff_stops_before_source() {
+        for prefix in ["-", "+", " ", ""] {
+            let input = format!(
+                "{prefix}-----BEGIN PRIVATE KEY-----\r\n{prefix}  ExampleData123==\r\n{prefix}unrelated_function();\r\n"
+            );
+            for redact in [redact_secrets, redact_secrets_keep_lines] {
+                let (safe, count) = redact(&input);
+                assert_eq!(count, 1);
+                assert!(!safe.contains("ExampleData"), "{safe}");
+                assert!(
+                    safe.ends_with(&format!("\r\n{prefix}unrelated_function();\r\n")),
+                    "{safe}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_encrypted_pem_key_redacts_body() {
+        let input = "-----BEGIN RSA PRIVATE KEY-----\n\
+                     Proc-Type: 4,ENCRYPTED\n\
+                     DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\
+                     \n\
+                     MIIEowIBAAKCAQEAv1234567890ABCDEF1234567890ABCDEF";
+        let (out, _) = redact_secrets(input);
+        assert!(!out.contains("MIIEowIBAAKCAQEA"), "{out}");
+    }
+
+    #[test]
+    fn url_credentials_redacts_jwt_longer_than_128_chars() {
+        let token = "eyJhbGciOiJSUzI1NiJ9.".repeat(10);
+        let input = format!("https://oauth2:{token}@git.example.com/org/repo.git");
+        let (out, n) = redact_secrets(&input);
+        assert!(n >= 1);
+        assert!(!out.contains("eyJhbGciOiJSUzI1NiJ9"), "{out}");
+    }
+
+    #[test]
+    fn log_tail_masks_late_assignments_and_split_keys_until_newline() {
+        let padding = "例".repeat(200);
+        for chunks in [
+            vec![format!("{padding} password=example{padding}")],
+            vec![format!("{padding} password=\"example{padding}")],
+            vec![padding.clone(), " password=example".to_owned()],
+            vec![
+                format!("{padding} my_api_"),
+                "key".to_owned(),
+                "=".to_owned(),
+            ],
+            vec![format!("{padding} my_api_key=ab")],
+        ] {
+            let mut ctx = LogTailContext::default();
+            for chunk in chunks {
+                ctx.observe_evicted_bytes(chunk.as_bytes());
+            }
+            assert_eq!(
+                redact_tail_with_context(&ctx, "retained123\nvisible\n"),
+                format!("{REDACTED_MARKER}\nvisible\n")
+            );
+            ctx.observe_evicted_bytes(b"discarded\n");
+            assert_eq!(redact_tail_with_context(&ctx, "visible"), "visible");
+        }
+    }
+
+    #[test]
+    fn log_tail_uses_only_the_rolling_overlap_at_the_retained_boundary() {
+        let mut ctx = LogTailContext::default();
+        let prefix = format!("{} passw", "例".repeat(200));
+        ctx.observe_evicted_bytes(prefix.as_bytes());
+        assert!(ctx.partial_line.len() <= 256 && prefix.ends_with(&ctx.partial_line));
+        assert_eq!(
+            redact_tail_with_context(&ctx, "ord=retained123\nvisible\n"),
+            format!("ord={REDACTED_MARKER}\nvisible\n")
+        );
+        assert_eq!(
+            redact_tail_with_context(&ctx, "ord instructions\nvisible\n"),
+            "ord instructions\nvisible\n"
+        );
+    }
+
+    #[test]
+    fn log_tail_keeps_pem_context_across_removed_diff_lines() {
+        let mut ctx = LogTailContext::default();
+        for line in [
+            "@@ -1,4 +1,0 @@\n",
+            "------BEGIN PRIVATE KEY-----",
+            "\n",
+            "-DiscardedData123\n",
+        ] {
+            ctx.observe_evicted_bytes(line.as_bytes());
+        }
+        let safe = redact_tail_with_context(
+            &ctx,
+            "-RetainedData123\n------END PRIVATE KEY-----\n after\n",
+        );
+        assert_eq!(safe, format!("-{0}\n-{0}\n after\n", REDACTED_MARKER));
+    }
+    #[test]
+    fn log_tail_keeps_bearer_and_yaml_state_across_hidden_fragment_boundaries() {
+        let mut bearer = LogTailContext::default();
+        bearer.observe_evicted_bytes(b"Authorization: Bearer");
+        bearer.observe_evicted_bytes(b"\n");
+        let token = "token".to_owned() + &"1234567890".repeat(3);
+        let safe = redact_tail_with_context(&bearer, &format!("{token}\nvisible\n"));
+        assert!(!safe.contains(&token), "{safe}");
+        assert!(safe.contains("visible"), "{safe}");
+
+        let mut yaml = LogTailContext::default();
+        yaml.observe_evicted_bytes(b"password: ");
+        yaml.observe_evicted_bytes(b"|\n");
+        let safe = redact_tail_with_context(&yaml, "  list-value\nvisible\n");
+        assert!(!safe.contains("list-value"), "{safe}");
+        assert!(safe.contains("visible"), "{safe}");
+
+        let mut ansi = LogTailContext::default();
+        ansi.observe_evicted_bytes(b"Authorization: Bearer\x1b[0m");
+        ansi.observe_evicted_bytes(b"\n");
+        let ansi_token = "token456789012345678901234";
+        let safe = redact_tail_with_context(&ansi, &format!("{ansi_token}\nvisible\n"));
+        assert!(!safe.contains(ansi_token), "{safe}");
+    }
+
+    #[test]
+    fn log_tail_replays_pem_yaml_and_bearer_hidden_boundaries() {
+        let mut pem = LogTailContext::default();
+        pem.observe_evicted_bytes(b"-----BEGIN RSA PRIVATE KEY-----");
+        let pem_tail =
+            "MIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nvisible pem log\n";
+        let pem_safe = redact_tail_with_context(&pem, pem_tail);
+        assert!(!pem_safe.contains("MIIEowIBAAKCAQEA"), "{pem_safe}");
+        assert!(!pem_safe.contains("PRIVATE KEY"), "{pem_safe}");
+        assert!(pem_safe.contains("visible pem log"), "{pem_safe}");
+
+        let mut yaml = LogTailContext::default();
+        yaml.observe_evicted_bytes(b"password: ");
+        yaml.observe_evicted_bytes(b"|\n");
+        let yaml_safe = redact_tail_with_context(&yaml, "  hidden yaml value\nnormal yaml log\n");
+        assert!(!yaml_safe.contains("hidden yaml value"), "{yaml_safe}");
+        assert!(yaml_safe.contains("normal yaml log"), "{yaml_safe}");
+
+        let mut bearer = LogTailContext::default();
+        bearer.observe_evicted_bytes(b"Authorization: Bearer");
+        let bearer_safe = redact_tail_with_context(&bearer, "\nnext normal log line\n");
+        assert_eq!(bearer_safe, format!("{REDACTED_MARKER}\nnext normal log line\n"));
     }
 }

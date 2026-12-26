@@ -88,6 +88,7 @@ pub use proc_exec::{
     run_command_bounded_sync_with_stdin, spawn_detached_daemon, split_posix_shell_words,
 };
 pub use protocol::*;
+pub use redact::regex_is_match;
 pub use sensitive::is_sensitive_path;
 pub use subrepo::{
     ContainerTopology, DiscoveredSubrepo, detect_manifest_toolchain, discover_container_topology,

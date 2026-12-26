@@ -2208,7 +2208,6 @@ dependencies = [
  "anyhow",
  "olem-proto",
  "olem-store",
- "regex",
 ]
 
 [[package]]
@@ -2261,7 +2260,6 @@ dependencies = [
  "olem-store",
  "olem-verify",
  "rayon",
- "regex",
  "rquickjs",
  "serde",
  "serde_json",
