@@ -440,15 +440,22 @@ impl ProcessTreeGuard {
         }
     }
 
-    /// Waits up to `timeout` for the attached Windows process handle to exit after termination
-    /// so file handles inside temporary snapshots/worktrees are released before cleanup.
+    /// Waits up to `timeout` for the attached process tree to exit after termination so file
+    /// handles inside temporary snapshots/worktrees are released before cleanup.
     pub fn wait_terminated(&self, timeout: Duration) {
         #[cfg(windows)]
-        if self.proc_handle != 0 {
+        if self.job_handle != 0 || self.proc_handle != 0 {
             use windows_sys::Win32::System::Threading::WaitForSingleObject;
             let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+            // A job object becomes signaled only after every process in the job exits. Waiting on
+            // the leader alone leaves inherited stdout/stderr pipe handles open in descendants.
+            let handle = if self.job_handle != 0 {
+                self.job_handle
+            } else {
+                self.proc_handle
+            };
             unsafe {
-                let _ = WaitForSingleObject(self.proc_handle as _, ms);
+                let _ = WaitForSingleObject(handle as _, ms);
             }
         }
         #[cfg(not(windows))]
@@ -884,7 +891,18 @@ pub fn run_bounded(
             .with_context(|| format!("failed to reap {program} after timeout"))?;
     }
     if !drained {
-        let grace = Duration::from_millis(if timed_out { 100 } else { 50 });
+        // Give a normal Windows process tree enough time for the job to signal and close inherited
+        // pipe handles under concurrent CI load. Timeout cleanup remains shorter and bounded.
+        let grace = Duration::from_millis(if timed_out {
+            100
+        } else if cfg!(windows) {
+            250
+        } else {
+            50
+        });
+        // TerminateJobObject is asynchronous. Wait for the whole job before the final pipe drain,
+        // otherwise an exited leader can leave descendants holding stdout/stderr open.
+        tree_guard.wait_terminated(grace);
         drained = drain(Instant::now() + grace);
     }
     if let Some(exit) = status {
