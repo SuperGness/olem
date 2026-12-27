@@ -95,6 +95,11 @@ export async function startServer(directory, options, dispatch = createManager(d
   if (!/^[\da-f]{32}$/.test(options.pageId)) throw new Error('Olem 页面尚未配对。');
   const asset = port => join(pageDir, `.olem-${options.pageId}-${port}.js`);
   const key = Buffer.from(randomBytes(32).toString('hex'));
+  const assetCache = new Map();
+  const loadAsset = file => {
+    if (!assetCache.has(file)) assetCache.set(file, readFile(new URL(`../ui/${file}`, import.meta.url)));
+    return assetCache.get(file);
+  };
   let host;
   const server = createServer(async (req, res) => {
     const reply = (code, data, mime = 'application/json') => {
@@ -119,7 +124,7 @@ export async function startServer(directory, options, dispatch = createManager(d
         // WebKit 的沙箱页面需要完整来源。Magpie Web 代理会将 self 扩展成代理路径。
         const self = `'self' http://${host}`;
         res.setHeader('Content-Security-Policy', `default-src 'none'; script-src ${self}; style-src ${self}; img-src ${self}; connect-src ${self}; base-uri 'none'; form-action 'none'`);
-        return reply(200, await readFile(new URL(`../ui/${file}`, import.meta.url)), type);
+        return reply(200, await loadAsset(file), type);
       }
       if (!path.startsWith('/api/')) return reply(404, { error: '页面不存在。' });
       // Magpie 的 sandbox="allow-scripts" 框架使用不透明来源，不能把 Origin 当作身份凭证。

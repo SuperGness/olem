@@ -60,10 +60,17 @@ export async function planMigration(directory, { host, rule, rewrite }, magpie) 
 }
 
 export function checkSetup(report, host, dryRun = true) {
-  const one = report.reports?.[0];
-  if (report.dry_run !== dryRun || report.scope !== 'global' || report.reports?.length !== 1 || one.host !== host ||
-      !Array.isArray(one.actions) || report.conflict_actions?.length ||
-      one.actions.some(a => typeof a.action !== 'string' || typeof a.path !== 'string' || !isAbsolute(a.path) || a.applied !== !dryRun)) {
+  const valid = report && typeof report === 'object' && !Array.isArray(report) &&
+    report.dry_run === dryRun && report.scope === 'global' && Array.isArray(report.reports) &&
+    report.reports.length === 1 && report.reports[0] && typeof report.reports[0] === 'object';
+  const one = valid ? report.reports[0] : undefined;
+  if (!valid || one.host !== host || !Array.isArray(one.actions) ||
+      (report.conflict_actions !== undefined && !Array.isArray(report.conflict_actions)) || report.conflict_actions?.length ||
+      one.actions.some(a => !a || typeof a !== 'object' || typeof a.action !== 'string' ||
+        typeof a.path !== 'string' || !isAbsolute(a.path) || a.applied !== !dryRun)) {
+    throw new RequestError(`未收到 ${host} 的有效全局安装${dryRun ? '预览' : '结果'}，请检查 Olem 版本和配置。`, 409);
+  }
+  if (one.warnings !== undefined && (!Array.isArray(one.warnings) || one.warnings.some(w => typeof w !== 'string'))) {
     throw new RequestError(`未收到 ${host} 的有效全局安装${dryRun ? '预览' : '结果'}，请检查 Olem 版本和配置。`, 409);
   }
   if (one.warnings?.some(w => w.includes('Preserved unmanaged Pi extension'))) {

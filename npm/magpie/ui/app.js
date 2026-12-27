@@ -4,8 +4,13 @@ const $ = selector => document.querySelector(selector);
 const view = $('#view');
 const dialog = $('dialog');
 const sheet = $('#sheet');
-const hosts = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', dsh: 'DeepSeek Harness', pi: 'Pi' };
+let hosts = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity', dsh: 'DeepSeek Harness', pi: 'Pi' };
+let hostCapabilities = {
+  claude: { rewrite: true }, codex: { rewrite: false }, agy: { rewrite: false },
+  dsh: { rewrite: false }, pi: { rewrite: true },
+};
 const marks = {
+  unknown: '<circle cx="12" cy="12" r="8"/><path d="M12 8v8m-4-4h8"/>',
   claude: '<path d="M12 2v20M2 12h20M5 5l14 14m0-14L5 19M8 3l8 18M3 8l18 8M16 3 8 21M3 16l18-8"/>',
   codex: '<rect x="2" y="4" width="20" height="16" rx="4"/><path d="m7 9 3 3-3 3m6 0h4"/>',
   agy: '<path d="M2 19C9 19 8 5 12 5s3 14 10 14M8 18l4-7 4 7"/>',
@@ -40,7 +45,7 @@ async function api(route, input = {}) {
     throw new Error(`本地服务返回 HTTP ${response.status}，请从 Magpie 重新打开插件。`);
   }
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error);
+  if (!response.ok) throw new Error(typeof data?.error === 'string' && data.error ? data.error : `本地服务返回 HTTP ${response.status}。`);
   return data;
 }
 
@@ -94,14 +99,14 @@ function drawHosts() {
     else if (info?.workspace_configured) notes.push('项目有独立配置');
     if (info?.conflicts?.length) notes.push(`${info.conflicts.length} 项工具重叠`);
     const state = managed ? badge('资源库', 'warning') : connected ? badge('已接入', 'good') : badge(current.exe ? '未接入' : '待检测');
-    return `<div class="row"><div class="identity"><span class="brand ${id}"><svg viewBox="0 0 24 24" aria-hidden="true">${marks[id]}</svg></span>
+    return `<div class="row"><div class="identity"><span class="brand ${id}"><svg viewBox="0 0 24 24" aria-hidden="true">${marks[id] || marks.unknown}</svg></span>
       <div><b>${label}</b><small>${esc(notes.filter(Boolean).join(' · '))}</small></div></div>${state}
       <button data-host="${id}" class="${legacy() || (connected && !managed) ? '' : 'connect'}" aria-label="${label} ${action}">${action}</button></div>`;
   }).join('');
   let info = '';
   if (!current.exe) info = '<p class="warning">未找到 Olem。选择宿主后可从 npm 下载官方 CLI 并预览安装，确认后才会写入宿主配置。</p>';
   if (legacy()) info = '<p class="warning">此版本尚不支持完整的宿主规则管理。请先检查更新，或在 Magpie 插件选项中指定新版 Olem 的绝对路径。</p>';
-  view.innerHTML = `${info}<div class="heading"><div><h2>编程助手</h2><p>由 Olem 安装 MCP 和宿主钩子，各会话独立连接。</p></div><span class="muted">全局接入 ${count} / 5</span></div>
+  view.innerHTML = `${info}<div class="heading"><div><h2>编程助手</h2><p>由 Olem 安装 MCP 和宿主钩子，各会话独立连接。</p></div><span class="muted">全局接入 ${count} / ${Object.keys(hosts).length}</span></div>
     <section class="host-list">${rows}</section>
     <p class="hint">这里的变更对当前用户的所有项目生效。已配置的项目级规则保持不变。</p>`;
 }
@@ -270,6 +275,14 @@ async function refresh(root = current?.root, filtering = false) {
     const next = await api('status', { root });
     if (ticket !== statusRequest) return;
     if (!current && !next.exe) tab = 'hosts';
+    if (next.hosts !== undefined) {
+      const ids = new Set(Array.isArray(next.hosts) ? next.hosts.map(host => host?.id) : []);
+      if (!Array.isArray(next.hosts) || !next.hosts.length || ids.size !== next.hosts.length || next.hosts.some(host => !host || typeof host.id !== 'string' || !host.id || typeof host.name !== 'string' || typeof host.rewrite !== 'boolean')) {
+        throw new Error('Olem 返回的宿主能力目录格式无效，请刷新插件。');
+      }
+      hosts = Object.fromEntries(next.hosts.map(host => [host.id, host.name]));
+      hostCapabilities = Object.fromEntries(next.hosts.map(host => [host.id, { rewrite: host.rewrite }]));
+    }
     const { doctor, library } = next;
     const overview = doctor?.overview;
     const roots = overview?.projects.map(p => p.root);
@@ -376,7 +389,7 @@ function configure(id, previous) {
   if (connected && !saved) rules.unshift(['', '沿用原有规则']);
   const rewrites = [['false', '关闭命令改写'], ['true', '改写独立的测试和检查命令']];
   if (connected && !saved) rewrites.unshift(['', '沿用原有设置']);
-  const supportsRewrite = ['claude', 'pi'].includes(id);
+  const supportsRewrite = hostCapabilities[id]?.rewrite === true;
   const notes = [];
   if (!current.exe) notes.push('将使用 Magpie 自带的 Bun 从 npm 下载 @olemer/cli，确认后再安装到本机并配置宿主。');
   if (info && !info.detected) notes.push('未检测到宿主。仍可提前创建全局配置。');

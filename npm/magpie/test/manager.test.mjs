@@ -15,7 +15,7 @@ async function fixture(t, overrides = {}) {
     doctor: async () => ({ hosts: [] }),
     async change(exe, args, root, dryRun) {
       calls.push({ exe, args: [...args], root, dryRun });
-      return { dry_run: dryRun, scope: 'global', reports: [{ host: args[2], actions: [{ path: 'settings.json', applied: !dryRun }] }] };
+      return { dry_run: dryRun, scope: 'global', reports: [{ host: args[2], actions: [{ path: '/tmp/settings.json', action: 'configure', applied: !dryRun }] }] };
     },
     ...overrides,
   };
@@ -58,7 +58,7 @@ test('legacy previews display Full and confirmation still checks the original mo
   const { run } = await fixture(t, {
     async change(exe, args, root, dryRun) {
       assert.ok(dryRun);
-      return { dry_run: true, scope: 'global', reports: [{ host: 'claude', mode, actions: [{ path: 'settings.json' }] }] };
+      return { dry_run: true, scope: 'global', reports: [{ host: 'claude', mode, actions: [{ path: '/tmp/settings.json', action: 'configure', applied: false }] }] };
     },
   });
   const plan = await run('preview', { action: 'setup', host: 'claude' });
@@ -77,6 +77,58 @@ test('invalid inputs never reach an executable', async t => {
   await assert.rejects(findBinary('relative-olem'), /绝对路径/);
   await assert.rejects(workspace(process.execPath), /文件夹/);
   assert.deepEqual(calls, []);
+});
+
+test('concurrent status requests share one read-only scan', async t => {
+  let release;
+  const ready = new Promise(resolve => { release = resolve; });
+  let scans = 0;
+  const { run } = await fixture(t, {
+    doctor: async () => {
+      scans++;
+      await ready;
+      return { hosts: [] };
+    },
+  });
+  const first = run('status', {});
+  const second = run('status', {});
+  while (!scans) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(scans, 1);
+  release();
+  const values = await Promise.all([first, second]);
+  assert.equal(scans, 1);
+  assert.strictEqual(values[0], values[1]);
+});
+
+test('malformed installer actions fail at the CLI boundary', async t => {
+  const { run } = await fixture(t, {
+    async change() {
+      return { dry_run: true, scope: 'global', reports: [{ host: 'claude', actions: [null] }] };
+    },
+  });
+  await assert.rejects(run('preview', setup), { status: 409 });
+});
+
+test('a confirmed change invalidates an in-flight status snapshot', async t => {
+  let release;
+  const firstScan = new Promise(resolve => { release = resolve; });
+  let scans = 0;
+  const { run } = await fixture(t, {
+    doctor: async () => {
+      scans++;
+      if (scans === 1) await firstScan;
+      return { hosts: [] };
+    },
+  });
+  const stale = run('status', {});
+  while (scans < 1) await new Promise(resolve => setImmediate(resolve));
+  const plan = await run('preview', setup);
+  await run('confirm', { id: plan.id });
+  const fresh = run('status', {});
+  while (scans < 2) await new Promise(resolve => setImmediate(resolve));
+  release();
+  await Promise.all([stale, fresh]);
+  assert.equal(scans, 2);
 });
 
 test('global queries take project hints from the library, never the browser', async t => {
