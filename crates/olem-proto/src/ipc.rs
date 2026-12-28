@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -17,27 +19,72 @@ const STACK_IPC_FRAME_BYTES: usize = 4096;
 const EAGER_IPC_ALLOC_CAP: usize = 64 * 1024;
 
 #[cfg(unix)]
+fn default_socket_name() -> String {
+    format!(
+        "olem-p{}-{}.sock",
+        crate::DAEMON_PROTOCOL_VERSION,
+        "f".repeat(16)
+    )
+}
+
+#[cfg(unix)]
+fn private_socket_dir_candidate(base: &Path, uid: u32, socket_name: &str) -> Option<PathBuf> {
+    let dir = base.join(format!("olem-ipc-{uid}"));
+    let create = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir);
+    let usable = match create {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(_) => false,
+    };
+    if usable
+        && check_private_socket_dir(&dir).is_ok()
+        && std::os::unix::net::SocketAddr::from_pathname(dir.join(socket_name)).is_ok()
+    {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
 fn short_socket_dir() -> &'static Path {
     static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-        // SAFETY: geteuid has no preconditions.
-        PathBuf::from(format!("/tmp/olem-ipc-{}", unsafe { libc::geteuid() }))
+        // Keep the endpoint independent from TMPDIR whenever a stable runtime
+        // directory is writable. Fall back to the process temp directory only
+        // for restricted environments such as sandboxes.
+        let uid = unsafe { libc::geteuid() };
+        let socket_name = default_socket_name();
+        let mut candidates = Vec::new();
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty())
+        {
+            candidates.push(PathBuf::from(runtime));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(home).join(".cache"));
+        }
+        if let Some(parent) = std::env::temp_dir().parent() {
+            candidates.push(parent.to_path_buf());
+        }
+        candidates.push(std::env::temp_dir());
+        candidates.push(PathBuf::from("/tmp"));
+        for base in candidates {
+            if let Some(dir) = private_socket_dir_candidate(&base, uid, &socket_name) {
+                return dir;
+            }
+        }
+        std::env::temp_dir().join(format!("olem-ipc-{uid}"))
     });
     &DIR
 }
 
 #[cfg(unix)]
-pub(crate) fn unix_socket_path(tmp: &Path, name: &str) -> PathBuf {
-    let path = tmp.join(name);
-    // Discovery stores an absolute UTF-8 path. Let the platform check the
-    // full byte length, including the filename and terminating NUL.
-    if path.is_absolute()
-        && path.to_str().is_some()
-        && std::os::unix::net::SocketAddr::from_pathname(&path).is_ok()
-    {
-        path
-    } else {
-        short_socket_dir().join(name)
-    }
+pub(crate) fn unix_socket_path(_tmp: &Path, name: &str) -> PathBuf {
+    // New daemon endpoints always live in the per-user private directory. The
+    // Published shared-temp paths are retained as legacy candidates.
+    short_socket_dir().join(name)
 }
 
 #[cfg(unix)]
@@ -352,7 +399,7 @@ pub struct IpcListener {
     #[cfg(windows)]
     current: tokio::net::windows::named_pipe::NamedPipeServer,
     #[cfg(windows)]
-    standby: tokio::net::windows::named_pipe::NamedPipeServer,
+    standby: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
 }
 
 #[cfg(unix)]
@@ -427,6 +474,35 @@ impl IpcListener {
                     endpoint.display()
                 )
             })?;
+            // Unix socket creation honors the process umask. Enforce owner-only access
+            // so a permissive umask cannot expose mutating daemon APIs.
+            let finalize = (|| -> Result<()> {
+                let metadata = endpoint.symlink_metadata().with_context(|| {
+                    format!(
+                        "failed to inspect Olem daemon socket {}",
+                        endpoint.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    metadata.file_type().is_socket(),
+                    "Olem daemon socket {} was replaced while binding",
+                    endpoint.display()
+                );
+                std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| {
+                        format!(
+                            "failed to restrict Olem daemon socket {}",
+                            endpoint.display()
+                        )
+                    })?;
+                Ok(())
+            })();
+            if let Err(err) = finalize {
+                if is_socket(endpoint) {
+                    let _ = std::fs::remove_file(endpoint);
+                }
+                return Err(err);
+            }
             Ok(Self {
                 inner,
                 _socket_lock: socket_lock,
@@ -452,7 +528,7 @@ impl IpcListener {
             Ok(Self {
                 pipe_name,
                 current,
-                standby,
+                standby: Some(standby),
             })
         }
     }
@@ -467,11 +543,21 @@ impl IpcListener {
         {
             use tokio::net::windows::named_pipe::ServerOptions;
             self.current.connect().await?;
-            let fresh_standby = ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.pipe_name)?;
-            let next_current = std::mem::replace(&mut self.standby, fresh_standby);
+            // Swap standby into current before creating the replacement so a transient
+            // CreateNamedPipe error never leaves an already-connected pipe in `self.current`.
+            let next_current = match self.standby.take() {
+                Some(pipe) => pipe,
+                None => ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&self.pipe_name)?,
+            };
             let connected = std::mem::replace(&mut self.current, next_current);
+            if let Ok(fresh_standby) = ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&self.pipe_name)
+            {
+                self.standby = Some(fresh_standby);
+            }
             Ok(IpcStream::NamedPipeServer(connected))
         }
     }
@@ -905,20 +991,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn socket_paths_use_the_platform_byte_limit_and_preserve_the_filename() {
+    fn socket_paths_use_private_directory_and_preserve_the_filename() {
         use std::os::unix::net::SocketAddr;
         let name = "olem-p4-0123456789abcdef.sock";
         let mut dir = PathBuf::from("/tmp/临时");
+        let private = short_socket_dir().join(name);
+        assert_eq!(unix_socket_path(&dir, name), private);
         while SocketAddr::from_pathname(dir.join(name)).is_ok() {
-            assert_eq!(unix_socket_path(&dir, name), dir.join(name));
             dir.as_mut_os_string().push("x");
         }
         let too_long = dir.join(name);
         assert!(too_long.to_str().unwrap().chars().count() < too_long.as_os_str().len());
-        let short = unix_socket_path(&dir, name);
-        assert_eq!(short, short_socket_dir().join(name));
-        assert!(SocketAddr::from_pathname(&short).is_ok());
-        assert_eq!(unix_socket_path(&dir.join("longer"), name), short);
+        assert_eq!(unix_socket_path(&dir, name), private);
+        assert!(SocketAddr::from_pathname(&private).is_ok());
+        assert_eq!(unix_socket_path(&dir.join("longer"), name), private);
         let error = IpcListener::prepare_endpoint(&too_long)
             .unwrap_err()
             .to_string();
@@ -926,6 +1012,27 @@ mod tests {
             error.contains("Unix socket") && error.contains("bytes") && error.contains("--socket"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_socket_directory_skips_overlong_endpoint_candidates() {
+        use std::os::unix::net::SocketAddr;
+
+        let root = crate::TempDirGuard::new("ipc-path-length").unwrap();
+        let long_base = root.path().join("x".repeat(90));
+        let short_base = std::env::temp_dir()
+            .parent()
+            .unwrap()
+            .join(crate::next_unique_id(""));
+        let uid = unsafe { libc::geteuid() };
+        let name = "olem.sock";
+
+        assert!(private_socket_dir_candidate(&long_base, uid, name).is_none());
+        let selected = private_socket_dir_candidate(&short_base, uid, name).unwrap();
+        assert_eq!(selected, short_base.join(format!("olem-ipc-{uid}")));
+        assert!(SocketAddr::from_pathname(selected.join(name)).is_ok());
+        std::fs::remove_dir_all(&short_base).unwrap();
     }
 
     #[cfg(unix)]
@@ -964,6 +1071,18 @@ mod tests {
             "unrelated lock"
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bound_socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::TempDirGuard::new("ipc-mode").unwrap();
+        let path = dir.path().join("custom.sock");
+        let listener = IpcListener::bind(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket mode must stay owner-only");
+        drop(listener);
+    }
+
     use std::future::Future;
     use std::task::Waker;
 

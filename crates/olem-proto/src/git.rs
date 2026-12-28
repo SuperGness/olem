@@ -267,7 +267,10 @@ pub fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
 
 /// Publish a complete, user-private file in one rename. A failed write leaves the old file intact.
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let tmp = dir.join(crate::next_unique_id(".olem-tmp"));
     let mut file = create_private_file(&tmp)?;
@@ -956,15 +959,26 @@ impl RepoIdentity {
     }
 
     pub fn default_ipc_endpoint(&self) -> PathBuf {
-        self.ipc_endpoint_for_protocol(crate::DAEMON_PROTOCOL_VERSION)
+        let name = format!("olem-p{}-{}", crate::DAEMON_PROTOCOL_VERSION, &self.repo_id[..16]);
+        #[cfg(unix)]
+        {
+            // New endpoints use the owner-only runtime directory. The path-length fallback
+            // is stable across clients that set different TMPDIR values.
+            crate::ipc::unix_socket_path(&std::env::temp_dir(), &format!("{name}.sock"))
+        }
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!(r"\\.\pipe\{name}"))
+        }
     }
 
-    /// Versioned endpoints have been used since protocol 3.
+    /// Published versioned endpoints remain in the shared temp directory so
+    /// clients can probe daemons started before the private-directory migration.
     pub fn ipc_endpoint_for_protocol(&self, protocol: u32) -> PathBuf {
         let name = format!("olem-p{protocol}-{}", &self.repo_id[..16]);
         #[cfg(unix)]
         {
-            crate::ipc::unix_socket_path(&std::env::temp_dir(), &format!("{name}.sock"))
+            std::env::temp_dir().join(format!("{name}.sock"))
         }
         #[cfg(windows)]
         {
@@ -1080,7 +1094,9 @@ impl RepoIdentity {
 }
 
 fn open_lock_file(path: &Path) -> Result<File> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create lock dir {}", parent.display()))?;
     }
@@ -1504,8 +1520,14 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid_i32 <= 0 {
+            return false;
+        }
         // SAFETY: signal 0 only checks process existence/permission without delivering a signal.
-        let rc = unsafe { libc::kill(pid as i32, 0) };
+        let rc = unsafe { libc::kill(pid_i32, 0) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
     #[cfg(windows)]
@@ -1537,13 +1559,19 @@ pub fn is_pid_alive(pid: u32) -> bool {
 /// Sends a termination signal (`SIGTERM` on Unix, `TerminateProcess` on Windows)
 /// to a verified non-self local PID.
 pub fn terminate_pid_gracefully(pid: u32) -> bool {
-    if pid == 0 || pid == std::process::id() {
+    if pid <= 1 || pid == std::process::id() {
         return false;
     }
     #[cfg(unix)]
     {
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid_i32 <= 1 {
+            return false;
+        }
         // SAFETY: caller verified `pid` identity via repo-scoped handshake/discovery and non-self check.
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
+        unsafe { libc::kill(pid_i32, libc::SIGTERM) == 0 }
     }
     #[cfg(windows)]
     {
@@ -2425,5 +2453,18 @@ mod tests {
         let dir_b = repo_b.ensure_olem_data_dir_in_place().unwrap();
         assert_eq!(repo_b.common_dir, state_b);
         assert_eq!(dir_b, state_b.join("olem"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_validation_rejects_negative_cast_and_special_pids() {
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        assert!(!is_pid_alive((i32::MAX as u32) + 1));
+        assert!(!terminate_pid_gracefully(0));
+        assert!(!terminate_pid_gracefully(1));
+        assert!(!terminate_pid_gracefully(u32::MAX));
+        assert!(!terminate_pid_gracefully(0x8000_0000));
+        assert!(!terminate_pid_gracefully(std::process::id()));
     }
 }

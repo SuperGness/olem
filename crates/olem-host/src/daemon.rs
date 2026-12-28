@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
 
 use crate::engine::{
     DEFAULT_SESSION_ID, OlemEngine, PendingExploreCommit, VerifyStartOutcome,
@@ -30,6 +30,11 @@ const DEFAULT_META_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_PING_TIMEOUT_SECS: u64 = 3;
 const ORPHAN_SESSION_TTL_SECS: u64 = 1800;
 const MAX_DAEMON_CONNECTIONS: usize = 256;
+// Limit simultaneous frame materialization so many slow clients cannot multiply the byte cap.
+const MAX_CONCURRENT_FRAME_READS: usize = 8;
+const FRAME_BUDGET_GRANULARITY: usize = 64 * 1024;
+const GLOBAL_FRAME_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+const GLOBAL_FRAME_BUDGET_PERMITS: usize = GLOBAL_FRAME_BUDGET_BYTES / FRAME_BUDGET_GRANULARITY;
 const MAX_CONCURRENT_REJECTORS: usize = 128;
 const MAX_HEAVY_REQUESTS: usize = 48;
 const MAX_CODE_MODE_REQUESTS: usize = 16;
@@ -47,27 +52,109 @@ const LEGACY_RETIRE_WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
 const LEGACY_SIGTERM_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const LEGACY_MAX_LINE_BYTES: usize = 64 * 1024;
 const DAEMON_START_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+// Keep the daemon-side override bounded even when a custom client uses larger frames.
+const MAX_DAEMON_FRAME_BYTES: usize = 64 * 1024 * 1024;
+static QUEUE_TIMEOUT_WARNED: AtomicBool = AtomicBool::new(false);
+static FRAME_BYTES_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn is_daemon_busy_message(message: &str) -> bool {
     message.starts_with("daemon busy:")
 }
 
+fn parse_request_queue_timeout(raw: Option<&str>) -> Result<Duration, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_REQUEST_QUEUE_TIMEOUT);
+    };
+    let millis = raw
+        .parse::<u64>()
+        .map_err(|_| "must be an unsigned integer number of milliseconds".to_string())?;
+    if millis == 0 {
+        return Err("must be greater than zero milliseconds".to_string());
+    }
+    Ok(Duration::from_millis(millis))
+}
+
+fn parse_max_request_frame_bytes(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw else {
+        return Ok(MAX_IPC_REQUEST_BYTES);
+    };
+    let bytes = raw
+        .parse::<usize>()
+        .map_err(|_| "must be an unsigned integer number of bytes".to_string())?;
+    if bytes == 0 {
+        return Err("must be greater than zero bytes".to_string());
+    }
+    if bytes > MAX_DAEMON_FRAME_BYTES {
+        return Err(format!(
+            "must be no greater than {MAX_DAEMON_FRAME_BYTES} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn daemon_env_value(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("must contain valid UTF-8 text".to_string()),
+    }
+}
+
+fn warn_invalid_daemon_setting_once(
+    name: &'static str,
+    reason: &str,
+    fallback: impl std::fmt::Display,
+) {
+    let warned = match name {
+        "OLEM_DAEMON_QUEUE_TIMEOUT_MS" => &QUEUE_TIMEOUT_WARNED,
+        "OLEM_DAEMON_MAX_FRAME_BYTES" => &FRAME_BYTES_WARNED,
+        _ => return,
+    };
+    if warned
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        log_daemon_event(
+            "warn",
+            "daemon_config_invalid",
+            &format!("setting={name} reason={reason}; using fallback={fallback}"),
+        );
+    }
+}
+
 fn default_request_queue_timeout() -> Duration {
-    std::env::var("OLEM_DAEMON_QUEUE_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map_or(DEFAULT_REQUEST_QUEUE_TIMEOUT, Duration::from_millis)
+    match daemon_env_value("OLEM_DAEMON_QUEUE_TIMEOUT_MS")
+        .and_then(|raw| parse_request_queue_timeout(raw.as_deref()))
+    {
+        Ok(timeout) => timeout,
+        Err(reason) => {
+            warn_invalid_daemon_setting_once(
+                "OLEM_DAEMON_QUEUE_TIMEOUT_MS",
+                &reason,
+                format!("{}ms", DEFAULT_REQUEST_QUEUE_TIMEOUT.as_millis()),
+            );
+            DEFAULT_REQUEST_QUEUE_TIMEOUT
+        }
+    }
 }
 
 fn max_request_frame_bytes() -> usize {
-    std::env::var("OLEM_DAEMON_MAX_FRAME_BYTES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&cap| cap > 0)
-        .unwrap_or(MAX_IPC_REQUEST_BYTES)
+    match daemon_env_value("OLEM_DAEMON_MAX_FRAME_BYTES")
+        .and_then(|raw| parse_max_request_frame_bytes(raw.as_deref()))
+    {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            warn_invalid_daemon_setting_once(
+                "OLEM_DAEMON_MAX_FRAME_BYTES",
+                &reason,
+                format!("{} bytes", MAX_IPC_REQUEST_BYTES),
+            );
+            MAX_IPC_REQUEST_BYTES
+        }
+    }
 }
 
+#[cfg(test)]
 async fn read_request_frame<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -81,6 +168,72 @@ async fn read_request_frame<R: AsyncBufRead + Unpin>(
                 "daemon request frame read timed out",
             )
         })?
+}
+
+async fn read_request_frame_budgeted<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: Duration,
+    budget: Arc<Semaphore>,
+) -> std::io::Result<Option<(Vec<u8>, OwnedSemaphorePermit)>> {
+    tokio::time::timeout(timeout, async {
+        let mut header = [0u8; 4];
+        let mut filled = 0;
+        while filled < header.len() {
+            let n = reader.read(&mut header[filled..]).await?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "stage=ipc_header received={filled} expected=4 error=unexpected EOF"
+                    ),
+                ));
+            }
+            filled += n;
+        }
+        let len = u32::from_le_bytes(header) as usize;
+        let max = max_bytes.min(u32::MAX as usize).min(usize::MAX - 4);
+        if len == 0 || len > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("stage=ipc_header IPC frame length {len} out of bounds (1..={max})"),
+            ));
+        }
+        let units = len.saturating_add(FRAME_BUDGET_GRANULARITY - 1)
+            / FRAME_BUDGET_GRANULARITY;
+        let permit = budget
+            .acquire_many_owned(units as u32)
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "daemon frame budget is closed",
+                )
+            })?;
+        // Match the reservation to the materialized payload and avoid growth
+        // reallocations that can temporarily exceed the byte budget.
+        let mut payload = Vec::with_capacity(len);
+        let received = reader.take(len as u64).read_to_end(&mut payload).await?;
+        if received != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "stage=ipc_payload received={received} expected={len} error=unexpected EOF"
+                ),
+            ));
+        }
+        Ok(Some((payload, permit)))
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "daemon request frame read timed out",
+        )
+    })?
 }
 
 async fn write_response_with_timeout<W: AsyncWrite + Unpin>(
@@ -185,10 +338,53 @@ async fn disconnected(reader: &mut (impl AsyncBufRead + Unpin)) {
     }
 }
 
+async fn acquire_frame_read_permit<'a, R: AsyncBufRead + Unpin>(
+    admission: &'a DaemonAdmission,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    reader: &mut R,
+) -> Result<Option<SemaphorePermit<'a>>> {
+    if *shutdown_rx.borrow() {
+        return Ok(None);
+    }
+
+    // Wait for the first byte before consuming one of the bounded read slots.
+    // Idle clients must not be able to reserve all frame readers.
+    tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(None),
+        result = tokio::time::timeout(REQUEST_FRAME_TIMEOUT, reader.fill_buf()) => {
+            match result {
+                Ok(Ok(buf)) if !buf.is_empty() => {}
+                Ok(Ok(_)) => return Ok(None),
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => anyhow::bail!(
+                    "stage=ipc_read frame header timed out after {}s",
+                    REQUEST_FRAME_TIMEOUT.as_secs()
+                ),
+            }
+        }
+    }
+
+    tokio::select! {
+        _ = shutdown_rx.changed() => Ok(None),
+        result = tokio::time::timeout(REQUEST_FRAME_TIMEOUT, admission.frame_read_permits.acquire()) => {
+            match result {
+                Ok(Ok(permit)) => Ok(Some(permit)),
+                Ok(Err(error)) => Err(error.into()),
+                Err(_) => anyhow::bail!(
+                    "stage=ipc_read frame admission timed out after {}s",
+                    REQUEST_FRAME_TIMEOUT.as_secs()
+                ),
+            }
+        }
+    }
+}
+
 struct DaemonAdmission {
     connection_permits: Arc<Semaphore>,
     callback_connection_permits: Arc<Semaphore>,
     reject_permits: Arc<Semaphore>,
+    frame_read_permits: Semaphore,
+    frame_budget: Arc<Semaphore>,
     heavy_permits: Semaphore,
     code_mode_permits: Semaphore,
     callback_headroom_permits: Semaphore,
@@ -202,6 +398,8 @@ impl DaemonAdmission {
             connection_permits: Arc::new(Semaphore::new(MAX_DAEMON_CONNECTIONS)),
             callback_connection_permits: Arc::new(Semaphore::new(CALLBACK_HEADROOM_REQUESTS)),
             reject_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECTORS)),
+            frame_read_permits: Semaphore::new(MAX_CONCURRENT_FRAME_READS),
+            frame_budget: Arc::new(Semaphore::new(GLOBAL_FRAME_BUDGET_PERMITS)),
             heavy_permits: Semaphore::new(MAX_HEAVY_REQUESTS),
             code_mode_permits: Semaphore::new(MAX_CODE_MODE_REQUESTS),
             callback_headroom_permits: Semaphore::new(CALLBACK_HEADROOM_REQUESTS),
@@ -439,6 +637,9 @@ async fn termination_signal() {
     interrupt.await;
 }
 
+const MAX_DAEMON_SESSIONS: usize = 512;
+const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
 pub struct DaemonServer {
     engine: OlemEngine,
     socket_path: PathBuf,
@@ -446,7 +647,6 @@ pub struct DaemonServer {
     admission: DaemonAdmission,
     shutdown: watch::Sender<bool>,
     last_active: AtomicU64,
-    last_pid_sweep: AtomicU64,
     sessions: Lock<HashMap<String, SessionRecord>>,
 }
 
@@ -459,7 +659,6 @@ impl DaemonServer {
             admission: DaemonAdmission::default_limits(),
             shutdown: watch::Sender::new(false),
             last_active: AtomicU64::new(0),
-            last_pid_sweep: AtomicU64::new(0),
             sessions: Lock::new(HashMap::new()),
         }
     }
@@ -622,9 +821,32 @@ impl DaemonServer {
         }
 
         server.shutdown.send_replace(true);
-        // Existing connections finish their current request. Idle readers observe shutdown.
-        connections.detach_all();
+        drop(listener);
         engine.repo.remove_daemon_discovery_if_pid(self_pid);
+        // Drain in-flight connections before closing SQLite and releasing the leader lock.
+        let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_GRACE;
+        while !connections.is_empty() {
+            match tokio::time::timeout_at(drain_deadline, connections.join_next()).await {
+                Ok(Some(Ok(Ok(())))) => {}
+                Ok(Some(Ok(Err(err)))) => {
+                    log_daemon_event("warn", "daemon_conn_drain_err", &err.to_string());
+                }
+                Ok(Some(Err(err))) => {
+                    log_daemon_event("warn", "daemon_conn_join_err", &err.to_string());
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    log_daemon_event(
+                        "warn",
+                        "daemon_shutdown_drain_timeout",
+                        &format!("aborting {} remaining connection(s)", connections.len()),
+                    );
+                    connections.abort_all();
+                    while connections.join_next().await.is_some() {}
+                    break;
+                }
+            }
+        }
         if let Some(Err(err)) = maintenance.join_next().await {
             log_daemon_event("warn", "daemon_maintenance_failed", &err.to_string());
         }
@@ -639,7 +861,6 @@ impl DaemonServer {
                 engine.repo.worktree_root.display(),
             ),
         );
-        drop(listener);
         Ok(())
     }
 }
@@ -835,30 +1056,6 @@ where
     })
 }
 
-fn refresh_anonymous_session_liveness<F>(
-    sessions: &Lock<HashMap<String, SessionRecord>>,
-    last_pid_sweep: &AtomicU64,
-    now: u64,
-    mut is_alive: F,
-) where
-    F: FnMut(u32) -> bool,
-{
-    let prev = last_pid_sweep.load(Ordering::Relaxed);
-    if now <= prev
-        || last_pid_sweep
-            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
-    let mut g = sessions.lock();
-    for rec in g.values_mut() {
-        if rec.client_pid.is_some_and(&mut is_alive) {
-            rec.last_seen = now;
-        }
-    }
-}
-
 struct Connection<'a> {
     server: &'a DaemonServer,
     reader: BufReader<tokio::io::ReadHalf<IpcStream>>,
@@ -1019,17 +1216,44 @@ impl Connection<'_> {
                 let root = engine.validate_worktree_root(&worktree_root)?;
                 engine.register_session_meta(&session_id, &root);
                 self.session_id = Some(session_id.clone());
-                let mut sessions = sessions.lock();
-                sessions.insert(
-                    session_id,
-                    SessionRecord {
-                        last_seen: now,
-                        client_pid,
-                    },
-                );
-                DaemonResponse::SessionAck {
-                    active_sessions: sessions.len(),
+                let mut evicted = Vec::new();
+                let active_sessions = {
+                    let mut sessions = sessions.lock();
+                    if !sessions.contains_key(&session_id) && sessions.len() >= MAX_DAEMON_SESSIONS
+                    {
+                        sessions.retain(|sid, rec| {
+                            let dead = match rec.client_pid {
+                                Some(pid) => !olem_proto::is_pid_alive(pid),
+                                None => now.saturating_sub(rec.last_seen) >= ORPHAN_SESSION_TTL_SECS,
+                            };
+                            if dead {
+                                evicted.push(sid.clone());
+                            }
+                            !dead
+                        });
+                        if sessions.len() >= MAX_DAEMON_SESSIONS
+                            && let Some(oldest) = sessions
+                                .iter()
+                                .min_by_key(|(_, rec)| rec.last_seen)
+                                .map(|(sid, _)| sid.clone())
+                        {
+                            sessions.remove(&oldest);
+                            evicted.push(oldest);
+                        }
+                    }
+                    sessions.insert(
+                        session_id,
+                        SessionRecord {
+                            last_seen: now,
+                            client_pid,
+                        },
+                    );
+                    sessions.len()
+                };
+                for sid in evicted {
+                    engine.remove_session(&sid);
                 }
+                DaemonResponse::SessionAck { active_sessions }
             }
             DaemonRequest::DetachSession { session_id } => {
                 if self.session_id.as_ref() == Some(&session_id) {
@@ -1192,28 +1416,39 @@ async fn handle_connection(
                 _ => break,
             }
         }
-        let Some(frame) =
-            read_request_frame(&mut connection.reader, frame_cap, REQUEST_FRAME_TIMEOUT).await?
+        let Some(_frame_permit) =
+            acquire_frame_read_permit(
+                &server.admission,
+                &mut shutdown_rx,
+                &mut connection.reader,
+            )
+            .await?
         else {
             break;
         };
+        let Some((frame, _frame_budget)) = tokio::select! (
+            _ = shutdown_rx.changed() => break,
+            res = read_request_frame_budgeted(
+                &mut connection.reader,
+                frame_cap,
+                REQUEST_FRAME_TIMEOUT,
+                Arc::clone(&server.admission.frame_budget),
+            ) => res?,
+        ) else {
+            break;
+        };
+        drop(_frame_permit);
         first_request = false;
         let now = now_epoch_secs();
         server.last_active.store(now, Ordering::Relaxed);
-        if let Some(ref sid) = connection.session_id {
-            if let Some(rec) = server.sessions.lock().get_mut(sid) {
-                rec.last_seen = now;
-            }
-        } else {
-            refresh_anonymous_session_liveness(
-                &server.sessions,
-                &server.last_pid_sweep,
-                now,
-                olem_proto::is_pid_alive,
-            );
+        if let Some(ref sid) = connection.session_id
+            && let Some(rec) = server.sessions.lock().get_mut(sid)
+        {
+            rec.last_seen = now;
         }
         let req_id = next_req_id();
         let req_started = Instant::now();
+        let mut queue_wait_ms: Option<u64> = None;
         let req_io = Arc::new(DiskIoBucket::default());
         let (mut flight_tool, mut flight_op_id) = ("invalid_json", None);
         let mut flight_shape = None;
@@ -1273,6 +1508,7 @@ async fn handle_connection(
                         break;
                     }
                 };
+                queue_wait_ms = u64::try_from(req_started.elapsed().as_millis()).ok();
                 match with_request_disk_io(
                     Arc::clone(&req_io),
                     connection.dispatch(req, now, req_id),
@@ -1348,9 +1584,9 @@ async fn handle_connection(
                 error_code: error_code.clone(),
                 io,
                 pid: Some(std::process::id()),
-                session_id: None,
+                session_id: connection.session_id.clone(),
                 stage: None,
-                queue_wait_ms: None,
+                queue_wait_ms,
                 error_detail: match &response {
                     DaemonResponse::Error { message } => {
                         Some(olem_firewall::redact_secrets(message).0)
@@ -2530,6 +2766,150 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn daemon_limit_environment_parsers_cover_defaults_and_bounds() {
+        assert_eq!(
+            parse_request_queue_timeout(None),
+            Ok(DEFAULT_REQUEST_QUEUE_TIMEOUT)
+        );
+        assert!(parse_request_queue_timeout(Some("invalid")).is_err());
+        assert!(parse_request_queue_timeout(Some("0")).is_err());
+        assert_eq!(
+            parse_request_queue_timeout(Some("250")),
+            Ok(Duration::from_millis(250))
+        );
+        assert!(parse_request_queue_timeout(Some("18446744073709551616")).is_err());
+
+        assert_eq!(
+            parse_max_request_frame_bytes(None),
+            Ok(MAX_IPC_REQUEST_BYTES)
+        );
+        assert!(parse_max_request_frame_bytes(Some("invalid")).is_err());
+        assert!(parse_max_request_frame_bytes(Some("0")).is_err());
+        assert_eq!(parse_max_request_frame_bytes(Some("4096")), Ok(4096));
+        assert!(parse_max_request_frame_bytes(Some("67108865")).is_err());
+        assert!(parse_max_request_frame_bytes(Some("18446744073709551616")).is_err());
+    }
+
+    #[tokio::test]
+    async fn frame_read_admission_limits_materialization() {
+        let admission = DaemonAdmission::default_limits();
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_FRAME_READS);
+        for _ in 0..MAX_CONCURRENT_FRAME_READS {
+            held.push(admission.frame_read_permits.acquire().await.unwrap());
+        }
+        assert_eq!(admission.frame_read_permits.available_permits(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), admission.frame_read_permits.acquire())
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert_eq!(
+            admission.frame_read_permits.available_permits(),
+            MAX_CONCURRENT_FRAME_READS
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_budget_tracks_actual_payload_bytes_and_releases() {
+        let payload = vec![b'x'; FRAME_BUDGET_GRANULARITY * 2 + 1];
+        let mut encoded = (payload.len() as u32).to_le_bytes().to_vec();
+        encoded.extend_from_slice(&payload);
+        let budget = Arc::new(Semaphore::new(GLOBAL_FRAME_BUDGET_PERMITS));
+        let mut reader = BufReader::new(encoded.as_slice());
+        let (frame, permit) = read_request_frame_budgeted(
+            &mut reader,
+            payload.len(),
+            Duration::from_secs(1),
+            Arc::clone(&budget),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame, payload);
+        assert_eq!(frame.capacity(), payload.len());
+        assert_eq!(budget.available_permits(), GLOBAL_FRAME_BUDGET_PERMITS - 3);
+        drop(permit);
+        assert_eq!(budget.available_permits(), GLOBAL_FRAME_BUDGET_PERMITS);
+    }
+
+    #[tokio::test]
+    async fn frame_budget_releases_after_truncated_payload() {
+        let declared = FRAME_BUDGET_GRANULARITY + 1;
+        let mut encoded = (declared as u32).to_le_bytes().to_vec();
+        encoded.push(b'x');
+        let budget = Arc::new(Semaphore::new(GLOBAL_FRAME_BUDGET_PERMITS));
+        let mut reader = BufReader::new(encoded.as_slice());
+        let error = read_request_frame_budgeted(
+            &mut reader,
+            declared,
+            Duration::from_secs(1),
+            Arc::clone(&budget),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(budget.available_permits(), GLOBAL_FRAME_BUDGET_PERMITS);
+    }
+
+    #[tokio::test]
+    async fn frame_read_admission_drops_disconnected_waiters() {
+        let admission = DaemonAdmission::default_limits();
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_FRAME_READS);
+        for _ in 0..MAX_CONCURRENT_FRAME_READS {
+            held.push(admission.frame_read_permits.acquire().await.unwrap());
+        }
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut reader = BufReader::new(tokio::io::empty());
+        let permit = acquire_frame_read_permit(&admission, &mut shutdown_rx, &mut reader)
+            .await
+            .unwrap();
+        assert!(permit.is_none());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn idle_frame_read_waiter_does_not_consume_a_permit() {
+        let admission = DaemonAdmission::default_limits();
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_FRAME_READS - 1);
+        for _ in 0..(MAX_CONCURRENT_FRAME_READS - 1) {
+            held.push(admission.frame_read_permits.acquire().await.unwrap());
+        }
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (_client, server) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(server);
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                acquire_frame_read_permit(&admission, &mut shutdown_rx, &mut reader),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(admission.frame_read_permits.available_permits(), 1);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn frame_read_admission_stops_when_shutdown_is_already_set() {
+        let admission = DaemonAdmission::default_limits();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(true);
+        let (_client, server) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(server);
+        assert!(
+            acquire_frame_read_permit(&admission, &mut shutdown_rx, &mut reader)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            admission.frame_read_permits.available_permits(),
+            MAX_CONCURRENT_FRAME_READS
+        );
+    }
+
+    #[test]
     fn verify_gc_throttles_only_completed_scans_across_daemons() {
         let cache = tempdir().unwrap();
         let root = cache.path();
@@ -2987,42 +3367,6 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_session_pid_liveness_sweep_throttles_to_once_per_second() {
-        let sessions = Lock::new(HashMap::new());
-        for i in 0..8 {
-            sessions.lock().insert(
-                format!("sess-{i}"),
-                SessionRecord {
-                    last_seen: 100,
-                    client_pid: Some(10_000 + i),
-                },
-            );
-        }
-        let last_sweep = AtomicU64::new(0);
-        let probe_calls = std::cell::Cell::new(0usize);
-
-        // 100 anonymous requests within epoch second 200 -> probes each session PID exactly once (8 total).
-        for _ in 0..100 {
-            refresh_anonymous_session_liveness(&sessions, &last_sweep, 200, |_pid| {
-                probe_calls.set(probe_calls.get() + 1);
-                true
-            });
-        }
-        assert_eq!(probe_calls.get(), 8);
-        assert!(sessions.lock().values().all(|r| r.last_seen == 200));
-
-        // Next second (201) -> allows one fresh sweep across the 8 sessions (16 total across 200 requests).
-        for _ in 0..100 {
-            refresh_anonymous_session_liveness(&sessions, &last_sweep, 201, |_pid| {
-                probe_calls.set(probe_calls.get() + 1);
-                true
-            });
-        }
-        assert_eq!(probe_calls.get(), 16);
-        assert!(sessions.lock().values().all(|r| r.last_seen == 201));
-    }
-
-    #[test]
     fn flight_shape_reports_sizes_only() {
         use olem_proto::{
             ExploreQuery, ExploreRequest, ExploreResponse, ExploreResultItem, ImpactRequest,
@@ -3179,5 +3523,93 @@ mod tests {
             format_concise_error(&wrapped),
             "failed to persist worktree index manifest: attempt to write a readonly database"
         );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_inflight_request_before_closing_store() {
+        let dir = tempdir().unwrap();
+        let engine = OlemEngine::open(dir.path()).unwrap();
+        let repo = engine.repo.clone();
+        let store_for_barrier = engine.store.clone();
+        let db_path = engine.store.db_path().to_path_buf();
+        let sock = dir.path().join("drain.sock");
+        let server = DaemonServer::new(engine, sock.clone());
+        let daemon_task = tokio::spawn(server.serve());
+
+        // Wait until daemon is listening and discovery file is published.
+        let mut ready = false;
+        for _ in 0..100 {
+            if repo.daemon_info_path().exists()
+                && DaemonClient::send(&sock, &DaemonRequest::Ping).await.is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "daemon failed to become ready");
+
+        // Hold the single SQLite writer thread with a deterministic barrier so the
+        // client's KvPut is guaranteed in-flight when Shutdown is dispatched.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let barrier = tokio::spawn(async move {
+            store_for_barrier
+                .kv_mutate_immediate("barrier", move |_cur| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(None)
+                })
+                .await
+        });
+        entered_rx.await.unwrap();
+
+        let sock_write = sock.clone();
+        let inflight_put = tokio::spawn(async move {
+            DaemonClient::send(
+                &sock_write,
+                &DaemonRequest::KvPut {
+                    key: "drain_key".into(),
+                    value: "drain_val".into(),
+                },
+            )
+            .await
+        });
+        // Give the KvPut task time to enter dispatch and enqueue behind the barrier.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let shutdown_resp = DaemonClient::send(&sock, &DaemonRequest::Shutdown)
+            .await
+            .unwrap();
+        assert!(matches!(shutdown_resp, DaemonResponse::ShutdownAck));
+
+        // Wait until daemon exits accept loop (discovery removed) and is draining.
+        let mut draining = false;
+        for _ in 0..100 {
+            if !repo.daemon_info_path().exists() {
+                draining = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(draining, "daemon did not begin shutdown");
+        assert!(
+            !daemon_task.is_finished(),
+            "daemon exited before in-flight KvPut drained"
+        );
+
+        // Release barrier and verify both in-flight write and daemon shutdown succeed.
+        release_tx.send(()).unwrap();
+        let _ = barrier.await.unwrap().unwrap();
+        let put_resp = inflight_put.await.unwrap().unwrap();
+        assert!(matches!(put_resp, DaemonResponse::KvOk), "{put_resp:?}");
+        daemon_task.await.unwrap().unwrap();
+
+        let reopened = olem_store::StoreHandle::open(&db_path).unwrap();
+        assert_eq!(
+            reopened.kv_get("drain_key").await.unwrap().as_deref(),
+            Some("drain_val")
+        );
+        reopened.shutdown().await;
     }
 }

@@ -332,7 +332,9 @@ pub fn next_req_id() -> u64 {
 /// Initializes the rotating JSONL flight log file. Must only be called AFTER acquiring `LeaderLock`.
 pub fn init_flight_log_file(path: impl AsRef<Path>) -> std::io::Result<()> {
     let path = path.as_ref().to_path_buf();
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
