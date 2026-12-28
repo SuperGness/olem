@@ -1400,7 +1400,7 @@ impl OlemEngine {
         if folded > t {
             let page_bytes = spill_bytes(&resp.results);
             fit_remaining_sections(resp, budget)?;
-            raw_bytes -= page_bytes - spill_bytes(&resp.results);
+            raw_bytes = raw_bytes.saturating_sub(page_bytes.saturating_sub(spill_bytes(&resp.results)));
             folded = explore_response_text_len(resp, root);
         }
         Ok(Some(BudgetReport {

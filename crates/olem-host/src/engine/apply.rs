@@ -1158,19 +1158,6 @@ impl OlemEngine {
         warning
     }
 
-    #[deprecated(note = "Use begin_op_verify and pass its attempt to record_op_verify_attempt")]
-    pub async fn record_op_verify(
-        &self,
-        op_id: &str,
-        verify_status: VerifyStatus,
-        verify_report: Option<VerifyResponse>,
-        error: Option<String>,
-    ) {
-        let _ = self
-            .record_op_verify_attempt(op_id, None, verify_status, verify_report, error)
-            .await;
-    }
-
     pub async fn get_operation(&self, op_id: &str) -> Result<Option<(bool, ApplyResponse)>> {
         let Some(mut rec) = self.load_latest_op_record(op_id).await? else {
             return Ok(None);
