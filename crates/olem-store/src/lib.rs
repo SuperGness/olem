@@ -67,19 +67,33 @@ type BatchWrite = (
 
 struct CachedConn {
     // Fields drop in declaration order. Finalize every statement before closing SQLite.
+    // Raw `NonNull` prevents moving `CachedConn` from retagging the heap allocation as
+    // unique (`noalias`) while cached `Statement<'static>` entries borrow from it.
     cache: RefCell<VecDeque<(Box<str>, Statement<'static>)>>,
-    conn: Box<Connection>,
+    conn: std::ptr::NonNull<Connection>,
 }
 
 // SAFETY: the connection and its statements move together, under exclusive ownership.
-// CachedConn is not Sync, and the boxed connection has a stable address across moves.
+// CachedConn is not Sync, and the heap-allocated connection has a stable address across moves.
 unsafe impl Send for CachedConn {}
+
+impl Drop for CachedConn {
+    fn drop(&mut self) {
+        self.cache.get_mut().clear();
+        // SAFETY: `self.conn` was created via `Box::into_raw` and all cached statements borrowing
+        // from it were finalized above.
+        unsafe {
+            drop(Box::from_raw(self.conn.as_ptr()));
+        }
+    }
+}
 
 impl CachedConn {
     fn new(conn: Connection) -> Self {
         Self {
             cache: RefCell::new(VecDeque::with_capacity(STMT_CACHE_CAPACITY)),
-            conn: Box::new(conn),
+            conn: std::ptr::NonNull::new(Box::into_raw(Box::new(conn)))
+                .expect("Box::into_raw is non-null"),
         }
     }
 
@@ -90,7 +104,8 @@ impl CachedConn {
             Some(i) => cache.remove(i).unwrap(),
             None => (
                 sql.into(),
-                self.conn
+                // SAFETY: `self.conn` stays alive and un-aliased mutably for the lifetime of `self`.
+                unsafe { self.conn.as_ref() }
                     .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_PERSISTENT)?,
             ),
         };
@@ -105,7 +120,8 @@ impl Deref for CachedConn {
     type Target = Connection;
     #[inline]
     fn deref(&self) -> &Connection {
-        &self.conn
+        // SAFETY: `self.conn` is valid for `&self` until `Drop`.
+        unsafe { self.conn.as_ref() }
     }
 }
 
@@ -930,12 +946,17 @@ impl StoreHandle {
         policy: RetentionPolicy,
         vacuum: bool,
     ) -> Result<StoreRetentionStats> {
-        let res = self
-            .submit_write(0, move |conn| db_maintain_retention(conn, &policy, vacuum))
-            .await?;
-        self.csr_cache.clear();
-        *self.ast_maint_cache.lock() = None;
-        Ok(res)
+        let csr_cache = Arc::clone(&self.csr_cache);
+        let ast_maint_cache = Arc::clone(&self.ast_maint_cache);
+        let metrics = Arc::clone(&self.metrics);
+        self.submit_write(0, move |conn| {
+            let res = db_maintain_retention(conn, &policy, vacuum, Some(&metrics), || {
+                csr_cache.clear();
+                *ast_maint_cache.lock() = None;
+            })?;
+            Ok(res)
+        })
+        .await
     }
 
     pub async fn maintain_retention_default(&self) -> Result<StoreRetentionStats> {
@@ -1242,9 +1263,10 @@ impl StoreHandle {
             + callers.bytes()
             + 256;
         let key = (entry.worktree_id.clone(), entry.lang.clone());
-        let force_overwrite = self.csr_cache.tainted.lock().contains(&key);
+        let csr_cache = Arc::clone(&self.csr_cache);
+        let force_overwrite = csr_cache.tainted.lock().contains(&key);
         let metrics = Arc::clone(&self.metrics);
-        let (entry, written) = self
+        let written = self
             .submit_write(est, move |conn| {
                 let written = with_immediate_tx_metrics(conn, Some(&metrics), |tx| {
                     let written = db_semantic_save_segments(
@@ -1257,6 +1279,10 @@ impl StoreHandle {
                     callers.save(tx, &entry)?;
                     Ok(written)
                 })?;
+                // Publish cache state inside the serialized writer closure so concurrent
+                // async wakeups cannot overwrite a newer commit with a stale graph.
+                csr_cache.tainted.lock().remove(&key);
+                csr_cache.put(entry);
                 if written.bytes_written > 4 * 1024 * 1024
                     && let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
                 {
@@ -1266,12 +1292,10 @@ impl StoreHandle {
                         &error.to_string(),
                     );
                 }
-                Ok((entry, written))
+                Ok(written)
             })
             .await?;
-        self.csr_cache.tainted.lock().remove(&key);
         self.metrics.record_csr_write(written, encode_us);
-        self.csr_cache.put(entry);
         Ok(())
     }
 
@@ -1346,6 +1370,7 @@ impl StoreHandle {
             + pending.callers.bytes()
             + 256;
         let cache = Arc::clone(&self.csr_cache);
+        let cache_for_publish = Arc::clone(&cache);
         let metrics = Arc::clone(&self.metrics);
         let committed = self
             .submit_write(est, move |conn| {
@@ -1372,9 +1397,8 @@ impl StoreHandle {
                         pending = PendingDelta::build(base, &delta)?;
                     }
                     let migrated = pending.base.segments.is_none();
-                    if migrated {
-                        db_remove_legacy_snapshot(tx, &pending.next)?;
-                    }
+                    // Always drop any legacy shadow row so it never goes stale after a delta.
+                    db_remove_legacy_snapshot(tx, &pending.next)?;
                     let now = pending.next.header.updated_at_ms;
                     db_semantic_upsert_manifest(tx, &pending.next, now)?;
                     let plan = &pending.plan;
@@ -1392,15 +1416,20 @@ impl StoreHandle {
                     }
                     Ok(Some(written))
                 })?;
-                Ok(written
-                    .map(|written| (pending.next, pending.previous, written, pending.encode_us)))
+                if let Some(written) = written {
+                    let exports = pending.previous;
+                    let encode_us = pending.encode_us;
+                    cache_for_publish.put(pending.next);
+                    Ok(Some((exports, written, encode_us)))
+                } else {
+                    Ok(None)
+                }
             })
             .await?;
-        let Some((entry, exports, written, encode_us)) = committed else {
+        let Some((exports, written, encode_us)) = committed else {
             return Ok(None);
         };
         self.metrics.record_csr_write(written, encode_us);
-        self.csr_cache.put(entry);
         Ok(Some(exports))
     }
 
@@ -1931,7 +1960,8 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
         .context("failed to set writer step busy_timeout")?;
     let mut cached = CachedConn::new(conn);
     if maintenance_value(&cached, RETENTION_MAINTENANCE_KEY)?.is_none()
-        && let Err(err) = db_maintain_retention(&mut cached, &RetentionPolicy::default(), false)
+        && let Err(err) =
+            db_maintain_retention(&mut cached, &RetentionPolicy::default(), false, None, || {})
     {
         olem_proto::log_daemon_event(
             "warn",
@@ -2000,6 +2030,8 @@ fn db_maintain_retention(
     conn: &mut CachedConn,
     policy: &RetentionPolicy,
     vacuum: bool,
+    metrics: Option<&StoreMetrics>,
+    on_commit: impl FnOnce(),
 ) -> Result<StoreRetentionStats> {
     let now = now_unix_ms();
     let vanished = vanished_worktrees(conn, now)?;
@@ -2090,11 +2122,13 @@ fn db_maintain_retention(
         db_kv_put(tx, RETENTION_MAINTENANCE_KEY, "1")?;
         Ok(stats)
     })?;
-    conn.execute_batch(if vacuum {
+    on_commit();
+    let batch = if vacuum {
         "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
     } else {
         "PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);"
-    })?;
+    };
+    retry_busy(metrics, || conn.execute_batch(batch).map_err(Into::into))?;
     Ok(stats)
 }
 
@@ -2480,31 +2514,40 @@ pub fn score_spill_chunks(chunks: &[&str], query: &str) -> Vec<(usize, f64)> {
     const B: f64 = 0.75;
     let query = query.to_ascii_lowercase();
     let mut seen = HashSet::new();
-    let mut terms = query
+    let terms: Vec<&str> = query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|s| s.len() >= 2 && seen.insert(*s))
-        .peekable();
-    if chunks.is_empty() || terms.peek().is_none() {
+        .collect();
+    if chunks.is_empty() || terms.is_empty() {
         return Vec::new();
     }
-    let lowered: Vec<_> = chunks.iter().map(|c| c.to_ascii_lowercase()).collect();
     let n = chunks.len() as f64;
-    let avg_len = (lowered.iter().map(String::len).sum::<usize>() as f64 / n).max(1.0);
-    let mut scores = vec![0.0f64; chunks.len()];
-    let mut matches = Vec::new();
-    for term in terms {
-        matches.clear();
-        for (i, chunk) in lowered.iter().enumerate() {
-            let count = chunk.matches(term).count();
+    let avg_len = (chunks.iter().map(|c| c.len()).sum::<usize>() as f64 / n).max(1.0);
+    // Keep one scratch buffer hot in L1 cache instead of allocating a lowered copy of every chunk
+    // and sweeping the entire corpus once per term.
+    let mut scratch = String::new();
+    let mut postings: Vec<Vec<(usize, f64)>> = (0..terms.len()).map(|_| Vec::new()).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        scratch.clear();
+        scratch.push_str(chunk);
+        scratch.make_ascii_lowercase();
+        for (t_idx, term) in terms.iter().enumerate() {
+            let count = scratch.matches(term).count();
             if count > 0 {
-                matches.push((i, count as f64));
+                postings[t_idx].push((i, count as f64));
             }
+        }
+    }
+    let mut scores = vec![0.0f64; chunks.len()];
+    for matches in postings {
+        if matches.is_empty() {
+            continue;
         }
         let df = matches.len() as f64;
         let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-        for &(i, tf) in &matches {
+        for (i, tf) in matches {
             scores[i] += idf * (tf * (K1 + 1.0))
-                / (tf + K1 * (1.0 - B + B * lowered[i].len() as f64 / avg_len));
+                / (tf + K1 * (1.0 - B + B * chunks[i].len() as f64 / avg_len));
         }
     }
     let mut ranked: Vec<_> = scores
@@ -2573,9 +2616,9 @@ fn db_spill_put_prechunked(
 fn build_trigram_fts_query(raw: &str) -> Option<String> {
     let terms: Vec<String> = raw
         .split_whitespace()
-        .map(|s| s.trim_matches('"'))
+        .map(|s| s.replace('"', ""))
         .filter(|s| s.chars().count() >= 3)
-        .map(|s| format!("\"{}\"", s.replace('"', "")))
+        .map(|s| format!("\"{s}\""))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
@@ -3049,7 +3092,7 @@ fn db_pending_failure_resolve(
             );
             let match_basis = format!(
                 "worktree={}, symbol={symbol}, error_sig={short_err}",
-                &worktree_id[..worktree_id.len().min(8)]
+                truncate_chars(worktree_id, 8, "")
             );
             ins.execute(params![
                 worktree_id,
@@ -3128,13 +3171,16 @@ fn db_fix_clues_query(
             false
         } else {
             let fp_n = norm_rel_path(&fp);
-            norm_files
-                .iter()
-                .any(|fn_n| fp_n == *fn_n || fp_n.ends_with(fn_n))
+            norm_files.iter().any(|fn_n| {
+                fp_n == *fn_n
+                    || fp_n
+                        .strip_suffix(fn_n.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('/'))
+            })
         };
         let err_hit = err_needle.as_ref().is_some_and(|n| {
             let el = err_sig.to_ascii_lowercase();
-            el.contains(n) || n.contains(&el)
+            !el.is_empty() && (el.contains(n) || n.contains(&el))
         });
         if !sym_hit && !file_hit && !err_hit {
             continue;
@@ -3774,7 +3820,7 @@ mod tests {
             max_unreferenced_ast_rows: 0,
             ..Default::default()
         };
-        let err = db_maintain_retention(&mut db, &policy, false).unwrap_err();
+        let err = db_maintain_retention(&mut db, &policy, false, None, || {}).unwrap_err();
         assert!(format!("{err:#}").contains("wt"));
         assert_eq!(
             db_ast_get_batch(&db, &[("live".into(), "rust".into())])
@@ -4241,5 +4287,114 @@ mod tests {
             delta_snap.csr_bytes_written
         );
         store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn non_ascii_worktree_id_does_not_panic_writer_thread() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("utf8.db")).unwrap();
+        let wt = "测试项目工作区-abc";
+        store
+            .record_pending_failure(wt, "sym_a", "src/lib.rs", "boom")
+            .await
+            .unwrap();
+        let hints = store
+            .resolve_pending_failures(wt, vec!["src/lib.rs".into()], vec!["cargo test".into()])
+            .await
+            .unwrap();
+        assert_eq!(hints.len(), 1);
+        store.kv_put("alive", "yes").await.unwrap();
+        assert_eq!(store.kv_get("alive").await.unwrap().as_deref(), Some("yes"));
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fix_clues_rejects_empty_error_sig_and_unbounded_filename_suffix() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("clues.db")).unwrap();
+        store
+            .record_pending_failure("wt1", "sym_empty", "src/mylib.rs", "")
+            .await
+            .unwrap();
+        store
+            .resolve_pending_failures("wt1", vec!["src/mylib.rs".into()], vec!["t".into()])
+            .await
+            .unwrap();
+        let clues = store
+            .query_fix_clues(
+                Some("wt1".into()),
+                vec![],
+                vec!["lib.rs".into()],
+                Some("timeout".into()),
+                10,
+            )
+            .await
+            .unwrap();
+        assert!(
+            clues.is_empty(),
+            "empty error_sig and 'mylib.rs' must not match 'timeout'/'lib.rs': {clues:?}"
+        );
+        assert_eq!(build_trigram_fts_query("a\"b"), None);
+        assert_eq!(
+            build_trigram_fts_query("\"abc\""),
+            Some("\"abc\"".to_string())
+        );
+        store.shutdown().await;
+    }
+
+    #[test]
+    fn score_spill_chunks_matches_reference_across_ascii_and_unicode() {
+        fn ref_score(chunks: &[&str], query: &str) -> Vec<(usize, f64)> {
+            let query = query.to_ascii_lowercase();
+            let mut seen = HashSet::new();
+            let mut terms = query
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| s.len() >= 2 && seen.insert(*s))
+                .peekable();
+            if chunks.is_empty() || terms.peek().is_none() {
+                return Vec::new();
+            }
+            let lowered: Vec<_> = chunks.iter().map(|c| c.to_ascii_lowercase()).collect();
+            let n = chunks.len() as f64;
+            let avg_len = (lowered.iter().map(String::len).sum::<usize>() as f64 / n).max(1.0);
+            let mut scores = vec![0.0f64; chunks.len()];
+            for term in terms {
+                let mut matches = Vec::new();
+                for (i, chunk) in lowered.iter().enumerate() {
+                    let count = chunk.matches(term).count();
+                    if count > 0 {
+                        matches.push((i, count as f64));
+                    }
+                }
+                let df = matches.len() as f64;
+                let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+                for (i, tf) in matches {
+                    scores[i] += idf * (tf * 2.2)
+                        / (tf + 1.2 * (0.25 + 0.75 * lowered[i].len() as f64 / avg_len));
+                }
+            }
+            let mut ranked: Vec<_> = scores
+                .into_iter()
+                .enumerate()
+                .filter(|(_, s)| *s > 0.0)
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked
+        }
+
+        let chunks = [
+            "INFO normal payload without hits",
+            "ERROR Missing_Symbol_42 in Engine_Core; TIMEOUT",
+            "测试 中文 mixed_CASE aaAaAAA engine_core",
+            "missing_symbol_42 missing_symbol_42",
+        ];
+        for q in [
+            "missing_symbol_42 engine_core timeout",
+            "aaaa 测试",
+            "中文",
+            "x",
+        ] {
+            assert_eq!(score_spill_chunks(&chunks, q), ref_score(&chunks, q), "{q}");
+        }
     }
 }

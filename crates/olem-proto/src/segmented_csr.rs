@@ -1050,7 +1050,10 @@ impl SegmentedSemanticGraph {
     fn maybe_compact(&mut self) {
         let needs_arena_compact = {
             let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
-            g.arena.syms.len() > (self.total_edges + self.total_exports).saturating_mul(2) + 65_536
+            let live_items = self.total_edges + self.total_exports;
+            g.arena.syms.len() > live_items.saturating_mul(2) + 65_536
+                || (g.arena.text.len() > 64 * 1024 * 1024
+                    && g.arena.text.len() > live_items.saturating_mul(256) + 16 * 1024 * 1024)
         };
         if needs_arena_compact {
             self.compact_with_fresh_interner();
@@ -1559,11 +1562,14 @@ impl SegmentedSemanticGraph {
     /// when the graph has no nested paths under the same name.
     pub fn is_file_scope(&self, path: &str) -> bool {
         let g = self.interner.read().unwrap_or_else(|e| e.into_inner());
-        g.arena.lookup_file_id(path).is_some()
-            && !g.arena.file_index.keys().any(|other| {
-                other
-                    .strip_prefix(path)
-                    .is_some_and(|rest| rest.starts_with('/'))
+        g.arena
+            .lookup_file_id(path)
+            .is_some_and(|id| self.is_live_file_id(id))
+            && !g.arena.file_index.iter().any(|(other, &id)| {
+                self.is_live_file_id(id)
+                    && other
+                        .strip_prefix(path)
+                        .is_some_and(|rest| rest.starts_with('/'))
             })
     }
 
