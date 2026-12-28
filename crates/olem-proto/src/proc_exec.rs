@@ -322,6 +322,11 @@ impl ProcessTreeGuard {
 
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
+                crate::log_daemon_event(
+                    "warn",
+                    "windows_job_object",
+                    &format!("CreateJobObjectW failed: {}", std::io::Error::last_os_error()),
+                );
                 return Self {
                     job_handle: 0,
                     proc_handle,
@@ -347,26 +352,54 @@ impl ProcessTreeGuard {
             }
             ext.BasicLimitInformation.LimitFlags = flags;
 
-            let _ = SetInformationJobObject(
+            if SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
                 (&ext as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
+            ) == 0
+            {
+                crate::log_daemon_event(
+                    "warn",
+                    "windows_job_object",
+                    &format!(
+                        "SetInformationJobObject(ExtendedLimit) failed: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                );
+            }
 
             if quotas.isolate_ui {
                 let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
                     UIRestrictionsClass: UI_RESTRICT_ALL,
                 };
-                let _ = SetInformationJobObject(
+                if SetInformationJobObject(
                     job,
                     JobObjectBasicUIRestrictions,
                     (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
                     std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
-                );
+                ) == 0
+                {
+                    crate::log_daemon_event(
+                        "warn",
+                        "windows_job_object",
+                        &format!(
+                            "SetInformationJobObject(BasicUIRestrictions) failed: {}",
+                            std::io::Error::last_os_error()
+                        ),
+                    );
+                }
             }
 
             if AssignProcessToJobObject(job, proc_raw_handle) == 0 {
+                crate::log_daemon_event(
+                    "warn",
+                    "windows_job_object",
+                    &format!(
+                        "AssignProcessToJobObject failed: {}",
+                        std::io::Error::last_os_error()
+                    ),
+                );
                 let _ = CloseHandle(job);
                 return Self {
                     job_handle: 0,
@@ -418,10 +451,12 @@ impl ProcessTreeGuard {
     pub fn kill_tree(&self) {
         #[cfg(unix)]
         if let Some(pid) = self.pgid
-            && pid > 1
+            && let Ok(pgid) = i32::try_from(pid)
+            && pgid > 1
+            && let Some(neg_pgid) = pgid.checked_neg()
         {
             unsafe {
-                let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                let _ = libc::kill(neg_pgid, libc::SIGKILL);
             }
         }
         #[cfg(windows)]
@@ -867,10 +902,19 @@ pub fn run_bounded(
     };
     let mut drained = false;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            // Let readers finish before sweeping descendants of an exited leader.
-            drained = drain(deadline.min(Instant::now() + Duration::from_millis(80)));
-            break Some(status);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Let readers finish before sweeping descendants of an exited leader.
+                drained = drain(deadline.min(Instant::now() + Duration::from_millis(80)));
+                break Some(status);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tree_guard.kill_tree();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
         }
         let now = Instant::now();
         if now >= deadline {
@@ -882,8 +926,12 @@ pub fn run_bounded(
             drained = drain(deadline.min(now + Duration::from_millis(5)));
         }
     };
-    tree_guard.kill_tree();
     let timed_out = status.is_none();
+    // On Unix, skip kill(-pgid, SIGKILL) after the leader has already been reaped and all pipes
+    // drained cleanly, avoiding a PID/PGID reuse kill during the up-to-80ms drain window.
+    if cfg!(windows) || timed_out || !drained {
+        tree_guard.kill_tree();
+    }
     if timed_out {
         let _ = child.kill();
         child
@@ -943,7 +991,9 @@ const MAX_DAEMON_LOG_BYTES: u64 = 2 * 1024 * 1024;
 /// Rotates `<common_dir>/olem/logs/daemon.log` -> `daemon.log.1` when exceeding 2 MB
 /// and opens the log file in append mode.
 fn open_rotating_daemon_log(log_path: &Path) -> Result<std::fs::File> {
-    if let Some(parent) = log_path.parent() {
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     if let Ok(meta) = std::fs::metadata(log_path)

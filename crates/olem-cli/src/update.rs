@@ -674,6 +674,7 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
                 .context("neither 'curl' nor 'wget' was found in PATH")?;
             cmd = Command::new(wget);
             cmd.args(["-q", "--https-only", "--timeout=30"]);
+            cmd.arg(format!("--header=User-Agent: olem/{}", env!("CARGO_PKG_VERSION")));
             if let Some(path) = dest {
                 cmd.args(["--tries=3", "-O"]).arg(path);
             } else {
@@ -687,23 +688,39 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
                  $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
                  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
-                 $h = @{{ 'User-Agent' = 'olem/{}' }}; \
-                 if ($env:GITHUB_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN }} \
-                 elseif ($env:GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }}; ",
+                 $h = @{{ 'User-Agent' = 'olem/{}' }}; ",
                 env!("CARGO_PKG_VERSION")
             );
+            // Never send GitHub credentials on asset downloads (dest.is_some()), because
+            // PowerShell 5.1 forwards Authorization headers across cross-origin redirects
+            // to signed storage URLs.
+            if dest.is_none() {
+                script.push_str(
+                    "if ($env:GITHUB_TOKEN) { $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN } \
+                     elseif ($env:GH_TOKEN) { $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }; ",
+                );
+            }
             let request = format!(
                 "Invoke-WebRequest -Uri '{}' -Headers $h -UseBasicParsing -TimeoutSec {timeout}",
                 url.replace('\'', "''")
             );
-            if let Some(path) = dest {
-                script.push_str(&format!(
-                    "{request} -OutFile '{}'",
+            let inner = if let Some(path) = dest {
+                format!(
+                    "$r = {request} -OutFile '{}' -PassThru; \
+                     if ($r.BaseResponse.ResponseUri.Scheme -ne 'https') {{ throw 'non-HTTPS redirect blocked' }}",
                     path.to_string_lossy().replace('\'', "''")
-                ));
+                )
             } else {
-                script.push_str(&format!("$h['Accept'] = '{accept}'; ({request}).Content"));
-            }
+                format!(
+                    "$h['Accept'] = '{accept}'; \
+                     $r = {request}; \
+                     if ($r.BaseResponse.ResponseUri.Scheme -ne 'https') {{ throw 'non-HTTPS redirect blocked' }}; \
+                     $r.Content"
+                )
+            };
+            script.push_str(&format!(
+                "for ($try = 1; $try -le 3; $try++) {{ try {{ {inner}; exit 0 }} catch {{ if ($try -eq 3) {{ throw }}; Start-Sleep -Seconds 1 }} }}"
+            ));
             cmd = Command::new("powershell");
             cmd.args(["-NoProfile", "-Command", &script]);
         }
@@ -785,8 +802,14 @@ fn extract_archive(archive: &Path, extract_dir: &Path) -> Result<()> {
             .arg("-C")
             .arg(extract_dir);
         olem_proto::configure_no_window_std(&mut cmd, false);
-        match cmd.output() {
-            Ok(out) if out.status.success() => return Ok(()),
+        match olem_proto::proc_exec::run_bounded(
+            &mut cmd,
+            std::time::Duration::from_secs(60),
+            1024 * 1024,
+            None,
+        ) {
+            Ok(out) if !out.timed_out && out.success => return Ok(()),
+            Ok(out) if !zip && out.timed_out => bail!("tar extraction timed out after 60s"),
             Ok(out) if !zip => bail!(
                 "tar extraction failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -819,9 +842,16 @@ fn extract_archive(archive: &Path, extract_dir: &Path) -> Result<()> {
         cmd
     };
     olem_proto::configure_no_window_std(&mut cmd, false);
-    let out = cmd.output().context("failed to run zip extractor")?;
+    let out = olem_proto::proc_exec::run_bounded(
+        &mut cmd,
+        std::time::Duration::from_secs(60),
+        1024 * 1024,
+        None,
+    )
+    .context("failed to run zip extractor")?;
+    anyhow::ensure!(!out.timed_out, "zip extraction timed out after 60s");
     anyhow::ensure!(
-        out.status.success(),
+        out.success,
         "zip extraction failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
@@ -880,18 +910,27 @@ fn verify_staged_binary(staged_bin: &Path, expected: Option<&SemVer>) -> Result<
     let mut cmd = Command::new(staged_bin);
     cmd.arg("--version");
     olem_proto::configure_no_window_std(&mut cmd, false);
-    let out = cmd
-        .output()
-        .with_context(|| {
-            format!(
-                "downloaded binary '{}' failed to execute (wrong architecture or incompatible OS libraries)",
-                staged_bin.display()
-            )
-        })?;
-    if !out.status.success() {
+    let out = olem_proto::proc_exec::run_bounded(
+        &mut cmd,
+        std::time::Duration::from_secs(15),
+        256 * 1024,
+        None,
+    )
+    .with_context(|| {
+        format!(
+            "downloaded binary '{}' failed to execute (wrong architecture or incompatible OS libraries)",
+            staged_bin.display()
+        )
+    })?;
+    anyhow::ensure!(
+        !out.timed_out,
+        "downloaded binary '{}' timed out during `--version` check",
+        staged_bin.display()
+    );
+    if !out.success {
         bail!(
-            "downloaded binary failed `--version` check (exit {:?}): {}",
-            out.status.code(),
+            "downloaded binary failed `--version` check (exit {}): {}",
+            out.exit_code,
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -921,18 +960,18 @@ fn refresh_error(binary: &Path, args: &[&str], dry_run: bool) -> Option<String> 
     if let Some(dir) = binary.parent() {
         cmd.env("OLEM_INSTALL_DIR", dir);
     }
-    match cmd
-        .arg("setup")
-        .args(args)
-        .arg("--binary")
-        .arg(binary)
-        .output()
-    {
-        Ok(out) if out.status.success() => None,
+    match olem_proto::proc_exec::run_bounded(
+        cmd.arg("setup").args(args).arg("--binary").arg(binary),
+        std::time::Duration::from_secs(60),
+        1024 * 1024,
+        None,
+    ) {
+        Ok(out) if out.timed_out => Some("timed out after 60s".into()),
+        Ok(out) if out.success => None,
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             Some(if stderr.trim().is_empty() {
-                format!("exit status {:?}", out.status.code())
+                format!("exit status {}", out.exit_code)
             } else {
                 stderr.trim().to_owned()
             })
