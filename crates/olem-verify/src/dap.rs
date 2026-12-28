@@ -10,7 +10,7 @@ use olem_proto::{
     DapFrameView, DapVariable, DiagnosticSource, FailureDiagnosticSnapshot, GrammarId,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -302,14 +302,36 @@ async fn capture_failure_diagnostic_with_probe(
         }
     }
 
-    finish(diagnostic_snapshot(
-        &extract_failure_reason(&diagnostic_text),
-        parse_backtrace_frames(&diagnostic_text, snap_path),
-        failed_test.as_deref(),
-        None,
-        Some(&fallback_reason),
-        0,
-    ))
+    let snap_owned = snap_path.to_path_buf();
+    let reason = extract_failure_reason(&diagnostic_text);
+    let diag_owned = diagnostic_text.into_owned();
+    let failed_owned = failed_test.clone();
+    let fallback_owned = fallback_reason.clone();
+    tokio::task::spawn_blocking(move || {
+        let frames = parse_backtrace_frames(&diag_owned, &snap_owned);
+        let mut snap = diagnostic_snapshot(
+            &reason,
+            frames,
+            failed_owned.as_deref(),
+            None,
+            Some(&fallback_owned),
+            0,
+        );
+        attach_source_slice(&snap_owned, &mut snap);
+        compact_snapshot_to_budget(&mut snap, MAX_SNAPSHOT_BYTES);
+        snap
+    })
+    .await
+    .unwrap_or_else(|_| {
+        diagnostic_snapshot(
+            &extract_failure_reason(combined_raw),
+            Vec::new(),
+            failed_test.as_deref(),
+            None,
+            Some(&fallback_reason),
+            0,
+        )
+    })
 }
 
 fn diagnostic_snapshot(
@@ -426,6 +448,12 @@ async fn resolve_debug_program(
     None
 }
 
+fn child_wait_succeeded<T>(
+    result: &Result<Result<T, std::io::Error>, tokio::time::error::Elapsed>,
+) -> bool {
+    matches!(result, Ok(Ok(_)))
+}
+
 async fn run_dap_subprocess(
     sandbox_spec: &crate::SandboxSpec,
     spec: &DapAdapterSpec,
@@ -441,8 +469,9 @@ async fn run_dap_subprocess(
     cmd.current_dir(snap_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stderr(Stdio::null());
+    // `VerifyProcessGuard` owns kill/reap on drop; enabling `kill_on_drop` would signal a
+    // PID already reaped by `VerifyProcessGuard::drop` (PID reuse hazard).
 
     let mut child = cmd
         .spawn()
@@ -479,8 +508,10 @@ async fn run_dap_subprocess(
 
     tree_guard.inner.kill_tree();
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
-    tree_guard.disarm();
+    let wait = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    if child_wait_succeeded(&wait) {
+        tree_guard.disarm();
+    }
 
     res
 }
@@ -1166,12 +1197,13 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
     }
 
     if ws_frames.is_empty() {
-        let mut push_frame = |func: &str, raw_path: &str, ln: usize| {
+        let mut suffix_index = SuffixIndex::new(snap_path);
+        let mut push_frame = |func: &str, raw_path: &str, ln: usize| -> bool {
             let norm = normalize_frame_path(raw_path, snap_path);
             let resolved = if is_workspace_source(&norm, snap_path) {
                 Some(norm)
             } else {
-                resolve_workspace_suffix_path(snap_path, &norm)
+                suffix_index.resolve(&norm)
             };
             if let Some(path) = resolved
                 && seen.insert((path.clone(), ln))
@@ -1183,13 +1215,18 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     locals: Vec::new(),
                 });
             }
+            ws_frames.len() >= MAX_DAP_FRAMES
         };
+        let mut full = false;
         for (i, line) in lines.iter().enumerate() {
+            if full {
+                break;
+            }
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("--> ")
                 && let Some((p, ln)) = parse_file_line(rest)
             {
-                push_frame("diagnostic_site", p, ln);
+                full = push_frame("diagnostic_site", p, ln);
             } else if let Some(rest) = trimmed.strip_prefix("File \"")
                 && let Some((path, after_q)) = rest.split_once("\", line ")
                 && let Ok(ln) = after_q
@@ -1203,7 +1240,7 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     .map(|(_, f)| f.trim())
                     .filter(|f| !f.is_empty())
                     .unwrap_or("python_frame");
-                push_frame(fn_name, path, ln);
+                full = push_frame(fn_name, path, ln);
             } else if let Some(rest) = trimmed.strip_prefix("at ")
                 && let Some(open) = rest.rfind('(')
                 && let Some(close) = rest[open + 1..].find(')')
@@ -1220,18 +1257,18 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     } else {
                         format!("{}/{file_part}", segs.join("/"))
                     };
-                    push_frame(fn_part, &pkg_rel, ln);
+                    full = push_frame(fn_part, &pkg_rel, ln);
                 } else if matches!(
                     Path::new(file_part).extension().and_then(|e| e.to_str()),
                     Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
                 ) {
-                    push_frame(fn_part, file_part, ln);
+                    full = push_frame(fn_part, file_part, ln);
                 }
             } else if let Some(rest) = trimmed.strip_prefix("at ")
                 && !rest.contains('(')
                 && let Some((p, ln)) = parse_file_line(rest)
             {
-                push_frame("js_frame", p, ln);
+                full = push_frame("js_frame", p, ln);
             } else if let Some((p, ln)) = parse_go_frame_line(trimmed) {
                 let fn_name = i
                     .checked_sub(1)
@@ -1244,7 +1281,7 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                             && p.contains('(')
                     })
                     .map_or("go_frame", |p| p.split('(').next().unwrap_or(p).trim());
-                push_frame(fn_name, &p, ln);
+                full = push_frame(fn_name, &p, ln);
             } else if trimmed.starts_with('#')
                 && let Some(at_idx) = trimmed.find(" at ")
                 && let Some((p, ln)) = parse_file_line(&trimmed[at_idx + 4..])
@@ -1253,9 +1290,9 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
                     .split_once(" in ")
                     .and_then(|(_, r)| r.split_once(" at "))
                     .map_or("cpp_frame", |(f, _)| f.trim());
-                push_frame(fn_name, p, ln);
+                full = push_frame(fn_name, p, ln);
             } else if let Some((p, ln)) = parse_cpp_diagnostic_line(trimmed) {
-                push_frame("cpp_diagnostic", &p, ln);
+                full = push_frame("cpp_diagnostic", &p, ln);
             }
         }
     }
@@ -1265,52 +1302,84 @@ fn parse_backtrace_frames(output: &str, snap_path: &Path) -> Vec<DapFrameView> {
     ws_frames
 }
 
-fn resolve_workspace_suffix_path(snap_path: &Path, candidate: &str) -> Option<String> {
-    let cand = candidate
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_string();
-    if cand.is_empty()
-        || cand.starts_with('/')
-        || Path::new(&cand).is_absolute()
-        || Path::new(&cand).has_root()
-    {
-        return None;
-    }
-    if snap_path.join(&cand).is_file() {
-        return Some(cand);
-    }
-    for prefix in ["src/main/java/", "src/test/java/"] {
-        let rel = format!("{prefix}{cand}");
-        if snap_path.join(&rel).is_file() {
-            return Some(rel);
+struct SuffixIndex<'a> {
+    snap_path: &'a Path,
+    by_basename: Option<Option<HashMap<String, Vec<String>>>>,
+}
+
+impl<'a> SuffixIndex<'a> {
+    fn new(snap_path: &'a Path) -> Self {
+        Self {
+            snap_path,
+            by_basename: None,
         }
     }
-    let suffix = format!("/{cand}");
-    let mut matched = None;
-    for entry in super::verification_walk(snap_path, super::VerifyWalk::Sources) {
-        // A partial search cannot establish a unique suffix.
-        let entry = entry
-            .map_err(|error| {
-                olem_proto::log_daemon_event("warn", "dap_source_walk", &error.to_string());
-            })
-            .ok()?;
-        if !entry.path().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(snap_path) else {
-            continue;
-        };
-        let norm = olem_proto::git::slash_path(rel);
-        if norm == cand || norm.ends_with(&suffix) {
-            if matched.is_some() {
-                return None;
+
+    fn ensure_built(&mut self) -> Option<&HashMap<String, Vec<String>>> {
+        if self.by_basename.is_none() {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut ok = true;
+            for entry in super::verification_walk(self.snap_path, super::VerifyWalk::Sources) {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        olem_proto::log_daemon_event("warn", "dap_source_walk", &error.to_string());
+                        ok = false;
+                        break;
+                    }
+                };
+                if !entry.path().is_file() {
+                    continue;
+                }
+                let Ok(rel) = entry.path().strip_prefix(self.snap_path) else {
+                    continue;
+                };
+                let norm = olem_proto::git::slash_path(rel);
+                let base = norm.rsplit('/').next().unwrap_or(&norm).to_owned();
+                map.entry(base).or_default().push(norm);
             }
-            matched = Some(norm);
+            self.by_basename = Some(ok.then_some(map));
         }
+        self.by_basename.as_ref().and_then(Option::as_ref)
     }
-    matched
+
+    fn resolve(&mut self, candidate: &str) -> Option<String> {
+        let cand = candidate
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if cand.is_empty()
+            || cand.starts_with('/')
+            || Path::new(&cand).is_absolute()
+            || Path::new(&cand).has_root()
+        {
+            return None;
+        }
+        if self.snap_path.join(&cand).is_file() {
+            return Some(cand);
+        }
+        for prefix in ["src/main/java/", "src/test/java/"] {
+            let rel = format!("{prefix}{cand}");
+            if self.snap_path.join(&rel).is_file() {
+                return Some(rel);
+            }
+        }
+        let by_basename = self.ensure_built()?;
+        let base = cand.rsplit('/').next().unwrap_or(&cand);
+        let candidates = by_basename.get(base)?;
+        let suffix = format!("/{cand}");
+        let mut matched = None;
+        for norm in candidates {
+            if norm == &cand || norm.ends_with(&suffix) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(norm.clone());
+            }
+        }
+        matched
+    }
 }
 
 fn parse_file_line(s: &str) -> Option<(&str, usize)> {
@@ -1625,6 +1694,24 @@ pub fn format_snapshot_summary_line(snap: &FailureDiagnosticSnapshot) -> String 
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn dap_cleanup_disarms_guard_only_after_successful_wait() {
+        let success: Result<Result<(), std::io::Error>, tokio::time::error::Elapsed> = Ok(Ok(()));
+        assert!(child_wait_succeeded(&success));
+
+        let failed: Result<Result<(), std::io::Error>, tokio::time::error::Elapsed> = Ok(Err(
+            std::io::Error::new(std::io::ErrorKind::Other, "wait failed"),
+        ));
+        assert!(!child_wait_succeeded(&failed));
+
+        let timed_out = tokio::time::timeout(
+            Duration::ZERO,
+            std::future::pending::<Result<(), std::io::Error>>(),
+        )
+        .await;
+        assert!(!child_wait_succeeded(&timed_out));
+    }
 
     #[test]
     fn devtools_cache_keeps_enabled_forever_and_disabled_for_a_minute() {
@@ -2181,5 +2268,22 @@ mod tests {
             quote_shell_arg_for_platform(r#"a"b&calc"#, true),
             r#""a\"b^&calc""#
         );
+    }
+
+    #[test]
+    fn parse_backtrace_frames_resolves_unique_suffix_and_skips_ambiguous() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg_a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg_b")).unwrap();
+        std::fs::write(dir.path().join("pkg_a/unique.py"), "def f(): pass\n").unwrap();
+        std::fs::write(dir.path().join("pkg_a/dup.py"), "def a(): pass\n").unwrap();
+        std::fs::write(dir.path().join("pkg_b/dup.py"), "def b(): pass\n").unwrap();
+        let mut trace = "  File \"dup.py\", line 1, in dup_fn\n".to_string();
+        for ln in 1..=7 {
+            trace.push_str(&format!("  File \"unique.py\", line {ln}, in u_{ln}\n"));
+        }
+        let frames = parse_backtrace_frames(&trace, dir.path());
+        assert_eq!(frames.len(), MAX_DAP_FRAMES);
+        assert!(frames.iter().all(|f| f.file.as_deref() == Some("pkg_a/unique.py")));
     }
 }

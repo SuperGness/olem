@@ -31,10 +31,13 @@ impl XmlNode {
     }
 }
 
+const MAX_XML_DEPTH: usize = 256;
+
 pub fn parse_xml(input: &str) -> Result<XmlNode> {
     let mut p = Parser {
         src: input.strip_prefix('\u{feff}').unwrap_or(input),
         pos: 0,
+        depth: 0,
     };
     p.skip_misc()?;
     let root = p.parse_element().context("expected root XML element")?;
@@ -50,6 +53,7 @@ pub fn parse_xml(input: &str) -> Result<XmlNode> {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -134,6 +138,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_element(&mut self) -> Result<XmlNode> {
+        ensure!(
+            self.depth < MAX_XML_DEPTH,
+            "XML nesting depth exceeds limit ({MAX_XML_DEPTH})"
+        );
+        self.depth += 1;
+        let result = self.parse_element_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_element_inner(&mut self) -> Result<XmlNode> {
         ensure!(
             self.rest().starts_with('<'),
             "expected '<' at byte {}",
@@ -304,5 +319,12 @@ mod tests {
         assert!(parse_xml("<a></b>").is_err());
         assert!(parse_xml("<a><b>").is_err());
         assert!(parse_xml("<a>&bogus;</a>").is_err());
+    }
+
+    #[test]
+    fn parse_xml_rejects_excessive_nesting_depth() {
+        let deep = format!("{}x{}", "<a>".repeat(300), "</a>".repeat(300));
+        let err = parse_xml(&deep).unwrap_err();
+        assert!(format!("{err:#}").contains("nesting depth"), "{err:#}");
     }
 }

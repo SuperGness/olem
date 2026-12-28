@@ -3340,6 +3340,8 @@ async fn execute_process_without_queue(
                     command_for_report(label)
                 )
             })?;
+            #[cfg(windows)]
+            tree_guard.inner.kill_tree();
             tree_guard.disarm();
             stdout_res.with_context(|| {
                 format!(

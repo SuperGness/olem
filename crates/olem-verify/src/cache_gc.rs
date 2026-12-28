@@ -194,20 +194,35 @@ fn entries(cache_base: &Path) -> Result<Vec<Entry>> {
             Err(err) => return Err(err).with_context(|| format!("scan {}", pool.display())),
         };
         for child in children {
-            let child = child?;
+            let child = match child {
+                Ok(child) => child,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
             let name = child.file_name();
-            if name == ".leases" || name == ".trash" || !child.file_type()?.is_dir() {
+            if name == ".leases" || name == ".trash" {
+                continue;
+            }
+            let file_type = match child.file_type() {
+                Ok(ft) => ft,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if !file_type.is_dir() {
                 continue;
             }
             let path = child.path();
             let meta = read_cache_entry_meta(&path);
             let last_used = match &meta {
                 Some(meta) => meta.last_used_epoch_secs,
-                None => child
-                    .metadata()?
-                    .modified()?
-                    .duration_since(UNIX_EPOCH)?
-                    .as_secs(),
+                None => match child.metadata().and_then(|m| m.modified()) {
+                    Ok(modified) => modified
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.into()),
+                },
             };
             let dead = meta.is_some_and(|m| matches!(m.worktree_root.try_exists(), Ok(false)));
             entries.push(Entry {
@@ -245,8 +260,15 @@ fn trim_incremental(
             report.size_scan_incomplete = true;
             continue;
         }
-        remove_snapshot_tree(&unit.path)
-            .with_context(|| format!("remove {}", unit.path.display()))?;
+        if let Err(err) = remove_snapshot_tree(&unit.path) {
+            olem_proto::log_daemon_event(
+                "warn",
+                "verify_cache_gc_incremental",
+                &format!("path={} error={err:#}", unit.path.display()),
+            );
+            report.size_scan_incomplete = true;
+            continue;
+        }
         entry.bytes -= unit.bytes;
         report.remaining_bytes -= unit.bytes;
         report.reclaimed_bytes += unit.bytes;
@@ -305,7 +327,7 @@ fn gc_verify_cache_in(
 pub fn gc_verify_cache(max_bytes: u64, remove_all: bool) -> Result<VerifyCacheGcReport> {
     let mut report = gc_verify_cache_in(&olem_cache_root(), max_bytes, remove_all)?;
     let legacy_tmp = std::env::temp_dir().join("olem-verify-cache");
-    if legacy_tmp.exists() {
+    if fs::symlink_metadata(&legacy_tmp).is_ok_and(|m| m.is_dir()) {
         let mut scan = Scan::new();
         let bytes = scan.size(&legacy_tmp, None);
         report.size_scan_incomplete |= scan.incomplete;
