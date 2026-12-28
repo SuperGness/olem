@@ -155,6 +155,18 @@ fn strip_windows_ads_and_trailing(name: &str) -> &str {
 }
 
 pub fn is_sensitive_path(path: &Path) -> bool {
+    for comp in path.components() {
+        if let Component::Normal(dir_os) = comp {
+            let dir_raw = dir_os.to_string_lossy();
+            let dir_name = strip_windows_ads_and_trailing(&dir_raw);
+            if SECRET_DIRS
+                .iter()
+                .any(|secret_dir| dir_name.eq_ignore_ascii_case(secret_dir))
+            {
+                return true;
+            }
+        }
+    }
     let Some(os_name) = path.file_name() else {
         return false;
     };
@@ -179,26 +191,13 @@ pub fn is_sensitive_path(path: &Path) -> bool {
         if stripped && !rest.is_empty() && sensitive_file_name(rest) {
             return true;
         }
-        if let Some(parent) = path.parent() {
-            if let Some(imm) = parent.file_name()
-                && strip_windows_ads_and_trailing(&imm.to_string_lossy())
-                    .eq_ignore_ascii_case(".docker")
-                && (name == "config.json" || (stripped && rest == "config.json"))
-            {
-                return true;
-            }
-            for comp in parent.components() {
-                if let Component::Normal(dir_os) = comp {
-                    let dir_raw = dir_os.to_string_lossy();
-                    let dir_name = strip_windows_ads_and_trailing(&dir_raw);
-                    if SECRET_DIRS
-                        .iter()
-                        .any(|secret_dir| dir_name.eq_ignore_ascii_case(secret_dir))
-                    {
-                        return true;
-                    }
-                }
-            }
+        if let Some(parent) = path.parent()
+            && let Some(imm) = parent.file_name()
+            && strip_windows_ads_and_trailing(&imm.to_string_lossy())
+                .eq_ignore_ascii_case(".docker")
+            && (name == "config.json" || (stripped && rest == "config.json"))
+        {
+            return true;
         }
         false
     })
@@ -318,6 +317,13 @@ mod tests {
             "main.rs.bak",
         ] {
             assert!(!is_sensitive_path(Path::new(p)), "{p} should be allowed");
+        }
+    }
+
+    #[test]
+    fn flags_secret_directories_and_trailing_dot_leaves() {
+        for p in [".ssh", ".aws", "/home/u/.ssh", ".ssh/...", ".aws/ "] {
+            assert!(is_sensitive_path(Path::new(p)), "{p} should be sensitive");
         }
     }
 }

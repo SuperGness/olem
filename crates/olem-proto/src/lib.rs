@@ -48,7 +48,10 @@ pub use arena_csr::{
     SegmentedGraphBuilder, SegmentedSemanticGraph, StringArena, current_live_rss_bytes,
     current_peak_rss_bytes, norm_rel_path, norm_rel_path_cow, process_rss_bytes,
 };
-pub use encoding::{DecodedFile, LineEnding, read_regular_file, read_regular_file_with_metadata};
+pub use encoding::{
+    DecodedFile, LineEnding, read_regular_file, read_regular_file_bounded,
+    read_regular_file_with_metadata,
+};
 pub use flight_log::{
     DiskIoBucket, DiskIoCounters, DiskIoThreadGuard, FlightEntry, attach_disk_io_bucket,
     current_disk_io_bucket, format_concise_error, init_flight_log_file, log_daemon_event,

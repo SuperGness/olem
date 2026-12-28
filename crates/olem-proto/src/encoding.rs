@@ -83,9 +83,37 @@ pub fn read_regular_file_with_metadata(
     path: &Path,
 ) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
     let (mut file, meta) = open_regular_file(path)?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
     file.read_to_end(&mut buf)?;
     Ok((buf, meta))
+}
+
+/// Reads a caller-supplied regular file only if its size does not exceed `max_bytes`.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let (mut file, meta) = open_regular_file(path)?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "'{}' exceeds maximum readable size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes).min(64 * 1024 * 1024) as usize);
+    file.by_ref()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "'{}' exceeds maximum readable size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(buf)
 }
 
 /// Reads a caller-supplied path only if it is a regular file, so FIFOs, sockets and
@@ -306,19 +334,6 @@ impl DecodedFile {
         }
         out.extend_from_slice(&encoded);
         Ok(out)
-    }
-
-    /// Re-encodes updated LF-normalized text back into the original encoding, BOM, and line endings.
-    pub fn encode_text(&self, lf_text: &str) -> Vec<u8> {
-        if let Ok(bytes) = self.try_encode_text(lf_text) {
-            return bytes;
-        }
-        let with_endings = match self.line_ending {
-            LineEnding::Lf => lf_text.to_string(),
-            LineEnding::CrLf => lf_text.replace("\r\n", "\n").replace('\n', "\r\n"),
-        };
-        let (encoded, _, _) = self.encoding.encode(&with_endings);
-        encoded.into_owned()
     }
 }
 

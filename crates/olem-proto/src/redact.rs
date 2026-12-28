@@ -41,7 +41,7 @@ struct Patterns {
     pem_block: Regex,
     url_credentials: Regex,
     direct_token_prefilter: Regex,
-    direct_tokens: Vec<Regex>,
+    direct_tokens: Regex,
     bearer: Regex,
     auth_prefilter: Regex,
     auth_header: Regex,
@@ -101,20 +101,20 @@ fn patterns() -> &'static Patterns {
             r"(?-u)AKIA|ASIA|sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ|[Bb][Ee][Aa][Rr][Ee][Rr]\s|[sr]k_(?:live|test)_|AIza|glpat-|npm_|SG\.|hooks\.slack\.com",
         )
         .unwrap(),
-        direct_tokens: vec![
-            Regex::new(r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)").unwrap(),
-            Regex::new(r"(?-u:\b)sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}(?-u:\b)").unwrap(),
-            Regex::new(r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?-u:\b)").unwrap(),
-            Regex::new(r"(?-u:\b)xox[baprs]-[A-Za-z0-9-]{10,}(?-u:\b)").unwrap(),
-            Regex::new(r"(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?-u:\b)")
-                .unwrap(),
-            Regex::new(r"(?-u:\b)[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?-u:\b)").unwrap(),
-            Regex::new(r"(?-u:\b)AIza[0-9A-Za-z_-]{35,}").unwrap(),
-            Regex::new(r"(?-u:\b)glpat-[A-Za-z0-9_-]{20,}(?-u:\b)").unwrap(),
-            Regex::new(r"(?-u:\b)npm_[A-Za-z0-9]{36}(?-u:\b)").unwrap(),
-            Regex::new(r"(?-u:\b)SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}").unwrap(),
-            Regex::new(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+").unwrap(),
-        ],
+        direct_tokens: Regex::new(concat!(
+            r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)",
+            r"|(?-u:\b)sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}(?-u:\b)",
+            r"|(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?-u:\b)",
+            r"|(?-u:\b)xox[baprs]-[A-Za-z0-9-]{10,}(?-u:\b)",
+            r"|(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?-u:\b)",
+            r"|(?-u:\b)[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?-u:\b)",
+            r"|(?-u:\b)AIza[0-9A-Za-z_-]{35,}",
+            r"|(?-u:\b)glpat-[A-Za-z0-9_-]{20,}(?-u:\b)",
+            r"|(?-u:\b)npm_[A-Za-z0-9]{36}(?-u:\b)",
+            r"|(?-u:\b)SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+            r"|https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+",
+        ))
+        .unwrap(),
         bearer: Regex::new(r"(?i)(?-u:\b)Bearer\s+([A-Za-z0-9._~+/=-]{16,})").unwrap(),
         auth_prefilter: Regex::new(r"(?i-u)authorization").unwrap(),
         auth_header: Regex::new(
@@ -901,6 +901,19 @@ fn redact_yaml_blocks<'a>(input: Cow<'a, str>, count: &mut usize) -> Cow<'a, str
     out.map(Cow::Owned).unwrap_or(input)
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
     if !prefilter().is_match(input) {
         return (Cow::Borrowed(input), 0);
@@ -931,12 +944,10 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         });
     }
     if pats.direct_token_prefilter.is_match(&cur) {
-        for rx in &pats.direct_tokens {
-            cur = replace_regex(rx, cur, |caps| {
-                count += 1;
-                marker_with_lines(&caps[0], keep_lines, false)
-            });
-        }
+        cur = replace_regex(&pats.direct_tokens, cur, |caps| {
+            count += 1;
+            marker_with_lines(&caps[0], keep_lines, false)
+        });
         cur = replace_regex_lazy(&pats.bearer, cur, |caps| {
             // Compare the entire credential, including any suffix or signature.
             if matches!(
@@ -968,15 +979,12 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         cur = replace_regex_lazy(&pats.xml_element, cur, |caps| {
             let local = &caps[2];
             let value = caps[3].trim();
-            let closing_ok = caps[4]
-                .to_ascii_lowercase()
-                .contains(&local.to_ascii_lowercase());
-            if !closing_ok
-                || !pats.secret_word.is_match(local)
+            if !pats.secret_word.is_match(local)
                 || is_non_secret_key_name(local)
                 || value.is_empty()
                 || value.contains(REDACTED_MARKER)
                 || value.starts_with(['$', '%', '{'])
+                || !contains_ascii_ci(&caps[4], local)
             {
                 return None;
             }

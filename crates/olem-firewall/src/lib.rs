@@ -21,29 +21,51 @@ pub fn clip_long_line(line: &str, max_chars: usize) -> String {
     clip_line(line, max_chars).into_owned()
 }
 
+#[inline]
+fn utf8_char_count(s: &str) -> usize {
+    s.bytes().filter(|&b| (b & 0xc0) != 0x80).count()
+}
+
 fn clip_line(line: &str, max_chars: usize) -> Cow<'_, str> {
     if line.len() <= max_chars || max_chars < 64 {
         return Cow::Borrowed(line);
     }
-    let char_count = line.chars().count();
-    if char_count <= max_chars {
-        return Cow::Borrowed(line);
-    }
     let head_chars = (max_chars * 55) / 100;
     let tail_chars = max_chars.saturating_sub(head_chars).saturating_sub(28);
+    let (char_count, head, tail) = if line.is_ascii() {
+        let count = line.len();
+        (count, &line[..head_chars], &line[count - tail_chars..])
+    } else {
+        let count = utf8_char_count(line);
+        if count <= max_chars {
+            return Cow::Borrowed(line);
+        }
+        let head_end = line
+            .char_indices()
+            .nth(head_chars)
+            .map_or(line.len(), |(i, _)| i);
+        let tail_start = if tail_chars == 0 {
+            line.len()
+        } else {
+            line.char_indices()
+                .rev()
+                .nth(tail_chars - 1)
+                .map_or(0, |(i, _)| i)
+        };
+        (count, &line[..head_end], &line[tail_start..])
+    };
     let clipped = char_count.saturating_sub(head_chars + tail_chars);
-    let head: String = line.chars().take(head_chars).collect();
-    let tail: String = line
-        .chars()
-        .skip(char_count.saturating_sub(tail_chars))
-        .collect();
-    Cow::Owned(format!("{head} ...[clipped {clipped} chars]... {tail}"))
+    let mut out = String::with_capacity(head.len() + tail.len() + 40);
+    let _ = write!(out, "{head} ...[clipped {clipped} chars]... {tail}");
+    Cow::Owned(out)
 }
 
 fn clip_long_lines_cow(input: &str, max_chars: usize) -> Cow<'_, str> {
     let mut changed = false;
     for l in input.lines() {
-        if l.len() > max_chars && l.chars().count() > max_chars {
+        if l.len() > max_chars
+            && (l.len() > max_chars.saturating_mul(4) || l.is_ascii() || utf8_char_count(l) > max_chars)
+        {
             changed = true;
             break;
         }
@@ -51,7 +73,7 @@ fn clip_long_lines_cow(input: &str, max_chars: usize) -> Cow<'_, str> {
     if !changed {
         return Cow::Borrowed(input);
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(64 * 1024));
     for (idx, l) in input.lines().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -1085,5 +1107,40 @@ mod tests {
             summary.ends_with("test result: FAILED. 42 passed; 12 failed; 0 ignored"),
             "bottom U-shaped test result must survive truncation:\n{summary}"
         );
+    }
+
+    #[test]
+    fn clip_long_line_matches_reference_across_ascii_and_utf8() {
+        fn ref_clip(line: &str, max_chars: usize) -> String {
+            if line.len() <= max_chars || max_chars < 64 {
+                return line.to_owned();
+            }
+            let char_count = line.chars().count();
+            if char_count <= max_chars {
+                return line.to_owned();
+            }
+            let head_chars = (max_chars * 55) / 100;
+            let tail_chars = max_chars.saturating_sub(head_chars).saturating_sub(28);
+            let clipped = char_count.saturating_sub(head_chars + tail_chars);
+            let head: String = line.chars().take(head_chars).collect();
+            let tail: String = line
+                .chars()
+                .skip(char_count.saturating_sub(tail_chars))
+                .collect();
+            format!("{head} ...[clipped {clipped} chars]... {tail}")
+        }
+
+        let ascii = "abcdefghij".repeat(500);
+        let utf8 = "测试🌍データ".repeat(200);
+        let short = "short line";
+        for s in [short, ascii.as_str(), utf8.as_str()] {
+            assert_eq!(clip_long_line(s, 360), ref_clip(s, 360));
+            assert_eq!(clip_long_line(s, 100), ref_clip(s, 100));
+            assert_eq!(clip_long_line(s, 64), ref_clip(s, 64));
+        }
+        let multi = format!("ok\n{ascii}\n{utf8}\nend");
+        let clipped = clip_long_lines_cow(&multi, 360);
+        assert!(clipped.contains("...[clipped "));
+        assert!(clipped.starts_with("ok\n") && clipped.ends_with("\nend"));
     }
 }

@@ -232,12 +232,17 @@ impl ContextRedactor {
         numbered
     }
 
+const MAX_CONTEXT_REDACT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
     fn file(&mut self, root: &Path, rel_path: &str) -> std::io::Result<&FileRedactions> {
         let entry = self.files.entry(context_cache_key(rel_path));
         Ok(match entry {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let bytes = olem_proto::read_regular_file(&root.join(rel_path))?;
+                let bytes = olem_proto::read_regular_file_bounded(
+                    &root.join(rel_path),
+                    Self::MAX_CONTEXT_REDACT_FILE_BYTES,
+                )?;
                 e.insert(FileRedactions::new(&DecodedFile::decode_text(&bytes)))
             }
         })
@@ -274,8 +279,17 @@ impl ContextRedactor {
         rel_path: &str,
         line_no: usize,
     ) -> bool {
-        self.file(root, rel_path)
-            .is_ok_and(|f| f.private_key_lines.binary_search(&line_no).is_ok())
+        match self.file(root, rel_path) {
+            Ok(f) => f.private_key_lines.binary_search(&line_no).is_ok(),
+            Err(err) => {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "inside_private_key_block",
+                    &format!("path={rel_path}: {err}"),
+                );
+                true
+            }
+        }
     }
 }
 
@@ -398,5 +412,23 @@ mod tests {
         assert!(needs_context("notes.txt", "my_secret_bearer_token"));
         assert!(needs_context("notes.txt", "tok_live.1234567890abcdef"));
         assert!(needs_context("config.PATCH", "+ added-secret"));
+    }
+
+    #[test]
+    fn context_redactor_fails_closed_on_oversized_and_missing_files() {
+        let dir = olem_proto::TempDirGuard::new("olem-fw-ctx").unwrap();
+        let big = dir.path().join("huge.txt");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(ContextRedactor::MAX_CONTEXT_REDACT_FILE_BYTES + 1)
+            .unwrap();
+        drop(f);
+        let mut redactor = ContextRedactor::default();
+        assert_eq!(
+            redactor
+                .redact_match(dir.path(), "huge.txt", 1, "my_secret_bearer_token")
+                .as_deref(),
+            Some(crate::REDACTED_MARKER)
+        );
+        assert!(redactor.inside_private_key_block(dir.path(), "missing.txt", 1));
     }
 }
