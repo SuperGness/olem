@@ -46,7 +46,9 @@ impl IndexFreshness {
                 .map(str::to_owned)
                 .collect();
         }
-        let analysis = resp.analysis.as_mut().expect("impact or call analysis");
+        let Some(analysis) = resp.analysis.as_mut() else {
+            return;
+        };
         if status.scip_stale_count != 0 {
             analysis.incomplete("stale_scip");
             if let Some(traversal) = &mut resp.traversal

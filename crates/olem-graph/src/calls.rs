@@ -1035,7 +1035,10 @@ pub fn query_calls(
     freshness: &crate::IndexFreshness,
     redact: fn(&str) -> (String, usize),
 ) -> Result<ImpactResponse> {
-    let query = request.calls.as_ref().expect("call query");
+    request.validate_calls()?;
+    let Some(query) = request.calls.as_ref() else {
+        anyhow::bail!("missing call query");
+    };
     if query.include_contracts {
         let snapshot = crate::contracts::index_contracts(root)?;
         let csr = olem_proto::CsrSemanticGraph::from_snapshots([&snapshot]);
@@ -1056,11 +1059,32 @@ pub fn query_calls(
                 .push(step);
         }
         for (file, steps) in files {
-            let path = root.join(&file).canonicalize()?;
-            anyhow::ensure!(
-                path.starts_with(&root) && !crate::search::is_sensitive_path(&path),
-                "source unavailable in this workspace: {file}"
-            );
+            let path = match root.join(&file).canonicalize() {
+                Ok(path) => path,
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        olem_proto::log_daemon_event(
+                            "warn",
+                            "calls_source_unavailable",
+                            &format!("file={file}: {err}"),
+                        );
+                    }
+                    response
+                        .analysis
+                        .as_mut()
+                        .unwrap()
+                        .incomplete("source_unavailable");
+                    continue;
+                }
+            };
+            if !path.starts_with(&root) || crate::search::is_sensitive_path(&path) {
+                response
+                    .analysis
+                    .as_mut()
+                    .unwrap()
+                    .incomplete("source_unavailable");
+                continue;
+            }
             let Some(text) = crate::search::try_load_search_text(&path)? else {
                 response
                     .analysis

@@ -467,8 +467,7 @@ fn extract_document_edges(
         .par_iter()
         .filter_map(|(doc, state, rel)| {
             let full = worktree_root.join(rel);
-            let src_arc = crate::search::load_cached_search_text(&full)
-                .or_else(|| std::fs::read_to_string(&full).ok().map(Arc::<str>::from))?;
+            let src_arc = crate::search::load_cached_search_text(&full)?;
             let grammar = GrammarId::from_path(Path::new(rel));
             let tree = crate::parse_tree(grammar, &src_arc);
             let sites = tree
@@ -808,19 +807,23 @@ fn load_scip_index_memoized(scip_path: &Path) -> Result<(Arc<ScipIndex>, [u8; 32
     }
     let bytes = std::fs::read(scip_path)
         .with_context(|| format!("cannot read SCIP index {}", scip_path.display()))?;
+    let actual_hash = *blake3::hash(&bytes).as_bytes();
     let mut index = ScipIndex::default();
     decode_index_into(&bytes, &mut index)
         .with_context(|| format!("invalid SCIP index {}", scip_path.display()))?;
     let decoded = Arc::new(index);
-    {
+    let evicted = {
         let mut guard = memo.lock();
+        let mut evicted = None;
         guard.retain(|(p, _, _)| p != scip_path);
         if guard.len() >= SCIP_MEMO_CAP {
-            guard.remove(0);
+            evicted = Some(guard.remove(0));
         }
-        guard.push((scip_path.to_path_buf(), hash, Arc::clone(&decoded)));
-    }
-    Ok((decoded, hash))
+        guard.push((scip_path.to_path_buf(), actual_hash, Arc::clone(&decoded)));
+        evicted
+    };
+    drop(evicted);
+    Ok((decoded, actual_hash))
 }
 
 /// Loads `EdgeSource::Scip` exact edges from an external SCIP index across ALL languages in the worktree

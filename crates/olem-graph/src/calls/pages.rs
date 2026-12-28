@@ -95,7 +95,7 @@ fn prefix(graphs: &[Graph], request: &ImpactRequest, key: Key, limit: usize) -> 
     if let Some(hit) = PREFIXES
         .lock()
         .iter()
-        .find(|p| p.key == key && p.limit == limit)
+        .find(|p| p.key == key && p.limit >= limit)
     {
         return Arc::clone(&hit.scan);
     }
@@ -104,6 +104,9 @@ fn prefix(graphs: &[Graph], request: &ImpactRequest, key: Key, limit: usize) -> 
         let mut entries = PREFIXES.lock();
         let replaced = entries.iter().position(|p| p.key == key);
         let retired = if let Some(i) = replaced {
+            if entries[i].limit > limit {
+                return scan;
+            }
             entries.remove(i)
         } else if entries.len() == MAX_PREFIXES {
             entries.pop_front()

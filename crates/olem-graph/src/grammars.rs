@@ -37,7 +37,8 @@ fn dynamic_grammar_spec(grammar: GrammarId) -> Option<(&'static [&'static str], 
 
 #[cfg(unix)]
 fn try_load_dynamic_ts_language(grammar: GrammarId) -> Option<TSLanguage> {
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
     let (lib_names, sym_name) = dynamic_grammar_spec(grammar)?;
     let dir = dynamic_grammar_dir()?;
     if !dir.is_dir() {
@@ -50,12 +51,27 @@ fn try_load_dynamic_ts_language(grammar: GrammarId) -> Option<TSLanguage> {
     };
     let sym_c = CString::new(sym_name).ok()?;
 
+    let last_dlerror = || -> String {
+        // SAFETY: `dlerror()` returns a valid NUL-terminated string or null.
+        let p = unsafe { libc::dlerror() };
+        if p.is_null() {
+            "unknown dlerror".to_string()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    };
+
     for base in lib_names {
         let cand = dir.join(format!("{base}.{ext}"));
         if !cand.is_file() {
             continue;
         }
-        let Ok(path_c) = CString::new(cand.to_string_lossy().as_bytes()) else {
+        let Ok(path_c) = CString::new(cand.as_os_str().as_bytes()) else {
+            olem_proto::log_daemon_event(
+                "warn",
+                "dynamic_grammar_load",
+                &format!("path contains NUL byte: {}", cand.display()),
+            );
             continue;
         };
         // SAFETY: `path_c` and `sym_c` are valid NUL-terminated C strings; handle intentionally stays
@@ -63,10 +79,24 @@ fn try_load_dynamic_ts_language(grammar: GrammarId) -> Option<TSLanguage> {
         unsafe {
             let handle = libc::dlopen(path_c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
             if handle.is_null() {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "dynamic_grammar_load",
+                    &format!("dlopen failed for {}: {}", cand.display(), last_dlerror()),
+                );
                 continue;
             }
             let sym = libc::dlsym(handle, sym_c.as_ptr());
             if sym.is_null() {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "dynamic_grammar_load",
+                    &format!(
+                        "dlsym({sym_name}) failed for {}: {}",
+                        cand.display(),
+                        last_dlerror()
+                    ),
+                );
                 libc::dlclose(handle);
                 continue;
             }
@@ -74,6 +104,11 @@ fn try_load_dynamic_ts_language(grammar: GrammarId) -> Option<TSLanguage> {
                 std::mem::transmute(sym);
             let raw = ctor();
             if raw.is_null() {
+                olem_proto::log_daemon_event(
+                    "warn",
+                    "dynamic_grammar_load",
+                    &format!("constructor {sym_name} returned null in {}", cand.display()),
+                );
                 libc::dlclose(handle);
                 continue;
             }
@@ -84,6 +119,18 @@ fn try_load_dynamic_ts_language(grammar: GrammarId) -> Option<TSLanguage> {
             {
                 return Some(lang);
             }
+            olem_proto::log_daemon_event(
+                "warn",
+                "dynamic_grammar_load",
+                &format!(
+                    "ABI mismatch in {}: got {abi}, supported {}..={}",
+                    cand.display(),
+                    tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION,
+                    tree_sitter::LANGUAGE_VERSION
+                ),
+            );
+            // Drop `lang` BEFORE unmapping the library so `ts_language_delete` never runs on unmapped code.
+            drop(lang);
             libc::dlclose(handle);
         }
     }

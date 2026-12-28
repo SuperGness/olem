@@ -1077,6 +1077,39 @@ fn run_queries<'q>(
     Ok(response)
 }
 
+fn pattern_enables_dotall(pattern: &str) -> bool {
+    use regex_syntax::ast::{Ast, Flag, Flags, FlagsItemKind, parse::Parser};
+
+    fn flags_enable_dotall(flags: &Flags) -> bool {
+        let mut enabled = false;
+        let mut negated = false;
+        for item in &flags.items {
+            match item.kind {
+                FlagsItemKind::Negation => negated = true,
+                FlagsItemKind::Flag(Flag::DotMatchesNewLine) => enabled = !negated,
+                _ => {}
+            }
+        }
+        enabled
+    }
+
+    fn ast_has_dotall(ast: &Ast) -> bool {
+        match ast {
+            Ast::Flags(set) => flags_enable_dotall(&set.flags),
+            Ast::Group(g) => {
+                matches!(&g.kind, regex_syntax::ast::GroupKind::NonCapturing(f) if flags_enable_dotall(f))
+                    || ast_has_dotall(&g.ast)
+            }
+            Ast::Concat(c) => c.asts.iter().any(ast_has_dotall),
+            Ast::Alternation(a) => a.asts.iter().any(ast_has_dotall),
+            Ast::Repetition(r) => ast_has_dotall(&r.ast),
+            _ => false,
+        }
+    }
+
+    Parser::new().parse(pattern).is_ok_and(|ast| ast_has_dotall(&ast))
+}
+
 fn compile_text_matcher(
     pattern: &str,
     fixed_strings: bool,
@@ -1095,7 +1128,7 @@ fn compile_text_matcher(
         && (pattern.contains(r"\n")
             || pattern.contains(r"\r")
             || pattern.contains('\n')
-            || pattern.contains("(?s)"));
+            || pattern_enables_dotall(pattern));
     let mut builder = RegexMatcherBuilder::new();
     builder
         .fixed_strings(fixed_strings)
@@ -1263,14 +1296,15 @@ fn text_hits(query: &CompiledQuery, text: &str, ends: &[u32]) -> PerQueryFileHit
                 break;
             }
         }
-        if previous_end.is_none_or(|last| line > last + 1) {
+        if previous_end.is_none_or(|last| line > last) {
             hits.count += 1;
             if hits.count <= span_limit {
                 capture(line, pos);
             }
         }
         if multiline {
-            // Overlapping or adjacent multiline ranges form one output block.
+            // Overlapping multiline ranges sharing a line form one output block,
+            // while adjacent non-overlapping matches on consecutive lines stay distinct.
             let last = (cursor - 1) as u32;
             previous_end = Some(line + ends[line..].partition_point(|&e| e < last));
         } else {
@@ -6104,5 +6138,32 @@ pub fn after_tests_dedup() {}
             !git_files.iter().any(|f| f.starts_with("target/")),
             "Cargo target/ must be excluded even when .gitignore is empty: {git_files:?}"
         );
+    }
+
+    #[test]
+    fn multiline_regex_counts_consecutive_matches_and_combined_dotall_flags() {
+        let count_hits = |text: &str, pattern: &str| {
+            let matcher = compile_text_matcher(pattern, false, true, false).unwrap();
+            let q = CompiledQuery {
+                query_index: 0,
+                pattern_raw: pattern,
+                max_results: 20,
+                result_cap: 20,
+                output_mode: SearchOutputMode::Content,
+                matcher: CompiledMatcher::Text {
+                    matcher,
+                    search_whole_file: true,
+                    fixed_strings: false,
+                    case_sensitive: true,
+                },
+            };
+            text_hits(&q, text, &build_line_ends(text.as_bytes())).count
+        };
+
+        assert_eq!(count_hits("foo\nbar\nfoo\nbar\nfoo\nbar\n", r"foo\nbar"), 3);
+        assert_eq!(count_hits("alpha\nalpha\nalpha\n", r"(?s)alpha"), 3);
+        assert_eq!(count_hits("alpha\nmid\nbeta\n", r"(?is)ALPHA.*BETA"), 1);
+        assert_eq!(count_hits("alpha\nmid\nbeta\n", r"(?ms)alpha.*beta"), 1);
+        assert_eq!(count_hits("alpha\nmid\nbeta\n", r"(?s:alpha.*beta)"), 1);
     }
 }

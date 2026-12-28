@@ -931,3 +931,52 @@ fn traversal_filters_and_output_budget_are_explicit() {
 mod deep;
 #[path = "call_queries/pagination.rs"]
 mod pagination;
+
+#[test]
+fn query_calls_validates_missing_query_and_degrades_deleted_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = graph(
+        vec![edge("caller", 1, "callee")],
+        vec![def("callee", 1, "fn callee()")],
+    );
+    let freshness = olem_graph::IndexFreshness::default();
+    let missing_calls = ImpactRequest {
+        symbols: vec!["callee".into()],
+        calls: None,
+        ..Default::default()
+    };
+    assert!(
+        olem_graph::calls::query_calls(
+            dir.path(),
+            vec![Arc::clone(&g)],
+            &missing_calls,
+            &freshness,
+            |s| (s.to_owned(), 0),
+        )
+        .is_err()
+    );
+
+    let detailed = ImpactRequest {
+        symbols: vec!["callee".into()],
+        calls: Some(CallQuery {
+            direction: CallDirection::Callers,
+            depth: 1,
+            include_source: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let resp = olem_graph::calls::query_calls(dir.path(), vec![g], &detailed, &freshness, |s| {
+        (s.to_owned(), 0)
+    })
+    .unwrap();
+    let analysis = resp.analysis.unwrap();
+    assert!(!analysis.scan_complete);
+    assert!(
+        analysis
+            .unresolved_reasons
+            .iter()
+            .any(|r| r == "source_unavailable"),
+        "{analysis:?}"
+    );
+}
