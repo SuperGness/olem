@@ -132,12 +132,11 @@ fn plugin_row(
 
 fn host_row(ui: &mut Ui<'_>, t: Palette, host: &Host) {
     ui.row().w_fill().items_center().gap(12).children(|ui| {
-        host_logo(ui, host.id, 34.);
-        ui.column().w_fill().gap(2).children(|ui| {
+        host_logo(ui, host.id, 36.);
+        ui.column().w_fill().gap(3).children(|ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.text(host.name).font_medium();
+                ui.text(host.name).font_semibold().text_size(14.5);
                 management::host_version(ui, host.name, host.detected, host.installation.as_ref());
-                ui.text(management::status(host)).text_size(12.).muted();
             });
             if let Some(path) = &host.command {
                 ui.text(path.display())
@@ -149,24 +148,30 @@ fn host_row(ui: &mut Ui<'_>, t: Palette, host: &Host) {
                     .tooltip(path.display());
             }
         });
-        if !host.conflicts.is_empty() {
-            tag(
-                ui,
-                &format!("{} 项插件冲突", host.conflicts.len()),
-                t.danger,
-            );
-        } else if host.issues.is_empty() {
-            tag(ui, "未发现冲突", t.accent);
-        } else {
-            tag(ui, "配置需检查", t.warning);
-        }
+        ui.row().items_center().gap(6).children(|ui| {
+            tag(ui, management::status(host), t.dim);
+            if !host.conflicts.is_empty() {
+                tag(
+                    ui,
+                    &format!("{} 项插件冲突", host.conflicts.len()),
+                    t.danger,
+                );
+            } else if host.issues.is_empty() {
+                tag(ui, "未发现冲突", t.accent);
+            } else {
+                tag(ui, "配置需检查", t.warning);
+            }
+        });
     });
     for issue in &host.issues {
-        ui.text(issue)
-            .text_color(t.danger)
-            .text_size(13.)
-            .w_fill()
-            .selectable();
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.icon(Icon::Warning).size(13.).text_color(t.danger);
+            ui.text(issue)
+                .text_color(t.danger)
+                .text_size(12.5)
+                .w_fill()
+                .selectable();
+        });
     }
 }
 
@@ -246,26 +251,40 @@ impl Desktop {
         let fb = self.feedback();
         let mut action = None;
         let mut go_hosts = false;
-        card(ui, t, |ui| {
-            card_header(ui, "宿主与插件", None, |ui| {
-                go_hosts = ui.button("管理接入").small().outline().clicked();
-            });
-            let mut connected = state.hosts.iter().filter(|h| h.connected()).peekable();
-            if connected.peek().is_none() && state.managed().next().is_none() {
-                note(
-                    ui,
-                    if state.hosts.is_empty() {
-                        "暂未获取到宿主配置。"
-                    } else {
-                        "尚未全局接入宿主。接入后会自动检查插件冲突。"
-                    },
-                );
+        card_flush(ui, t, |ui| {
+            let connected: Vec<_> = state.hosts.iter().filter(|h| h.connected()).collect();
+            let managed: Vec<_> = state.managed().collect();
+            let total_connected = connected.len() + managed.len();
+            ui.row()
+                .w_fill()
+                .pl(20)
+                .pr(14)
+                .py(16)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    heading(ui, "宿主与插件");
+                    if total_connected > 0 {
+                        tag(ui, &format!("已接入 {total_connected} 个"), t.dim);
+                    }
+                    ui.spacer();
+                    go_hosts = more(ui, "管理接入");
+                });
+            if connected.is_empty() && managed.is_empty() {
+                ui.row().w_fill().px(20).pb(18).children(|ui| {
+                    note(
+                        ui,
+                        if state.hosts.is_empty() {
+                            "暂未获取到宿主配置。"
+                        } else {
+                            "尚未全局接入宿主。接入后会自动检查插件冲突。"
+                        },
+                    );
+                });
             }
-            for (i, host) in connected.enumerate() {
-                if i > 0 {
-                    ui.separator();
-                }
-                ui.column().w_fill().gap(8).children(|ui| {
+            for host in &connected {
+                ui.separator();
+                ui.column().w_fill().px(20).py(14).gap(10).children(|ui| {
                     host_row(ui, t, host);
                     for (&plugin, locations) in &host.conflicts {
                         if let Some(review) = plugin_row(ui, t, host, plugin, locations, &fb) {
@@ -274,21 +293,33 @@ impl Desktop {
                     }
                 });
             }
-            for status in state.managed() {
+            for status in &managed {
                 ui.separator();
-                clients::health_row(ui, t, state, status);
+                ui.column().w_fill().px(20).py(14).gap(8).children(|ui| {
+                    clients::health_row(ui, t, state, status);
+                });
             }
-            for host in state.hosts.iter().filter(|h| !h.connected()) {
-                for issue in &host.issues {
-                    ui.text(format!("{} · {issue}", host.name))
-                        .w_fill()
-                        .text_size(13.)
-                        .text_color(t.danger)
-                        .selectable();
-                }
-            }
-            if state.hosts.iter().any(|h| h.connected() && h.id == "codex") {
-                note(ui, "请在 Codex 的 /hooks 中确认钩子信任状态。");
+            let extra_issues: Vec<_> = state
+                .hosts
+                .iter()
+                .filter(|h| !h.connected())
+                .flat_map(|h| h.issues.iter().map(move |issue| (h.name, issue)))
+                .collect();
+            let codex_hint = connected.iter().any(|h| h.id == "codex");
+            if !extra_issues.is_empty() || codex_hint {
+                ui.separator();
+                ui.column().w_fill().px(20).py(12).gap(6).children(|ui| {
+                    for (name, issue) in extra_issues {
+                        ui.text(format!("{name} · {issue}"))
+                            .w_fill()
+                            .text_size(13.)
+                            .text_color(t.danger)
+                            .selectable();
+                    }
+                    if codex_hint {
+                        note(ui, "请在 Codex 的 /hooks 中确认钩子信任状态。");
+                    }
+                });
             }
         });
         card(ui, t, |ui| {

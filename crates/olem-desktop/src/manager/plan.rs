@@ -180,7 +180,7 @@ impl Mirror {
             }
         }
         let out = discovery::run(&mut cmd, 45)?;
-        if !out.status.success() {
+        if !out.success {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains(&format!("invalid value '{id}' for '--host")) {
                 return Ok(Outcome::Unsupported(format!("目标版本不支持 {id}")));
@@ -201,7 +201,7 @@ impl Mirror {
                 }
                 return Ok(outcome);
             }
-            bail!("{id} 接入失败（{}）。{}", out.status, stderr.trim());
+            bail!("{id} 接入失败（exit {}）。{}", out.exit_code, stderr.trim());
         }
         let result: SetupReport =
             serde_json::from_slice(&out.stdout).context("Olem setup 未返回有效的 JSON")?;

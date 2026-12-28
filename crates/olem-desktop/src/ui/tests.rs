@@ -871,8 +871,8 @@ fn export_preserves_filter_dates_and_missing_values() {
 
 #[test]
 fn preferences_show_desktop_update_states_separately_from_cli() {
-    use crate::desktop_update::{DesktopUpdate, tests::sample};
-    use std::sync::mpsc;
+    use crate::desktop_update::{Event, tests::sample};
+    use chrono::Utc;
 
     let tmp = tempfile::tempdir().unwrap();
     let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
@@ -901,24 +901,189 @@ fn preferences_show_desktop_update_states_separately_from_cli() {
         assert!(app.0.updates.pending.is_none() && app.0.job.is_none());
     };
     render(&mut app, "DesktopIdle", env!("CARGO_PKG_VERSION"), false);
-    assert!(matches!(app.0.desktop_update, DesktopUpdate::Idle));
-    let (tx, rx) = mpsc::channel();
-    app.0.desktop_update = DesktopUpdate::Checking(rx);
+    assert!(!app.0.desktop_update.is_checking() && app.0.desktop_update.available().is_none());
+    let (tx, _rx) = app.0.desktop_update.test_channel();
+    app.0.desktop_update.request();
     assert!(!app.0.receive());
     render(&mut app, "DesktopChecking", "正在检查客户端更新", false);
-    tx.send(Err(anyhow::anyhow!("无法连接更新服务"))).unwrap();
+    tx.send(Event::Error("无法连接更新服务".into())).unwrap();
     assert!(app.0.receive());
     render(&mut app, "DesktopFailed", "无法连接更新服务", false);
-    let (tx, rx) = mpsc::channel();
-    app.0.desktop_update = DesktopUpdate::Checking(rx);
-    tx.send(Ok(None)).unwrap();
+    app.0.desktop_update.request();
+    tx.send(Event::Checked {
+        release: None,
+        checked_at: Utc::now(),
+        warning: None,
+    })
+    .unwrap();
     assert!(app.0.receive());
-    render(&mut app, "DesktopCurrent", "当前已是最新版本", false);
-    let (tx, rx) = mpsc::channel();
-    app.0.desktop_update = DesktopUpdate::Checking(rx);
-    tx.send(Ok(Some(sample()))).unwrap();
+    render(&mut app, "DesktopCurrent", "当前已是最新版本 · 上次检查", false);
+    app.0.desktop_update.request();
+    tx.send(Event::Checked {
+        release: Some(sample()),
+        checked_at: Utc::now(),
+        warning: None,
+    })
+    .unwrap();
     assert!(app.0.receive());
     render(&mut app, "DesktopAvailable", "改进了宿主版本的显示。", true);
+}
+
+#[test]
+fn home_shows_desktop_update_banner_details_dialog_and_dismiss() {
+    use crate::desktop_update::{Event, tests::sample};
+    use chrono::Utc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    let release = sample();
+    let (tx, _rx) = app.0.desktop_update.test_channel();
+    tx.send(Event::Checked {
+        release: Some(release.clone()),
+        checked_at: Utc::now(),
+        warning: None,
+    })
+    .unwrap();
+    assert!(app.0.receive());
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 2.).unwrap();
+    let labels = |ctx: &Context| -> Vec<String> {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect()
+    };
+    let center = |ctx: &Context, label: &str| {
+        let tree = ctx.accessibility();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap_or_else(|| panic!("没有找到 {label}"));
+        let rect = node.bounds().unwrap();
+        (
+            (rect.x0 + rect.x1) as f32 / 2.,
+            (rect.y0 + rect.y1) as f32 / 2.,
+        )
+    };
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "HomeDesktopUpdate", 1440, 1600);
+    let shown = labels(&ctx);
+    for text in [
+        "Olem Desktop 有新版本",
+        "v0.1.2",
+        "查看详情",
+        "下载更新",
+        "暂不提示",
+    ] {
+        assert!(shown.iter().any(|s| s == text), "{text} missing: {shown:?}");
+    }
+    let at = center(&ctx, "查看详情");
+    click(&mut ctx, &mut target, &mut app, at);
+    assert!(app.0.desktop_update.notes_open);
+    let start = std::time::Instant::now();
+    for frame in 1..=16 {
+        ctx.input.time = Some(start + Duration::from_millis(frame * 16));
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "HomeDesktopUpdateDialog", 1440, 1600);
+    let dialog_labels = labels(&ctx);
+    assert!(dialog_labels.iter().any(|s| s.contains("改进了宿主版本的显示。")));
+    let at = center(&ctx, "复制 SHA-256");
+    let copied = click(&mut ctx, &mut target, &mut app, at);
+    assert_eq!(copied.clipboard.as_deref(), Some(release.asset.sha256.as_str()));
+    ctx.input.keys.push(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.keys.clear();
+    assert!(!app.0.desktop_update.notes_open);
+    assert_eq!(app.0.page, Page::Home);
+
+    ctx.set_system_dark(true);
+    let mut small = Offscreen::new(640., 600., 2.).unwrap();
+    for frame in 1..=24 {
+        ctx.input.time = Some(start + Duration::from_millis(500 + frame * 20));
+        ctx.frame(&mut small, &mut app);
+    }
+    save(&small, "HomeDesktopUpdateDark", 1280, 1200);
+
+    let at = center(&ctx, "暂不提示");
+    click(&mut ctx, &mut small, &mut app, at);
+    assert!(app.0.desktop_update.banner_release().is_none());
+    assert!(!labels(&ctx).iter().any(|s| s == "Olem Desktop 有新版本"));
+    app.0.page = Page::Preferences;
+    for _ in 0..2 {
+        ctx.frame(&mut small, &mut app);
+    }
+    let prefs = labels(&ctx);
+    assert!(prefs.iter().any(|s| s.contains("可更新至 v0.1.2")));
+    assert!(prefs.iter().any(|s| s == "下载安装包"));
+}
+
+#[test]
+fn health_host_row_status_tags_align_horizontally_and_vertically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.state.hosts.retain(|h| matches!(h.id, "agy" | "dsh"));
+    for h in &mut app.0.state.hosts {
+        h.configured = true;
+        h.magpie = false;
+        h.read_only = false;
+        h.command = Some(PathBuf::from("/Users/kim/.local/bin/olem"));
+    }
+    app.0.page = Page::Health;
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 800., 2.).unwrap();
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "HealthAligned", 1440, 1600);
+    let tree = ctx.accessibility();
+    let bounds_for = |text: &str| {
+        let mut rects: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.value() == Some(text) || n.label() == Some(text))
+            .map(|(_, n)| n.bounds().unwrap())
+            .collect();
+        rects.sort_by(|a, b| (a.y0 + a.y1).total_cmp(&(b.y0 + b.y1)));
+        assert_eq!(rects.len(), 2, "expected 2 bounds for {text}: {rects:?}");
+        rects
+    };
+    let mode_rects = bounds_for("已直连");
+    let health_rects = bounds_for("未发现冲突");
+    for (mode, health) in mode_rects.iter().zip(&health_rects) {
+        let mode_cy = (mode.y0 + mode.y1) / 2.0;
+        let health_cy = (health.y0 + health.y1) / 2.0;
+        assert!(
+            (mode_cy - health_cy).abs() <= 1.0,
+            "vertical mismatch: mode={mode:?}, health={health:?}"
+        );
+        assert!(
+            mode.x1 < health.x0 && (health.x0 - mode.x1) <= 24.0,
+            "horizontal gap mismatch: mode={mode:?}, health={health:?}"
+        );
+    }
+    assert!(
+        (health_rects[0].x1 - health_rects[1].x1).abs() <= 1.0,
+        "right edge mismatch: {health_rects:?}"
+    );
+    assert!(
+        (mode_rects[0].x1 - mode_rects[1].x1).abs() <= 1.0,
+        "mode tag right edge mismatch: {mode_rects:?}"
+    );
+    ctx.set_system_dark(true);
+    let mut small = Offscreen::new(640., 600., 2.).unwrap();
+    for _ in 0..24 {
+        ctx.frame(&mut small, &mut app);
+    }
+    save(&small, "HealthAlignedDark", 1280, 1200);
 }
 
 #[test]

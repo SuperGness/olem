@@ -53,14 +53,24 @@ impl Request<'_> {
         };
         let url = format!("{origin}/api/public/projects/{path}");
         // 一页包含五份完整的 CLI 更新日志，每份最长 125000 个字符。
-        let max_size = match self {
-            Self::DesktopUpdate(_) => "262144",
-            _ => "4194304",
+        let max_bytes: usize = match self {
+            Self::DesktopUpdate(_) => 262_144,
+            _ => 4_194_304,
         };
+        let max_size = max_bytes.to_string();
         #[cfg(windows)]
         let mut cmd = Command::new("curl.exe");
         #[cfg(not(windows))]
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = {
+            let bin = std::env::var_os("PATH")
+                .and_then(|paths| {
+                    std::env::split_paths(&paths)
+                        .map(|dir| dir.join("curl"))
+                        .find(|cand| cand.is_file())
+                })
+                .unwrap_or_else(|| std::path::PathBuf::from("/usr/bin/curl"));
+            Command::new(bin)
+        };
         // 不读取用户的 curl 配置，也不向发布服务传递 GitHub 凭据。
         cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN").args([
             "--disable",
@@ -69,12 +79,16 @@ impl Request<'_> {
             "--globoff",
             "--silent",
             "--show-error",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "1",
             "--connect-timeout",
             "5",
             "--max-time",
             "15",
             "--max-filesize",
-            max_size,
+            &max_size,
             "--write-out",
             r"\n%{http_code}",
             "--url",
@@ -85,12 +99,22 @@ impl Request<'_> {
     }
 
     pub fn get(&self) -> Result<Vec<u8>> {
-        let output = self
-            .command(option_env!("OLEM_RELEASE_ADMIN_URL"))?
-            .output()
-            .context("无法运行系统 curl")?;
+        let max_bytes: usize = match self {
+            Self::DesktopUpdate(_) => 262_144,
+            _ => 4_194_304,
+        };
+        let mut cmd = self.command(option_env!("OLEM_RELEASE_ADMIN_URL"))?;
+        let output = olem_proto::proc_exec::run_bounded(
+            &mut cmd,
+            std::time::Duration::from_secs(25),
+            max_bytes.saturating_add(64),
+            None,
+        )
+        .context("无法运行系统 curl")?;
+        ensure!(!output.timed_out, "无法连接发布服务。请求超时");
+        ensure!(output.truncated_bytes == 0, "发布服务响应超过大小限制");
         ensure!(
-            output.status.success(),
+            output.success,
             "无法连接发布服务。{}",
             String::from_utf8_lossy(&output.stderr).trim()
         );

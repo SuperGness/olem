@@ -257,6 +257,15 @@ pub(super) fn path_line(ui: &mut Ui<'_>, t: Palette, path: impl Display) {
         }
     });
 }
+pub(super) fn file_size(bytes: u64) -> String {
+    let (scale, unit) = match bytes {
+        ..1_000 => return format!("{bytes} B"),
+        1_000..1_000_000 => (1e3, "KB"),
+        1_000_000..1_000_000_000 => (1e6, "MB"),
+        _ => (1e9, "GB"),
+    };
+    format!("{:.1} {unit}", bytes as f64 / scale)
+}
 pub fn number(n: Option<impl ToString>) -> String {
     let Some(value) = n else { return "—".into() };
     let s = value.to_string();
@@ -402,6 +411,11 @@ impl Desktop {
             self.updates.pending.is_some(),
             self.updates.error.is_some(),
         );
+        settle(
+            &mut self.desktop_update.progress,
+            self.desktop_update.pending.is_some(),
+            self.desktop_update.error.is_some(),
+        );
     }
     fn refresh(&mut self) {
         if self.page == Page::Preferences || self.busy.is_some() || self.syncing() {
@@ -413,7 +427,7 @@ impl Desktop {
         }
     }
     fn shortcuts(&mut self, ui: &mut Ui<'_>) {
-        if self.updates.notes.is_some() {
+        if self.updates.notes.is_some() || self.desktop_update.notes_open {
             return;
         }
         const PAGES: [(char, Page); 5] = [
@@ -483,6 +497,7 @@ impl Desktop {
         });
         self.dialogs(ui, t);
         versions::notes_dialog(ui, t, &mut self.updates);
+        self.desktop_update_dialog(ui, t);
         self.save();
     }
 

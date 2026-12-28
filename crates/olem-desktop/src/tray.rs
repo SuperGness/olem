@@ -42,7 +42,7 @@ impl Client {
             .filter(|h| h.configured && !h.read_only)
             .count()
             + d.state.managed().count();
-        TrayMenu::new()
+        let mut menu = TrayMenu::new()
             .item(TrayItem::new("open", "打开 Olem Desktop"))
             .item(
                 TrayItem::new(
@@ -61,8 +61,14 @@ impl Client {
                 )
                 .disabled(true),
             )
-            .separator()
-            .item(TrayItem::new("update", "检查 CLI 更新").disabled(d.updates.pending.is_some()))
+            .separator();
+        if let Some(release) = d.desktop_update.available() {
+            menu = menu.item(TrayItem::new(
+                "desktop-update",
+                format!("客户端可更新至 v{}", release.version),
+            ));
+        }
+        menu.item(TrayItem::new("update", "检查 CLI 更新").disabled(d.updates.pending.is_some()))
             .item(TrayItem::new("prefs", "偏好设置"))
             .separator()
             .item(TrayItem::new("quit", "退出 Olem Desktop"))
@@ -101,6 +107,10 @@ impl App for Client {
                 match event {
                     TrayEvent::Menu(id) if id == "quit" => self.desktop.quit = true,
                     TrayEvent::Menu(id) if id == "prefs" => self.desktop.page = Page::Preferences,
+                    TrayEvent::Menu(id) if id == "desktop-update" => {
+                        self.desktop.desktop_update.reveal();
+                        self.desktop.navigate(Page::Home);
+                    }
                     TrayEvent::Menu(id) if id == "update" => {
                         self.desktop.navigate(Page::Versions);
                         self.desktop.updates.request(Request::Check)

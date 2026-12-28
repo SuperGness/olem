@@ -27,9 +27,149 @@ fn tile_body(ui: &mut Ui<'_>, label: &str, detail: &str, value: impl FnOnce(&mut
 
 impl Desktop {
     pub(super) fn home(&mut self, ui: &mut Ui<'_>, t: Palette) {
+        self.desktop_update_banner(ui, t);
         self.status(ui, t);
         self.host_board(ui, t);
         self.gains(ui, t);
+    }
+
+    fn desktop_update_banner(&mut self, ui: &mut Ui<'_>, t: Palette) {
+        let Some(release) = self.desktop_update.banner_release().cloned() else {
+            return;
+        };
+        let asset = &release.asset;
+        let date = release.published_at.with_timezone(&chrono::Local);
+        let summary = release
+            .release_notes
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty());
+        let detail = match summary {
+            Some(line) => format!(
+                "{} · {} · {line}",
+                date.format("%m-%d"),
+                file_size(asset.size)
+            ),
+            None => format!(
+                "{} 发布 · {} · 下载后手动安装更新",
+                date.format("%Y-%m-%d"),
+                file_size(asset.size)
+            ),
+        };
+        let mut open_notes = false;
+        let mut download = false;
+        let mut dismiss = false;
+        ui.row()
+            .w_fill()
+            .px(16)
+            .py(14)
+            .gap(12)
+            .items_center()
+            .rounded(12)
+            .bg(t.accent.alpha(0.07))
+            .border(1, t.accent.alpha(0.24))
+            .children(|ui| {
+                icon_box(ui, Icon::Download, t.accent, 38.);
+                ui.column().w_fill().gap(3).children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text("Olem Desktop 有新版本")
+                            .font_semibold()
+                            .text_size(14.);
+                        tag(ui, &format!("v{}", release.version), t.accent);
+                    });
+                    ui.text(&detail)
+                        .w_fill()
+                        .text_size(12.5)
+                        .muted()
+                        .truncate()
+                        .tooltip(&detail);
+                });
+                ui.row().items_center().gap(6).children(|ui| {
+                    open_notes = ui.button("查看详情").ghost().small().clicked();
+                    download = ui
+                        .button("下载更新")
+                        .icon(Icon::Download)
+                        .primary()
+                        .small()
+                        .tooltip(format!("在浏览器中下载 {}", asset.file_name))
+                        .clicked();
+                    dismiss = icon_button(ui, Icon::Close, "暂不提示");
+                });
+            });
+        if open_notes {
+            self.desktop_update.notes_open = true;
+            ui.open_dialog("desktop-update");
+        } else if download && let Err(e) = open_browser(&asset.url) {
+            self.error(format!("无法在浏览器中打开下载链接。{e}"));
+        } else if dismiss {
+            self.desktop_update.dismiss();
+        }
+    }
+
+    pub(super) fn desktop_update_dialog(&mut self, ui: &mut Ui<'_>, t: Palette) {
+        if !self.desktop_update.notes_open {
+            return;
+        }
+        let Some(release) = self.desktop_update.release.clone() else {
+            self.desktop_update.notes_open = false;
+            return;
+        };
+        let asset = &release.asset;
+        let date = release.published_at.with_timezone(&chrono::Local);
+        let height = (ui.window_size().1 - 240.).min(360.);
+        let mut close = false;
+        let mut download = false;
+        ui.dialog("desktop-update")
+            .title(format!("Olem Desktop v{} 更新说明", release.version))
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    tag(
+                        ui,
+                        &format!("v{} → v{}", env!("CARGO_PKG_VERSION"), release.version),
+                        t.accent,
+                    );
+                    note(
+                        ui,
+                        format!("{} · {}", date.format("%Y-%m-%d"), file_size(asset.size)),
+                    );
+                });
+                let notes = release.release_notes.trim();
+                if notes.is_empty() {
+                    note(ui, "此版本未提供更新说明。");
+                } else {
+                    ui.key(&release.version, |ui| {
+                        ui.scroll().w_fill().max_h(height).pr(10).children(|ui| {
+                            ui.text(notes)
+                                .w_fill()
+                                .text_color(t.body)
+                                .text_size(13.5)
+                                .line_height(22)
+                                .selectable();
+                        });
+                    });
+                }
+                note(ui, "下载后请手动安装更新，客户端不会自动运行安装包。");
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                    if ui.button("复制 SHA-256").icon(Icon::Copy).outline().clicked() {
+                        ui.copy_text(&asset.sha256);
+                        ui.toast("已复制 SHA-256").success();
+                    }
+                    close = ui.button("关闭").outline().clicked();
+                    download = ui
+                        .button("下载安装包")
+                        .icon(Icon::Download)
+                        .primary()
+                        .tooltip(format!("在浏览器中下载 {}", asset.file_name))
+                        .clicked();
+                });
+            });
+        if download && let Err(e) = open_browser(&asset.url) {
+            self.error(format!("无法在浏览器中打开下载链接。{e}"));
+        }
+        if close || ui.dialog_dismissed("desktop-update") {
+            ui.close_dialog("desktop-update");
+            self.desktop_update.notes_open = false;
+        }
     }
 
     fn status(&mut self, ui: &mut Ui<'_>, t: Palette) {

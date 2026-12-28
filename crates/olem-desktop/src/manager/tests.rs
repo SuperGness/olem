@@ -594,7 +594,7 @@ fn published_release_roundtrip() -> Result<()> {
         )?;
         let text = String::from_utf8(shell.stdout)?;
         ensure!(
-            shell.status.success()
+            shell.success
                 && text.contains(&manager.binary().display().to_string())
                 && text.contains(target),
             "终端未使用目标版本 {text}"

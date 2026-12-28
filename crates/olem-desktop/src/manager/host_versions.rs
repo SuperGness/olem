@@ -44,7 +44,11 @@ impl std::fmt::Display for Version {
 
 fn version(command: &mut Command, timeout_seconds: u64) -> Result<String> {
     let output = discovery::run(command, timeout_seconds)?;
-    ensure!(output.status.success(), "版本查询失败，{}", output.status);
+    ensure!(
+        output.success,
+        "版本查询失败，exit {}",
+        output.exit_code
+    );
     let text = if output.stdout.is_empty() {
         &output.stderr
     } else {
@@ -280,8 +284,18 @@ impl Manager {
                 })
                 .collect::<Vec<_>>();
             for (id, task) in clients {
-                if let Some(installation) = task.join().unwrap() {
-                    state.client_installations.insert(id, installation);
+                match task.join() {
+                    Ok(Some(installation)) => {
+                        state.client_installations.insert(id, installation);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        olem_proto::log_daemon_event(
+                            "warn",
+                            "desktop_client_probe_panic",
+                            &format!("client={id}"),
+                        );
+                    }
                 }
             }
         });

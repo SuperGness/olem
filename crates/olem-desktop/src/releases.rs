@@ -222,30 +222,45 @@ impl Updates {
         };
         let mut changed = false;
         let mut due = false;
-        while let Ok(event) = events.try_recv() {
-            changed = true;
-            match event {
-                Event::Due => {
-                    due = true;
-                    continue;
+        loop {
+            match events.try_recv() {
+                Ok(event) => {
+                    changed = true;
+                    match event {
+                        Event::Due => {
+                            due = true;
+                            continue;
+                        }
+                        Event::List {
+                            catalog,
+                            checked_at,
+                            limit,
+                            warning,
+                        } => {
+                            self.lookup_result = None;
+                            self.catalog = Some(catalog);
+                            self.checked_at = Some(checked_at);
+                            self.limit = limit;
+                            self.error = warning;
+                        }
+                        Event::Lookup(version, result) => {
+                            self.lookup_result = Some((version, result))
+                        }
+                        Event::Error(e) => self.error = Some(e),
+                    }
+                    due = false;
+                    self.pending = None;
                 }
-                Event::List {
-                    catalog,
-                    checked_at,
-                    limit,
-                    warning,
-                } => {
-                    self.lookup_result = None;
-                    self.catalog = Some(catalog);
-                    self.checked_at = Some(checked_at);
-                    self.limit = limit;
-                    self.error = warning;
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.pending.is_some() {
+                        self.pending = None;
+                        self.error = Some("版本检查服务异常退出，请重启客户端".into());
+                        changed = true;
+                    }
+                    break;
                 }
-                Event::Lookup(version, result) => self.lookup_result = Some((version, result)),
-                Event::Error(e) => self.error = Some(e),
             }
-            due = false;
-            self.pending = None;
         }
         if due && self.pending.is_none() {
             self.request(Request::Check);

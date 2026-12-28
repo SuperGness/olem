@@ -38,6 +38,7 @@ fn public_queries_share_the_origin_without_github_credentials() -> Result<()> {
             let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
             assert_eq!(args[0], "--disable");
             assert!(args.windows(2).any(|p| p == ["--proto", "=https"]));
+            assert!(args.windows(2).any(|p| p == ["--retry", "2"]));
             assert!(args.contains(&"--max-time"));
             assert_eq!(
                 *args.last().unwrap(),

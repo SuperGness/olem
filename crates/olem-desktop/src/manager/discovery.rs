@@ -1,8 +1,8 @@
 use super::*;
 use std::collections::HashSet;
 use std::io::Read;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 pub(super) fn search_dirs(paths: &GlobalHostPaths) -> Vec<PathBuf> {
     let home = &paths.home_dir;
@@ -118,70 +118,25 @@ pub(super) fn resolve(path: &Path) -> Result<PathBuf> {
     )
 }
 
-/// Keep a broken executable from blocking the manager indefinitely. Capture into private
-/// files so full stdout/stderr pipes cannot deadlock the wait loop.
-pub(super) fn run(cmd: &mut Command, seconds: u64) -> Result<Output> {
-    use std::io::{Seek, SeekFrom};
-    let scratch = olem_proto::TempDirGuard::new("olem-probe")?;
-    let mut out = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(scratch.path().join("stdout"))?;
-    let mut err = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(scratch.path().join("stderr"))?;
-    olem_proto::configure_no_window_std(cmd, false);
-    let out_clone = out.try_clone()?;
-    let err_clone = match err.try_clone() {
-        Ok(file) => file,
-        Err(error) => {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            return Err(error).context("无法准备宿主探测输出文件");
-        }
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(out_clone)
-        .stderr(err_clone);
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            return Err(error).with_context(|| {
-                format!("无法运行 {}", Path::new(cmd.get_program()).display())
-            });
-        }
-    };
-    // Release Command-owned handles before the scratch directory is dropped on Windows.
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if start.elapsed() >= Duration::from_secs(seconds) {
-            let _ = child.kill();
-            child.wait()?;
-            bail!(
-                "{} 运行超时，请检查程序",
-                Path::new(cmd.get_program()).display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let read_output = |file: &mut File| -> Result<Vec<u8>> {
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = vec![];
-        file.take(4 * 1024 * 1024).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    };
-    Ok(Output {
-        status,
-        stdout: read_output(&mut out)?,
-        stderr: read_output(&mut err)?,
-    })
+/// Keep a broken executable from blocking the manager indefinitely, and sweep
+/// any spawned process tree on timeout via the shared bounded runner.
+pub(super) fn run(
+    cmd: &mut Command,
+    seconds: u64,
+) -> Result<olem_proto::proc_exec::BoundedOutput> {
+    let output = olem_proto::proc_exec::run_bounded(
+        cmd,
+        Duration::from_secs(seconds),
+        4 * 1024 * 1024,
+        None,
+    )
+    .with_context(|| format!("无法运行 {}", Path::new(cmd.get_program()).display()))?;
+    ensure!(
+        !output.timed_out,
+        "{} 运行超时，请检查程序",
+        Path::new(cmd.get_program()).display()
+    );
+    Ok(output)
 }
 
 pub(super) fn probe(binary: &Path) -> Result<String> {
@@ -190,7 +145,7 @@ pub(super) fn probe(binary: &Path) -> Result<String> {
     let mut parts = text.split_whitespace();
     let (name, version, extra) = (parts.next(), parts.next(), parts.next());
     ensure!(
-        output.status.success()
+        output.success
             && name.is_some_and(|s| s.eq_ignore_ascii_case("olem"))
             && extra.is_none(),
         "{} 未返回有效的 Olem 版本",

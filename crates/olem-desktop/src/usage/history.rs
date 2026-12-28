@@ -25,7 +25,8 @@ impl History {
         }
         let db = Connection::open(path)?;
         db.execute_batch(
-            "PRAGMA foreign_keys=ON;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY, repo TEXT NOT NULL, root TEXT NOT NULL,
                 online INTEGER NOT NULL DEFAULT 0, legacy_cursor INTEGER NOT NULL DEFAULT 0,

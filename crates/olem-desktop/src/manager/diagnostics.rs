@@ -24,7 +24,7 @@ fn terminal() -> Result<String> {
     };
     let output = discovery::run(&mut command, 10)?;
     ensure!(
-        output.status.success(),
+        output.success,
         "新终端找不到 olem，请确认 PATH 和 Shell 配置"
     );
     Ok(std::str::from_utf8(&output.stdout)?

@@ -275,13 +275,16 @@ fn coalesce_query(requests: &Receiver<Query>, mut query: Query) -> Query {
     // 筛选条件变化很快时只保留最新查询，避免后台计算已经过期的报表。
     // 清理操作是有副作用的，遇到它就立即处理，不能跨过它继续合并。
     if query.clear_through.is_none() {
+        let mut refresh = query.refresh;
         while let Ok(next) = requests.try_recv() {
             let is_clear = next.clear_through.is_some();
+            refresh |= next.refresh;
             query = next;
             if is_clear {
                 break;
             }
         }
+        query.refresh = refresh;
     }
     query
 }
@@ -420,7 +423,7 @@ impl Desktop {
             editing: None,
             editor: Editor::default(),
             updates: Updates::default(),
-            desktop_update: DesktopUpdate::Idle,
+            desktop_update: DesktopUpdate::default(),
             history_bytes: None,
             export: None,
             quit: false,
@@ -440,6 +443,7 @@ impl Desktop {
         self.requests = Some(send);
         self.waker = Some(waker.clone());
         self.updates.start(self.root.clone(), waker.clone());
+        self.desktop_update.start(self.root.clone(), waker.clone());
         thread::spawn(move || history_worker(path, requests, out, waker));
         self.run(Action::Scan);
         // 启动时的首次检测不显示完成标记。
@@ -567,27 +571,47 @@ impl Desktop {
             changed |= editor.receive();
         }
         changed |= self.desktop_update.receive();
-        while let Ok(a) = self.answers.try_recv() {
-            if a.id != self.query {
-                continue;
-            }
-            changed = true;
-            self.loading = a.refreshing;
-            match a.result {
-                Ok(data) => {
-                    self.today = data.today;
-                    self.refreshed = data.time;
-                    self.overview = Some(data.overview);
-                    self.report = Some(data.report);
-                    self.history_bytes = Some(data.history_bytes);
-                    if a.cleared {
-                        self.notice = Some((false, "已清理本机的全部用量统计".into()))
+        loop {
+            match self.answers.try_recv() {
+                Ok(a) => {
+                    if a.id != self.query {
+                        if a.cleared
+                            && let Err(e) = a.result
+                        {
+                            changed = true;
+                            self.error(format!("统计清理失败。{e:#}"));
+                        }
+                        continue;
+                    }
+                    changed = true;
+                    self.loading = a.refreshing;
+                    match a.result {
+                        Ok(data) => {
+                            self.today = data.today;
+                            self.refreshed = data.time;
+                            self.overview = Some(data.overview);
+                            self.report = Some(data.report);
+                            self.history_bytes = Some(data.history_bytes);
+                            if a.cleared {
+                                self.notice = Some((false, "已清理本机的全部用量统计".into()))
+                            }
+                        }
+                        Err(e) => self.error(format!("统计读取失败。{e:#}")),
                     }
                 }
-                Err(e) => self.error(format!("统计读取失败。{e:#}")),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.loading {
+                        self.loading = false;
+                        self.error("统计后台服务异常退出，请重启客户端");
+                        changed = true;
+                    }
+                    break;
+                }
             }
         }
-        if let Ok(res) = self.results.try_recv() {
+        match self.results.try_recv() {
+            Ok(res) => {
             changed = true;
             self.busy = None;
             let keep_checks = matches!(self.job, Some(Action::Conflict(..)))
@@ -620,6 +644,15 @@ impl Desktop {
                     self.state = state;
                 }
                 Err(e) => self.error(format!("无法读取版本状态。{e:#}")),
+            }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if self.busy.is_some() {
+                    self.busy = None;
+                    self.error("管理后台服务异常退出，请重启客户端");
+                    changed = true;
+                }
             }
         }
         changed
@@ -665,6 +698,35 @@ fn coalesce_query_skips_stale_filters_but_keeps_clear_barriers() {
     assert_eq!(first.id, 3);
     assert_eq!(requests.try_recv().unwrap().id, 4);
     assert!(requests.try_recv().is_err());
+
+    // A queued refresh=true must survive a subsequent period change (refresh=false).
+    let mut r = query(10, None);
+    r.refresh = true;
+    send.send(query(11, None)).unwrap();
+    let merged = coalesce_query(&requests, r);
+    assert_eq!(merged.id, 11);
+    assert!(merged.refresh);
+}
+
+#[test]
+fn receive_recovers_from_disconnected_workers() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut desktop = Desktop::new(tmp.path().into())?;
+    let (ans_tx, ans_rx) = mpsc::channel();
+    drop(ans_tx);
+    desktop.answers = ans_rx;
+    desktop.loading = true;
+
+    let (res_tx, res_rx) = mpsc::channel();
+    drop(res_tx);
+    desktop.results = res_rx;
+    desktop.busy = Some("正在应用");
+
+    assert!(desktop.receive());
+    assert!(!desktop.loading);
+    assert!(desktop.busy.is_none());
+    assert!(desktop.notice.is_some());
+    Ok(())
 }
 
 #[test]

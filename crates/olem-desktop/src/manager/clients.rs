@@ -39,7 +39,7 @@ fn supported_clients(binary: &Path) -> Result<Vec<String>> {
             .args(["mcp", "--help"]),
         8,
     )?;
-    ensure!(output.status.success(), "无法读取 Olem CLI 的 MCP 帮助");
+    ensure!(output.success, "无法读取 Olem CLI 的 MCP 帮助");
     let help = std::str::from_utf8(&output.stdout)?;
     let Some((_, host)) = help.split_once("--host ") else {
         return Ok(vec![]);

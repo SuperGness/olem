@@ -1,17 +1,6 @@
 use super::*;
-use crate::desktop_update::DesktopUpdate;
 use olem_desktop::manager::{Host, HostInstallation, OlemMode, RulePolicy};
 use olem_host::installer::managed::{Operation, Status};
-
-fn file_size(bytes: u64) -> String {
-    let (scale, unit) = match bytes {
-        ..1_000 => return format!("{bytes} B"),
-        1_000..1_000_000 => (1e3, "KB"),
-        1_000_000..1_000_000_000 => (1e6, "MB"),
-        _ => (1e9, "GB"),
-    };
-    format!("{:.1} {unit}", bytes as f64 / scale)
-}
 
 pub(super) fn host_version(
     ui: &mut Ui<'_>,
@@ -641,7 +630,7 @@ impl Desktop {
                     ui.text(stay_label).font_medium();
                     note(
                         ui,
-                        "常驻期间每 5 分钟更新本机用量，每小时检查 CLI 更新。完全退出后停止检查。",
+                        "常驻期间每 5 分钟更新本机用量，每小时检查客户端和 CLI 更新。完全退出后停止检查。",
                     );
                 },
                 |ui| {
@@ -759,7 +748,13 @@ impl Desktop {
     }
 
     fn about(&mut self, ui: &mut Ui<'_>, t: Palette) {
-        let checking = matches!(self.desktop_update, DesktopUpdate::Checking(_));
+        let checking = self.desktop_update.is_checking();
+        let checked_suffix = self.desktop_update.checked_at.map(|when| {
+            format!(
+                " · 上次检查 {}",
+                when.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+            )
+        });
         ui.row()
             .w_fill()
             .px(20)
@@ -773,27 +768,32 @@ impl Desktop {
                         ui.text("Olem Desktop").font_semibold().text_size(15.);
                         tag(ui, concat!("v", env!("CARGO_PKG_VERSION")), t.accent);
                     });
-                    match &self.desktop_update {
-                        DesktopUpdate::Idle => note(ui, "本机 Olem 用量统计、宿主接入与版本管理"),
-                        DesktopUpdate::Checking(_) => note(ui, "正在检查客户端更新…"),
-                        DesktopUpdate::Current => note(ui, "当前已是最新版本"),
-                        DesktopUpdate::Failed(_) => note(ui, "检查失败，请重试。"),
-                        DesktopUpdate::Available(release) => {
-                            ui.text(format!("可更新至 v{}", release.version))
-                                .text_size(13.)
-                                .text_color(t.accent);
-                        }
+                    if checking {
+                        note(ui, "正在检查客户端更新…");
+                    } else if let Some(release) = self.desktop_update.available() {
+                        ui.text(format!(
+                            "可更新至 v{}{}",
+                            release.version,
+                            checked_suffix.as_deref().unwrap_or("")
+                        ))
+                        .text_size(13.)
+                        .text_color(t.accent);
+                    } else if self.desktop_update.error.is_some() {
+                        note(ui, "检查失败，请重试。");
+                    } else if let Some(suffix) = &checked_suffix {
+                        note(ui, format!("当前已是最新版本{suffix}"));
+                    } else {
+                        note(ui, "本机 Olem 用量统计、宿主接入与版本管理 · 每小时自动检查更新");
                     }
                 });
-                if ui
-                    .button("检查客户端更新")
-                    .outline()
-                    .small()
-                    .loading(checking)
-                    .disabled(checking)
-                    .clicked()
-                {
-                    self.desktop_update.request(ui.waker());
+                let check = ui.button("检查客户端更新").outline().small();
+                let check = if matches!(self.desktop_update.progress, Progress::Done(_)) {
+                    check.icon(Icon::Check)
+                } else {
+                    check
+                };
+                if check.loading(checking).disabled(checking).clicked() {
+                    self.desktop_update.request();
                 }
                 if ui
                     .button("使用文档")
@@ -810,8 +810,13 @@ impl Desktop {
                     ui.waker().wake();
                 }
             });
-        if let DesktopUpdate::Failed(message) = &self.desktop_update {
-            ui.column().w_fill().px(20).pb(16).children(|ui| {
+        if let Some(message) = &self.desktop_update.error {
+            let bottom = if self.desktop_update.available().is_some() {
+                0
+            } else {
+                16
+            };
+            ui.column().w_fill().px(20).pb(bottom).children(|ui| {
                 ui.text(message)
                     .w_fill()
                     .text_color(t.danger)
@@ -819,7 +824,7 @@ impl Desktop {
                     .selectable();
             });
         }
-        let DesktopUpdate::Available(release) = &self.desktop_update else {
+        let Some(release) = self.desktop_update.available() else {
             return;
         };
         let asset = &release.asset;

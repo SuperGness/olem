@@ -69,13 +69,21 @@ fn issues(ui: &mut Ui<'_>, t: Palette, s: &Status) {
 }
 
 pub(super) fn health_row(ui: &mut Ui<'_>, t: Palette, state: &State, status: &Status) {
-    ui.row().w_fill().gap(10).items_center().children(|ui| {
+    ui.row().w_fill().gap(12).items_center().children(|ui| {
         identity(ui, state, status);
-        if status.issues.is_empty() {
-            tag(ui, "配置已核对", t.accent);
+        let mode = if state.read_only_clients.contains(&status.id) {
+            "Magpie 只读"
         } else {
-            tag(ui, "配置需检查", t.warning);
-        }
+            "已配置"
+        };
+        ui.row().items_center().gap(6).children(|ui| {
+            tag(ui, mode, t.dim);
+            if status.issues.is_empty() {
+                tag(ui, "配置已核对", t.accent);
+            } else {
+                tag(ui, "配置需检查", t.warning);
+            }
+        });
     });
     if let Some(target) = &status.target {
         path_line(ui, t, target.location.file.display());
