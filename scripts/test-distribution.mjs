@@ -33,7 +33,21 @@ test("a registry connection error identifies the affected npm package", async (t
   t.mock.method(globalThis, "fetch", async () => {
     throw new Error("connection reset");
   });
-  await assert.rejects(waitForNpmTarball("@olemer/cli", "0.1.16"), /cli-0\.1\.16\.tgz.*connection reset/);
+  await assert.rejects(
+    waitForNpmTarball("@olemer/cli", "0.1.16", { intervalMs: 1, timeoutMs: 4 }),
+    /cli-0\.1\.16\.tgz.*connection reset/
+  );
+});
+
+test("a transient registry connection error is retried before success", async (t) => {
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    attempts += 1;
+    if (attempts < 3) throw new Error("connection reset");
+    return new Response(null, { status: 200 });
+  });
+  await waitForNpmTarball("@olemer/cli", "0.1.16", { intervalMs: 1, timeoutMs: 100 });
+  assert.equal(attempts, 3);
 });
 
 function workspace(t) {
