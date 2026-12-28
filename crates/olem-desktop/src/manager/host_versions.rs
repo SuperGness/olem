@@ -102,7 +102,7 @@ fn application_version(exe: &Path) -> Result<String> {
             "$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:OLEM_HOST_EXE)\nif ($info.ProductVersion) { $info.ProductVersion } else { $info.FileVersion }",
         ]),
         // Windows PowerShell can take several seconds to start on a busy machine.
-        10,
+        30,
     )
 }
 
