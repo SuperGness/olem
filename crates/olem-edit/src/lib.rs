@@ -1253,6 +1253,25 @@ pub fn commit_prepared_edits_with_hooks(
     for (idx, (file, bytes)) in journal_entries.iter().zip(contents).enumerate() {
         let write = publish_file(file, &bytes, || validate_prepared_file(&canon_root, file));
         if let Err(err) = write {
+            if !file.existed_before {
+                for dir in &file.created_dirs {
+                    match fs::remove_dir(dir) {
+                        Ok(()) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                            ) => {}
+                        Err(e) => {
+                            olem_proto::log_daemon_event(
+                                "warn",
+                                "apply_dir_cleanup",
+                                &format!("path={} error={e}", dir.display()),
+                            );
+                        }
+                    }
+                }
+            }
             let rb = rollback(&journal_entries[..idx]);
             let mut msg = format!(
                 "atomic commit aborted on '{}' tx_id={tx_id} stage=publish completed={idx}: {err:#}",
@@ -1389,12 +1408,16 @@ pub fn recover_pending_journals(tx_dir: &Path) -> Result<Vec<String>> {
         // Normalize only the root, never follow a redirected directory below it.
         if !is_binary {
             let root = &journal.worktree_root;
-            let canon = fs::canonicalize(root).with_context(|| {
-                format!(
-                    "stage=recover cannot resolve workspace for '{}'",
-                    path.display()
-                )
-            })?;
+            let canon = match fs::canonicalize(root) {
+                Ok(canon) => canon,
+                Err(err) => {
+                    errors.push(format!(
+                        "stage=recover cannot resolve workspace for '{}': {err}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
             for entry in &mut journal.entries {
                 for p in std::iter::once(&mut entry.abs_path).chain(&mut entry.created_dirs) {
                     if let Ok(suffix) = p.strip_prefix(root) {
@@ -2933,8 +2956,10 @@ fn validate_prepared_file(canon_root: &Path, file: &TxJournalEntry) -> Result<()
 fn publish_file(
     file: &TxJournalEntry,
     bytes: &[u8],
-    validate: impl FnOnce() -> Result<()>,
+    validate: impl Fn() -> Result<()>,
 ) -> Result<()> {
+    // Recheck destination containment/state BEFORE creating directories or staging bytes.
+    validate()?;
     let parent = file
         .abs_path
         .parent()

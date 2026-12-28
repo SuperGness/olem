@@ -741,8 +741,7 @@ impl WorkspaceIgnoreConfig {
                 }
             } else {
                 let rel = rel_cached.get_or_insert_with(|| {
-                    dir.strip_prefix(canon_root)
-                        .ok()
+                    crate::git::strip_prefix_platform(dir, canon_root)
                         .map(|p| p.to_string_lossy().replace('\\', "/"))
                         .unwrap_or_default()
                 });
@@ -957,12 +956,38 @@ pub fn should_prune_verify_snapshot_entry(
 /// directory inside `canon_root` that `olem_apply` must refuse to modify (e.g. `.git`, `.svn`,
 /// `.olem`, `.idea/workspace.xml`, `.venv`, `node_modules`, `<Cargo.toml>/target`, any
 /// `CACHEDIR.TAG` dir, or `[ignore] extra_dirs`), or `None` if `abs_path` is editable.
+fn eq_dir_name(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn is_protected_dir_component(name: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        VCS_METADATA_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
+            || name.eq_ignore_ascii_case(".olem-data")
+            || name.eq_ignore_ascii_case(".olem")
+            || name.eq_ignore_ascii_case("node_modules")
+            || {
+                let lower = name.to_ascii_lowercase();
+                is_unambiguous_non_editable_dir_name(&lower)
+            }
+    } else {
+        is_vcs_metadata_dir_name(name)
+            || is_olem_internal_dir_name(name)
+            || matches!(name, ".olem" | "node_modules")
+            || is_unambiguous_non_editable_dir_name(name)
+    }
+}
+
 pub fn protected_edit_ancestor_dir(
     canon_root: &Path,
     abs_path: &Path,
     extra_ignore: Option<&WorkspaceIgnoreConfig>,
 ) -> Option<String> {
-    let rel = abs_path.strip_prefix(canon_root).ok()?;
+    let rel = crate::git::strip_prefix_platform(abs_path, canon_root)?;
     let rel_parent = rel.parent()?;
     let mut components = rel_parent
         .components()
@@ -975,21 +1000,18 @@ pub fn protected_edit_ancestor_dir(
     while let Some(part) = components.next() {
         cur.push(part);
         let name = part.to_string_lossy();
-        if is_vcs_metadata_dir_name(&name)
-            || is_olem_internal_dir_name(&name)
-            || matches!(name.as_ref(), ".olem" | "node_modules")
-            || is_unambiguous_non_editable_dir_name(&name)
+        if is_protected_dir_component(&name)
             || extra_ignore.is_some_and(|cfg| cfg.matches_dir(canon_root, &cur, &name))
             || is_high_confidence_fingerprint_noise_dir(&cur, &name)
-            || (name == ".idea"
+            || (eq_dir_name(&name, ".idea")
                 && !matches!(
                     components.peek().and_then(|s| s.to_str()),
                     Some("runConfigurations" | "codeStyles" | "inspectionProfiles" | "scopes")
                 ))
         {
             return Some(
-                cur.strip_prefix(canon_root)
-                    .unwrap()
+                crate::git::strip_prefix_platform(&cur, canon_root)
+                    .unwrap_or(cur)
                     .to_string_lossy()
                     .replace(std::path::MAIN_SEPARATOR, "/"),
             );
@@ -1435,6 +1457,19 @@ url = "http://127.0.0.1:8000"
             assert!(
                 protected_edit_ancestor_dir(root, &root.join(ok), Some(&cfg)).is_none(),
                 "expected {ok} to be editable"
+            );
+        }
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert_eq!(
+                protected_edit_ancestor_dir(root, &root.join(".GIT/config"), Some(&cfg)).as_deref(),
+                Some(".GIT")
+            );
+            assert_eq!(
+                protected_edit_ancestor_dir(root, &root.join(".OLEM/config.toml"), Some(&cfg))
+                    .as_deref(),
+                Some(".OLEM")
             );
         }
     }
