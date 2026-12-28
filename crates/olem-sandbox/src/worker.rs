@@ -1039,8 +1039,12 @@ impl SdkBridge {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<String> {
-        if self.daemon_socket.is_some() {
-            return self.explore_req(ExploreRequest {
+        self.bump_call()?;
+        let page = if self.daemon_socket.is_some() {
+            let req = ExploreRequest {
+                worktree_root: Some(self.worktree_root.clone()),
+                read_context: olem_proto::ReadContext::Unbound,
+                internal_peek: true,
                 queries: vec![ExploreQuery::Spill {
                     spill_id: spill_id.to_owned(),
                     query,
@@ -1048,10 +1052,19 @@ impl SdkBridge {
                     limit,
                 }],
                 ..Default::default()
-            });
-        }
-        self.bump_call()?;
-        let page = self.read_spill(spill_id, query.as_deref(), offset, limit)?;
+            };
+            match self.send_daemon(&DaemonRequest::Explore(req))? {
+                DaemonResponse::Explore(resp) => match resp.results.into_iter().next() {
+                    Some(ExploreResultItem::Spill(page)) => page,
+                    Some(ExploreResultItem::Error { message, .. }) => anyhow::bail!("{message}"),
+                    other => anyhow::bail!("unexpected spill result: {other:?}"),
+                },
+                DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            }
+        } else {
+            self.read_spill(spill_id, query.as_deref(), offset, limit)?
+        };
         Ok(serde_json::to_string(&page)?)
     }
 
@@ -1804,10 +1817,18 @@ fn install_readonly_sdk<'js>(
         Func::from(
             move |ctx: Ctx<'js>,
                   id: String,
-                  query: Opt<String>,
-                  offset: Opt<usize>,
-                  limit: Opt<usize>| {
-                sdk_result(&ctx, b.query_spill_json(&id, query.0, offset.0, limit.0))
+                  query: Opt<Option<String>>,
+                  offset: Opt<Option<usize>>,
+                  limit: Opt<Option<usize>>| {
+                sdk_result(
+                    &ctx,
+                    b.query_spill_json(
+                        &id,
+                        query.0.flatten(),
+                        offset.0.flatten(),
+                        limit.0.flatten(),
+                    ),
+                )
             },
         ),
     )?;

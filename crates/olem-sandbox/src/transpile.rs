@@ -131,18 +131,28 @@ impl<'s> Stripper<'s> {
 
     fn blank_children(&mut self, n: Node, kinds: &[&str]) {
         let mut cur = n.walk();
-        let hits: Vec<Node> = n
-            .children(&mut cur)
-            .filter(|c| kinds.contains(&c.kind()))
-            .collect();
-        hits.into_iter().for_each(|c| self.blank(c));
+        if cur.goto_first_child() {
+            loop {
+                let child = cur.node();
+                if kinds.contains(&child.kind()) {
+                    self.blank(child);
+                }
+                if !cur.goto_next_sibling() {
+                    break;
+                }
+            }
+        }
     }
 
     fn visit_children(&mut self, n: Node, in_fn: bool, in_async: bool) {
         let mut cur = n.walk();
-        let kids: Vec<Node> = n.children(&mut cur).collect();
-        for c in kids {
-            self.visit(c, in_fn, in_async);
+        if cur.goto_first_child() {
+            loop {
+                self.visit(cur.node(), in_fn, in_async);
+                if !cur.goto_next_sibling() {
+                    break;
+                }
+            }
         }
     }
 

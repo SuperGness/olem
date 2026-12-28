@@ -2301,7 +2301,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tree-sitter",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

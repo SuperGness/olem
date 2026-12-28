@@ -1573,9 +1573,12 @@ fn bounded_ast_context(diag: &olem_proto::AstDiagnostic, budget: usize) -> Cow<'
         let source = &marked[prefix.len()..];
         let focus = source
             .char_indices()
-            .nth(diag.column - 1)
+            .nth(diag.column.saturating_sub(1))
             .map_or(source.len(), |(offset, _)| offset);
-        let width = budget - prefix.len() - 2 * '…'.len_utf8();
+        let chrome = prefix.len() + 2 * '…'.len_utf8();
+        let Some(width) = budget.checked_sub(chrome).filter(|&w| w > 0) else {
+            return Cow::Owned(marked[..marked.floor_char_boundary(budget)].to_owned());
+        };
         let start = source.ceil_char_boundary(
             focus
                 .saturating_sub(width / 2)
@@ -2339,11 +2342,27 @@ pub(crate) const MIN_CODE_MODE_ENVELOPE_BYTES: usize = 192;
 ///   without wiping `output` against fixed JSON envelope fields;
 /// - `host_envelope_cap`: caps the total serialized JSON packet length to fit host inline limits
 ///   (e.g. 7,700 B on DSH, 9,500 B on Antigravity, 46,000 B on Claude).
+#[cfg(test)]
 pub(crate) fn serialize_code_mode_bounded(
-    mut resp: olem_proto::CodeModeResponse,
+    resp: olem_proto::CodeModeResponse,
     user_output_max_bytes: Option<usize>,
     host_envelope_cap: Option<usize>,
 ) -> Result<(String, bool)> {
+    let (json, is_err, _) = serialize_code_mode_bounded_with_revisions(
+        resp,
+        user_output_max_bytes,
+        host_envelope_cap,
+        Vec::new(),
+    )?;
+    Ok((json, is_err))
+}
+
+fn serialize_code_mode_bounded_with_revisions(
+    mut resp: olem_proto::CodeModeResponse,
+    user_output_max_bytes: Option<usize>,
+    host_envelope_cap: Option<usize>,
+    pending: Vec<olem_proto::ChangeSnapshot>,
+) -> Result<(String, bool, Vec<olem_proto::ChangeSnapshot>)> {
     let is_err = resp.status != CodeModeStatus::Ok;
     resp.output = redact_secrets(&resp.output).0;
     if let Some(err) = resp.error.take() {
@@ -2359,7 +2378,18 @@ pub(crate) fn serialize_code_mode_bounded(
         resp.warnings.push("Partial output. Return fewer rows or narrower line ranges, or increase max_output_bytes.".into());
     }
     let Some(limit) = host_envelope_cap else {
-        return Ok((serde_json::to_string(&resp)?, is_err));
+        let matched = if !pending.is_empty()
+            && !is_err
+            && !resp.truncated
+        {
+            pending
+                .into_iter()
+                .filter(|v| resp.output.contains(&v.revision))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return Ok((serde_json::to_string(&resp)?, is_err, matched));
     };
     let cap = limit.max(MIN_CODE_MODE_ENVELOPE_BYTES);
     let mut serialized = serde_json::to_string(&resp)?;
@@ -2390,7 +2420,15 @@ pub(crate) fn serialize_code_mode_bounded(
             serialized.len()
         );
     }
-    Ok((serialized, is_err))
+    let matched = if !pending.is_empty() && !is_err && !resp.truncated {
+        pending
+            .into_iter()
+            .filter(|v| resp.output.contains(&v.revision))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((serialized, is_err, matched))
 }
 
 fn extract_safe_dotenv_keys(root: &Path, rel_path: &str) -> Option<Vec<String>> {
@@ -2469,11 +2507,17 @@ fn batch_git_dotenv_statuses<'a>(root: &Path, rels: &[&'a str]) -> HashMap<&'a s
     for &original in rels {
         // A superproject tracks the gitlink, while the submodule owns its files.
         let file = root.join(original);
-        let parent = olem_proto::normalize_canon_path(file.parent().unwrap());
+        let (Some(raw_parent), Some(file_name)) = (file.parent(), file.file_name()) else {
+            continue;
+        };
+        let parent = olem_proto::normalize_canon_path(raw_parent);
         let repo = olem_proto::discover_repo_fast(&parent);
         if repo.is_git_repo {
-            let rel_dir = parent.strip_prefix(&repo.worktree_root).unwrap();
-            let path = olem_proto::git::slash_path(&rel_dir.join(file.file_name().unwrap()));
+            let Some(rel_dir) = olem_proto::strip_prefix_platform(&parent, &repo.worktree_root)
+            else {
+                continue;
+            };
+            let path = olem_proto::git::slash_path(&rel_dir.join(file_name));
             groups
                 .entry(repo.worktree_root)
                 .or_default()
@@ -5169,31 +5213,29 @@ impl OlemMcpServer {
                     other => anyhow::bail!("unexpected daemon response: {other:?}"),
                 };
                 let pending = std::mem::take(&mut resp.revisions);
-                let result = serialize_code_mode_bounded(resp, user_max_bytes, host_cap)?;
+                let (json, is_err, matched) = serialize_code_mode_bounded_with_revisions(
+                    resp,
+                    user_max_bytes,
+                    host_cap,
+                    pending,
+                )?;
                 if let Some(revisions) = &self.revisions
-                    && !pending.is_empty()
-                    && !result.1
+                    && !matched.is_empty()
                 {
-                    let sent: olem_proto::CodeModeResponse = serde_json::from_str(&result.0)?;
-                    if !sent.truncated && sent.status == olem_proto::CodeModeStatus::Ok {
-                        let mut history = revisions.lock();
-                        for view in pending
-                            .into_iter()
-                            .filter(|v| sent.output.contains(&v.revision))
-                        {
-                            history
-                                .retain(|entry| entry.root != effective_root || entry.view.retain);
-                            if history.len() == olem_proto::REVISION_HISTORY_LIMIT {
-                                history.remove(0);
-                            }
-                            history.push(SessionRevision {
-                                root: effective_root.to_owned(),
-                                view,
-                            });
+                    let mut history = revisions.lock();
+                    for view in matched {
+                        history
+                            .retain(|entry| entry.root != effective_root || entry.view.retain);
+                        if history.len() == olem_proto::REVISION_HISTORY_LIMIT {
+                            history.remove(0);
                         }
+                        history.push(SessionRevision {
+                            root: effective_root.to_owned(),
+                            view,
+                        });
                     }
                 }
-                Ok(result)
+                Ok((json, is_err))
             }
             other => anyhow::bail!("[E_UNKNOWN_TOOL] unknown tool '{other}'"),
         }

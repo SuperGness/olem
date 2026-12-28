@@ -1068,6 +1068,12 @@ async fn multistep_ts_sdk_and_output_budget() {
     let inspect = format!(
         r#"
         const page = olem.querySpill("{0}", "needle_token_777", 0, 1);
+        let missingThrew = false;
+        try {{
+            olem.querySpill("missing_spill_id", null, 0, 1);
+        }} catch (_err) {{
+            missingThrew = String(_err).includes("unknown spill_id");
+        }}
         const items = olem.explore({{queries: [
             {{kind: "lexical", pattern: "price"}},
             {{kind: "outline", paths: ["src/dto.rs"]}},
@@ -1075,9 +1081,15 @@ async fn multistep_ts_sdk_and_output_budget() {
             {{kind: "spill", spill_id: "missing"}},
             {{kind: "spill", spill_id: "{0}", offset: 1, limit: 1}}
         ]}}).results;
-        return [JSON.stringify(page).includes("needle_token_777"), items[0].query_index,
-                items[1].chunks[0].content.includes("needle_token_777"), items[2].query_index,
-                items[3].chunks.length, items[4].outlines[0].path];
+        return [
+            page.spill_id === "{0}" && Array.isArray(page.chunks) && page.chunks[0].content.includes("needle_token_777"),
+            missingThrew,
+            items[0].query_index,
+            items[1].chunks[0].content.includes("needle_token_777"),
+            items[2].query_index,
+            items[3].chunks.length,
+            items[4].outlines[0].path
+        ];
         "#,
         spill.spill_id
     );
@@ -1099,11 +1111,11 @@ async fn multistep_ts_sdk_and_output_budget() {
             CodeModeStatus::Ok,
             "{socket:?}: {response:?}"
         );
-        assert_eq!(response.sdk_calls, 2);
+        assert_eq!(response.sdk_calls, 3);
         let summary: serde_json::Value = serde_json::from_str(&response.output).unwrap();
         assert_eq!(
             summary,
-            serde_json::json!([true, 0, true, 3, 0, "src/dto.rs"])
+            serde_json::json!([true, true, 0, true, 3, 0, "src/dto.rs"])
         );
     }
     engine

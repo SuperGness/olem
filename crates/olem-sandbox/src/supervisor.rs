@@ -363,14 +363,19 @@ fn configure_linux_worker(
     root: &Path,
     executable: &Path,
     db_path: Option<&Path>,
+    standalone: bool,
+    kill_ms: u64,
 ) -> Result<()> {
     use olem_proto::landlock::{READ_EXEC, READ_WRITE, Ruleset, SYSTEM_DIRS, abi_version};
 
+    // Scale total process CPU budget from the caller's kill timeout (accounting for multi-thread
+    // Rayon search CPU sum) rather than hardcoding 5s, matching Windows Job Object scaling.
+    let cpu_secs = kill_ms.div_ceil(1000).saturating_mul(4).clamp(10, 120);
     // SAFETY: only rlimit syscalls run in the child. Keep stricter inherited limits.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             for (resource, cap) in [
-                (libc::RLIMIT_CPU, 5),
+                (libc::RLIMIT_CPU, cpu_secs),
                 (libc::RLIMIT_CORE, 0),
                 (libc::RLIMIT_NOFILE, 256),
             ] {
@@ -382,7 +387,12 @@ fn configure_linux_worker(
                     return Err(std::io::Error::last_os_error());
                 }
                 limit.rlim_cur = limit.rlim_cur.min(cap);
-                limit.rlim_max = limit.rlim_max.min(cap);
+                let max_cap = if resource == libc::RLIMIT_CPU {
+                    cap.saturating_add(1)
+                } else {
+                    cap
+                };
+                limit.rlim_max = limit.rlim_max.min(max_cap);
                 if libc::setrlimit(resource, &limit) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -399,6 +409,7 @@ fn configure_linux_worker(
         );
         return Ok(());
     }
+    let repo = olem_proto::discover_repo(root);
     let rules = Ruleset::new(abi, true)?;
     for dir in SYSTEM_DIRS {
         rules.allow(Path::new(dir), READ_EXEC)?;
@@ -408,10 +419,13 @@ fn configure_linux_worker(
     if let Some(bin_dir) = executable.parent() {
         rules.allow(bin_dir, READ_EXEC)?;
     }
-    if let Some(db_dir) = db_path.and_then(Path::parent) {
+    let default_db_path = standalone.then(|| repo.db_path());
+    if let Some(db_dir) = db_path
+        .or(default_db_path.as_deref())
+        .and_then(Path::parent)
+    {
         rules.allow(db_dir, READ_WRITE)?;
     }
-    let repo = olem_proto::discover_repo(root);
     if repo.is_git_repo {
         rules.allow(&repo.git_dir, READ_EXEC)?;
         rules.allow(&repo.common_dir, READ_EXEC)?;
@@ -534,6 +548,8 @@ pub async fn run_code_mode(
             &worktree_root,
             &olem_bin,
             db_path.filter(|_| daemon_socket.is_none()),
+            daemon_socket.is_none(),
+            kill_ms,
         )
         .context("stage=worker_sandbox backend=landlock")?;
     }
