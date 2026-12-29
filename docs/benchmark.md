@@ -60,6 +60,22 @@ node scripts/bench-mcp-ab.mjs --seed=20261212 --repo-b="$REPO_B" \
   'olem_explore={"queries":[{"kind":"lexical","pattern":"fn main","path":"src"}]}'
 ```
 
+### 真实仓库切片对照
+
+对已有项目的固定提交使用两份独立副本，并用 `--required` 标出人工确认的关键源码位置。包装脚本复用上面的交错 RPC 测量，额外写入响应字节、P50/P95、失败数和自动附带切片覆盖率。热态命中缓存时响应可能只包含缓存提示，覆盖率按本次实际返回的源码计算，不能把缓存提示当作新源码交付。
+
+```sh
+node scripts/bench-real-slices.mjs \
+  --old="$OLD_OLEM" --new="$NEW_OLEM" \
+  --repo="$REPO_A" --repo-b="$REPO_B" \
+  --call='olem_impact={"symbols":["OlemEngine::fit_slices"],"paths":["crates/olem-host/src/engine/explore_budget.rs"]}' \
+  --required=crates/olem-host/src/engine/explore_budget.rs:1412 \
+  --rounds=30 --reps=30 --seed=20261229 \
+  --report="$SCORE_ROOT/results/real-slices.json"
+```
+
+`required_coverage` 只统计响应中实际返回的 `=== Slice ...` 行范围。调用点图结果、缓存命中提示和源码切片分别统计，避免把影响分析发现误当成源码交付。
+
 ### 会话源码读取微基准
 
 在仓库根目录运行以下命令。最后一条把客户端总超时缩短到 1 秒，验证源码已完整到达、确认回执却迟到时，客户端仍返回原响应。
