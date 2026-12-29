@@ -740,6 +740,262 @@ pub struct BoundedOutput {
     pub truncated_bytes: usize,
 }
 
+/// Identifies which standard output stream produced a chunk for an async command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandOutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Synchronous callback used by [`run_command_bounded_async`] while draining child pipes.
+/// Implementations must return promptly because the callback runs on the command task.
+pub trait CommandOutputSink: Send {
+    fn on_chunk(&mut self, stream: CommandOutputStream, bytes: &[u8]) -> Result<()>;
+
+    fn on_stream_end(&mut self, _stream: CommandOutputStream) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_tick(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Sink for callers that only need the bounded output returned by the runner.
+#[derive(Default)]
+pub struct NullCommandOutputSink;
+
+impl CommandOutputSink for NullCommandOutputSink {
+    fn on_chunk(&mut self, _stream: CommandOutputStream, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn drain_async_pipes(
+    stdout: &mut tokio::process::ChildStdout,
+    stderr: &mut tokio::process::ChildStderr,
+    open: &mut [bool; 2],
+    capture: &mut [Vec<u8>; 2],
+    omitted: &mut [usize; 2],
+    max_stream_bytes: Option<usize>,
+    sink: &mut dyn CommandOutputSink,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let (mut out_buf, mut err_buf) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while open[0] || open[1] {
+        let (stream, result, buffer) = tokio::select! {
+            result = stdout.read(&mut out_buf), if open[0] => {
+                (CommandOutputStream::Stdout, result, &out_buf)
+            }
+            result = stderr.read(&mut err_buf), if open[1] => {
+                (CommandOutputStream::Stderr, result, &err_buf)
+            }
+            _ = tick.tick() => {
+                sink.on_tick()?;
+                continue;
+            }
+        };
+        let n = result.with_context(|| match stream {
+            CommandOutputStream::Stdout => "read command stdout",
+            CommandOutputStream::Stderr => "read command stderr",
+        })?;
+        let index = match stream {
+            CommandOutputStream::Stdout => 0,
+            CommandOutputStream::Stderr => 1,
+        };
+        if n == 0 {
+            open[index] = false;
+            sink.on_stream_end(stream)?;
+            continue;
+        }
+        let bytes = &buffer[..n];
+        sink.on_chunk(stream, bytes)?;
+        let keep = max_stream_bytes
+            .map(|limit| n.min(limit.saturating_sub(capture[index].len())))
+            .unwrap_or(0);
+        if keep > 0 {
+            capture[index].extend_from_slice(&bytes[..keep]);
+        }
+        if max_stream_bytes.is_some() {
+            omitted[index] = omitted[index].saturating_add(n - keep);
+        }
+    }
+    Ok(())
+}
+
+async fn reap_async_child_after_kill(
+    child: &mut tokio::process::Child,
+    tree_guard: &ProcessTreeGuard,
+) {
+    tree_guard.kill_tree();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    tree_guard.wait_terminated(Duration::from_millis(100));
+}
+
+/// Error returned when [`run_command_bounded_async`] fails before spawning the child process.
+#[derive(Debug)]
+pub struct CommandSpawnError(pub std::io::Error);
+
+impl std::fmt::Display for CommandSpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to spawn async command: {}", self.0)
+    }
+}
+
+impl std::error::Error for CommandSpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+struct AsyncChildGuard {
+    tree_guard: ProcessTreeGuard,
+    #[cfg(unix)]
+    pid: Option<u32>,
+    disarmed: bool,
+}
+
+impl AsyncChildGuard {
+    fn new(child: &tokio::process::Child, quotas: JobQuotaLimits) -> Self {
+        Self {
+            #[cfg(unix)]
+            pid: child.id(),
+            tree_guard: ProcessTreeGuard::attach_tokio_child(child, quotas),
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for AsyncChildGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.tree_guard.kill_tree();
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let (mut status, deadline) = (
+                0 as libc::c_int,
+                Instant::now() + Duration::from_millis(200),
+            );
+            while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        #[cfg(windows)]
+        self.tree_guard.wait_terminated(Duration::from_millis(200));
+    }
+}
+
+/// Starts and supervises a prepared Tokio command.
+///
+/// The command is placed in a process group or Windows Job Object, all standard streams are
+/// piped, and the child process tree is reaped on success, I/O failure, timeout, or drop. The sink
+/// receives every drained byte, while the returned per-stream captures remain bounded by
+/// `max_stream_bytes`.
+pub async fn run_command_bounded_async(
+    cmd: &mut tokio::process::Command,
+    deadline: tokio::time::Instant,
+    quotas: JobQuotaLimits,
+    max_stream_bytes: Option<usize>,
+    sink: &mut dyn CommandOutputSink,
+) -> Result<BoundedOutput> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    configure_no_window_tokio(cmd, true);
+
+    let mut child = cmd.spawn().map_err(CommandSpawnError)?;
+    let mut guard = AsyncChildGuard::new(&child, quotas);
+    let mut stdout = child.stdout.take().context("missing child stdout")?;
+    let mut stderr = child.stderr.take().context("missing child stderr")?;
+    let mut open = [true, true];
+    let mut capture = [Vec::new(), Vec::new()];
+    let mut omitted = [0usize, 0usize];
+
+    let drive = async {
+        drain_async_pipes(
+            &mut stdout,
+            &mut stderr,
+            &mut open,
+            &mut capture,
+            &mut omitted,
+            max_stream_bytes,
+            sink,
+        )
+        .await?;
+        child.wait().await.context("wait for async command")
+    };
+
+    let (status, timed_out) = match tokio::time::timeout_at(deadline, drive).await {
+        Ok(Ok(status)) => {
+            #[cfg(windows)]
+            guard.tree_guard.kill_tree();
+            guard.disarm();
+            (Some(status), false)
+        }
+        Ok(Err(err)) => {
+            reap_async_child_after_kill(&mut child, &guard.tree_guard).await;
+            guard.disarm();
+            return Err(err);
+        }
+        Err(_) => {
+            reap_async_child_after_kill(&mut child, &guard.tree_guard).await;
+            guard.disarm();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(100),
+                drain_async_pipes(
+                    &mut stdout,
+                    &mut stderr,
+                    &mut open,
+                    &mut capture,
+                    &mut omitted,
+                    max_stream_bytes,
+                    sink,
+                ),
+            )
+            .await;
+            (None, true)
+        }
+    };
+
+    for (index, omitted_bytes) in omitted.iter().copied().enumerate() {
+        // A deadline can interrupt a pipe read before EOF. Preserve the hard byte cap for that
+        // partial stream and omit the diagnostic marker in that case.
+        if max_stream_bytes.is_some() && omitted_bytes > 0 && !timed_out && !open[index] {
+            capture[index].extend_from_slice(
+                format!("\n...[truncated {omitted_bytes} excessive output bytes]...\n").as_bytes(),
+            );
+        }
+    }
+    let (success, exit_code) = match status {
+        Some(status) => (status.success(), shell_exit_code(status)),
+        None => (false, 124),
+    };
+    let [stdout, stderr] = capture;
+    Ok(BoundedOutput {
+        exit_code,
+        success: success && !timed_out,
+        timed_out,
+        stdout,
+        stderr,
+        truncated_bytes: omitted.into_iter().sum(),
+    })
+}
+
 pub(crate) fn capture_pipe(
     mut reader: impl Read + Send + 'static,
     stream: &'static str,
@@ -1269,6 +1525,159 @@ time.sleep(5)
             elapsed < Duration::from_millis(1500),
             "bounded runner hung waiting on escaped pipe holder: {elapsed:?}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod async_runner_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct TestSink {
+        bytes: Vec<u8>,
+    }
+
+    impl CommandOutputSink for TestSink {
+        fn on_chunk(&mut self, _stream: CommandOutputStream, bytes: &[u8]) -> Result<()> {
+            self.bytes.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn async_runner_reports_success_and_forwards_output() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "printf out; printf err >&2"]);
+        let mut sink = TestSink::default();
+        let out = run_command_bounded_async(
+            &mut cmd,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            JobQuotaLimits::default(),
+            Some(1024),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(out.success);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
+        assert!(
+            sink.bytes == b"outerr" || sink.bytes == b"errout",
+            "unexpected stream order: {:?}",
+            sink.bytes
+        );
+    }
+
+    #[tokio::test]
+    async fn async_runner_timeout_reaps_and_returns_124() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let mut sink = NullCommandOutputSink;
+        let started = Instant::now();
+        let out = run_command_bounded_async(
+            &mut cmd,
+            tokio::time::Instant::now() + Duration::from_millis(100),
+            JobQuotaLimits::default(),
+            Some(1024),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.exit_code, 124);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn async_runner_bounds_returned_capture() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "head -c 10000 /dev/zero"]);
+        let mut sink = NullCommandOutputSink;
+        let out = run_command_bounded_async(
+            &mut cmd,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            JobQuotaLimits::default(),
+            Some(1024),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(out.success);
+        assert!(out.stdout.len() > 1024);
+        assert!(out.stdout.len() <= 1024 + 128);
+        assert!(out.truncated_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn async_runner_drop_kills_process_group_descendants() {
+        struct PidSink {
+            tx: Option<tokio::sync::oneshot::Sender<libc::pid_t>>,
+            buf: Vec<u8>,
+        }
+
+        impl CommandOutputSink for PidSink {
+            fn on_chunk(&mut self, stream: CommandOutputStream, bytes: &[u8]) -> Result<()> {
+                if stream == CommandOutputStream::Stdout {
+                    self.buf.extend_from_slice(bytes);
+                    if let Some(pos) = self.buf.iter().position(|&b| b == b'\n')
+                        && let Ok(text) = std::str::from_utf8(&self.buf[..pos])
+                        && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                        && let Some(tx) = self.tx.take()
+                    {
+                        let _ = tx.send(pid);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"]);
+        let mut sink = PidSink {
+            tx: Some(tx),
+            buf: Vec::new(),
+        };
+        let mut fut = Box::pin(run_command_bounded_async(
+            &mut cmd,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            JobQuotaLimits::default(),
+            Some(1024),
+            &mut sink,
+        ));
+        let pid = tokio::select! {
+            _ = &mut fut => panic!("command exited before sending descendant pid"),
+            pid = rx => pid.expect("descendant pid channel"),
+        };
+        drop(fut);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
+        panic!("descendant process {pid} survived drop of run_command_bounded_async");
+    }
+
+    #[tokio::test]
+    async fn async_runner_spawn_failure_returns_command_spawn_error() {
+        let mut cmd = tokio::process::Command::new("/nonexistent-olem-binary-check");
+        let mut sink = NullCommandOutputSink;
+        let err = run_command_bounded_async(
+            &mut cmd,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            JobQuotaLimits::default(),
+            Some(1024),
+            &mut sink,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.downcast_ref::<CommandSpawnError>().is_some(), "{err:#}");
     }
 }
 

@@ -441,3 +441,27 @@ fn failing_exec_redacts_ansi_split_secret_in_tee_file() {
         "ANSI-split secret was not redacted: {tee:?}"
     );
 }
+
+#[test]
+fn spawn_failure_reports_exit_127_without_overwriting_previous_failure_log() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let first = shell(&root, "printf 'previous-real-failure\\n'; exit 9")
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(9));
+    let before = fs::read_to_string(tee_path(&root)).unwrap();
+    assert!(before.contains("previous-real-failure"), "{before:?}");
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_olem"))
+        .args(["exec", "--root"])
+        .arg(&root)
+        .args(["--", "/nonexistent-olem-exec-missing-binary"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(127), "{missing:?}");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("failed to execute"), "{stderr}");
+    let after = fs::read_to_string(tee_path(&root)).unwrap();
+    assert_eq!(after, before, "spawn failure must not overwrite last-fail.log");
+}

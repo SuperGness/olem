@@ -86,9 +86,10 @@ pub use license::{
 #[cfg(windows)]
 pub use proc_exec::create_windows_junction;
 pub use proc_exec::{
-    BoundedOutput, JobQuotaLimits, ProcessTreeGuard, capture_client_toolchain_env,
-    configure_no_window_std, configure_no_window_tokio, quote_shell_arg_for_platform,
-    release_process_freed_memory, resolve_windows_command_program, run_command_bounded_sync,
+    BoundedOutput, CommandOutputSink, CommandOutputStream, CommandSpawnError, JobQuotaLimits,
+    NullCommandOutputSink, ProcessTreeGuard, capture_client_toolchain_env, configure_no_window_std,
+    configure_no_window_tokio, quote_shell_arg_for_platform, release_process_freed_memory,
+    resolve_windows_command_program, run_command_bounded_async, run_command_bounded_sync,
     run_command_bounded_sync_with_stdin, spawn_detached_daemon, split_posix_shell_words,
 };
 pub use protocol::*;

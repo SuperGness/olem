@@ -280,7 +280,7 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Run the stdio MCP server (3 tools in lite mode, 5 tools in full mode).
+    /// Run the stdio MCP server (3 tools in lite mode, 6 tools in full mode).
     Mcp {
         #[arg(long)]
         root: Option<PathBuf>,
@@ -1517,52 +1517,46 @@ fn exit_exec_error(code: i32, message: std::fmt::Arguments<'_>) -> ! {
     std::process::exit(code)
 }
 
-async fn capture_exec_pipes(
-    mut stdout: impl tokio::io::AsyncRead + Unpin,
-    mut stderr: impl tokio::io::AsyncRead + Unpin,
+struct ExecCommandSink<'a> {
+    sink: &'a mut ExecSink,
     stream_live: bool,
-    sink: &mut ExecSink,
-) -> Result<()> {
-    use tokio::io::AsyncReadExt;
-    let (mut out, mut err) = (vec![0u8; EXEC_READ_BYTES], vec![0u8; EXEC_READ_BYTES]);
-    let mut open = [true, true];
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    while open[0] || open[1] {
-        let (stream, result, buffer) = tokio::select! {
-            result = stdout.read(&mut out), if open[0] => (0, result, &out),
-            result = stderr.read(&mut err), if open[1] => (1, result, &err),
-            _ = tick.tick() => {
-                // A transient write failure is retried at the next flush and reported by finish.
-                let _ = sink.flush_tee(false);
-                continue;
-            }
+}
+
+impl olem_proto::CommandOutputSink for ExecCommandSink<'_> {
+    fn on_chunk(&mut self, stream: olem_proto::CommandOutputStream, bytes: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        let index = match stream {
+            olem_proto::CommandOutputStream::Stdout => 0,
+            olem_proto::CommandOutputStream::Stderr => 1,
         };
-        let n = result.context(if stream == 0 {
-            "read command stdout"
-        } else {
-            "read command stderr"
-        })?;
-        if n == 0 {
-            open[stream] = false;
-            sink.end_stream(stream);
-            continue;
-        }
-        let bytes = &buffer[..n];
-        sink.push(stream, bytes);
-        if stream_live {
-            let forward = |writer: &mut dyn std::io::Write| {
+        self.sink.push(index, bytes);
+        if self.stream_live {
+            if index == 0 {
+                let mut writer = std::io::stdout().lock();
                 writer.write_all(bytes)?;
-                writer.flush()
-            };
-            if stream == 0 {
-                forward(&mut std::io::stdout().lock())?;
+                writer.flush()?;
             } else {
-                forward(&mut std::io::stderr().lock())?;
+                let mut writer = std::io::stderr().lock();
+                writer.write_all(bytes)?;
+                writer.flush()?;
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    fn on_stream_end(&mut self, stream: olem_proto::CommandOutputStream) -> Result<()> {
+        self.sink.end_stream(match stream {
+            olem_proto::CommandOutputStream::Stdout => 0,
+            olem_proto::CommandOutputStream::Stderr => 1,
+        });
+        Ok(())
+    }
+
+    fn on_tick(&mut self) -> Result<()> {
+        // A transient write failure is retried at the next flush and reported by finish.
+        let _ = self.sink.flush_tee(false);
+        Ok(())
+    }
 }
 
 async fn async_main(command: Commands) -> Result<()> {
@@ -1977,36 +1971,7 @@ async fn async_main(command: Commands) -> Result<()> {
             proc_cmd
                 .args(&command[1..])
                 .current_dir(cwd)
-                .env("CARGO_TERM_COLOR", "never")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(unix)]
-            proc_cmd.process_group(0);
-            olem_proto::configure_no_window_tokio(&mut proc_cmd, true);
-
-            let mut child = proc_cmd.spawn().unwrap_or_else(|err| {
-                let code = match err.kind() {
-                    #[cfg(unix)]
-                    std::io::ErrorKind::NotFound if cwd.is_dir() => 127,
-                    #[cfg(unix)]
-                    std::io::ErrorKind::PermissionDenied => 126,
-                    _ => 1,
-                };
-                exit_exec_error(
-                    code,
-                    format_args!(
-                        "failed to execute `{}` in {}: {err}",
-                        resolved_prog.display(),
-                        cwd.display()
-                    ),
-                )
-            });
-            let tree_guard = olem_proto::ProcessTreeGuard::attach_tokio_child(
-                &child,
-                olem_proto::JobQuotaLimits::default(),
-            );
+                .env("CARGO_TERM_COLOR", "never");
 
             // Never let one command's periodic flush or success cleanup touch another's log.
             let mut notices = String::new();
@@ -2028,36 +1993,53 @@ async fn async_main(command: Commands) -> Result<()> {
                     .with_extension("log")
             };
             let mut sink = ExecSink::new(&live_tee_path);
-            let stdout = child.stdout.take().context("missing child stdout")?;
-            let stderr = child.stderr.take().context("missing child stderr")?;
-            // Descendants may inherit the pipes even if the command has already exited.
-            let run = async {
-                tokio::try_join!(
-                    async { child.wait().await.context("wait for command") },
-                    capture_exec_pipes(stdout, stderr, stream_live, &mut sink)
-                )
+            let mut command_sink = ExecCommandSink {
+                sink: &mut sink,
+                stream_live,
             };
-            let (exit_code, timed_out) =
-                match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run).await
-                {
-                    Ok(Ok((status, ()))) => (olem_proto::proc_exec::shell_exit_code(status), false),
-                    failure => {
-                        tree_guard.kill_tree();
-                        let _ = child.kill().await;
-                        if let Ok(Err(err)) = failure {
-                            sink.push_notice(&format!("\n[olem exec] {err:#}\n"));
-                            let (_, saved) = sink.finish();
-                            if let Err(failure) = saved {
-                                notices.push_str(&format!("[olem exec] {failure:#}\n"));
-                            }
-                            if !notices.is_empty() {
-                                return Err(err.context(notices));
-                            }
-                            return Err(err);
-                        }
-                        (124, true)
+            let output = match olem_proto::run_command_bounded_async(
+                &mut proc_cmd,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs),
+                olem_proto::JobQuotaLimits::default(),
+                None,
+                &mut command_sink,
+            )
+            .await
+            {
+                Ok(output) => output,
+                Err(err) => {
+                    if let Some(spawn_err) = err.downcast_ref::<olem_proto::CommandSpawnError>() {
+                        let code = match spawn_err.0.kind() {
+                            #[cfg(unix)]
+                            std::io::ErrorKind::NotFound if cwd.is_dir() => 127,
+                            #[cfg(unix)]
+                            std::io::ErrorKind::PermissionDenied => 126,
+                            _ => 1,
+                        };
+                        drop(owner);
+                        exit_exec_error(
+                            code,
+                            format_args!(
+                                "failed to execute `{}` in {}: {}",
+                                resolved_prog.display(),
+                                cwd.display(),
+                                spawn_err.0
+                            ),
+                        );
                     }
-                };
+                    sink.push_notice(&format!("\n[olem exec] {err:#}\n"));
+                    let (_, saved) = sink.finish();
+                    if let Err(failure) = saved {
+                        notices.push_str(&format!("[olem exec] {failure:#}\n"));
+                    }
+                    if !notices.is_empty() {
+                        return Err(err.context(notices));
+                    }
+                    return Err(err);
+                }
+            };
+            let exit_code = output.exit_code;
+            let timed_out = output.timed_out;
             if timed_out {
                 sink.push_notice(&format!(
                     "\n[olem exec] command timed out after {timeout_secs}s and process group was terminated.\n"
