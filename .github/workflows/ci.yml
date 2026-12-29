@@ -134,3 +134,97 @@ jobs:
           if ($parseErrs.Count -gt 0) { throw "uninstall.ps1 parse errors: $($parseErrs -join '; ')" }
           & .\uninstall.ps1 -InstallDir $binDir -Yes
           if (Test-Path -LiteralPath $installedBin) { throw "Expected uninstall.ps1 to remove $installedBin" }
+
+  platform-sandbox:
+    name: System sandbox regression (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            backend: landlock
+            test: tests::landlock_keeps_temporary_projects_read_only_while_builds_can_write
+          - os: macos-latest
+            backend: sandbox-exec
+            test: tests::sandbox_denies_writes_to_olem_cache_root_and_snapshot_manifests
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+
+      - name: Probe ${{ matrix.backend }} capability
+        id: sandbox
+        shell: bash
+        run: |
+          set +e
+          node scripts/check-system-sandbox.mjs
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 77 ]; then
+            echo "::notice::${{ matrix.backend }} is unavailable on this runner. Platform regression is skipped."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::${{ matrix.backend }} capability probe failed."
+            exit "$status"
+          fi
+
+      - name: Build CLI test binary
+        if: steps.sandbox.outputs.available == 'true'
+        run: cargo build --locked -p olem-cli --features test-hooks
+
+      - name: Run ${{ matrix.backend }} regressions
+        if: steps.sandbox.outputs.available == 'true'
+        env:
+          OLEM_REQUIRE_SYSTEM_SANDBOX: "1"
+        run: |
+          cargo test --locked -p olem-verify --lib ${{ matrix.test }} -- --exact --nocapture
+          cargo test --locked -p olem-host --test hosts_e2e mcp_exec_full_mode_runs_argv_workdir_and_keeps_snapshot_writes_off_workspace -- --exact --nocapture
+
+  evaluate:
+    name: Offline functionality and performance evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+
+      - name: Build evaluation binary
+        run: cargo build --locked -p olem-cli
+
+      - name: Run offline functional checks
+        run: |
+          cargo test --locked -p olem-proto --lib
+          node --test scripts/test-pi-extension.mjs scripts/test-distribution.mjs
+
+      - name: Run deterministic schedule and local performance smoke
+        run: |
+          node scripts/benchmark-plan.mjs pilot 20261229 > "$RUNNER_TEMP/benchmark-plan.csv"
+          node scripts/benchmark-plan.mjs pilot 20261229 > "$RUNNER_TEMP/benchmark-plan-repeat.csv"
+          cmp "$RUNNER_TEMP/benchmark-plan.csv" "$RUNNER_TEMP/benchmark-plan-repeat.csv"
+          test "$(wc -l < "$RUNNER_TEMP/benchmark-plan.csv")" -gt 1
+          node scripts/bench-concurrency.mjs \
+            --binary=target/debug/olem \
+            --workers=1,4 \
+            --rounds=1 \
+            --timeout-ms=30000 \
+            --hook-timeout-ms=5000
