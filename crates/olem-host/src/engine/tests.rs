@@ -1725,6 +1725,64 @@ async fn small_wrapper_definition_emits_same_file_delegation_chain_note() {
 }
 
 #[tokio::test]
+async fn decisive_auto_slice_falls_back_to_full_file_when_coverage_is_near_complete() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut source = String::from("pub fn target() {\n");
+    for i in 0..48 {
+        source.push_str(&format!("    let _line_{i} = {i};\n"));
+    }
+    source.push_str("}\n");
+    source.push_str("// tail marker must survive the full-file fallback\n");
+    for i in 0..10 {
+        source.push_str(&format!("// trailing context {i}\n"));
+    }
+    fs::write(root.join("src/near.rs"), source).unwrap();
+
+    let engine = OlemEngine::open(root).unwrap();
+    let response = engine
+        .explore_with_session(
+            ExploreRequest {
+                queries: vec![ExploreQuery::Lexical {
+                    pattern: "pub fn target".into(),
+                    path: Some("src/near.rs".into()),
+                    glob: None,
+                    case_sensitive: Some(true),
+                    word: None,
+                    output_mode: None,
+                    max_results: None,
+                }],
+                economic_budget: true,
+                max_inline_bytes: Some(olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES),
+                ..Default::default()
+            },
+            Some("near-full-fallback"),
+        )
+        .await
+        .unwrap();
+    let slices: Vec<_> = response
+        .results
+        .iter()
+        .filter_map(|item| match item {
+            ExploreResultItem::Slices { slices } => Some(slices.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        slices.iter().any(|slice| {
+            slice.path == "src/near.rs"
+                && slice.start_line == 1
+                && slice.end_line == slice.total_lines
+                && slice.content.contains("tail marker")
+        }),
+        "expected a full source fallback, got {slices:?}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn wrapper_to_large_target_emits_param_branch_anchor_and_decisive_slice() {
     let dir = tempdir().unwrap();
     let root = dir.path();

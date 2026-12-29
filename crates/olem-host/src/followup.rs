@@ -48,6 +48,7 @@ pub(crate) fn failing_test_read_spec(
 }
 
 pub(crate) const AUTO_ATTACH_SLICE_BUDGET_CAP_BYTES: usize = 8 * 1024;
+const AUTO_SLICE_CONFIDENCE_THRESHOLD: u8 = 70;
 
 struct WholeFileLimit {
     bytes: u64,
@@ -179,6 +180,18 @@ pub(crate) fn is_hop2_detail(detail: &str) -> bool {
     detail == "hop2" || detail.starts_with("hop2|")
 }
 
+fn edge_slice_confidence(edge: &olem_proto::SemanticEdge) -> u8 {
+    if edge.source.is_exact() {
+        100
+    } else if edge.source == olem_proto::EdgeSource::SyntaxInferred {
+        // Syntax-inferred callers still have a concrete source location. Keep
+        // hop2 edges eligible so every reported caller can receive context.
+        75
+    } else {
+        0
+    }
+}
+
 /// Keep target, callers, tests and module edges in that order. Whole-file
 /// eligibility uses metadata only so the actual read can share ExploreDocument.
 pub(crate) fn impact_followup_slice_requests(
@@ -189,8 +202,14 @@ pub(crate) fn impact_followup_slice_requests(
     let mut external = LineSites::default();
     let mut internal = LineSites::default();
     let mut modules = LineSites::default();
-    let edges = || resp.exact_edges.iter().chain(&resp.inferred_edges);
-    let links = || edges().filter(|e| !e.source.is_co_change());
+    let eligible_links: Vec<&olem_proto::SemanticEdge> = resp
+        .exact_edges
+        .iter()
+        .chain(&resp.inferred_edges)
+        .filter(|e| {
+            !e.source.is_co_change() && edge_slice_confidence(e) >= AUTO_SLICE_CONFIDENCE_THRESHOLD
+        })
+        .collect();
     let definition = resp
         .analysis
         .as_ref()
@@ -207,7 +226,9 @@ pub(crate) fn impact_followup_slice_requests(
     let target = if let Some(c) = definition {
         Some(&c.file)
     } else if req.paths.is_empty() {
-        links()
+        eligible_links
+            .iter()
+            .copied()
             .find(|e| !is_hop2_detail(&e.detail) && is_safe_rel_workspace_file(root, &e.to_file))
             .map(|e| &e.to_file)
     } else {
@@ -217,7 +238,7 @@ pub(crate) fn impact_followup_slice_requests(
     };
     let target_paths: HashSet<_> = req.paths.iter().chain(target).map(String::as_str).collect();
     let mut direct = HashSet::new();
-    for edge in links() {
+    for edge in eligible_links.iter().copied() {
         let path = edge.from_file.as_str();
         let outside = edge.from_file != edge.to_file && !target_paths.contains(path);
         if outside && !is_hop2_detail(&edge.detail) && edge.from_line > 0 {
@@ -252,7 +273,9 @@ pub(crate) fn impact_followup_slice_requests(
             lines.push(slice.target_line);
         }
         lines.extend(
-            links()
+            eligible_links
+                .iter()
+                .copied()
                 .filter(|e| &e.to_file == target && !is_hop2_detail(&e.detail))
                 .map(|e| e.to_line),
         );
@@ -384,7 +407,7 @@ pub(crate) fn impact_followup_slice_requests(
                 olem_proto::impact_query::ScopedSymbol::parse(s).map_or(s.as_str(), |q| q.name);
             olem_proto::symbol_tail_name(name).starts_with(char::is_uppercase)
         })
-        || edges().any(|e| {
+        || eligible_links.iter().any(|e| {
             matches!(
                 e.kind,
                 olem_proto::EdgeKind::TypeRef | olem_proto::EdgeKind::ImplementsTrait
@@ -1370,6 +1393,33 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].content, slices[2].content);
         assert_eq!(kept[1].content, slices[3].content);
+    }
+
+    #[test]
+    fn automatic_edge_confidence_rejects_dynamic_candidates() {
+        let edge = |source| {
+            olem_proto::SemanticEdge::new(
+                ("src/caller.rs", "caller", 0),
+                ("src/target.rs", "target", 1),
+                olem_proto::EdgeKind::Calls,
+                source,
+                "",
+            )
+        };
+        assert_eq!(
+            edge_slice_confidence(&edge(olem_proto::EdgeSource::Scip)),
+            100
+        );
+        assert_eq!(
+            edge_slice_confidence(&edge(olem_proto::EdgeSource::SyntaxInferred)),
+            75
+        );
+        assert_eq!(
+            edge_slice_confidence(&edge(olem_proto::EdgeSource::DynamicCandidate)),
+            0
+        );
+        assert!(75 >= AUTO_SLICE_CONFIDENCE_THRESHOLD);
+        assert!(0 < AUTO_SLICE_CONFIDENCE_THRESHOLD);
     }
 
     #[test]

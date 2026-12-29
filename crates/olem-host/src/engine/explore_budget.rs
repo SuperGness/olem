@@ -25,6 +25,11 @@ const SOFT_MIXED_WHOLE_TOTAL_BYTES: usize = 16 * 1024;
 const SOFT_BATCH_WHOLE_TOTAL_MAX_BYTES: usize = 36 * 1024;
 const SOFT_SOLO_WHOLE_FILE_BYTES: usize = 24 * 1024;
 const SOFT_CONVERTED_OUTLINE_BUDGET_BYTES: usize = 1_800;
+// Automatic source slices need concrete search evidence. The threshold is kept
+// as an integer percentage so the decision is deterministic across platforms.
+const AUTO_SLICE_MIN_CONFIDENCE: u8 = 70;
+const AUTO_SLICE_NEAR_FULL_NUMERATOR: usize = 4;
+const AUTO_SLICE_NEAR_FULL_DENOMINATOR: usize = 5;
 
 /// Returns `(single_file_limit, batch_total_limit)` for unranged whole-file soft outline conversion.
 /// Solo reads keep the `24 KB` guard; mixed discovery+read calls keep tight `8 KB / 16 KB` limits;
@@ -546,6 +551,16 @@ impl OutlinePinHints {
             self.query_tokens.iter().any(|t| lower.contains(t))
         }
     }
+
+    /// Automatic source slicing is allowed only when the query produced an
+    /// actual hit in this file. Symbol-name hints alone remain outline hints.
+    fn slice_confidence(&self, path: &str) -> u8 {
+        self.matched_lines_by_path
+            .get(path)
+            .is_some_and(|lines| !lines.is_empty())
+            .then_some(100)
+            .unwrap_or(0)
+    }
 }
 
 fn is_folded_test_container(s: &SymbolEntry) -> bool {
@@ -1063,6 +1078,21 @@ fn merge_match_windows(lines: &[usize], total_lines: usize) -> Vec<(usize, usize
     windows
 }
 
+fn windows_cover_at_least(
+    windows: &[(usize, usize)],
+    total_lines: usize,
+    numerator: usize,
+    denominator: usize,
+) -> bool {
+    if total_lines == 0 || denominator == 0 || numerator > denominator {
+        return false;
+    }
+    let covered = windows.iter().fold(0usize, |sum, &(start, end)| {
+        sum.saturating_add(end.saturating_sub(start).saturating_add(1))
+    });
+    covered.min(total_lines).saturating_mul(denominator) >= total_lines.saturating_mul(numerator)
+}
+
 struct ConvertedOutline {
     source: usize,
     outline: Option<FileOutline>,
@@ -1126,13 +1156,33 @@ impl SlicePlan {
                 out.push(ExploreResultItem::Outlines { outlines: fresh });
             }
         }
-        let slices: Vec<_> = self
-            .states
-            .into_iter()
-            .filter(|s| s.fate == Fate::Keep)
-            .map(|s| s.slice)
-            .chain(self.extra_slices)
-            .collect();
+        let mut extras_by_path: HashMap<String, Vec<FileSliceResult>> = HashMap::new();
+        let mut extra_paths = Vec::new();
+        for slice in self.extra_slices {
+            let path = slice.path.clone();
+            if !extras_by_path.contains_key(&path) {
+                extra_paths.push(path.clone());
+            }
+            extras_by_path.entry(path).or_default().push(slice);
+        }
+        let mut emitted_paths = HashSet::new();
+        let mut slices = Vec::new();
+        for state in self.states {
+            let path = state.slice.path.clone();
+            if emitted_paths.insert(path.clone())
+                && let Some(extra) = extras_by_path.remove(&path)
+            {
+                slices.extend(extra);
+            }
+            if state.fate == Fate::Keep {
+                slices.push(state.slice);
+            }
+        }
+        for path in extra_paths {
+            if let Some(extra) = extras_by_path.remove(&path) {
+                slices.extend(extra);
+            }
+        }
         if !slices.is_empty() {
             out.push(ExploreResultItem::Slices { slices });
         }
@@ -1400,7 +1450,8 @@ impl OlemEngine {
         if folded > t {
             let page_bytes = spill_bytes(&resp.results);
             fit_remaining_sections(resp, budget)?;
-            raw_bytes = raw_bytes.saturating_sub(page_bytes.saturating_sub(spill_bytes(&resp.results)));
+            raw_bytes =
+                raw_bytes.saturating_sub(page_bytes.saturating_sub(spill_bytes(&resp.results)));
             folded = explore_response_text_len(resp, root);
         }
         Ok(Some(BudgetReport {
@@ -1479,56 +1530,88 @@ impl OlemEngine {
             for i in oversized_files(&plan.states, discovery, slice_budget) {
                 documents.check_cancelled()?;
                 let full_bytes = plan.states[i].effective_len();
-                if let Some(spent) = self
+                let path = plan.states[i].slice.path.clone();
+                // Larger mixed batches retain one source window per file for
+                // coverage, while files with concrete hits still get evidence
+                // slices interleaved at their original path position.
+                let allow_early_outline = count <= 3;
+                if pin_hints.slice_confidence(&path) < AUTO_SLICE_MIN_CONFIDENCE {
+                    if allow_early_outline && plan.states[i].can_outline() {
+                        let _ = self
+                            .try_outline(&mut plan, i, per_outline, documents, pin_hints)
+                            .await?;
+                    }
+                    continue;
+                }
+                let total_lines = plan.states[i].slice.total_lines;
+                if total_lines == 0 {
+                    let _ = self
+                        .try_outline(&mut plan, i, per_outline, documents, pin_hints)
+                        .await?;
+                    continue;
+                }
+                let matched_lines = pin_hints
+                    .matched_lines_by_path
+                    .get(&path)
+                    .map(Vec::as_slice)
+                    .expect("slice confidence requires matched lines");
+                let mut windows = merge_match_windows(matched_lines, total_lines);
+                if windows.is_empty() {
+                    continue;
+                }
+                // When the evidence would expose almost the whole file, keep the
+                // original source whenever the current per-file share can hold it.
+                // This preserves context and avoids an outline parse plus two slices.
+                if windows_cover_at_least(
+                    &windows,
+                    total_lines,
+                    AUTO_SLICE_NEAR_FULL_NUMERATOR,
+                    AUTO_SLICE_NEAR_FULL_DENOMINATOR,
+                ) && full_bytes <= per_file.unwrap_or(slice_budget)
+                {
+                    continue;
+                }
+                let Some(spent) = self
                     .try_outline(&mut plan, i, per_outline, documents, pin_hints)
                     .await?
-                    && let Some(matched_lines) = pin_hints
-                        .matched_lines_by_path
-                        .get(&plan.states[i].slice.path)
-                        .map(Vec::as_slice)
-                        .or_else(|| per_file.map(|_| &[1][..]))
-                {
-                    let slice = &plan.states[i].slice;
-                    let path = slice.path.clone();
-                    let total_lines = slice.total_lines;
-                    let rev = slice.rev.clone();
-                    let mut windows = merge_match_windows(matched_lines, total_lines);
-                    if let Some(share) = per_file {
-                        let space = share
-                            .saturating_sub(spent + path.len() + 80)
-                            .min(SOFT_MIXED_WHOLE_TOTAL_BYTES / count);
-                        let rows = space / full_bytes.div_ceil(total_lines);
-                        if rows < 2 || windows.len() <= 1 {
-                            let start = matched_lines[0].saturating_sub(rows / 2).max(1);
-                            windows =
-                                vec![(start, (start + rows.saturating_sub(1)).min(total_lines))];
-                        } else {
-                            for (start, end) in &mut windows {
-                                let center = (*start + *end) / 2;
-                                *start = (*start).max(center.saturating_sub(rows / 4));
-                                *end = (*end).min(*start + rows / 2 - 1);
-                            }
+                else {
+                    continue;
+                };
+                let rev = plan.states[i].slice.rev.clone();
+                if let Some(share) = per_file {
+                    let space = share
+                        .saturating_sub(spent + path.len() + 80)
+                        .min(SOFT_MIXED_WHOLE_TOTAL_BYTES / count);
+                    let rows = space / full_bytes.div_ceil(total_lines);
+                    if rows < 2 || windows.len() <= 1 {
+                        let start = matched_lines[0].saturating_sub(rows / 2).max(1);
+                        windows = vec![(start, (start + rows.saturating_sub(1)).min(total_lines))];
+                    } else {
+                        for (start, end) in &mut windows {
+                            let center = (*start + *end) / 2;
+                            *start = (*start).max(center.saturating_sub(rows / 4));
+                            *end = (*end).min(*start + rows / 2 - 1);
                         }
                     }
-                    let doc = documents.get(Path::new(&path))?;
-                    let extra = documents
-                        .run(move |_| {
-                            Ok(windows
-                                .into_iter()
-                                .map(|(start, end)| FileSliceResult {
-                                    path: path.clone(),
-                                    start_line: start,
-                                    end_line: end,
-                                    total_lines,
-                                    content: format_and_redact_slice_lines(&doc, start, end),
-                                    rev: rev.clone(),
-                                    ..Default::default()
-                                })
-                                .collect::<Vec<_>>())
-                        })
-                        .await?;
-                    plan.extra_slices.extend(extra);
                 }
+                let doc = documents.get(Path::new(&path))?;
+                let extra = documents
+                    .run(move |_| {
+                        Ok(windows
+                            .into_iter()
+                            .map(|(start, end)| FileSliceResult {
+                                path: path.clone(),
+                                start_line: start,
+                                end_line: end,
+                                total_lines,
+                                content: format_and_redact_slice_lines(&doc, start, end),
+                                rev: rev.clone(),
+                                ..Default::default()
+                            })
+                            .collect::<Vec<_>>())
+                    })
+                    .await?;
+                plan.extra_slices.extend(extra);
             }
         }
 
@@ -1691,6 +1774,140 @@ impl OlemEngine {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn automatic_slice_confidence_requires_query_hit() {
+        let empty = OutlinePinHints::default();
+        assert_eq!(empty.slice_confidence("src/lib.rs"), 0);
+        let matched = OutlinePinHints {
+            matched_lines_by_path: HashMap::from([("src/lib.rs".to_owned(), vec![42])]),
+            ..Default::default()
+        };
+        assert_eq!(matched.slice_confidence("src/lib.rs"), 100);
+        assert_eq!(matched.slice_confidence("src/other.rs"), 0);
+        assert!(matched.slice_confidence("src/lib.rs") >= AUTO_SLICE_MIN_CONFIDENCE);
+    }
+
+    #[test]
+    fn near_full_match_windows_trigger_whole_file_fallback() {
+        assert!(windows_cover_at_least(
+            &[(1, 40), (41, 80)],
+            100,
+            AUTO_SLICE_NEAR_FULL_NUMERATOR,
+            AUTO_SLICE_NEAR_FULL_DENOMINATOR,
+        ));
+        assert!(!windows_cover_at_least(
+            &[(1, 20), (41, 60)],
+            100,
+            AUTO_SLICE_NEAR_FULL_NUMERATOR,
+            AUTO_SLICE_NEAR_FULL_DENOMINATOR,
+        ));
+        assert!(!windows_cover_at_least(&[], 100, 4, 0));
+    }
+
+    #[tokio::test]
+    async fn single_file_near_full_match_retains_whole_file_within_slice_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = olem_proto::normalize_canon_path(dir.path());
+        let pad = "x".repeat(120);
+        let mut src = String::new();
+        for i in 1..=60 {
+            src.push_str(&format!("pub fn func_{i:02}() {{ let _payload = \"{pad}_{i:02}\"; }}\n"));
+        }
+        std::fs::write(root.join("solo.rs"), &src).unwrap();
+        let engine = OlemEngine::open(&root).unwrap();
+        let matches: Vec<_> = [12usize, 32, 48]
+            .into_iter()
+            .map(|line| olem_proto::SearchMatch {
+                path: "solo.rs".into(),
+                line,
+                column: 1,
+                text: "match".into(),
+                scope: None,
+            })
+            .collect();
+        let doc = ExploreDocuments::for_test(&engine, root.clone());
+        let loaded = doc.get(Path::new("solo.rs")).unwrap();
+        let content = super::super::explore::format_and_redact_slice_lines(&loaded, 1, 60);
+        let full_slice = FileSliceResult {
+            path: "solo.rs".into(),
+            start_line: 1,
+            end_line: 60,
+            total_lines: 60,
+            content,
+            rev: Some("deadbe".into()),
+            ..Default::default()
+        };
+        assert!(full_slice.content.len() > SOFT_MIXED_WHOLE_FILE_BYTES);
+        assert!(full_slice.content.len() < DEFAULT_SLICE_INLINE_CAP_BYTES);
+        let mut resp = ExploreResponse {
+            results: vec![
+                ExploreResultItem::Matches {
+                    query_index: 0,
+                    pattern: "func_".into(),
+                    total_matches: 3,
+                    count_truncated: false,
+                    files: vec![],
+                    not_shown: vec![],
+                    matches,
+                },
+                ExploreResultItem::Slices {
+                    slices: vec![full_slice],
+                },
+            ],
+            ..Default::default()
+        };
+        let mut pending = Some(SessionReadPlan {
+            shard: SessionReadState::shared(0),
+            observed_clear_epoch: 0,
+            repeated_fresh: false,
+            single_request: None,
+            deferred_sources: HashMap::new(),
+            unranged_whole_file_indices: HashSet::from([0]),
+        });
+        let doc_arc = Arc::new(doc);
+        let _ = engine
+            .apply_explore_budget(
+                &root,
+                &mut resp,
+                &mut pending,
+                olem_proto::CODEX_TOTAL_INLINE_CAP_BYTES,
+                true,
+                &doc_arc,
+            )
+            .await
+            .unwrap();
+        let slices: Vec<_> = resp
+            .results
+            .iter()
+            .filter_map(|item| match item {
+                ExploreResultItem::Slices { slices } => Some(slices.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            slices
+                .iter()
+                .any(|s| s.path == "solo.rs" && s.start_line == 1 && s.end_line == 60),
+            "expected whole solo.rs to be retained, got {:?}",
+            resp.results
+        );
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn match_window_generation_scales_to_large_hit_lists() {
+        let lines: Vec<_> = (1..=100_000).collect();
+        let started = Instant::now();
+        let windows = merge_match_windows(&lines, 100_000);
+        assert!(windows.len() <= 2);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "took {:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn scoped_matches_respect_the_rendered_byte_boundary() {

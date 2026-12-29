@@ -45,6 +45,14 @@ const SEMANTIC_MEM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const INDEX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const INDEX_BATCH_FILES: usize = 128;
 const INDEX_MANIFEST_VERSION: u32 = 1;
+// Persistent AST payloads depend on the outline/parser implementation. Keep this
+// version in the cache key so a release with changed parsing rules cannot reuse
+// an older payload for the same source bytes.
+const INDEX_AST_CACHE_VERSION: u32 = 1;
+
+pub(super) fn index_ast_grammar_id(grammar: GrammarId) -> String {
+    format!("{}@ast-v{INDEX_AST_CACHE_VERSION}", grammar.as_str())
+}
 
 // A projected snapshot can be dropped as soon as the call finishes. Weak
 // references keep its allocation identity unique without retaining the edges.
@@ -1099,7 +1107,7 @@ impl OlemEngine {
             let keys = prepared
                 .iter()
                 .filter(|f| f.file.grammar.is_primary_code())
-                .map(|f| (f.file.hash.clone(), f.file.grammar.as_str().to_string()))
+                .map(|f| (f.file.hash.clone(), index_ast_grammar_id(f.file.grammar)))
                 .collect();
             let existing = self.store.ast_exists_batch(keys).await?;
             let mut misses = Vec::new();
@@ -1107,7 +1115,7 @@ impl OlemEngine {
                 if file.file.grammar.is_primary_code() {
                     let key = (
                         file.file.hash.clone(),
-                        file.file.grammar.as_str().to_string(),
+                        index_ast_grammar_id(file.file.grammar),
                     );
                     if !existing.contains(&key) {
                         misses.push(file);
@@ -1133,7 +1141,7 @@ impl OlemEngine {
                 let mut blobs = Vec::with_capacity(parsed.len());
                 for (rel, file, blob) in parsed {
                     newly_parsed += 1;
-                    blobs.push((file.hash.clone(), file.grammar.as_str().to_string(), blob));
+                    blobs.push((file.hash.clone(), index_ast_grammar_id(file.grammar), blob));
                     live_map.insert(rel, file);
                 }
                 self.store.ast_put_batch(blobs).await?;
@@ -1145,7 +1153,7 @@ impl OlemEngine {
             .map(|(rel, f)| OverlayFileEntry {
                 rel_path: rel.clone(),
                 blake3_hash: f.hash.clone(),
-                grammar_id: f.grammar.as_str().to_string(),
+                grammar_id: index_ast_grammar_id(f.grammar),
                 is_deleted: false,
             })
             .collect();

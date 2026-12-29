@@ -21,6 +21,8 @@ const OUTLINE_DIR_MAX_DEPTH: usize = 3;
 const OUTLINE_DIR_LISTED_NAMES: usize = 8;
 const REDIRECT_MAX_FILES: usize = 12;
 const REDIRECT_MAX_DEFS: usize = 5;
+const AUTO_SLICE_NEAR_FULL_NUMERATOR: usize = 4;
+const AUTO_SLICE_NEAR_FULL_DENOMINATOR: usize = 5;
 
 struct DeadlineWatchdog {
     task: tokio::task::JoinHandle<()>,
@@ -272,6 +274,22 @@ pub(super) struct ExploreDocuments {
 }
 
 impl ExploreDocuments {
+    #[cfg(test)]
+    pub(super) fn for_test(engine: &OlemEngine, root: PathBuf) -> Self {
+        Self {
+            root,
+            snapshot: None,
+            cancel: None,
+            scan_cancel: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + DEFAULT_EXPLORE_DEADLINE,
+            fallback_ms: AtomicU64::new(0),
+            permits: Arc::clone(&engine.explore_compute_permits),
+            canonical_paths: Mutex::default(),
+            files: Mutex::default(),
+            metrics: Arc::clone(&engine.explore_metrics),
+        }
+    }
+
     pub(super) async fn run<T: Send + 'static>(
         self: &Arc<Self>,
         job: impl FnOnce(&Self) -> Result<T> + Send + 'static,
@@ -574,6 +592,107 @@ fn estimate_formatted_bytes(doc: &ExploreDocument, start: usize, end: usize) -> 
     };
     let digits = sum_decimal_digits_1_to(end) - sum_decimal_digits_1_to(start - 1);
     doc.raw_bytes(start, end).saturating_sub(cr_count) + digits + (end - start)
+}
+
+fn replace_near_full_auto_slices(
+    slices: Vec<FileSliceResult>,
+    budget: usize,
+    documents: &ExploreDocuments,
+) -> Result<Vec<FileSliceResult>> {
+    let slice_cost = |s: &FileSliceResult| -> usize {
+        if s.start_line == 0
+            || s.content.is_empty()
+            || (s.cache_hit && s.content == INTRA_BATCH_NOTICE)
+        {
+            0
+        } else {
+            crate::mcp::slice_section_len(s) + 2
+        }
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut by_path: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut total_used = 0usize;
+    for (index, slice) in slices.iter().enumerate() {
+        total_used = total_used.saturating_add(slice_cost(slice));
+        if !by_path.contains_key(&slice.path) {
+            order.push(slice.path.clone());
+        }
+        by_path.entry(slice.path.clone()).or_default().push(index);
+    }
+    let mut replacements = HashMap::<usize, FileSliceResult>::new();
+    let mut dropped = HashSet::new();
+    for path in order {
+        documents.check_cancelled()?;
+        let indices = &by_path[&path];
+        let real_indices: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| {
+                !slices[i].cache_hit && slices[i].total_lines > 0 && !slices[i].content.is_empty()
+            })
+            .collect();
+        let Some(&first) = real_indices.first() else {
+            continue;
+        };
+        let total_lines = slices[first].total_lines;
+        if real_indices.len() == 1
+            && indices.len() == 1
+            && slices[first].start_line == 1
+            && slices[first].end_line == total_lines
+        {
+            continue;
+        }
+        let mut ranges: Vec<_> = real_indices
+            .iter()
+            .map(|&i| (slices[i].start_line, slices[i].end_line))
+            .collect();
+        merge_ranges(&mut ranges, 1, usize::MAX);
+        let covered = ranges.iter().fold(0usize, |sum, &(start, end)| {
+            sum.saturating_add(end.saturating_sub(start).saturating_add(1))
+        });
+        if covered
+            .min(total_lines)
+            .saturating_mul(AUTO_SLICE_NEAR_FULL_DENOMINATOR)
+            < total_lines.saturating_mul(AUTO_SLICE_NEAR_FULL_NUMERATOR)
+        {
+            continue;
+        }
+        let current_bytes = indices
+            .iter()
+            .fold(0usize, |sum, &i| sum.saturating_add(slice_cost(&slices[i])));
+        let doc = documents.get(Path::new(&slices[first].path))?;
+        let candidate = FileSliceResult {
+            path: slices[first].path.clone(),
+            start_line: 1,
+            end_line: total_lines,
+            total_lines,
+            content: format_and_redact_slice_lines(&doc, 1, total_lines),
+            rev: slices[first].rev.clone(),
+            ..Default::default()
+        };
+        let new_bytes = crate::mcp::slice_section_len(&candidate) + 2;
+        let next_total = total_used
+            .saturating_sub(current_bytes)
+            .saturating_add(new_bytes);
+        if next_total > budget {
+            continue;
+        }
+        total_used = next_total;
+        replacements.insert(first, candidate);
+        dropped.extend(indices.iter().copied().filter(|&i| i != first));
+    }
+    if replacements.is_empty() {
+        return Ok(slices);
+    }
+    let mut out = Vec::with_capacity(slices.len());
+    for (index, slice) in slices.into_iter().enumerate() {
+        if let Some(replacement) = replacements.remove(&index) {
+            out.push(replacement);
+        } else if !dropped.contains(&index) {
+            out.push(slice);
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn format_and_redact_slice_lines(
@@ -1869,7 +1988,7 @@ impl OlemEngine {
                 let avail_auto = total_cap.saturating_sub(base_bytes + 256).min(auto_cap);
                 let options = SliceOptions::new(&req, avail_auto, &resp.results);
                 if avail_auto >= 300
-                    && let Ok((guard, raw_slices, mut slice_redacted, pending)) = self
+                    && let Ok((guard, mut raw_slices, mut slice_redacted, pending)) = self
                         .read_session_slices(
                             session_id,
                             decisive_specs,
@@ -1880,6 +1999,7 @@ impl OlemEngine {
                         .await
                 {
                     session_slice_guard = Some(guard);
+                    raw_slices = replace_near_full_auto_slices(raw_slices, avail_auto, &documents)?;
                     let (mut kept, mut used) = (Vec::<FileSliceResult>::new(), 0usize);
                     for s in raw_slices {
                         if s.start_line == 0 || s.content.is_empty() {
@@ -2115,7 +2235,12 @@ impl OlemEngine {
         let keys: Vec<(String, String)> = staged
             .iter()
             .filter(|(_, doc, _)| doc.outline.get().is_none())
-            .map(|(_, doc, g)| (doc.hash.clone(), g.as_str().to_string()))
+            .map(|(_, doc, g)| {
+                (
+                    doc.hash.clone(),
+                    super::impact_verify::index_ast_grammar_id(*g),
+                )
+            })
             .collect();
         let cached_map = if keys.is_empty() {
             HashMap::new()
@@ -2130,7 +2255,10 @@ impl OlemEngine {
                         if doc.outline.get().is_some() {
                             return Ok(None);
                         }
-                        let key = (doc.hash.clone(), grammar.as_str().to_string());
+                        let key = (
+                            doc.hash.clone(),
+                            super::impact_verify::index_ast_grammar_id(*grammar),
+                        );
                         if let Some(blob) = cached_map.get(&key)
                             && let Ok(outline) = serde_json::from_slice::<FileOutline>(blob)
                         {
@@ -2607,4 +2735,62 @@ async fn dropping_a_request_cancels_its_background_search() {
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     assert!(search.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn near_full_auto_slice_replacement_respects_combined_batch_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = olem_proto::normalize_canon_path(dir.path());
+    let mk_file = |name: &str| {
+        let mut src = String::new();
+        for i in 1..=20 {
+            src.push_str(&format!("pub fn f{i}() {{ let _v = \"{name}-{i:02}\"; }}\n"));
+        }
+        std::fs::write(root.join(name), src).unwrap();
+    };
+    mk_file("a.rs");
+    mk_file("b.rs");
+
+    let engine = OlemEngine::open(&root).unwrap();
+    let documents = ExploreDocuments::for_test(&engine, root.clone());
+    let mk_slice = |name: &str| {
+        let doc = documents.get(Path::new(name)).unwrap();
+        FileSliceResult {
+            path: name.to_owned(),
+            start_line: 1,
+            end_line: 16,
+            total_lines: 20,
+            content: format_and_redact_slice_lines(&doc, 1, 16),
+            rev: Some("abc123".into()),
+            ..Default::default()
+        }
+    };
+    let mk_full_len = |name: &str| {
+        let doc = documents.get(Path::new(name)).unwrap();
+        let full = FileSliceResult {
+            path: name.to_owned(),
+            start_line: 1,
+            end_line: 20,
+            total_lines: 20,
+            content: format_and_redact_slice_lines(&doc, 1, 20),
+            rev: Some("abc123".into()),
+            ..Default::default()
+        };
+        crate::mcp::slice_section_len(&full) + 2
+    };
+    let a = mk_slice("a.rs");
+    let b = mk_slice("b.rs");
+    let orig_a = crate::mcp::slice_section_len(&a) + 2;
+    let orig_b = crate::mcp::slice_section_len(&b) + 2;
+    let full_a = mk_full_len("a.rs");
+    let full_b = mk_full_len("b.rs");
+    // Budget fits (full_a + orig_b), but cannot fit (full_a + full_b).
+    let budget = full_a + orig_b;
+    assert!(orig_a + orig_b <= budget && full_a + full_b > budget);
+
+    let out = replace_near_full_auto_slices(vec![a, b], budget, &documents).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!((out[0].path.as_str(), out[0].end_line), ("a.rs", 20));
+    assert_eq!((out[1].path.as_str(), out[1].end_line), ("b.rs", 16));
+    engine.shutdown().await;
 }
