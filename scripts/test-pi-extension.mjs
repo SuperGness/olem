@@ -487,7 +487,7 @@ test('DSH initialization uses the worktree policy and the connected server tool 
     const output = s.command(binary, ['mcp', '--direct', '--host', 'dsh', '--mode', mode, ...scope], { cwd, input });
     const [init, list] = output.trim().split('\n').map(line => JSON.parse(line).result);
     assert.match(init.instructions, /olem L0 map/);
-    assert.equal(list.tools.length, mode === 'lite' ? 3 : 5);
+    assert.equal(list.tools.length, mode === 'lite' ? 3 : 6);
     for (const tool of list.tools) assert.equal('cwd' in tool.inputSchema.properties, global);
     return init.instructions;
   }
@@ -508,6 +508,7 @@ test('DSH initialization uses the worktree policy and the connected server tool 
   assert.doesNotMatch(fixed, /`cwd`/);
   assert.match(fixed, /mcp__olem__olem_impact/);
   assert.match(fixed, /mcp__olem__olem_code_mode/);
+  assert.match(fixed, /mcp__olem__olem_exec/);
   for (const text of [strict, routed, fixed]) {
     checkPiAndDshWorkflow(text, '`glob`');
     assert.match(text, /mcp__olem__load_tools/);

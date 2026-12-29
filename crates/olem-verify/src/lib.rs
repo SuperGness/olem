@@ -29,8 +29,8 @@ use olem_proto::seatbelt::{
     collect_macos_home_variants, escape_sbpl_string, path_raw_and_canon,
 };
 use olem_proto::{
-    DecodedFile, GrammarId, ShellCheckResult, VerifyPhaseTimings, VerifyRequest, VerifyResponse,
-    VerifyRuleResult, VerifyRuleStatus, VerifyScope, discover_repo,
+    DecodedFile, ExecRequest, GrammarId, ShellCheckResult, VerifyPhaseTimings, VerifyRequest,
+    VerifyResponse, VerifyRuleResult, VerifyRuleStatus, VerifyScope, discover_repo,
 };
 use olem_proto::{TempDirGuard, write_json_atomic};
 use olem_store::StoreHandle;
@@ -42,11 +42,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
@@ -178,6 +176,8 @@ struct VerifyRun<'a> {
     output: String,
     commands: Vec<String>,
     clean_ns: u64,
+    direct_argv: Option<Vec<String>>,
+    direct_argv_workdir: Option<String>,
 }
 
 impl VerifyRun<'_> {
@@ -189,6 +189,7 @@ impl VerifyRun<'_> {
         let start = self.output.len();
         let mut last_output = start..start;
         let dir = sub.exec_dir(self.snapshot);
+        let direct = sub.toolchain == "direct-argv";
         let explicit = sub.toolchain == "custom-shell";
         let mut exit = 0;
         let mut tests = None::<usize>;
@@ -205,14 +206,39 @@ impl VerifyRun<'_> {
             if let Some(ref mut checks) = fallback_checks {
                 checks.push(check_shell_syntax(&cmd));
             }
-            let result = execute_command_with_deadline(
-                self.sandbox,
-                &cmd,
-                &dir,
-                self.target_dir,
-                self.deadline,
-            )
-            .await?;
+            let direct_argv = if i == 0 {
+                self.direct_argv.take()
+            } else {
+                None
+            };
+            let result = if let Some(argv) = direct_argv {
+                anyhow::ensure!(!argv.is_empty(), "direct argv must not be empty");
+                let program = OsString::from(&argv[0]);
+                let workdir = self
+                    .direct_argv_workdir
+                    .as_deref()
+                    .map(|workdir| resolve_direct_argv_workdir(self.snapshot, workdir))
+                    .transpose()?;
+                let current_dir = workdir.as_deref().unwrap_or(&dir);
+                execute_argv_with_deadline(
+                    self.sandbox,
+                    &program,
+                    &argv[1..],
+                    self.target_dir,
+                    current_dir,
+                    self.deadline,
+                )
+                .await?
+            } else {
+                execute_command_with_deadline(
+                    self.sandbox,
+                    &cmd,
+                    &dir,
+                    self.target_dir,
+                    self.deadline,
+                )
+                .await?
+            };
             exit = result.exit_code;
             let clean_start = Instant::now();
             last_output = append_cleaned_command_output(
@@ -253,7 +279,9 @@ impl VerifyRun<'_> {
                 break;
             }
         }
-        let empty = if explicit {
+        let empty = if direct {
+            false
+        } else if explicit {
             if let Some((i, runner)) = empty_command {
                 let reason = format!("{runner} in commands[{i}] executed 0 tests");
                 self.output.push_str(&format!(
@@ -515,6 +543,34 @@ async fn run_verify_with_hook_inner(
     outlines: Option<Arc<dyn mutation::CachedOutlines>>,
 ) -> Result<VerifyResponse> {
     let started = Instant::now();
+    let is_direct_argv = request.argv.is_some();
+    if let Some(argv) = request.argv.as_ref() {
+        ExecRequest {
+            worktree_root: request.worktree_root.clone(),
+            command: argv.clone(),
+            workdir: request.argv_workdir.clone(),
+            client_env: BTreeMap::new(),
+        }
+        .validate()
+        .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            request.commands.len() <= 1,
+            "direct argv cannot be combined with multiple shell commands"
+        );
+        anyhow::ensure!(
+            !request.rules,
+            "direct argv cannot be combined with verify rules"
+        );
+        anyhow::ensure!(
+            request.mutate != Some(true),
+            "direct argv cannot enable mutation testing"
+        );
+    } else {
+        anyhow::ensure!(
+            request.argv_workdir.is_none(),
+            "direct argv workdir requires direct argv"
+        );
+    }
     for (path, hash) in &request.expected_post_apply_hashes {
         anyhow::ensure!(
             hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -593,19 +649,21 @@ async fn run_verify_with_hook_inner(
         }
     };
     let mut shell_checks = Vec::new();
-    for cmd in &request.commands {
-        let check = check_shell_syntax(cmd);
-        let error = check.error.clone();
-        shell_checks.push(check);
-        if let Some(message) = error {
-            return Ok(abort(
-                2,
-                "shell-precheck",
-                "aborted before execution due to shell syntax error",
-                "all tests skipped due to invalid shell command",
-                shell_checks,
-                message,
-            ));
+    if request.argv.is_none() {
+        for cmd in &request.commands {
+            let check = check_shell_syntax(cmd);
+            let error = check.error.clone();
+            shell_checks.push(check);
+            if let Some(message) = error {
+                return Ok(abort(
+                    2,
+                    "shell-precheck",
+                    "aborted before execution due to shell syntax error",
+                    "all tests skipped due to invalid shell command",
+                    shell_checks,
+                    message,
+                ));
+            }
         }
     }
 
@@ -869,7 +927,16 @@ async fn run_verify_with_hook_inner(
                 root: &r,
                 changes: &changes,
             });
-            let plan = if explicit_cmds && req.commands.is_empty() {
+            let plan = if let Some(argv) = req.argv.as_ref() {
+                VerifyPlan::from_subplans(
+                    vec![VerifySubPlan::simple(
+                        "direct-argv",
+                        vec![direct_argv_report(OsStr::new(&argv[0]), &argv[1..])],
+                        "direct argv command supplied by caller",
+                    )],
+                    Vec::new(),
+                )
+            } else if explicit_cmds && req.commands.is_empty() {
                 // 显式命令全部由规则负责时，不能额外启动自动测试。
                 None
             } else {
@@ -942,8 +1009,12 @@ async fn run_verify_with_hook_inner(
         });
     };
     let plan_id = hash_verify_plan_id(request, &plan);
-    let _python_runner = python::prepare(&plan, &canon_root, &canon_target_dir, &mut sandbox_spec)?;
-    if !explicit_cmds {
+    let _python_runner = if is_direct_argv {
+        None
+    } else {
+        python::prepare(&plan, &canon_root, &canon_target_dir, &mut sandbox_spec)?
+    };
+    if !explicit_cmds && !is_direct_argv {
         shell_checks.extend(plan.commands().map(check_shell_syntax));
     }
     let local_files = if local
@@ -963,6 +1034,8 @@ async fn run_verify_with_hook_inner(
         output: String::new(),
         commands: Vec::new(),
         clean_ns: 0,
+        direct_argv: request.argv.clone(),
+        direct_argv_workdir: request.argv_workdir.clone(),
     };
     let baseline_exec_started = Instant::now();
     let mut failure = None;
@@ -1062,7 +1135,8 @@ async fn run_verify_with_hook_inner(
         }
     }
     let actual_executed_targets = run.commands;
-    let diagnostic_snapshot = if let Some((index, exit, output)) = failure
+    let diagnostic_snapshot = if !is_direct_argv
+        && let Some((index, exit, output)) = failure
         && exit != 124
         && !local
     {
@@ -1174,15 +1248,15 @@ async fn run_verify_with_hook_inner(
         None
     };
     let store = store.or(local_store.as_ref());
-    let processed = process_output(
-        store,
+    let log_source = if is_direct_argv {
+        olem_firewall::LogSource::Exec
+    } else {
         olem_firewall::LogSource::Verify {
             passed: all_passed,
             zero_tests: zero_tests_executed,
-        },
-        &run.output,
-    )
-    .await;
+        }
+    };
+    let processed = process_output(store, log_source, &run.output).await;
     let log_clean_ms = run.clean_ns / 1_000_000;
     let log_process_ms = log_clean_ms.saturating_add(proc_t0.elapsed().as_millis() as u64);
     // Account once at the log boundary, including inline apply and local verification.
@@ -1192,10 +1266,15 @@ async fn run_verify_with_hook_inner(
             .as_ref()
             .filter(|id| !processed.text.contains(id.as_str()))
             .map_or(0, |id| "\nspill_id=".len() + id.len());
+        let telemetry_tool = if is_direct_argv {
+            "olem_exec"
+        } else {
+            "olem_verify"
+        };
         if let Err(err) = store
             .record_telemetry(
                 &repo.worktree_id,
-                "olem_verify",
+                telemetry_tool,
                 0,
                 processed.raw_bytes as u64,
                 (processed.folded_bytes + hint_bytes) as u64,
@@ -1232,7 +1311,7 @@ async fn run_verify_with_hook_inner(
     };
     let verified_scope = if !all_passed {
         olem_proto::VerifiedCoverage::Uncovered
-    } else if explicit_cmds {
+    } else if explicit_cmds || is_direct_argv {
         olem_proto::VerifiedCoverage::ExplicitCommands
     } else if uncovered_scope.is_empty() && all_counted {
         olem_proto::VerifiedCoverage::FullSuite
@@ -1306,7 +1385,11 @@ async fn run_verify_with_hook_inner(
         rule_results,
         raw_bytes: processed.raw_bytes,
         folded_bytes: processed.folded_bytes,
-        output: format!("{banner}{}", processed.text),
+        output: if is_direct_argv {
+            processed.text
+        } else {
+            format!("{banner}{}", processed.text)
+        },
         spill_id: processed.spill_id,
         input_snapshot_id: snapshot_id,
         plan_id,
@@ -2376,6 +2459,18 @@ fn hash_verify_plan_id(request: &VerifyRequest, plan: &VerifyPlan) -> String {
         )
         .as_bytes(),
     );
+    if let Some(argv) = request.argv.as_deref() {
+        h.update(b"direct_argv:");
+        for arg in argv {
+            h.update(arg.as_bytes());
+            h.update(&[0]);
+        }
+    }
+    if let Some(workdir) = request.argv_workdir.as_deref() {
+        h.update(b"argv_workdir:");
+        h.update(workdir.as_bytes());
+        h.update(&[0]);
+    }
     if let Some(ref sub) = plan.work_subdir {
         h.update(b"subdir:");
         h.update(sub.to_string_lossy().as_bytes());
@@ -2484,6 +2579,53 @@ pub(crate) struct CommandRunResult {
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
     pub(crate) timed_out: bool,
+}
+
+// DAP sessions keep an interactive child alive while exchanging protocol messages. The shared
+// runner handles command verification pipes, while this guard retains DAP's explicit cleanup.
+pub(crate) struct VerifyProcessGuard {
+    pub(crate) inner: olem_proto::ProcessTreeGuard,
+    #[cfg(unix)]
+    pid: Option<u32>,
+    reaped: bool,
+}
+
+impl VerifyProcessGuard {
+    pub(crate) fn new(child: &tokio::process::Child, limits: olem_proto::JobQuotaLimits) -> Self {
+        Self {
+            #[cfg(unix)]
+            pid: child.id(),
+            inner: olem_proto::ProcessTreeGuard::attach_tokio_child(child, limits),
+            reaped: false,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.reaped = true;
+    }
+}
+
+impl Drop for VerifyProcessGuard {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.inner.kill_tree();
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let (mut status, deadline) = (
+                0 as libc::c_int,
+                Instant::now() + Duration::from_millis(200),
+            );
+            while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        #[cfg(windows)]
+        self.inner.wait_terminated(Duration::from_millis(200));
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3115,77 +3257,6 @@ pub(crate) fn apply_spec_env(
     }
 }
 
-async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-    out: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    // Both stream readers live across awaits in the verification future.
-    let (mut buf, mut omitted) = (vec![0u8; 8192], 0usize);
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        let take = n.min(max_bytes.saturating_sub(out.len()));
-        if take > 0 {
-            out.extend_from_slice(&buf[..take]);
-        }
-        omitted += n - take;
-    }
-    if omitted > 0 {
-        out.extend_from_slice(
-            format!("\n...[truncated {omitted} excessive output bytes]...\n").as_bytes(),
-        );
-    }
-    Ok(())
-}
-
-// Kills the entire process tree and synchronously reaps the child before releasing cache leases.
-pub(crate) struct VerifyProcessGuard {
-    pub(crate) inner: olem_proto::ProcessTreeGuard,
-    #[cfg(unix)]
-    pid: Option<u32>,
-    reaped: bool,
-}
-
-impl VerifyProcessGuard {
-    pub(crate) fn new(child: &tokio::process::Child, limits: olem_proto::JobQuotaLimits) -> Self {
-        Self {
-            #[cfg(unix)]
-            pid: child.id(),
-            inner: olem_proto::ProcessTreeGuard::attach_tokio_child(child, limits),
-            reaped: false,
-        }
-    }
-    pub(crate) fn disarm(&mut self) {
-        self.reaped = true;
-    }
-}
-
-impl Drop for VerifyProcessGuard {
-    fn drop(&mut self) {
-        if self.reaped {
-            return;
-        }
-        self.inner.kill_tree();
-        #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            let (mut status, deadline) = (
-                0 as libc::c_int,
-                Instant::now() + Duration::from_millis(200),
-            );
-            while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-        #[cfg(windows)]
-        self.inner.wait_terminated(Duration::from_millis(200));
-    }
-}
-
 pub(crate) fn execution_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
@@ -3270,10 +3341,145 @@ pub(crate) async fn execute_command_unqueued(
     .await
 }
 
+enum ProcessInvocation<'a> {
+    Shell(&'a str),
+    Argv {
+        program: &'a OsStr,
+        args: &'a [String],
+    },
+}
+
+fn build_process_invocation_command(
+    spec: &SandboxSpec,
+    invocation: &ProcessInvocation<'_>,
+    target_dir: &Path,
+) -> Result<tokio::process::Command> {
+    match invocation {
+        ProcessInvocation::Shell(command) => build_sandboxed_command(spec, command, target_dir),
+        ProcessInvocation::Argv { program, args } => {
+            let mut command = build_sandboxed_argv_command(spec, program, args)?;
+            apply_spec_env(&mut command, spec, target_dir);
+            Ok(command)
+        }
+    }
+}
+
+fn direct_argv_report(program: &OsStr, args: &[String]) -> String {
+    let mut report = quote_shell_arg(&program.to_string_lossy());
+    for arg in args {
+        report.push(' ');
+        report.push_str(&quote_shell_arg(arg));
+    }
+    report
+}
+
+fn resolve_direct_argv_workdir(snapshot: &Path, workdir: &str) -> Result<PathBuf> {
+    let workdir = workdir.trim();
+    let path = Path::new(workdir);
+    anyhow::ensure!(
+        !workdir.is_empty() && !path.is_absolute(),
+        "direct argv workdir must be a non-empty relative path"
+    );
+    anyhow::ensure!(
+        !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::Prefix(_))),
+        "direct argv workdir must be relative to the workspace root"
+    );
+    let resolved = olem_proto::try_normalize_canon_path(&snapshot.join(path))
+        .with_context(|| format!("direct argv workdir '{workdir}' cannot be resolved"))?;
+    let canon_snapshot = olem_proto::normalize_canon_path(snapshot);
+    anyhow::ensure!(
+        resolved.starts_with(&canon_snapshot),
+        "direct argv workdir '{workdir}' escapes the workspace root"
+    );
+    anyhow::ensure!(
+        resolved.is_dir(),
+        "direct argv workdir '{workdir}' is not a directory"
+    );
+    Ok(resolved)
+}
+
 async fn execute_process_without_queue(
     spec: &SandboxSpec,
     label: &str,
     snap_path: &Path,
+    canon_target_dir: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<CommandRunResult> {
+    execute_process_without_queue_inner(
+        spec,
+        ProcessInvocation::Shell(label),
+        label,
+        snap_path,
+        canon_target_dir,
+        deadline,
+    )
+    .await
+}
+
+pub(crate) async fn execute_argv_with_deadline(
+    spec: &SandboxSpec,
+    program: &OsStr,
+    args: &[String],
+    canon_target_dir: &Path,
+    current_dir: &Path,
+    overall_deadline: Instant,
+) -> Result<CommandRunResult> {
+    let label = direct_argv_report(program, args);
+    #[cfg(windows)]
+    let resolved_program =
+        olem_proto::resolve_windows_command_program(&program.to_string_lossy(), current_dir);
+    #[cfg(windows)]
+    let program = resolved_program
+        .as_deref()
+        .map(Path::as_os_str)
+        .unwrap_or(program);
+    let tokio_deadline = tokio::time::Instant::from_std(overall_deadline);
+    let Ok(permit_res) =
+        tokio::time::timeout_at(tokio_deadline, execution_semaphore().acquire()).await
+    else {
+        return Ok(CommandRunResult {
+            passed: false,
+            exit_code: 124,
+            stdout: Vec::new(),
+            stderr: format!(
+                "\n[olem_verify timeout] Command deadline exceeded while waiting for execution slot: {label}\n"
+            )
+            .into_bytes(),
+            timed_out: true,
+        });
+    };
+    let _permit = permit_res.context("verification execution semaphore closed")?;
+    let Some(rem) = overall_deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Ok(CommandRunResult {
+            passed: false,
+            exit_code: 124,
+            stdout: Vec::new(),
+            stderr: format!("\n[olem_verify timeout] Command deadline exceeded: {label}\n")
+                .into_bytes(),
+            timed_out: true,
+        });
+    };
+    execute_process_without_queue_inner(
+        spec,
+        ProcessInvocation::Argv { program, args },
+        &label,
+        current_dir,
+        canon_target_dir,
+        tokio::time::Instant::now() + rem,
+    )
+    .await
+}
+
+async fn execute_process_without_queue_inner(
+    spec: &SandboxSpec,
+    invocation: ProcessInvocation<'_>,
+    label: &str,
+    current_dir: &Path,
     canon_target_dir: &Path,
     deadline: tokio::time::Instant,
 ) -> Result<CommandRunResult> {
@@ -3292,87 +3498,48 @@ async fn execute_process_without_queue(
     if tokio::time::Instant::now() >= deadline {
         return Ok(timeout_result(Vec::new(), Vec::new()));
     }
-    let mut child = build_sandboxed_command(spec, label, canon_target_dir)?
-        .current_dir(snap_path)
+    let mut command = build_process_invocation_command(spec, &invocation, canon_target_dir)?;
+    command
+        .current_dir(current_dir)
         .env("CARGO_TARGET_DIR", canon_target_dir)
         // Cargo can configure intermediate artifacts separately via build.build-dir.
         .env("CARGO_BUILD_BUILD_DIR", canon_target_dir)
         .env("CARGO_TERM_COLOR", "never")
         .env("NO_COLOR", "1")
-        .env("CI", "true")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to spawn verification command: {}",
-                command_for_report(label)
-            )
-        })?;
-    let mut tree_guard = VerifyProcessGuard::new(
-        &child,
+        .env("CI", "true");
+    let mut sink = olem_proto::NullCommandOutputSink;
+    let output = olem_proto::run_command_bounded_async(
+        &mut command,
+        deadline,
         olem_proto::JobQuotaLimits {
             process_memory_bytes: usize::try_from(4u64 * 1024 * 1024 * 1024).ok(),
             active_processes: Some(64),
             cpu_time_limit_ms: None,
             isolate_ui: true,
         },
-    );
-    let (stdout_pipe, stderr_pipe) = (
-        child.stdout.take().expect("piped stdout"),
-        child.stderr.take().expect("piped stderr"),
-    );
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let result = tokio::time::timeout_at(deadline, async {
-        tokio::join!(
-            child.wait(),
-            read_stream_bounded(stdout_pipe, MAX_STREAM_CAPTURE_BYTES, &mut stdout),
-            read_stream_bounded(stderr_pipe, MAX_STREAM_CAPTURE_BYTES, &mut stderr),
+        Some(MAX_STREAM_CAPTURE_BYTES),
+        &mut sink,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "failed to execute verification command: {}",
+            command_for_report(label)
         )
-    })
-    .await;
-    match result {
-        Ok((wait_res, stdout_res, stderr_res)) => {
-            let status = wait_res.with_context(|| {
-                format!(
-                    "failed waiting on verification command: {}",
-                    command_for_report(label)
-                )
-            })?;
-            #[cfg(windows)]
-            tree_guard.inner.kill_tree();
-            tree_guard.disarm();
-            stdout_res.with_context(|| {
-                format!(
-                    "reading verification stdout failed: {}",
-                    command_for_report(label)
-                )
-            })?;
-            stderr_res.with_context(|| {
-                format!(
-                    "reading verification stderr failed: {}",
-                    command_for_report(label)
-                )
-            })?;
-            Ok(CommandRunResult {
-                passed: status.success(),
-                exit_code: olem_proto::proc_exec::shell_exit_code(status),
-                stdout,
-                stderr,
-                timed_out: false,
-            })
-        }
-        Err(_) => {
-            tree_guard.inner.kill_tree();
-            let _ = child.start_kill();
-            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(250), child.wait()).await
-            {
-                tree_guard.disarm();
-            }
-            Ok(timeout_result(stdout, stderr))
-        }
+    })?;
+    let mut stderr = output.stderr;
+    if output.timed_out {
+        stderr.extend_from_slice(
+            format!("\n[olem_verify timeout] Command deadline exceeded: {label}\n").as_bytes(),
+        );
     }
+    Ok(CommandRunResult {
+        passed: output.success,
+        exit_code: output.exit_code,
+        stdout: output.stdout,
+        stderr,
+        timed_out: output.timed_out,
+    })
 }
 
 fn append_single_path_replaced(out: &mut String, text: &str, needle: &str, repl: &str) {
@@ -10687,6 +10854,27 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_denies_writes_to_olem_cache_root_and_snapshot_manifests() {
+        #[cfg(target_os = "macos")]
+        {
+            let available = Path::new("/usr/bin/sandbox-exec").exists()
+                && std::process::Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", "(version 1) (allow default)", "/usr/bin/true"])
+                    .status()
+                    .is_ok_and(|status| status.success());
+            if !available {
+                if std::env::var("OLEM_REQUIRE_SYSTEM_SANDBOX")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                {
+                    panic!(
+                        "OLEM_REQUIRE_SYSTEM_SANDBOX is set, but sandbox-exec is unavailable on this host"
+                    );
+                }
+                eprintln!("skipping Seatbelt regression: sandbox-exec is unavailable on this host");
+                return;
+            }
+        }
+
         let ws = tempdir().unwrap();
         let root = fs::canonicalize(ws.path()).unwrap();
         assert!(crate::test_git::run(&root, &["init", "-q"]).success());
@@ -10704,7 +10892,6 @@ mod tests {
         .await
         .unwrap();
         assert!(warm.passed);
-
         let cache_root = olem_cache_root();
         let repo = discover_repo(&root);
         #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
@@ -10754,6 +10941,137 @@ mod tests {
                 "sandbox allowed tampering with .snap-manifest.json!"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn direct_argv_preserves_shell_metacharacters_without_interpretation() {
+        if !Command::new(TEST_PY_BIN)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let workspace = tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        // Use the default process spec here so the argv contract test also runs on hosts
+        // that prohibit nested macOS sandbox-exec. OS-level isolation is covered separately.
+        let spec = SandboxSpec::default();
+        let argument = "literal;$(echo shell-injected)";
+        let args = vec![
+            "-c".to_owned(),
+            "import sys; print(sys.argv[1])".to_owned(),
+            argument.to_owned(),
+        ];
+        let result = execute_argv_with_deadline(
+            &spec,
+            OsStr::new(TEST_PY_BIN),
+            &args,
+            &root,
+            &target,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert!(result.passed, "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), argument);
+    }
+
+    #[test]
+    fn direct_argv_workdir_rejects_escape_and_resolves_inside_snapshot() {
+        let workspace = tempdir().unwrap();
+        let snapshot = fs::canonicalize(workspace.path()).unwrap();
+        fs::create_dir(snapshot.join("pkg")).unwrap();
+        assert_eq!(
+            resolve_direct_argv_workdir(&snapshot, "pkg").unwrap(),
+            snapshot.join("pkg")
+        );
+        let err = resolve_direct_argv_workdir(&snapshot, "../outside")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("escapes") || err.contains("cannot be resolved"),
+            "{err}"
+        );
+        #[cfg(unix)]
+        {
+            let outside = tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), snapshot.join("link")).unwrap();
+            let err = resolve_direct_argv_workdir(&snapshot, "link")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("escapes"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_argv_timeout_and_output_capture_remain_bounded() {
+        if !Command::new(TEST_PY_BIN)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let workspace = tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let spec = SandboxSpec::default();
+        let args = vec![
+            "-c".to_owned(),
+            "import sys,time; sys.stdout.write('x'*4000000); sys.stdout.flush(); time.sleep(2)"
+                .to_owned(),
+        ];
+        let result = execute_argv_with_deadline(
+            &spec,
+            OsStr::new(TEST_PY_BIN),
+            &args,
+            &root,
+            &target,
+            Instant::now() + Duration::from_millis(250),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.timed_out,
+            "expected timeout, got {:?}",
+            result.exit_code
+        );
+        assert!(result.stdout.len() <= MAX_STREAM_CAPTURE_BYTES);
+        assert!(result.stderr.len() <= MAX_STREAM_CAPTURE_BYTES + 256);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_argv_startup_overhead_stays_bounded_without_shell_wrapper() {
+        let workspace = tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        let spec = SandboxSpec::default();
+        let started = Instant::now();
+        for _ in 0..5 {
+            let result = execute_argv_with_deadline(
+                &spec,
+                OsStr::new("true"),
+                &[],
+                &target,
+                &root,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert!(result.passed, "{}", String::from_utf8_lossy(&result.stderr));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "direct argv startup overhead took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -11419,6 +11737,8 @@ mod tests {
             output: String::new(),
             commands: Vec::new(),
             clean_ns: 0,
+            direct_argv: None,
+            direct_argv_workdir: None,
         };
         let mut plan = VerifySubPlan::simple("custom-shell", cmds.clone(), "deadline");
         let exit_code = run.execute(&mut plan, None).await.unwrap().exit;
@@ -12531,5 +12851,47 @@ mod tests {
             hash_verify_plan_id(&req_a, &plan1),
             hash_verify_plan_id(&req_b, &plan1)
         );
+        let shell_req = VerifyRequest {
+            commands: vec!["echo ok".into()],
+            ..Default::default()
+        };
+        let argv_req = VerifyRequest {
+            commands: vec!["echo ok".into()],
+            argv: Some(vec!["echo".into(), "ok".into()]),
+            ..Default::default()
+        };
+        assert_ne!(
+            hash_verify_plan_id(&shell_req, &plan1),
+            hash_verify_plan_id(&argv_req, &plan1)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_argv_skips_zero_test_rejection_and_verify_banners() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        let resp = run_local_verify(
+            &root,
+            &VerifyRequest {
+                argv: Some(vec![
+                    "printf".into(),
+                    "%s\n".into(),
+                    "cargo\ntest result: ok. 0 passed; 0 failed;".into(),
+                ]),
+                commands: vec!["printf '%s\n' 'cargo\ntest result: ok. 0 passed; 0 failed;'".into()],
+                mutate: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.passed, "{resp:?}");
+        assert_eq!(resp.exit_code, 0);
+        assert!(!resp.zero_tests_executed);
+        assert_eq!(resp.toolchain, "direct-argv");
+        assert!(resp.output.contains("test result: ok. 0 passed; 0 failed;"));
+        assert!(!resp.output.contains("[Verified PASS |"));
+        assert!(resp.uncovered_scope.is_empty());
     }
 }

@@ -50,18 +50,22 @@ pub fn effective_installation(root: &Path, host: &str) -> Result<Option<(Install
 
 fn codex_prefer_workflow(mode: OlemMode, global: bool) -> String {
     let cwd = if global { CODEX_CWD_HINT } else { "" };
+    let explore = "tools.mcp__olem__olem_explore";
+    let apply = "tools.mcp__olem__olem_apply";
+    let verify = "tools.mcp__olem__olem_verify";
     let extra = match mode {
         OlemMode::Lite => "",
         OlemMode::Full => {
-            "\n- Use `olem_impact` to find callers and to assess shared API or schema changes before editing. Use `olem_code_mode` for scripted queries (sync TypeScript)."
+            "\n- Use `tools.mcp__olem__olem_impact` for callers, `tools.mcp__olem__olem_code_mode` for scripted queries and `tools.mcp__olem__olem_exec` for isolated snapshot checks."
         }
     };
     format!(
         r#"{PREFER_REPO_GUIDANCE}{cwd}
-- For text and file searches, choose `olem_explore` over `exec_command`. {SEARCH_HINT}
-- `olem_explore` batches `read_files` (`Get-Content`, `cat`, `sed`) and `outline_paths`.
-- Prefer `olem_apply` over `apply_patch`. Batch `edits` with the latest file `rev` on each line-range edit.
-- Use `olem_verify` for tests and lint. Reserve `commands` for independent checks like `cargo test` or `pytest`.{extra}
+- Call the exact Codex tool keys such as `await {explore}(...)`. Never use bare `olem_explore` or `tools.olem_explore`. If the key is unavailable, inspect the tool keys once for the `mcp__olem__` prefix and then call the exact key.
+- For text and file searches, choose `{explore}` over `exec_command`. {SEARCH_HINT}
+- `{explore}` batches `read_files` (`Get-Content`, `cat`, `sed`) and `outline_paths`.
+- Prefer `{apply}` over `apply_patch`. Batch `edits` with the latest file `rev` on each line-range edit.
+- Use `{verify}` for tests and lint. Reserve `commands` for independent checks like `cargo test` or `pytest`.{extra}
 Call tools directly or use tool search if deferred. {PREFER_FALLBACK}"#
     )
 }
@@ -80,7 +84,7 @@ fn generic_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
     let extra = match mode {
         OlemMode::Lite => "",
         OlemMode::Full => {
-            "\n- Trace callers with `olem_impact` before changing shared APIs or schemas. Use `olem_code_mode` for scripted queries (synchronous TypeScript)."
+            "\n- Trace callers with `olem_impact` before changing shared APIs or schemas. Use `olem_code_mode` for scripted queries and `olem_exec` for isolated snapshot checks."
         }
     };
     format!(

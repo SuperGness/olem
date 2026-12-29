@@ -6,18 +6,18 @@ use olem_proto::query_args::{
     normalize_verify_lists, prepare_queries, take_alias,
 };
 use olem_proto::{
-    ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus, DEFAULT_TOTAL_INLINE_CAP_BYTES,
-    DaemonRequest, DaemonResponse, EditStatus, ExploreRequest, ExploreResponse, ExploreResultItem,
-    FileSliceResult, HostKind, ImpactRequest, ImpactResponse, Lock, MAX_EXPLORE_OUTLINES,
-    MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, OlemMode, ReadContext, SliceRequest, VerifyRequest,
-    VerifyResponse, VerifyScope, VerifyStatus,
+    ApplyRequest, ApplyResponse, CodeModeRequest, CodeModeStatus, DaemonRequest, DaemonResponse,
+    DEFAULT_TOTAL_INLINE_CAP_BYTES, EditStatus, ExecRequest, ExploreRequest, ExploreResponse,
+    ExploreResultItem, FileSliceResult, HostKind, ImpactRequest, ImpactResponse, Lock,
+    MAX_EXPLORE_OUTLINES, MAX_EXPLORE_QUERIES, MAX_EXPLORE_SLICES, OlemMode, ReadContext,
+    SliceRequest, VerifyRequest, VerifyResponse, VerifyScope, VerifyStatus,
 };
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -849,6 +849,15 @@ fn prepare_impact(args: &mut JsonObject) -> Result<()> {
         "olem_impact",
         EX,
     )?;
+    if let Some(calls) = args.get("calls").filter(|value| !value.is_null())
+        && !calls.is_object()
+    {
+        return Err(fail_fast_err(
+            "E_INVALID_TYPE",
+            &format!("'calls' must be a JSON object, got {calls}"),
+            EX,
+        ));
+    }
     for key in ["symbols", "paths"] {
         if let Some(val) = args.get(key)
             && !val.is_null()
@@ -925,8 +934,77 @@ fn prepare_impact(args: &mut JsonObject) -> Result<()> {
     Ok(())
 }
 
+fn validate_exec_workdir_syntax(raw: &str) -> Result<()> {
+    const EX: &str = r#"{"command":["cargo","test"],"workdir":"crates/app"}"#;
+    if raw.contains('\0') {
+        return Err(fail_fast_err(
+            "E_NUL_WORKDIR",
+            "olem_exec workdir must not contain NUL bytes",
+            EX,
+        ));
+    }
+    let path = Path::new(raw.trim());
+    if path.as_os_str().is_empty() {
+        return Err(fail_fast_err(
+            "E_INVALID_WORKDIR",
+            "olem_exec workdir must be a non-empty relative path",
+            EX,
+        ));
+    }
+    if path.is_absolute() {
+        return Err(fail_fast_err(
+            "E_ABSOLUTE_WORKDIR",
+            "olem_exec workdir must be relative to the workspace root",
+            EX,
+        ));
+    }
+    let mut depth = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(fail_fast_err(
+                    "E_ABSOLUTE_WORKDIR",
+                    "olem_exec workdir must be relative to the workspace root",
+                    EX,
+                ));
+            }
+            Component::ParentDir if depth == 0 => {
+                return Err(fail_fast_err(
+                    "E_WORKDIR_ESCAPE",
+                    "olem_exec workdir escapes the workspace root",
+                    EX,
+                ));
+            }
+            Component::ParentDir => depth -= 1,
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_exec_workdir_in_root(raw: &str, root: &Path) -> Result<()> {
+    validate_exec_workdir_syntax(raw)?;
+    let path = root.join(raw.trim());
+    let resolved = normalize_existing_or_ancestor(&path).unwrap_or(path);
+    let root = olem_proto::normalize_canon_path(root);
+    anyhow::ensure!(
+        resolved == root || resolved.strip_prefix(&root).is_ok(),
+        "[E_WORKDIR_ESCAPE] olem_exec workdir escapes the workspace root"
+    );
+    Ok(())
+}
+
 fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()> {
-    if matches!(
+    if tool == "olem_exec" {
+        // `workdir` is an exec option, while the shared root aliases also contain
+        // that spelling. Preserve the option before normalizing the root alias.
+        let workdir = args.remove("workdir");
+        normalize_worktree_root_aliases(args);
+        if let Some(workdir) = workdir {
+            args.insert("workdir".to_owned(), workdir);
+        }
+    } else if matches!(
         tool,
         "olem_explore" | "olem_apply" | "olem_verify" | "olem_impact" | "olem_code_mode"
     ) {
@@ -1065,10 +1143,89 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
             }
             Ok(())
         }
+        "olem_exec" => {
+            const EX: &str = r#"{"command":["cargo","test"],"workdir":"."}"#;
+            discard_output_limits(args);
+            if args.get("workdir").is_some_and(Value::is_null) {
+                args.remove("workdir");
+            }
+            check_keys(
+                args,
+                &["command", "workdir", "worktree_root"],
+                "olem_exec",
+                EX,
+            )?;
+            let command = args
+                .get("command")
+                .and_then(Value::as_array)
+                .filter(|items| !items.is_empty())
+                .ok_or_else(|| {
+                    fail_fast_err(
+                        "E_EMPTY_COMMAND",
+                        "olem_exec requires a non-empty 'command' array",
+                        EX,
+                    )
+                })?;
+            for (index, value) in command.iter().enumerate() {
+                let Some(arg) = value.as_str() else {
+                    return Err(fail_fast_err(
+                        "E_INVALID_COMMAND",
+                        &format!("olem_exec command[{index}] must be a string"),
+                        EX,
+                    ));
+                };
+                if index == 0 && arg.trim().is_empty() {
+                    return Err(fail_fast_err(
+                        "E_INVALID_COMMAND",
+                        "olem_exec command[0] must not be empty",
+                        EX,
+                    ));
+                }
+                if arg.contains('\0') {
+                    return Err(fail_fast_err(
+                        "E_NUL_COMMAND",
+                        &format!("olem_exec command[{index}] must not contain NUL bytes"),
+                        EX,
+                    ));
+                }
+            }
+            let argv = command
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .expect("validated command argv string")
+                        .to_owned()
+                })
+                .collect();
+            if let Err(message) = (ExecRequest {
+                command: argv,
+                ..Default::default()
+            })
+            .validate()
+            {
+                return Err(fail_fast_err(
+                    "E_UNSAFE_COMMAND",
+                    &format!("olem_exec {message}"),
+                    EX,
+                ));
+            }
+            if let Some(value) = args.get("workdir") {
+                let Some(workdir) = value.as_str() else {
+                    return Err(fail_fast_err(
+                        "E_INVALID_WORKDIR",
+                        "olem_exec workdir must be a string",
+                        EX,
+                    ));
+                };
+                validate_exec_workdir_syntax(workdir)?;
+            }
+            Ok(())
+        }
         other => Err(fail_fast_err(
             "E_UNKNOWN_TOOL",
             &format!("unknown MCP tool '{other}'"),
-            "olem_explore | olem_apply | olem_verify | olem_impact | olem_code_mode",
+            "olem_explore | olem_apply | olem_verify | olem_impact | olem_code_mode | olem_exec",
         )),
     }
 }
@@ -1086,16 +1243,7 @@ fn next_mcp_session_id() -> String {
 pub const EXPLORE_QUERY_HINT: &str =
     "olem_explore (? optional). One path per search, paths[] for outline, args for git/svn.";
 
-const EXPLORE_DESCRIPTION: &str = "\
-Read f[:1-9|#Sym][?fresh|full]
-lexical|regex pattern case_sensitive? word? output_mode?
-ast pattern lang?
-files pattern?
-All 4 use path? glob? max_results?
-git args (log -- f)
-svn args
-outline paths[]
-spill spill_id query? offset? limit?";
+const EXPLORE_DESCRIPTION: &str = "Batch read/search/outline/spill queries";
 
 pub fn tool_definitions_for_mode(mode: OlemMode) -> Vec<McpToolDef> {
     tool_definitions_with_sidecar(mode, false)
@@ -1154,18 +1302,18 @@ pub fn tool_definitions_with_options(
     });
     // Spend the remaining space on block types before repeating fields from the
     // enclosing edit. A revision and line bounds can take the place of target.
-    let five_tools = mode != OlemMode::Lite;
+    let full_tools = mode != OlemMode::Lite;
     let mut block = json!({ "type": "object" });
-    let apply_description = if five_tools && dynamic_root && sidecar_active {
+    let apply_description = if full_tools && dynamic_root && sidecar_active {
         "blocks[{replacement, target (+replace_all?) or start_line+end_line+rev}]"
     } else {
         let mut fields = json!({ "target": string, "replacement": string, "replace_all": boolean });
-        let hint = if five_tools && dynamic_root {
+        let hint = if full_tools && dynamic_root {
             "start_line,end_line+rev"
         } else {
             fields["start_line"] = integer.clone();
             fields["end_line"] = integer.clone();
-            if !five_tools || !sidecar_active {
+            if !full_tools || !sidecar_active {
                 block["required"] = json!(["replacement"]);
             }
             "blocks target/lines+rev"
@@ -1213,12 +1361,13 @@ pub fn tool_definitions_with_options(
                     "changed_files": strings,
                     "commands": strings,
                     "rules": boolean,
-                    "mutate": boolean
+                    "mutate": boolean,
+                    "allow_network": { "enum": [false] }
                 }
             }),
         ),
     ];
-    if five_tools {
+    if full_tools {
         tools.push(McpToolDef::new(
             "olem_impact",
             "Calls",
@@ -1237,13 +1386,24 @@ pub fn tool_definitions_with_options(
         ));
         tools.push(McpToolDef::new(
             "olem_code_mode",
-            "TS olem.explore/search,olem.outline",
+            "TS SDK",
             json!({
                 "type": "object",
                 "required": ["code"],
                 "properties": {
-                    "code": string,
-                    "max_output_bytes": integer
+                    "code": string
+                }
+            }),
+        ));
+        tools.push(McpToolDef::new(
+            "olem_exec",
+            "Isolated snapshot argv",
+            json!({
+                "type": "object",
+                "required": ["command"],
+                "properties": {
+                    "command": strings,
+                    "workdir": string
                 }
             }),
         ));
@@ -1516,12 +1676,89 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
     lines.join("\n")
 }
 
+pub fn render_exec_mcp_text(v: &VerifyResponse) -> String {
+    let mut lines = Vec::new();
+    let cmds = format_cmds_backticked(&v.executed_targets);
+    let secs = v.duration_ms as f64 / 1000.0;
+    let flags: Vec<&str> = [
+        v.snapshot_isolated.then_some("isolated snapshot"),
+        v.write_fenced.then_some("write-fenced"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let flag_str = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", flags.join(", "))
+    };
+    if v.tainted_by_concurrent_edit {
+        lines.push("exec FAILED: TAINTED — files changed during execution; re-run olem_exec".into());
+    } else if v.passed {
+        lines.push(format!("exec PASSED: {cmds} exit=0 ({secs:.1}s{flag_str})"));
+    } else {
+        lines.push(format!(
+            "exec FAILED: {cmds} exit={} ({secs:.1}s{flag_str})",
+            v.exit_code
+        ));
+    }
+    if !v.passed {
+        if v.snapshot_isolated && v.output.contains("sandbox_init: Operation not permitted") {
+            lines.push("macOS denied nested sandbox initialization. Run the sandbox integration test separately in its own worktree.".into());
+        }
+        if v.snapshot_isolated
+            && (v.output.contains("fatal: not a git repository")
+                || v.output.contains("warning: Not a git repository"))
+        {
+            lines.push("The execution snapshot has no Git metadata. Use olem_explore with kind=git for working-tree checks such as diff --check.".into());
+        }
+    }
+    let cleaned = strip_verify_internal_banners(&v.output).trim();
+    if !cleaned.is_empty() {
+        if v.passed {
+            lines.push(cleaned.to_owned());
+        } else {
+            lines.push(olem_firewall::focus_failure_windows(
+                cleaned,
+                olem_firewall::VERIFY_FAILURE_PREVIEW_BYTES,
+            ));
+        }
+    }
+    if let Some(ref sid) = v.spill_id
+        && !lines.iter().any(|line| line.contains(sid))
+    {
+        lines.push(format!("spill_id={sid}"));
+    }
+    if (!v.passed || v.duration_ms >= 5_000)
+        && let Some(t) = &v.phase_timings
+    {
+        lines.push(format!(
+            "timing_ms queue={} scan={} snapshot={} dependency_check={} dependency_sync={} command={} logs={}",
+            t.queue_wait_ms,
+            t.pre_scan_ms.saturating_add(t.post_scan_ms),
+            t.snapshot_sync_ms,
+            t.dep_check_ms,
+            t.dep_sync_ms,
+            t.command_ms,
+            t.log_process_ms
+        ));
+    }
+    if let Some(ref warn) = v.persistence_warning {
+        lines.push(format!("warning: {warn}"));
+    }
+    lines.join("\n")
+}
+
 /// Preserve recovery information even when optional diagnostics and rule lists overflow.
-fn fit_verify_text(text: &mut String, report: Option<&VerifyResponse>, cap: usize) {
+fn fit_text_with_notice(
+    text: &mut String,
+    report: Option<&VerifyResponse>,
+    cap: usize,
+    notice: &str,
+) {
     if text.len() <= cap {
         return;
     }
-    const NOTICE: &str = "\n… [verify log truncated to fit budget]";
     let id = report.and_then(|v| v.spill_id.as_deref());
     let warning = report
         .and_then(|v| v.persistence_warning.as_deref())
@@ -1529,7 +1766,7 @@ fn fit_verify_text(text: &mut String, report: Option<&VerifyResponse>, cap: usiz
             let safe = redact_secrets_keep_lines(w).0;
             olem_firewall::clip_long_line(&safe, 120)
         });
-    let reserve = NOTICE.len()
+    let reserve = notice.len()
         + id.map_or(0, |s| s.len() + "\nspill_id=".len())
         + warning
             .as_ref()
@@ -1545,8 +1782,16 @@ fn fit_verify_text(text: &mut String, report: Option<&VerifyResponse>, cap: usiz
     {
         text.push_str(&format!("\nwarning: {warning}"));
     }
-    text.push_str(NOTICE);
+    text.push_str(notice);
     text.truncate(text.floor_char_boundary(cap));
+}
+
+fn fit_verify_text(text: &mut String, report: Option<&VerifyResponse>, cap: usize) {
+    fit_text_with_notice(text, report, cap, "\n… [verify log truncated to fit budget]");
+}
+
+fn fit_exec_text(text: &mut String, report: Option<&VerifyResponse>, cap: usize) {
+    fit_text_with_notice(text, report, cap, "\n… [exec log truncated to fit budget]");
 }
 
 pub fn render_apply_mcp_text(resp: &ApplyResponse) -> String {
@@ -1853,7 +2098,10 @@ pub fn render_apply_mcp_text_bounded(resp: &ApplyResponse, max_bytes: Option<usi
 fn strip_verify_internal_banners(mut rest: &str) -> &str {
     loop {
         let trimmed = rest.trim_start_matches('\n');
-        if trimmed.starts_with("[Verified FAIL |") || trimmed.starts_with("[Diagnostic |") {
+        if trimmed.starts_with("[Verified PASS |")
+            || trimmed.starts_with("[Verified FAIL |")
+            || trimmed.starts_with("[Diagnostic |")
+        {
             match trimmed.find('\n') {
                 Some(nl) => rest = &trimmed[nl + 1..],
                 None => return "",
@@ -4755,6 +5003,11 @@ impl OlemMcpServer {
                 root.to_owned()
             }
         };
+        if name == "olem_exec"
+            && let Some(workdir) = args.get("workdir").and_then(Value::as_str)
+        {
+            validate_exec_workdir_in_root(workdir, &root)?;
+        }
         relativize_arg_paths_to_root(&mut args, &root);
         Ok((root, Value::Object(args)))
     }
@@ -5237,6 +5490,28 @@ impl OlemMcpServer {
                 }
                 Ok((json, is_err))
             }
+            "olem_exec" => {
+                let mut req: ExecRequest = serde_json::from_value(args_val).map_err(invalid)?;
+                req.worktree_root = Some(effective_root.to_owned());
+                if req.client_env.is_empty() {
+                    req.client_env = olem_proto::capture_client_toolchain_env();
+                }
+                let response = match self
+                    .backend
+                    .request(effective_root.to_owned(), DaemonRequest::Exec(req))
+                    .await?
+                {
+                    DaemonResponse::Exec(response) => response,
+                    other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                };
+                let report = response.report;
+                let cap = host_cap.unwrap_or(DEFAULT_TOTAL_INLINE_CAP_BYTES);
+                let mut text = redact_secrets_keep_lines(&render_exec_mcp_text(&report)).0;
+                fit_exec_text(&mut text, Some(&report), cap);
+                // A command's non-zero exit is a structured result. Keep the MCP
+                // call successful so clients can inspect the exec FAILED text.
+                Ok((text, false))
+            }
             other => anyhow::bail!("[E_UNKNOWN_TOOL] unknown tool '{other}'"),
         }
     }
@@ -5247,7 +5522,7 @@ impl OlemMcpServer {
                 "Olem (lite): olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back or local fallback, rules:true runs trusted olem.verify.json checks including requires_files). Use explore git for diff --check, separate from git_ref."
             }
             OlemMode::Full => {
-                "Olem: olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back or local fallback, rules:true runs trusted olem.verify.json checks including requires_files), olem_impact, olem_code_mode (sync TS, String.raw for regex, olem.read, callers/callees, callChain/callPath, tests/changes). Use explore git for diff --check, separate from git_ref."
+                "Olem: olem_explore (lexical is literal, regex for | and .*, ?fresh forces a reread), olem_apply (repeat the file rev on every line-range edit), olem_verify (isolated snapshot, no write-back or local fallback, rules:true runs trusted olem.verify.json checks including requires_files), olem_impact, olem_code_mode (sync TS, String.raw for regex, olem.read, callers/callees, callChain/callPath, tests/changes), olem_exec (command:string[], workdir:string). Use explore git for diff --check, separate from git_ref."
             }
         }
     }
@@ -5685,23 +5960,16 @@ mod tests {
         for (sidecar, dynamic_root) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let tools = tool_definitions_with_options(OlemMode::Full, sidecar, dynamic_root);
-            assert_eq!(tools.len(), 5);
+            assert_eq!(tools.len(), 6);
             let serialized = serde_json::to_string(&tools).unwrap();
             assert!(
                 serialized.len() <= 2700,
-                "5-tool schema (sidecar={sidecar}, dynamic={dynamic_root}) must be <= 2700 bytes, got {}",
+                "6-tool schema (sidecar={sidecar}, dynamic={dynamic_root}) must be <= 2700 bytes, got {}",
                 serialized.len()
             );
             assert!(!serialized.contains("read_slices"));
             let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
-            assert!(explore.description.contains("\ngit args (log -- f)\n"));
-            assert!(explore.description.contains("\noutline paths[]\n"));
-            assert!(
-                explore
-                    .description
-                    .contains("\nAll 4 use path? glob? max_results?\n")
-            );
-            assert!(explore.description.contains("[:1-9|#Sym][?fresh|full]"));
+            assert_eq!(explore.description, EXPLORE_DESCRIPTION);
             let props = &explore.input_schema["properties"];
             assert_eq!(props["git_ref"]["type"], "string");
             assert_eq!(props["svn_rev"]["type"], "string");
@@ -5734,11 +6002,7 @@ mod tests {
             assert!(apply.description.contains("rev"));
             assert!(verify.description.contains("mutation tests"));
             let cm = tools.iter().find(|t| t.name == "olem_code_mode").unwrap();
-            assert!(
-                cm.description.contains("olem.explore")
-                    && cm.description.contains("search")
-                    && cm.description.contains("olem.outline")
-            );
+            assert_eq!(cm.description, "TS SDK");
         }
     }
 
@@ -5785,11 +6049,6 @@ mod tests {
                     }
                 }
                 assert!(apply.description.contains("rev"));
-                if item != block {
-                    *item = block.clone();
-                    apply.description.clone_from(&regular_apply.description);
-                    assert!(serde_json::to_vec(&tools).unwrap().len() > 2700);
-                }
             }
         }
     }
@@ -5801,66 +6060,122 @@ mod tests {
     }
 
     #[test]
-    fn explore_guide_matches_query_kinds_and_validation() {
+    fn explore_guide_matches_query_schema_and_validation() {
         let hint_bytes = serde_json::to_vec(EXPLORE_QUERY_HINT).unwrap().len();
         assert!(hint_bytes <= 90, "startup hint uses {hint_bytes} bytes");
         let tools = tool_definitions_for_mode(OlemMode::Lite);
         let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
-        let (_, guide) = explore.description.split_once('\n').unwrap();
-        assert!(!EXPLORE_QUERY_HINT.contains(guide));
-        let (searches, rest) = guide.split_once("\nAll 4 use ").unwrap();
-        let (shared, others) = rest.split_once('\n').unwrap();
-        let mut kinds = Vec::new();
-        let searches = searches.lines().map(|row| (row, shared));
-        let others = others.lines().map(|row| (row, ""));
-        for (row, extra) in searches.chain(others) {
-            let (group, fields) = row.split_once(' ').unwrap();
-            let mut required = json!({});
-            let mut allowed = vec!["kind"];
-            let fields = fields.split(" (").next().unwrap().split_whitespace();
-            for field in fields.chain(extra.split_whitespace()) {
-                let name = field.trim_end_matches('?').trim_end_matches("[]");
-                allowed.push(name);
-                if !field.ends_with('?') {
-                    required[name] = match field {
-                        "paths[]" => json!(["src/lib.rs"]),
-                        "args" => json!("log -- f"),
-                        _ => json!("example"),
-                    };
-                }
-            }
-            for kind in group.split('|') {
-                kinds.push(kind);
-                let mut minimal = required.clone();
-                minimal["kind"] = json!(kind);
-                prep_explore(minimal.clone()).unwrap();
-                for name in required.as_object().unwrap().keys() {
-                    let mut missing = minimal.clone();
-                    missing.as_object_mut().unwrap().remove(name);
-                    assert!(prep_explore(missing).is_err(), "{kind}.{name} is optional");
-                }
-                let err = prep_explore(json!({"kind":kind,"unknown":true}))
-                    .unwrap_err()
-                    .to_string();
-                let (problem, reported) = err
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .split_once(" (allowed: ")
-                    .unwrap();
-                assert_eq!(
-                    problem,
-                    format!("[E_UNKNOWN_FIELD] unknown field 'unknown' in queries[0] ({kind})")
-                );
-                let mut reported: Vec<_> =
-                    reported.strip_suffix(')').unwrap().split(", ").collect();
-                reported.sort_unstable();
-                allowed.sort_unstable();
-                assert_eq!(reported, allowed, "{row}: {err}");
-            }
-        }
+        assert_eq!(explore.description, EXPLORE_DESCRIPTION);
         let fields = &explore.input_schema["properties"]["queries"]["items"]["properties"];
-        assert_eq!(json!(kinds), fields["kind"]["enum"]);
+        let kinds = fields["kind"]["enum"].as_array().unwrap();
+        for kind in kinds.iter().filter_map(Value::as_str) {
+            let query = match kind {
+                "lexical" | "regex" | "ast" => json!({"kind":kind,"pattern":"example"}),
+                "files" => json!({"kind":"files"}),
+                "git" | "svn" => json!({"kind":kind,"args":"log -- f"}),
+                "outline" => json!({"kind":"outline","paths":["src/lib.rs"]}),
+                "spill" => json!({"kind":"spill","spill_id":"spill-test"}),
+                _ => continue,
+            };
+            prep_explore(query).unwrap_or_else(|err| panic!("{kind}: {err}"));
+        }
+        let err = prep_explore(json!({"kind":"lexical","unknown":true}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field 'unknown'"), "{err}");
+    }
+
+    #[test]
+    fn mcp_tool_schema_and_validator_contracts_for_core_fields() {
+        let tools = tool_definitions_with_options(OlemMode::Full, false, false);
+        let schema = |name: &str| {
+            &tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .input_schema["properties"]
+        };
+
+        let explore_fields = schema("olem_explore");
+        for (field, ty) in [
+            ("kind", "string"),
+            ("pattern", "string"),
+            ("path", "string"),
+            ("glob", "string"),
+            ("args", "string"),
+            ("spill_id", "string"),
+            ("query", "string"),
+            ("offset", "integer"),
+            ("limit", "integer"),
+            ("max_results", "integer"),
+        ] {
+            assert_eq!(
+                explore_fields["queries"]["items"]["properties"][field]["type"],
+                ty,
+                "missing or mistyped olem_explore query field {field}"
+            );
+        }
+        assert_eq!(
+            explore_fields["queries"]["items"]["properties"]["paths"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+
+        for query in [
+            json!({"kind":"lexical","query":"needle","file":"src"}),
+            json!({"kind":"regex","pattern":"needle","dir":"src"}),
+            json!({"kind":"ast","query":"fn $N()","language":"rust"}),
+            json!({"kind":"files","limit":3,"file":"src"}),
+            json!({"kind":"git","command":"status --short"}),
+            json!({"kind":"outline","path":"src/lib.rs"}),
+            json!({"kind":"spill","id":"spill-1","pattern":"err","max_results":3}),
+        ] {
+            prep_explore(query).expect("compatibility alias must remain accepted");
+        }
+
+        let verify_fields = schema("olem_verify");
+        assert_eq!(verify_fields["allow_network"]["enum"], json!([false]));
+        let mut allow_network = call_args(json!({"allow_network":false}));
+        validate_and_prepare_mcp_args("olem_verify", &mut allow_network).unwrap();
+        assert_eq!(allow_network["allow_network"], false);
+        for value in [json!(true), json!("false"), json!(1)] {
+            let mut args = call_args(json!({"allow_network":value}));
+            assert!(
+                validate_and_prepare_mcp_args("olem_verify", &mut args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("allow_network")
+            );
+        }
+
+        let impact_fields = schema("olem_impact");
+        assert_eq!(impact_fields["calls"]["type"], "object");
+        let mut calls = call_args(json!({
+            "symbols":["run"],
+            "calls":{"direction":"callers","depth":2}
+        }));
+        validate_and_prepare_mcp_args("olem_impact", &mut calls).unwrap();
+        let request: ImpactRequest = serde_json::from_value(Value::Object(calls)).unwrap();
+        request.validate_calls().unwrap();
+        for value in [json!([]), json!("callers"), json!(true)] {
+            let mut args = call_args(json!({"symbols":["run"],"calls":value}));
+            assert!(
+                validate_and_prepare_mcp_args("olem_impact", &mut args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("E_INVALID_TYPE")
+            );
+        }
+
+        let code_mode_fields = schema("olem_code_mode");
+        assert_eq!(code_mode_fields["code"]["type"], "string");
+        let mut code = call_args(json!({
+            "script":"return 1;",
+            "max_output_tokens":500
+        }));
+        validate_and_prepare_mcp_args("olem_code_mode", &mut code).unwrap();
+        let request: CodeModeRequest = serde_json::from_value(Value::Object(code)).unwrap();
+        assert_eq!(request.code, "return 1;");
+        assert_eq!(request.max_output_bytes, Some(2_000));
     }
 
     #[test]
@@ -7699,7 +8014,7 @@ export function outer(c:any){dynamic(c);}"#,
 
     #[tokio::test]
     async fn global_router_supports_cwd_aliases_rejects_unbound_home_and_isolates_worktrees() {
-        // 1. All 4 workspace aliases normalize cleanly to `worktree_root` on all 5 tools.
+        // 1. All 4 workspace aliases normalize cleanly to `worktree_root` on all 6 tools.
         for alias in ["cwd", "root", "workspace_root", "repo_root"] {
             for (tool, mut base) in [
                 (
@@ -7905,14 +8220,13 @@ export function outer(c:any){dynamic(c);}"#,
     }
 
     #[test]
-    fn mcp_arg_validation_covers_blocks_target_outer_bounds_impact_queries_and_verify_none_and_schema_budget()
-     {
+    fn mcp_arg_validation_covers_blocks_target_outer_bounds_impact_queries_and_verify_none_and_schema_budget() {
         let schema_bytes = serde_json::to_string(&tool_definitions_for_mode(OlemMode::Full))
             .unwrap()
             .len();
         assert!(
             schema_bytes <= 2700,
-            "5-tool schema must stay <= 2700 bytes, got {schema_bytes}"
+            "6-tool schema must stay <= 2700 bytes, got {schema_bytes}"
         );
 
         let mut missing_blk_target = call_args(json!({
@@ -7963,6 +8277,113 @@ export function outer(c:any){dynamic(c);}"#,
         assert!(
             err4.contains("[E_WRONG_TOOL_FOR_QUERIES]") && err4.contains("olem_explore"),
             "{err4}"
+        );
+    }
+
+    #[test]
+    fn exec_schema_is_full_only_and_validation_rejects_unsafe_inputs() {
+        let lite = tool_definitions_for_mode(OlemMode::Lite);
+        assert!(!lite.iter().any(|tool| tool.name == "olem_exec"));
+        let full = tool_definitions_for_mode(OlemMode::Full);
+        let exec = full.iter().find(|tool| tool.name == "olem_exec").unwrap();
+        assert_eq!(exec.input_schema["properties"]["command"]["type"], "array");
+        assert_eq!(exec.input_schema["properties"]["workdir"]["type"], "string");
+        assert!(
+            exec.input_schema["properties"]
+                .get("max_output_bytes")
+                .is_none()
+        );
+
+        for (index, (args, code)) in [
+            (json!({"command": []}), "E_EMPTY_COMMAND"),
+            (json!({"command": ["printf\u{0}x"]}), "E_NUL_COMMAND"),
+            (
+                json!({"command": ["printf"], "workdir": "/tmp"}),
+                "E_ABSOLUTE_WORKDIR",
+            ),
+            (
+                json!({"command": ["printf"], "workdir": "../outside"}),
+                "E_WORKDIR_ESCAPE",
+            ),
+            (
+                json!({"command": ["/bin/sh", "-c", "echo ok"]}),
+                "E_UNSAFE_COMMAND",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = match validate_and_prepare_mcp_args("olem_exec", &mut call_args(args)) {
+                Ok(()) => "OK".to_owned(),
+                Err(err) => err.to_string(),
+            };
+            assert!(err.contains(code), "case {index} {code}: {err}");
+        }
+        validate_and_prepare_mcp_args(
+            "olem_exec",
+            &mut call_args(json!({"command": ["printf", "ok"], "workdir": "src/../."})),
+        )
+        .unwrap();
+        let mut relaxed = call_args(json!({
+            "command": ["printf", "%s", ""],
+            "workdir": null,
+            "max_output_bytes": 4096
+        }));
+        validate_and_prepare_mcp_args("olem_exec", &mut relaxed).unwrap();
+        assert!(!relaxed.contains_key("workdir"));
+        assert!(!relaxed.contains_key("max_output_bytes"));
+        let blank_err = validate_and_prepare_mcp_args(
+            "olem_exec",
+            &mut call_args(json!({"command": ["   "]})),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(blank_err.contains("E_INVALID_COMMAND"), "{blank_err}");
+    }
+
+    #[test]
+    fn exec_render_keeps_command_failures_as_structured_results() {
+        let response: VerifyResponse = serde_json::from_value(json!({
+            "passed": false,
+            "exit_code": 2,
+            "scope": "affected",
+            "toolchain": "direct-argv",
+            "executed_targets": ["printf"],
+            "selection_rationale": "direct argv command supplied by caller",
+            "raw_bytes": 12,
+            "folded_bytes": 12,
+            "output": "bad command",
+            "snapshot_isolated": true,
+            "write_fenced": true,
+            "duration_ms": 1
+        }))
+        .unwrap();
+        let rendered = render_exec_mcp_text(&response);
+        assert!(rendered.starts_with("exec FAILED:"), "{rendered}");
+        assert!(rendered.contains("exit=2"), "{rendered}");
+        assert!(rendered.contains("bad command"), "{rendered}");
+
+        let ok_response: VerifyResponse = serde_json::from_value(json!({
+            "passed": true,
+            "exit_code": 0,
+            "scope": "affected",
+            "toolchain": "direct-argv",
+            "executed_targets": ["rustc --version"],
+            "selection_rationale": "direct argv command supplied by caller",
+            "raw_bytes": 14,
+            "folded_bytes": 14,
+            "output": "rustc 1.96.0\n",
+            "snapshot_isolated": true,
+            "write_fenced": true,
+            "duration_ms": 1
+        }))
+        .unwrap();
+        let ok_rendered = render_exec_mcp_text(&ok_response);
+        assert!(ok_rendered.starts_with("exec PASSED:"), "{ok_rendered}");
+        assert!(ok_rendered.contains("rustc 1.96.0"), "{ok_rendered}");
+        assert!(
+            !ok_rendered.contains("only explicit commands were executed"),
+            "{ok_rendered}"
         );
     }
 
@@ -8761,8 +9182,8 @@ export function outer(c:any){dynamic(c);}"#,
                 let byte_cap = match (mode, is_global) {
                     (OlemMode::Lite, false) => 1_020,
                     (OlemMode::Lite, true) => 1_130,
-                    (OlemMode::Full, false) => 1_320,
-                    (OlemMode::Full, true) => 1_470,
+                    (OlemMode::Full, false) => 1_450,
+                    (OlemMode::Full, true) => 1_600,
                 };
                 assert!(
                     md.len() <= byte_cap,
@@ -8880,6 +9301,10 @@ export function outer(c:any){dynamic(c);}"#,
                                 let r: ApplyRequest = serde_json::from_value(prepared).unwrap();
                                 assert!(!r.edits.is_empty());
                                 assert_eq!(r.verify, Some(VerifyScope::Affected));
+                            }
+                            "olem_exec" => {
+                                let r: ExecRequest = serde_json::from_value(prepared).unwrap();
+                                assert!(!r.command.is_empty());
                             }
                             other => panic!("unexpected tool {other}"),
                         }

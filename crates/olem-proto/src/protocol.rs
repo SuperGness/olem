@@ -1,6 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{CallAnalysis, CallQuery, CallTraversal, GrammarId};
 
@@ -967,6 +967,12 @@ pub struct VerifyRequest {
     pub changed_files: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
+    /// Internal direct argv invocation used by `olem_exec`. Kept separate from shell commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    /// Workspace-relative working directory for the direct argv invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv_workdir: Option<String>,
     /// Full blake3 hashes written by an immediately preceding `olem_apply` transaction,
     /// verified against the frozen snapshot to detect concurrent external edits (`tainted_by_concurrent_edit`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -1767,6 +1773,144 @@ pub struct CodeModeResponse {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecResponse {
+    pub report: VerifyResponse,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    /// Client-captured toolchain environment variables forwarded so a detached daemon resolves
+    /// the caller's active toolchain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub client_env: BTreeMap<String, String>,
+}
+
+impl ExecRequest {
+    const SHELL_INTERPRETERS: &[&str] = &[
+        "ash",
+        "ash.exe",
+        "bash",
+        "bash.exe",
+        "cmd",
+        "cmd.exe",
+        "command.com",
+        "csh",
+        "csh.exe",
+        "dash",
+        "dash.exe",
+        "elvish",
+        "elvish.exe",
+        "fish",
+        "fish.exe",
+        "ksh",
+        "ksh.exe",
+        "nu",
+        "nu.exe",
+        "nushell",
+        "nushell.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "sh",
+        "sh.exe",
+        "tcsh",
+        "tcsh.exe",
+        "xonsh",
+        "xonsh.exe",
+        "zsh",
+        "zsh.exe",
+    ];
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.command.is_empty() {
+            return Err("exec command argv must not be empty".into());
+        }
+        if self.command[0].trim().is_empty() {
+            return Err("exec command program must not be empty".into());
+        }
+        if self.command.iter().any(|arg| arg.contains('\0')) {
+            return Err("exec command argv must not contain NUL bytes".into());
+        }
+        if let Some(workdir) = self.workdir.as_deref() {
+            if workdir.contains('\0') {
+                return Err("exec workdir must not contain NUL bytes".into());
+            }
+            if workdir.trim().is_empty() {
+                return Err("exec workdir must be a non-empty relative path".into());
+            }
+        }
+        if self
+            .worktree_root
+            .as_ref()
+            .is_some_and(|root| root.to_string_lossy().contains('\0'))
+        {
+            return Err("exec worktree_root must not contain NUL bytes".into());
+        }
+        let raw_program = self.command[0].trim();
+        let program = raw_program
+            .rsplit(['/', char::from(92)])
+            .next()
+            .unwrap_or(raw_program)
+            .to_ascii_lowercase();
+        if Self::SHELL_INTERPRETERS.contains(&program.as_str()) {
+            return Err(format!(
+                "exec refuses shell interpreter program '{}'; pass a concrete executable",
+                self.command[0]
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn quoted_command(&self) -> String {
+        self.command
+            .iter()
+            .map(|arg| crate::proc_exec::quote_shell_arg_for_platform(arg, cfg!(windows)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    pub fn resolve_relative_workdir(&self, root: &Path) -> Result<Option<String>, String> {
+        let Some(workdir) = self.workdir.as_deref() else {
+            return Ok(None);
+        };
+        let trimmed = workdir.trim();
+        let path = Path::new(trimmed);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, std::path::Component::Prefix(_)))
+        {
+            return Err("exec workdir must be relative to worktree_root".into());
+        }
+        let root = crate::normalize_canon_path(root);
+        let target = crate::try_normalize_canon_path(&root.join(path))
+            .map_err(|err| format!("exec workdir '{trimmed}' cannot be resolved: {err}"))?;
+        if !target.starts_with(&root) {
+            return Err(format!("exec workdir '{trimmed}' escapes worktree_root"));
+        }
+        if !target.is_dir() {
+            return Err(format!("exec workdir '{trimmed}' is not a directory"));
+        }
+        let relative = target
+            .strip_prefix(&root)
+            .map_err(|_| format!("exec workdir '{trimmed}' escapes worktree_root"))?;
+        let relative = if relative.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            relative.to_string_lossy().into_owned()
+        };
+        Ok(Some(relative))
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -1832,9 +1976,10 @@ pub enum DaemonRequest {
     Verify(VerifyRequest),
     Impact(ImpactRequest),
     CodeMode(CodeModeRequest),
+    Exec(ExecRequest),
 }
 
-pub const DAEMON_PROTOCOL_VERSION: u32 = 4;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaemonDiagnostics {
@@ -1900,6 +2045,7 @@ pub enum DaemonResponse {
         response: Option<ApplyResponse>,
     },
     Verify(VerifyResponse),
+    Exec(ExecResponse),
     Impact(Box<ImpactResponse>),
     CodeMode {
         result: CodeModeResponse,
@@ -2087,5 +2233,96 @@ mod file_edit_inference_tests {
             serde_json::from_str(r#"{"scope":"full","rules":true}"#).unwrap();
         assert!(enabled.rules);
         assert_eq!(serde_json::to_value(enabled).unwrap()["rules"], true);
+    }
+
+    #[test]
+    fn exec_request_rejects_empty_nul_and_shell_argv() {
+        let empty = ExecRequest {
+            worktree_root: None,
+            command: vec![],
+            workdir: None,
+            ..Default::default()
+        };
+        assert!(empty.validate().unwrap_err().contains("must not be empty"));
+
+        let blank_prog = ExecRequest {
+            command: vec!["   ".into()],
+            ..Default::default()
+        };
+        assert!(
+            blank_prog
+                .validate()
+                .unwrap_err()
+                .contains("program must not be empty")
+        );
+
+        let empty_arg = ExecRequest {
+            command: vec!["printf".into(), "%s".into(), "".into()],
+            ..Default::default()
+        };
+        empty_arg.validate().unwrap();
+
+        let nul = ExecRequest {
+            worktree_root: None,
+            command: vec!["echo".into(), "bad\0arg".into()],
+            workdir: None,
+            ..Default::default()
+        };
+        assert!(nul.validate().unwrap_err().contains("NUL"));
+
+        let shell = ExecRequest {
+            worktree_root: None,
+            command: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+            workdir: None,
+            ..Default::default()
+        };
+        assert!(shell.validate().unwrap_err().contains("shell interpreter"));
+
+        let metacharacters = ExecRequest {
+            worktree_root: None,
+            command: vec!["printf".into(), "$(touch escaped)".into(), "a;b".into()],
+            workdir: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            metacharacters.quoted_command(),
+            "printf '$(touch escaped)' 'a;b'"
+        );
+    }
+
+    #[test]
+    fn verify_request_direct_argv_fields_round_trip_without_shell_encoding() {
+        let request = VerifyRequest {
+            commands: vec!["printf '%s' literal".into()],
+            argv: Some(vec!["printf".into(), "%s".into(), "literal;$(echo nope)".into()]),
+            argv_workdir: Some("pkg".into()),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["argv"][0], "printf");
+        assert_eq!(value["argv_workdir"], "pkg");
+        let decoded: VerifyRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.argv, request.argv);
+        assert_eq!(decoded.argv_workdir, request.argv_workdir);
+    }
+
+    #[test]
+    fn exec_request_wire_round_trip_uses_exec_operation() {
+        let request = DaemonRequest::Exec(ExecRequest {
+            worktree_root: Some(PathBuf::from("/tmp/worktree")),
+            command: vec!["printf".into(), "%s %s".into(), "hello world".into()],
+            workdir: Some("sub dir".into()),
+            client_env: BTreeMap::from([("PATH".into(), "/usr/bin".into())]),
+        });
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["op"], "exec");
+        let round_trip: DaemonRequest = serde_json::from_value(value).unwrap();
+        match round_trip {
+            DaemonRequest::Exec(request) => {
+                assert_eq!(request.command[0], "printf");
+                assert_eq!(request.workdir.as_deref(), Some("sub dir"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 }

@@ -25,6 +25,7 @@ pub fn spawn_mock_daemon(
     let (endpoint, version) = match protocol {
         2 => (repo.legacy_v2_ipc_endpoint(), "0.1.5"),
         3 => (repo.ipc_endpoint_for_protocol(3), "0.1.12"),
+        4 => (repo.ipc_endpoint_for_protocol(4), "0.1.19"),
         _ => panic!("unsupported test protocol {protocol}"),
     };
     let lock = LeaderLock::try_acquire(repo.lock_path())
@@ -48,7 +49,7 @@ pub fn spawn_mock_daemon(
         let _hold_lock = lock;
         loop {
             let mut socket = listener.accept().await.unwrap();
-            let bytes = if protocol == 3 {
+            let bytes = if protocol >= 3 {
                 let Some(frame) = read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES)
                     .await
                     .unwrap()
@@ -76,7 +77,7 @@ pub fn spawn_mock_daemon(
                     version: version.into(),
                     protocol_version: protocol,
                 },
-                DaemonRequest::Status if protocol == 3 => DaemonResponse::Status {
+                DaemonRequest::Status if protocol >= 3 => DaemonResponse::Status {
                     pid,
                     repo_id: repo.repo_id.clone(),
                     common_dir: repo.common_dir.clone(),
@@ -92,7 +93,7 @@ pub fn spawn_mock_daemon(
                 _ => continue,
             };
             let mut bytes = serde_json::to_vec(&response).unwrap();
-            if protocol == 3 {
+            if protocol >= 3 {
                 write_ipc_frame_async(&mut socket, &bytes, MAX_IPC_RESPONSE_BYTES)
                     .await
                     .unwrap();

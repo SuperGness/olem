@@ -112,6 +112,11 @@ async fn global_mcp_upgrades_v3_on_first_read_even_with_the_same_package_version
     check_global_mcp_upgrade(3).await;
 }
 
+#[tokio::test]
+async fn global_mcp_upgrades_v4_on_first_read_even_with_the_same_package_version() {
+    check_global_mcp_upgrade(4).await;
+}
+
 async fn check_global_mcp_upgrade(protocol: u32) {
     let dir = tempdir().unwrap();
     let root = olem_proto::normalize_canon_path(dir.path());
@@ -154,12 +159,12 @@ async fn check_global_mcp_upgrade(protocol: u32) {
         "mcp",
         "--global",
         "--host",
-        if protocol == 3 { "codex" } else { "claude" },
+        if protocol >= 3 { "codex" } else { "claude" },
         "--mode",
-        if protocol == 3 { "ultra" } else { "full" },
+        if protocol >= 3 { "ultra" } else { "full" },
     ]);
     #[cfg(unix)]
-    if protocol == 3 {
+    if protocol >= 3 {
         // The older host may have inherited a different temporary directory.
         let tmp = root.join("临时".repeat(20));
         std::fs::create_dir(&tmp).unwrap();
@@ -181,11 +186,11 @@ async fn check_global_mcp_upgrade(protocol: u32) {
     .await;
     let list_resp = mcp.receive(15).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 6);
     assert!(tools.iter().any(|t| t["name"] == "olem_explore"));
 
     // 2c. The first call must complete the upgrade and read the repository.
-    let arguments = if protocol == 3 {
+    let arguments = if protocol >= 3 {
         json!({"cwd": root, "read_files": ["src/lib.rs:1-10"]})
     } else {
         json!({"worktree_root": root, "queries": [{"kind": "lexical", "pattern": "upgrade_e2e_needle"}]})
@@ -229,7 +234,7 @@ async fn check_global_mcp_upgrade(protocol: u32) {
         .expect("current daemon discovery record must exist");
     assert_eq!(disc.protocol_version, DAEMON_PROTOCOL_VERSION);
     #[cfg(unix)]
-    if protocol == 3 {
+    if protocol >= 3 {
         let endpoint = std::path::Path::new(&disc.endpoint);
         assert!(std::os::unix::net::SocketAddr::from_pathname(endpoint).is_ok());
         assert!(!endpoint.starts_with(&root));

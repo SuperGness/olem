@@ -102,15 +102,17 @@ async fn global_clients_advertise_the_selected_tools_and_isolate_shared_reads() 
         )
         .await;
         let tools = list["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), if mode == "full" { 5 } else { 3 });
+        assert_eq!(tools.len(), if mode == "full" { 6 } else { 3 });
         for name in [
             "olem_explore",
             "olem_apply",
             "olem_verify",
             "olem_impact",
             "olem_code_mode",
+            "olem_exec",
         ] {
-            let expected = mode == "full" || !matches!(name, "olem_impact" | "olem_code_mode");
+            let expected =
+                mode == "full" || !matches!(name, "olem_impact" | "olem_code_mode" | "olem_exec");
             assert_eq!(tools.iter().any(|tool| tool["name"] == name), expected);
         }
         for (id, session) in [(3, "A"), (4, "B"), (5, "B")] {
@@ -277,6 +279,7 @@ fn generic_guidance_uses_only_advertised_tool_names() {
                 }
                 assert_eq!(text.contains("`olem_code_mode`"), mode == OlemMode::Full);
                 assert_eq!(text.contains("`olem_impact`"), mode == OlemMode::Full);
+                assert_eq!(text.contains("`olem_exec`"), mode == OlemMode::Full);
                 for name in ["mcp__", "load_tools", "ToolSearch", "tool_search"] {
                     assert!(!text.contains(name), "{text}");
                 }

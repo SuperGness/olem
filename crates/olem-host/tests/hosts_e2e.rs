@@ -143,8 +143,19 @@ impl McpProbe {
         global: bool,
         direct: bool,
     ) -> Self {
+        Self::start_mode(root, host, env, global, direct, "lite").await
+    }
+
+    async fn start_mode(
+        root: &Path,
+        host: &str,
+        env: &[(&str, &str)],
+        global: bool,
+        direct: bool,
+        mode: &str,
+    ) -> Self {
         let mut cmd = AsyncCommand::from(isolated_command(root));
-        cmd.args(["mcp", "--host", host, "--mode", "lite"]);
+        cmd.args(["mcp", "--host", host, "--mode", mode]);
         if direct {
             cmd.arg("--direct");
         }
@@ -178,7 +189,7 @@ impl McpProbe {
         }
     }
 
-    async fn call(&mut self, name: &str, args: Value, meta: &Value) -> String {
+    async fn call_value(&mut self, name: &str, args: Value, meta: &Value) -> Value {
         let response = send_rpc(
             &mut self.stdin,
             &mut self.reader,
@@ -188,6 +199,12 @@ impl McpProbe {
             }),
         )
         .await;
+        assert!(response["result"].is_object(), "{response}");
+        response
+    }
+
+    async fn call(&mut self, name: &str, args: Value, meta: &Value) -> String {
+        let response = self.call_value(name, args, meta).await;
         assert_eq!(response["result"]["isError"], false, "{response}");
         response["result"]["content"][0]["text"]
             .as_str()
@@ -210,6 +227,38 @@ impl McpProbe {
         drop(self.stdin);
         assert!(self.child.wait().await.unwrap().success());
     }
+}
+
+fn nested_sandbox_denied(text: &str) -> bool {
+    text.contains("sandbox_apply")
+        || text.contains("sandbox_init")
+        || text.contains("Operation not permitted")
+}
+
+fn exec_text(response: &Value) -> Option<&str> {
+    response["result"]["content"][0]["text"].as_str()
+}
+
+fn require_system_sandbox() -> bool {
+    std::env::var("OLEM_REQUIRE_SYSTEM_SANDBOX")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+async fn call_exec_or_skip(
+    probe: &mut McpProbe,
+    args: Value,
+) -> Option<String> {
+    let response = probe.call_value("olem_exec", args, &Value::Null).await;
+    let text = exec_text(&response).unwrap_or_default();
+    if nested_sandbox_denied(text) {
+        if require_system_sandbox() {
+            panic!("OLEM_REQUIRE_SYSTEM_SANDBOX is set, but system sandbox failed: {text}");
+        }
+        return None;
+    }
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    Some(text.to_owned())
 }
 
 fn sample_repo(root: &Path) {
@@ -288,6 +337,18 @@ fn codex_maps_native_operations_to_enabled_tools_at_session_start() {
         for mode in ["lite", "full"] {
             let prefer = start(config, mode, "prefer");
             let strict = start(config, mode, "strict");
+            let expected_tools: &[&str] = if mode == "full" {
+                &[
+                    "olem_explore",
+                    "olem_apply",
+                    "olem_verify",
+                    "olem_impact",
+                    "olem_code_mode",
+                    "olem_exec",
+                ]
+            } else {
+                &["olem_explore", "olem_apply", "olem_verify"]
+            };
             for text in [&prefer, &strict] {
                 check_shell_searches(text, "olem_explore");
                 assert_eq!(text.contains("olem_impact"), mode == "full");
@@ -298,6 +359,11 @@ fn codex_maps_native_operations_to_enabled_tools_at_session_start() {
                     text.contains("Do not repeat rule commands in `commands`"),
                     "{text}"
                 );
+                for tool in expected_tools {
+                    let full_name = format!("tools.mcp__olem__{tool}");
+                    assert!(text.contains(&full_name), "missing {full_name}: {text}");
+                }
+                assert!(!text.contains("Use olem_exec."), "short exec hint leaked: {text}");
             }
             for (native, tool, arg) in [
                 ("exec_command", "olem_explore", "queries"),
@@ -974,7 +1040,7 @@ fn global_setup_preserves_a_stable_symlink_only_for_the_selected_binary() {
     }
 }
 
-async fn verify_host_mcp_five_tools(
+async fn verify_host_mcp_six_tools(
     host_label: &str,
     cmd_bin: &str,
     args: &[String],
@@ -1064,9 +1130,8 @@ async fn verify_host_mcp_five_tools(
     let bytes = serde_json::to_vec(tools).unwrap().len();
     assert!(bytes <= 2700, "{host_label} returned {bytes} bytes");
     let description = tools[0]["description"].as_str().unwrap();
-    let (_, signatures) = description.split_once('\n').unwrap();
-    assert!(signatures.contains("lexical|regex pattern"));
-    assert!(!instructions.contains(signatures), "{host_label}");
+    assert_eq!(description, "Batch read/search/outline/spill queries");
+    assert!(!instructions.contains(description), "{host_label}");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
@@ -1075,9 +1140,10 @@ async fn verify_host_mcp_five_tools(
             "olem_apply",
             "olem_verify",
             "olem_impact",
-            "olem_code_mode"
+            "olem_code_mode",
+            "olem_exec"
         ],
-        "{host_label} must expose all 5 tools"
+        "{host_label} must expose all 6 tools"
     );
 
     // 3. Call olem_explore
@@ -1152,6 +1218,12 @@ async fn verify_host_mcp_five_tools(
     .await;
     let cm_text = cm["result"]["content"][0]["text"].as_str().unwrap();
     let cm_val: Value = serde_json::from_str(cm_text).unwrap();
+    if cm_val["status"] == "runtime_error" && nested_sandbox_denied(cm_text) {
+        eprintln!("{host_label}: skipping remaining sandbox-backed calls because nested sandbox is unavailable");
+        drop(stdin);
+        let _ = child.wait().await;
+        return;
+    }
     assert_eq!(
         cm_val["status"], "ok",
         "{host_label} olem_code_mode failed: {cm_text}"
@@ -1213,18 +1285,56 @@ async fn verify_host_mcp_five_tools(
 }
 
 #[tokio::test]
-async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
+async fn mcp_apply_replaying_same_op_id_returns_same_receipt_without_second_write() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    create_demo_repo(root);
+    let mut mcp = McpProbe::start(root, "codex", &[], false, true).await;
+    let args = json!({
+        "op_id": "mcp-e2e-replay",
+        "edits": [{
+            "path": "src/svc.rs",
+            "target": "pub fn run(x: i64) -> i64 { calc(x) * 2 }",
+            "replacement": "pub fn run(x: i64) -> i64 { calc(x) * 3 }"
+        }]
+    });
+
+    let first = mcp.call("olem_apply", args.clone(), &Value::Null).await;
+    assert!(first.contains("committed 1 file(s)") && first.contains("op=mcp-e2e-replay"), "{first}");
+    let after_first = fs::metadata(root.join("src/svc.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(
+        fs::read_to_string(root.join("src/svc.rs"))
+            .unwrap()
+            .contains("calc(x) * 3")
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let second = mcp.call("olem_apply", args, &Value::Null).await;
+    assert_eq!(second, first, "same op_id must replay the same MCP receipt");
+    let after_second = fs::metadata(root.join("src/svc.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(after_second, after_first, "replay must not write the file again");
+    mcp.close().await;
+}
+
+#[tokio::test]
+async fn all_hosts_invoke_all_six_mcp_tools_within_2700_byte_schema() {
     let tools = tool_definitions_for_mode(OlemMode::Full);
     let schema_bytes = serde_json::to_string(&tools).unwrap().len();
     assert!(
         schema_bytes <= 2700,
-        "5-tool schema must be <= 2700 bytes, got {schema_bytes}"
+        "6-tool schema must be <= 2700 bytes, got {schema_bytes}"
     );
 
     let olem_bin = resolve_olem_bin();
     let dir = tempdir().unwrap();
 
-    // 1. Claude Code installed config -> spawn & test all 5 tools
+    // 1. Claude Code installed config -> spawn & test all 6 tools
     let claude_repo = dir.path().join("ws-claude");
     create_demo_repo(&claude_repo);
     install_claude(&InstallOptions {
@@ -1247,9 +1357,9 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    verify_host_mcp_five_tools("claude", c_bin, &c_args, &claude_repo).await;
+    verify_host_mcp_six_tools("claude", c_bin, &c_args, &claude_repo).await;
 
-    // 2. Codex installed config -> spawn & test all 5 tools
+    // 2. Codex installed config -> spawn & test all 6 tools
     let codex_repo = dir.path().join("ws-codex");
     create_demo_repo(&codex_repo);
     install_codex(&InstallOptions {
@@ -1263,9 +1373,9 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
     .unwrap();
     let codex_raw = fs::read_to_string(codex_repo.join(".codex/config.toml")).unwrap();
     let (x_bin, x_args) = olem_host::codex_toml_extract_olem_cmd_args(&codex_raw).unwrap();
-    verify_host_mcp_five_tools("codex", &x_bin, &x_args, &codex_repo).await;
+    verify_host_mcp_six_tools("codex", &x_bin, &x_args, &codex_repo).await;
 
-    // 3. Antigravity installed config -> spawn & test all 5 tools
+    // 3. Antigravity installed config -> spawn & test all 6 tools
     let agy_repo = dir.path().join("ws-agy");
     create_demo_repo(&agy_repo);
     install_agy(&InstallOptions {
@@ -1288,9 +1398,9 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    verify_host_mcp_five_tools("agy", a_bin, &a_args, &agy_repo).await;
+    verify_host_mcp_six_tools("agy", a_bin, &a_args, &agy_repo).await;
 
-    // 4. DeepSeek Harness (dsh) installed config -> spawn & test all 5 tools + L0 instructions
+    // 4. DeepSeek Harness (dsh) installed config -> spawn & test all 6 tools + L0 instructions
     let dsh_repo = dir.path().join("ws-dsh");
     create_demo_repo(&dsh_repo);
     install_dsh(&InstallOptions {
@@ -1335,9 +1445,9 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         d_args.iter().any(|a| a == "dsh"),
         "expected --host dsh in args: {d_args:?}"
     );
-    verify_host_mcp_five_tools("dsh", &d_bin, &d_args, &dsh_repo).await;
+    verify_host_mcp_six_tools("dsh", &d_bin, &d_args, &dsh_repo).await;
 
-    // 5. Pi Coding Agent installed config -> spawn & test all 5 tools
+    // 5. Pi Coding Agent installed config -> spawn & test all 6 tools
     let pi_repo = dir.path().join("ws-pi");
     create_demo_repo(&pi_repo);
     install_pi(&InstallOptions {
@@ -1373,7 +1483,7 @@ async fn all_hosts_invoke_all_five_mcp_tools_within_1843_byte_schema() {
         p_args.iter().any(|a| a == "pi"),
         "expected --host pi in args: {p_args:?}"
     );
-    verify_host_mcp_five_tools("pi", p_bin, &p_args, &pi_repo).await;
+    verify_host_mcp_six_tools("pi", p_bin, &p_args, &pi_repo).await;
 }
 
 #[test]
@@ -1569,4 +1679,201 @@ fn pi_hooks_handle_session_start_lowercase_bash_rewrite_clear_reads_and_compact(
     assert!(ctx.contains("[olem continuity digest]"));
     assert!(ctx.contains("apply committed src/dto.rs"));
     assert_eq!(session.epoch().unwrap(), 3);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn system_sandbox_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Path::new("/usr/bin/sandbox-exec").is_file()
+            && Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", "(version 1) (allow default)", "/usr/bin/true"])
+                .status()
+                .is_ok_and(|status| status.success())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        olem_proto::landlock::abi_version() >= 1
+    }
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn mcp_exec_full_mode_runs_argv_workdir_and_keeps_snapshot_writes_off_workspace() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let cache = dir.path().join("cache");
+    create_demo_repo(&root);
+    write_executable(
+        &root.join("src/argv-probe"),
+        "#!/bin/sh\nprintf 'cwd=%s arg1=%s arg2=%s\\n' \"$PWD\" \"$1\" \"$2\"\nexit 7\n",
+    );
+
+    let cache_env = [("OLEM_CACHE_DIR", cache.to_str().unwrap())];
+    let mut mcp = McpProbe::start_mode(&root, "codex", &cache_env, false, true, "full").await;
+    let listed = send_rpc(
+        &mut mcp.stdin,
+        &mut mcp.reader,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}),
+    )
+    .await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"olem_exec"), "Full MCP tools/list: {listed}");
+
+    let Some(argv_failure) = call_exec_or_skip(
+        &mut mcp,
+        json!({"command": ["./argv-probe", "left", "right"], "workdir": "src"}),
+    )
+    .await else {
+        eprintln!("nested system sandbox unavailable, skipping exec isolation assertions");
+        mcp.close().await;
+        return;
+    };
+    assert!(argv_failure.starts_with("exec FAILED"), "{argv_failure}");
+    assert!(argv_failure.contains("arg1=left") && argv_failure.contains("arg2=right"), "{argv_failure}");
+    assert!(argv_failure.contains("cwd=") && argv_failure.contains("/src"), "workdir was not applied: {argv_failure}");
+    assert!(argv_failure.contains("exit=7"), "{argv_failure}");
+
+    let marker = root.join("src/mcp-exec-snapshot-marker");
+    let Some(snapshot_write) = call_exec_or_skip(
+        &mut mcp,
+        json!({"command": ["touch", "mcp-exec-snapshot-marker"], "workdir": "src"}),
+    )
+    .await else {
+        mcp.close().await;
+        return;
+    };
+    assert!(snapshot_write.starts_with("exec PASSED"), "{snapshot_write}");
+    assert!(!marker.exists(), "olem_exec wrote into the active workspace");
+    assert!(snapshot_write.contains("isolated snapshot"), "{snapshot_write}");
+    if system_sandbox_available() {
+        assert!(snapshot_write.contains("write-fenced"), "system sandbox probe passed but report was not fenced: {snapshot_write}");
+    } else {
+        eprintln!("system sandbox unavailable; asserting snapshot isolation only");
+    }
+    mcp.close().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn mcp_exec_redacts_and_spills_large_output_with_a_bounded_result() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let cache = dir.path().join("cache");
+    create_demo_repo(&root);
+    let secret = "ghp_abcdefghijklmnopqrstuvwxyz1234567890";
+    let payload = format!("Authorization: Bearer {secret}\n{}", "x".repeat(20_000));
+    fs::write(root.join("secret-output.txt"), payload).unwrap();
+
+    let cache_env = [("OLEM_CACHE_DIR", cache.to_str().unwrap())];
+    let mut mcp = McpProbe::start_mode(&root, "dsh", &cache_env, false, true, "full").await;
+    let Some(text) =
+        call_exec_or_skip(&mut mcp, json!({"command": ["cat", "secret-output.txt"]})).await
+    else {
+        mcp.close().await;
+        return;
+    };
+    assert!(text.starts_with("exec PASSED"), "{text}");
+    assert!(!text.contains(secret), "exec output leaked a secret: {text}");
+    assert!(text.contains("<REDACTED_SECRET>"), "redaction marker missing: {text}");
+    assert!(text.contains("spill_id="), "large output did not expose a spill id: {text}");
+    assert!(text.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "MCP result exceeded host cap: {}", text.len());
+    mcp.close().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn mcp_exec_allows_empty_args_null_workdir_and_zero_test_like_output() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let cache = dir.path().join("cache");
+    create_demo_repo(&root);
+
+    let cache_env = [("OLEM_CACHE_DIR", cache.to_str().unwrap())];
+    let mut mcp = McpProbe::start_mode(&root, "codex", &cache_env, false, true, "full").await;
+    let Some(empty_arg) = call_exec_or_skip(
+        &mut mcp,
+        json!({"command": ["printf", "%s", ""], "workdir": null}),
+    )
+    .await
+    else {
+        mcp.close().await;
+        return;
+    };
+    assert!(empty_arg.starts_with("exec PASSED"), "{empty_arg}");
+
+    let Some(zero_test_text) = call_exec_or_skip(
+        &mut mcp,
+        json!({"command": ["printf", "%s\n", "cargo\ntest result: ok. 0 passed; 0 failed;"]}),
+    )
+    .await
+    else {
+        mcp.close().await;
+        return;
+    };
+    assert!(zero_test_text.starts_with("exec PASSED"), "{zero_test_text}");
+    assert!(
+        zero_test_text.contains("test result: ok. 0 passed; 0 failed;"),
+        "{zero_test_text}"
+    );
+    mcp.close().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn mcp_exec_timeout_is_structured_and_does_not_retry_the_command() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let cache = dir.path().join("cache");
+    create_demo_repo(&root);
+    write_executable(
+        &root.join("src/timeout-probe"),
+        "#!/bin/sh\nprintf 'attempt\\n'\nsleep 30\n",
+    );
+
+    let cache_env = [
+        ("OLEM_VERIFY_TIMEOUT_SECS", "1"),
+        ("OLEM_CACHE_DIR", cache.to_str().unwrap()),
+    ];
+    let mut mcp = McpProbe::start_mode(
+        &root,
+        "codex",
+        &cache_env,
+        false,
+        true,
+        "full",
+    )
+    .await;
+    let Some(text) = call_exec_or_skip(
+        &mut mcp,
+        json!({"command": ["./timeout-probe"], "workdir": "src"}),
+    )
+    .await
+    else {
+        eprintln!("nested system sandbox unavailable, skipping timeout execution assertion");
+        mcp.close().await;
+        return;
+    };
+    assert!(text.starts_with("exec FAILED"), "{text}");
+    assert!(text.contains("exit=124") || text.to_ascii_lowercase().contains("timeout"), "{text}");
+    assert!(text.matches("attempt").count() <= 1, "command appears to have been retried: {text}");
+    mcp.close().await;
 }

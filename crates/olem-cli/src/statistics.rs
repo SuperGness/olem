@@ -155,12 +155,13 @@ pub fn decode_arguments(args: &Value) -> serde_json::Result<Cow<'_, Value>> {
     }
 }
 
-pub const MCP_TOOLS: [&str; 5] = [
+pub const MCP_TOOLS: [&str; 6] = [
     "olem_explore",
     "olem_impact",
     "olem_apply",
     "olem_verify",
     "olem_code_mode",
+    "olem_exec",
 ];
 
 pub fn olem_call<'a>(name: &str, args: &'a Value) -> Option<(&'static str, &'a Value)> {

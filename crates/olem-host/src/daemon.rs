@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use olem_proto::{
     ApplyRequest, ApplyResponse, CodeModeStatus, DAEMON_PROTOCOL_VERSION, DaemonDiagnostics,
-    DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, DiskIoBucket, EditStatus, ExploreRequest,
+    DaemonDiscoveryRecord, DaemonRequest, DaemonResponse, DiskIoBucket, EditStatus, ExecRequest,
+    ExecResponse, ExploreRequest,
     FlightEntry, IpcListener, IpcStream, LeaderLock, Lock, MAX_IPC_REQUEST_BYTES,
-    MAX_IPC_RESPONSE_BYTES, OlemMode, TxLock, VerifyRequest, VerifyStatus, cleanup_endpoint_file,
+    MAX_IPC_RESPONSE_BYTES, OlemMode, TxLock, VerifyRequest, VerifyScope, VerifyStatus,
+    cleanup_endpoint_file,
     current_disk_io_bucket, endpoint_exists, init_flight_log_file, log_daemon_event, next_req_id,
     now_epoch_ms, read_ipc_frame_async, recent_flights, record_flight, snapshot_disk_io,
     sweep_stale_ipc_endpoints, with_request_disk_io, write_ipc_frame_async,
@@ -300,7 +302,9 @@ fn request_policy(req: &DaemonRequest) -> (RequestAdmissionClass, u64) {
         DaemonRequest::ExploreSession { .. }
         | DaemonRequest::ApplyCommit(_)
         | DaemonRequest::IndexWorktree { .. } => (Heavy, DEFAULT_QUERY_TIMEOUT_SECS),
-        DaemonRequest::Apply(_) | DaemonRequest::Verify(_) => (Heavy, DEFAULT_VERIFY_TIMEOUT_SECS),
+        DaemonRequest::Apply(_) | DaemonRequest::Verify(_) | DaemonRequest::Exec(_) => {
+            (Heavy, DEFAULT_VERIFY_TIMEOUT_SECS)
+        }
         DaemonRequest::CodeMode(_) => (CodeMode, DEFAULT_QUERY_TIMEOUT_SECS),
     }
 }
@@ -880,6 +884,7 @@ fn request_flight_label(req: &DaemonRequest) -> (&'static str, Option<String>) {
         DaemonRequest::Explore(_) | DaemonRequest::ExploreSession { .. } => ("olem_explore", None),
         DaemonRequest::Apply(r) | DaemonRequest::ApplyCommit(r) => ("olem_apply", r.op_id.clone()),
         DaemonRequest::Verify(r) => ("olem_verify", r.op_id.clone()),
+        DaemonRequest::Exec(_) => ("olem_exec", None),
         DaemonRequest::Impact(_) => ("olem_impact", None),
         DaemonRequest::CodeMode(_) => ("olem_code_mode", None),
         DaemonRequest::GetOperation { op_id } => ("get_op", Some(op_id.clone())),
@@ -906,6 +911,11 @@ fn request_flight_shape(req: &DaemonRequest) -> Option<String> {
             r.changed_files.len(),
             r.commands.len()
         )),
+        DaemonRequest::Exec(r) => Some(format!(
+            "argv={} workdir={}",
+            r.command.len(),
+            r.workdir.is_some()
+        )),
         DaemonRequest::Impact(r) => Some(format!(
             "symbols={} paths={} line={}",
             r.symbols.len(),
@@ -921,7 +931,7 @@ struct SlowRequestWatch(Option<tokio::task::JoinHandle<()>>);
 
 impl SlowRequestWatch {
     fn arm(req_id: u64, tool: &'static str, shape: Option<&str>) -> Self {
-        if !matches!(tool, "olem_explore" | "olem_impact" | "olem_code_mode") {
+        if !matches!(tool, "olem_explore" | "olem_impact" | "olem_code_mode" | "olem_exec") {
             return Self(None);
         }
         let shape = shape.unwrap_or("").to_string();
@@ -1367,6 +1377,9 @@ impl Connection<'_> {
                     response: record.map(|(_, response)| response),
                 }
             }
+            DaemonRequest::Exec(_) => {
+                return self.standalone(request, "exec_req_panic").await;
+            }
             DaemonRequest::Verify(verify) => {
                 if let Some(id) = verify.op_id.clone() {
                     verify_committed_operation(engine, id, verify).await
@@ -1697,6 +1710,14 @@ fn classify_flight_outcome(
         DaemonResponse::Verify(report) if report.persistence_warning.is_some() => {
             ("warn", Some("verify_receipt_warning".into()), None)
         }
+        DaemonResponse::Exec(ExecResponse { report })
+            if !report.passed || report.tainted_by_concurrent_edit =>
+        {
+            ("error", Some(format!("{:?}", report.status())), None)
+        }
+        DaemonResponse::Exec(ExecResponse { report }) if report.persistence_warning.is_some() => {
+            ("warn", Some("exec_receipt_warning".into()), None)
+        }
         DaemonResponse::CodeMode { result } if result.status != CodeModeStatus::Ok => {
             let detail = result
                 .error
@@ -1837,6 +1858,32 @@ impl std::fmt::Display for UnconfirmedVerify {
 }
 
 impl OlemEngine {
+    fn exec_verify_request(&self, mut request: ExecRequest) -> Result<VerifyRequest> {
+        if let Some(workdir) = request.workdir.as_mut() {
+            *workdir = workdir.trim().to_owned();
+        }
+        request.validate().map_err(anyhow::Error::msg)?;
+        let root = self.resolve_root(request.worktree_root.as_ref())?;
+        // Resolve and validate the directory against the live workspace now. The verifier
+        // resolves the same relative path inside the frozen snapshot before spawning.
+        let workdir = request
+            .resolve_relative_workdir(&root)
+            .map_err(anyhow::Error::msg)?;
+        let command = request.quoted_command();
+        Ok(VerifyRequest {
+            worktree_root: Some(root),
+            scope: VerifyScope::Affected,
+            commands: vec![command],
+            argv: Some(request.command),
+            argv_workdir: workdir,
+            client_env: request.client_env,
+            mutate: Some(false),
+            allow_network: false,
+            rules: false,
+            ..Default::default()
+        })
+    }
+
     // Direct MCP sessions and CLI commands use the same owned request. This path
     // excludes daemon lifecycle commands and the wire-only commit/ack protocol.
     pub(crate) async fn run_worktree_request(
@@ -1858,6 +1905,9 @@ impl OlemEngine {
             ),
             DaemonRequest::Apply(req) => DaemonResponse::Apply(Box::pin(self.apply(req)).await?),
             DaemonRequest::Verify(req) => DaemonResponse::Verify(self.verify(req).await?),
+            DaemonRequest::Exec(req) => DaemonResponse::Exec(ExecResponse {
+                report: self.verify(self.exec_verify_request(req)?).await?,
+            }),
             DaemonRequest::Impact(req) => DaemonResponse::Impact(Box::new(self.impact(req).await?)),
             DaemonRequest::CodeMode(req) => DaemonResponse::CodeMode {
                 result: self.code_mode(req, callback_socket).await?,
@@ -1939,14 +1989,20 @@ impl DaemonClient {
                 serde_json::from_slice(&bytes).context("failed to parse daemon response JSON")
             });
         response.map_err(|err| {
-            let DaemonRequest::Verify(verify) = request else {
-                return err;
+            let action = match request {
+                DaemonRequest::Verify(verify) => verify.op_id.as_deref().map_or_else(
+                    || "check the running command before retrying".to_owned(),
+                    |id| format!("check `olem status --op {id}` before retrying"),
+                ),
+                DaemonRequest::Exec(_) => "check the running command before retrying".to_owned(),
+                _ => return err,
             };
-            let action = verify.op_id.as_deref().map_or_else(
-                || "check the running command before retrying".to_owned(),
-                |id| format!("check `olem status --op {id}` before retrying"),
-            );
-            let message = format!("olem_verify outcome unknown after dispatch: {err:#}. {action}");
+            let label = if matches!(request, DaemonRequest::Exec(_)) {
+                "olem_exec"
+            } else {
+                "olem_verify"
+            };
+            let message = format!("{label} outcome unknown after dispatch: {err:#}. {action}");
             log_daemon_event("warn", "verify_response_lost", &message);
             err.context(UnconfirmedVerify(message))
         })
@@ -1973,8 +2029,8 @@ impl DaemonClient {
         false
     }
 
-    /// Only lifecycle requests are compatible across daemon protocols. Protocol
-    /// 3 uses the current framing, while protocol 2 reads one JSON line.
+    /// Only lifecycle requests are compatible across daemon protocols. Protocols 3
+    /// and later use the current framing, while protocol 2 reads one JSON line.
     async fn send_legacy(
         socket_path: &Path,
         protocol: u32,
@@ -1982,7 +2038,7 @@ impl DaemonClient {
     ) -> Result<DaemonResponse> {
         tokio::time::timeout(LEGACY_PROBE_TIMEOUT, async {
             let mut stream = IpcStream::connect(socket_path).await?;
-            if protocol == 3 {
+            if protocol >= 3 {
                 return Self::send_on_stream(&mut stream, request).await;
             }
             let mut encoded = serde_json::to_string(request)?;
@@ -2029,7 +2085,7 @@ impl DaemonClient {
         };
         let legacy_disc = repo
             .read_any_live_daemon_discovery()
-            .filter(|rec| matches!(rec.protocol_version, 2 | 3));
+            .filter(|rec| (2..DAEMON_PROTOCOL_VERSION).contains(&rec.protocol_version));
         if let Some(ref disc) = legacy_disc {
             add(
                 PathBuf::from(&disc.endpoint),
@@ -2037,7 +2093,9 @@ impl DaemonClient {
                 Some(disc.pid),
             );
         }
-        add(repo.ipc_endpoint_for_protocol(3), 3, None);
+        for proto in (3..DAEMON_PROTOCOL_VERSION).rev() {
+            add(repo.ipc_endpoint_for_protocol(proto), proto, None);
+        }
         add(repo.legacy_v2_ipc_endpoint(), 2, None);
         if let Some(extra) = extra_endpoint
             && extra != repo.default_ipc_endpoint()
@@ -2090,16 +2148,17 @@ impl DaemonClient {
         !Self::is_any_repo_leader_lock_held(repo)
     }
 
-    async fn check_v3_idle(
+    async fn check_framed_legacy_idle(
         repo: &olem_proto::RepoIdentity,
         endpoint: &Path,
+        protocol: u32,
         pid: u32,
     ) -> Result<()> {
-        let status = Self::send_legacy(endpoint, 3, &DaemonRequest::Status)
+        let status = Self::send_legacy(endpoint, protocol, &DaemonRequest::Status)
             .await
             .with_context(|| {
                 format!(
-                    "could not check active sessions on Olem daemon (pid={pid}, proto=3) for {} before upgrade",
+                    "could not check active sessions on Olem daemon (pid={pid}, proto={protocol}) for {} before upgrade",
                     repo.worktree_root.display()
                 )
             })?;
@@ -2112,7 +2171,7 @@ impl DaemonClient {
         } = status
         else {
             anyhow::bail!(
-                "unexpected status from Olem daemon (pid={pid}, proto=3) on {}",
+                "unexpected status from Olem daemon (pid={pid}, proto={protocol}) on {}",
                 endpoint.display()
             );
         };
@@ -2128,7 +2187,7 @@ impl DaemonClient {
         });
         anyhow::ensure!(
             active_sessions == 0 && !busy,
-            "Olem daemon (pid={pid}, proto=3) for {} is in use (active sessions={active_sessions}, work in progress={busy}). Finish pending work and close older Olem clients, then retry the upgrade",
+            "Olem daemon (pid={pid}, proto={protocol}) for {} is in use (active sessions={active_sessions}, work in progress={busy}). Finish pending work and close older Olem clients, then retry the upgrade",
             repo.worktree_root.display()
         );
         Ok(())
@@ -2150,8 +2209,8 @@ impl DaemonClient {
             else {
                 continue;
             };
-            if protocol_version == 3 && action == Retirement::Upgrade {
-                Self::check_v3_idle(repo, &ep.path, pid).await?;
+            if protocol_version >= 3 && action == Retirement::Upgrade {
+                Self::check_framed_legacy_idle(repo, &ep.path, protocol_version, pid).await?;
             }
             let _ = ep.send(&DaemonRequest::Shutdown).await;
             if Self::wait_for_leader_lock_release(repo, LEGACY_RETIRE_WAIT_TIMEOUT).await {
@@ -2219,8 +2278,9 @@ impl DaemonClient {
                 }
                 // A custom socket can also point directly at an older framed daemon.
                 if retire_mismatch {
-                    if protocol_version == 3 {
-                        Self::check_v3_idle(repo, endpoint, pid).await?;
+                    if protocol_version >= 3 && protocol_version < DAEMON_PROTOCOL_VERSION {
+                        Self::check_framed_legacy_idle(repo, endpoint, protocol_version, pid)
+                            .await?;
                     }
                     let _ = Self::send(endpoint, &DaemonRequest::Shutdown).await;
                     anyhow::ensure!(
@@ -3292,6 +3352,42 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn v4_upgrade_preserves_attached_hosts_then_waits_for_the_lock() {
+        let dir = tempdir().unwrap();
+        let repo = olem_proto::discover_repo(dir.path());
+        let sessions = Arc::new(AtomicUsize::new(1));
+        let (task, shutdown) = spawn_mock_daemon(
+            repo.clone(),
+            4,
+            Some(Duration::from_millis(100)),
+            Arc::clone(&sessions),
+        );
+        std::fs::remove_file(repo.daemon_info_path()).unwrap();
+        assert!(matches!(
+            DaemonClient::probe_legacy_daemon(&repo).await,
+            Some(DaemonResponse::Pong {
+                protocol_version: 4,
+                ..
+            })
+        ));
+        let upgrade =
+            || DaemonClient::retire_legacy_daemon_for_repo(&repo, None, Retirement::Upgrade);
+        let err = upgrade().await.unwrap_err().to_string();
+        assert!(
+            err.contains("active sessions=1") && err.contains("proto=4"),
+            "{err}"
+        );
+        assert!(!shutdown.load(Ordering::Acquire));
+        assert!(LeaderLock::is_locked(repo.lock_path()));
+
+        sessions.store(0, Ordering::Release);
+        assert!(upgrade().await.unwrap());
+        assert!(shutdown.load(Ordering::Acquire));
+        assert!(!LeaderLock::is_locked(repo.lock_path()));
+        task.await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn overlong_explicit_socket_reports_the_path_before_spawning() {
@@ -3364,6 +3460,36 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         cleanup_endpoint_file(&v2_ep);
+    }
+
+    #[test]
+    fn exec_request_transfers_argv_without_shell_or_cd_rewrite() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let engine = OlemEngine::open(&root).unwrap();
+        let request = engine
+            .exec_verify_request(ExecRequest {
+                worktree_root: Some(root.clone()),
+                command: vec!["printf".into(), "literal;$(echo nope)".into()],
+                workdir: Some("src".into()),
+                client_env: std::collections::BTreeMap::from([(
+                    "CUSTOM_TOOL".into(),
+                    "1".into(),
+                )]),
+            })
+            .unwrap();
+        assert_eq!(
+            request.argv.as_deref(),
+            Some(["printf".into(), "literal;$(echo nope)".into()].as_slice())
+        );
+        assert_eq!(request.argv_workdir.as_deref(), Some("src"));
+        assert_eq!(
+            request.client_env.get("CUSTOM_TOOL").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(request.commands, ["printf 'literal;$(echo nope)'".to_owned()]);
+        assert!(!request.commands[0].contains("cd "));
     }
 
     #[test]

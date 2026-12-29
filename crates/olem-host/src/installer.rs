@@ -45,12 +45,13 @@ pub const OLEM_LOGO_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" view
 </svg>
 "##;
 
-const CLAUDE_ALL_OLEM_TOOLS: [&str; 5] = [
+const CLAUDE_ALL_OLEM_TOOLS: [&str; 6] = [
     "mcp__olem__olem_explore",
     "mcp__olem__olem_apply",
     "mcp__olem__olem_verify",
     "mcp__olem__olem_impact",
     "mcp__olem__olem_code_mode",
+    "mcp__olem__olem_exec",
 ];
 const CLAUDE_HOOK_MARKERS: [(&str, &str); 5] = [
     ("SessionStart", " hook session-start --host claude"),
@@ -258,6 +259,7 @@ pub(crate) fn active_tool_names(mode: OlemMode) -> &'static [&'static str] {
             "olem_verify",
             "olem_impact",
             "olem_code_mode",
+            "olem_exec",
         ]
     }
 }
@@ -292,7 +294,7 @@ const SEARCH_HINT: &str = r#"Batch `queries` for `rg` (`kind:"lexical"` or `kind
 const READ_HINT: &str = "Batch `read_files` (`Get-Content`, `cat`, `sed`) for missing ranges like `a.ts:1-80` and `outline_paths` for file structure.";
 const SHORT_EDIT_HINT: &str = "1-3L: `{path,target,replacement}` or `{path,blocks:[{target,replacement},...]}` (`rev` optional)";
 
-const VERIFY_GUIDANCE: &str = "Do not repeat rule commands in `commands` or `--cmd`. Use a snapshot by default. Report missing requires_files/requires_env. No automatic local retry. `olem verify --local` requires explicit user approval of trusted commands.";
+const VERIFY_GUIDANCE: &str = "Do not repeat rule commands in `commands` or `--cmd`. Snapshot by default. Avoid PowerShell/Bash. Check requires_files/requires_env. No local retry. `olem verify --local` needs approval.";
 
 const DSH_LOADING: &str = r#"Call available tools directly. If `mcp__olem__load_tools` is listed and a tool is on demand, load it by its raw name (e.g. `{"tools":["olem_explore"]}`), then call the registered tool."#;
 
@@ -352,7 +354,7 @@ fn namespaced_workflow(host: &str, mode: OlemMode, rules: RulePolicy, global: bo
     let extra = match mode {
         OlemMode::Lite => "",
         OlemMode::Full => {
-            "\n- Use `mcp__olem__olem_impact` to trace callers before changing shared APIs or schemas. Reuse attached slices and review Git or SVN co-changes for schema changes. Use `mcp__olem__olem_code_mode` for scripted queries (synchronous TypeScript)."
+            "\n- Use `mcp__olem__olem_impact` for callers, `mcp__olem__olem_code_mode` for scripted queries and `mcp__olem__olem_exec` for isolated snapshot checks."
         }
     };
     let budget = if host == "dsh" {
@@ -402,7 +404,7 @@ fn agy_workflow(mode: OlemMode, rules: RulePolicy, global: bool) -> String {
     } else {
         (
             "\n- Before changing a shared signature, export or schema, trace callers with `mcp_olem_olem_olem_impact` (`symbols`, `paths`). Skip this step for body-only fixes. Check dynamic uses before removal and review Git or SVN co-changes for schema changes.",
-            "\n- Optional scripted queries use `olem_code_mode` via `call_mcp_tool` (sync TypeScript).",
+            "\n- Optional scripted queries use `olem_code_mode` via `call_mcp_tool` (sync TypeScript). Isolated snapshot checks use `mcp_olem_olem_olem_exec`."
         )
     };
     format!(
@@ -432,7 +434,8 @@ fn codex_strict_workflow(mode: OlemMode, global: bool) -> String {
         format!(
             r#"
 - Trace callers and assess shared API or schema changes with `await tools.mcp__olem__olem_impact({{symbols:["sym"],paths:["path"]{cwd_kv}}})`. Reuse attached slices.
-- Sync TS: `await tools.mcp__olem__olem_code_mode({{code:"return olem.outline(['a.rs'])"{cwd_kv}}})` (no await)"#
+- Sync TS: `await tools.mcp__olem__olem_code_mode({{code:"return olem.outline(['a.rs'])"{cwd_kv}}})` (no await)
+- Isolated snapshot command: `await tools.mcp__olem__olem_exec({{command:["cargo","test"]{cwd_kv}}})` (non-zero exits return structured text)"#
         )
     };
     format!(
@@ -3122,21 +3125,30 @@ mod codex_toml_tests {
     fn verification_guidance_keeps_local_execution_explicit_across_hosts() {
         for (host, _) in HOSTS {
             for policy in [RulePolicy::Prefer, RulePolicy::Strict] {
+                let lite = workflow(host, OlemMode::Lite, policy, false);
+                assert!(
+                    !lite.contains("olem_exec"),
+                    "{host} {policy:?} lite mode leaked olem_exec: {lite}"
+                );
                 let text = workflow(host, OlemMode::Full, policy, false);
                 for hint in [
                     "rules:true",
-                    "Do not repeat rule commands in `commands` or `--cmd`",
-                    "snapshot by default",
+                    "Do not repeat rule commands in `commands`",
+                    "Snapshot by default",
+                    "Avoid PowerShell/Bash",
+                    "olem_exec",
                     "requires_files",
                     "requires_env",
-                    "No automatic local retry",
-                    "olem verify --local",
-                    "explicit user approval",
+                    "local retry",
+                    "needs approval",
                 ] {
                     assert!(text.contains(hint), "{host} {policy:?} lacks {hint}");
                 }
                 assert!(!text.contains("denial -> native"));
             }
+            let codex_strict = workflow("codex", OlemMode::Full, RulePolicy::Strict, false);
+            assert!(codex_strict.contains("Isolated snapshot command"));
+            assert!(!codex_strict.contains("Live-worktree command"));
             assert!(workflow(host, OlemMode::Lite, RulePolicy::Off, true).is_empty());
         }
         for is_dsh in [true, false] {

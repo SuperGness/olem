@@ -849,13 +849,20 @@ mod tests {
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         let tool = tools.iter().find(|t| t["name"] == "olem_explore").unwrap();
         let description = tool["description"].as_str().unwrap();
+        assert_eq!(description, "Batch read/search/outline/spill queries");
         let fields = &tool["inputSchema"]["properties"]["queries"]["items"]["properties"];
-        for kind in fields["kind"]["enum"].as_array().unwrap() {
-            assert!(
-                description.contains(kind.as_str().unwrap()),
-                "{description}"
-            );
-        }
+        let kinds: Vec<_> = fields["kind"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|kind| kind.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "lexical", "regex", "ast", "files", "git", "svn", "outline", "spill",
+            ]
+        );
 
         // 4. tools/call (olem_explore)
         send(
