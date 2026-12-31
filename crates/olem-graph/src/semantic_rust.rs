@@ -5216,6 +5216,16 @@ mod scip_freshness_tests {
         assert_eq!(stamps.into_stamps(), (config, tree));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    fn start_test_watcher(root: &Path) {
+        // Linux inotify needs a separate subscription for each fixture directory.
+        let dirs = [root.to_owned(), root.join("src")].map(|path| {
+            let stamp = crate::search::path_stamp(&path).unwrap();
+            (path, stamp)
+        });
+        crate::fswatch::ensure_root_watcher(root, Some(&dirs)).expect("watcher starts");
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     #[test]
     fn watcher_events_hash_only_modified_rust_file() {
@@ -5229,7 +5239,7 @@ mod scip_freshness_tests {
         write_file(root.join("src/changed.rs"), "pub fn old() {}\n");
         write_file(root.join("src/keep.rs"), "pub fn keep() {}\n");
         let canon = fs::canonicalize(root).unwrap();
-        crate::fswatch::ensure_root_watcher(&canon, None).expect("watcher starts");
+        start_test_watcher(&canon);
         let tracker = Mutex::new(Vec::new());
         let before = index_rust_worktree_inner(root, "watch-delta", &tracker).unwrap();
         let previous = tracker.lock().unwrap().first().unwrap().clone();
@@ -5294,7 +5304,7 @@ mod scip_freshness_tests {
         write_file(root.join("src/lib.rs"), "mod keep;\n");
         write_file(root.join("src/keep.rs"), "pub fn keep() {}\n");
         let canon = fs::canonicalize(root).unwrap();
-        crate::fswatch::ensure_root_watcher(&canon, None).expect("watcher starts");
+        start_test_watcher(&canon);
         let tracker = Mutex::new(Vec::new());
         let before = index_rust_worktree_inner(root, "watch-structural", &tracker).unwrap();
         let watch_seq = tracker
