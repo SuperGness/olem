@@ -101,7 +101,7 @@ fn products_update_independently_and_switch_or_roll_back_together() -> Result<()
             .managed()
             .all(|s| s.target.as_ref().unwrap().version == "0.1.2")
     );
-    manager.apply(&manager.preview_rollback()?, true)?;
+    manager.apply(&manager.preview_rollback(|_| {})?, true)?;
     assert!(
         manager
             .state()?

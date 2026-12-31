@@ -1188,6 +1188,18 @@ fn outdated_host_notes(gpaths: &GlobalHostPaths, cur_ver: &str) -> Vec<String> {
 }
 
 pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
+    run_update_with_download(opts, |url, file, sha_url, sha| {
+        fetch_release(url, Fetch::Asset(file))?;
+        fetch_release(sha_url, Fetch::Asset(sha))?;
+        Ok(())
+    })
+}
+
+/// Desktop 自行下载发布文件，校验、解压和安装仍与 CLI 共用。
+pub fn run_update_with_download(
+    opts: &UpdateOptions,
+    download: impl FnOnce(&str, &Path, &str, &Path) -> Result<()>,
+) -> Result<UpdateReport> {
     let current = SemVer::parse(env!("CARGO_PKG_VERSION"))?;
     let raw = match &opts.binary {
         Some(path) => path.clone(),
@@ -1308,8 +1320,7 @@ pub fn run_update(opts: &UpdateOptions) -> Result<UpdateReport> {
         if !opts.json {
             eprintln!("[olem-update] Downloading {name} ({repo})...");
         }
-        fetch_release(&url, Fetch::Asset(&file))?;
-        fetch_release(&sha_url, Fetch::Asset(&sha))?;
+        download(&url, &file, &sha_url, &sha)?;
         (file, Some(sha), Some(target))
     };
 

@@ -513,11 +513,11 @@ fn offline_switch_rollback_and_delete_leave_external_binaries_intact() {
     manager.apply(&next, false).unwrap();
     assert_eq!(discovery::probe(&manager.binary()).unwrap(), "0.1.10");
     manager
-        .apply(&manager.preview_rollback().unwrap(), false)
+        .apply(&manager.preview_rollback(|_| {}).unwrap(), false)
         .unwrap();
     assert_eq!(discovery::probe(&manager.binary()).unwrap(), "0.1.2");
     manager.remove("0.1.10").unwrap();
-    assert!(manager.preview_rollback().is_err());
+    assert!(manager.preview_rollback(|_| {}).is_err());
     assert_eq!(fs::read(external).unwrap(), b"unrelated");
     assert_eq!(manager.state().unwrap().installed.len(), 1);
     // 旧版的历史副本与正在使用的入口是两个独立文件。
@@ -539,7 +539,7 @@ fn terminal_update_is_recorded_and_previous_copy_can_still_be_restored() -> Resu
     assert_eq!(state.active.as_deref(), Some("0.1.3"));
     assert_eq!(state.previous.as_deref(), Some("0.1.2"));
     assert!(!manager.stored("0.1.3")?.exists());
-    manager.apply(&manager.preview_rollback()?, false)?;
+    manager.apply(&manager.preview_rollback(|_| {})?, false)?;
     assert_eq!(fs::read_to_string(&binary)?, original);
     Ok(())
 }
@@ -608,16 +608,23 @@ fn published_release_roundtrip() -> Result<()> {
     ensure!(stable.len() == 2, "缺少两个官方平台安装包");
     let first = stable[1];
     let second = stable[0];
-    manager.apply(&manager.preview_download(&first.version)?, false)?;
+    let mut events = Vec::new();
+    let preview = manager.preview_download(&first.version, |event| events.push(event))?;
+    assert_eq!(events.first(), Some(&DownloadProgress::Connecting));
+    assert!(events.iter().any(
+        |event| matches!(event, DownloadProgress::Receiving { received, .. } if *received > 0)
+    ));
+    assert_eq!(events.last(), Some(&DownloadProgress::Verifying));
+    manager.apply(&preview, false)?;
     manager.apply(
         &manager.preview_host("codex", Some(Settings::default()))?,
         false,
     )?;
     for target in [&second.version, &first.version] {
         let plan = if target == &first.version {
-            manager.preview_rollback()?
+            manager.preview_rollback(|_| {})?
         } else {
-            manager.preview_download(target)?
+            manager.preview_download(target, |_| {})?
         };
         manager.apply(&plan, false)?;
         let shell = discovery::run(
@@ -652,13 +659,13 @@ fn published_release_roundtrip() -> Result<()> {
         &local.preview_host("codex", Some(Settings::default()))?,
         false,
     )?;
-    let upgrade = local.preview_download(&second.version)?;
+    let upgrade = local.preview_download(&second.version, |_| {})?;
     assert_eq!(upgrade.entry, external);
     assert!(!upgrade.update_path);
     discovery::check_version(&external, &first.version)?;
     local.apply(&upgrade, false)?;
     discovery::check_version(&external, &second.version)?;
-    local.apply(&local.preview_rollback()?, false)?;
+    local.apply(&local.preview_rollback(|_| {})?, false)?;
     discovery::check_version(&external, &first.version)?;
     assert_eq!(local.health("codex")?.command, Some(external));
     assert!(!local.binary().exists());
@@ -731,7 +738,7 @@ fn real_legacy_cli_keeps_compatible_hosts() -> Result<()> {
     assert!(codex.configured);
     assert_eq!(codex.settings.mode, OlemMode::Lite);
     discovery::check_version(&manager.state()?.binary, &legacy.version)?;
-    manager.apply(&manager.preview_rollback()?, false)?;
+    manager.apply(&manager.preview_rollback(|_| {})?, false)?;
     discovery::check_version(&manager.state()?.binary, &current.version)?;
     assert!(!manager.binary().exists());
     Ok(())

@@ -706,6 +706,27 @@ fn refresh_spins_then_confirms_for_one_second() {
     assert_eq!(app.0.progress, Progress::Idle);
 }
 #[test]
+fn download_progress_at_minimum_window_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.job = Some(Action::Download("0.2.0".into()));
+    app.0.busy = Some("正在下载并校验程序");
+    app.0.progress = Progress::Running;
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(640., 600., 1.).unwrap();
+    for (page, total) in [(Page::Versions, Some(19_366_701)), (Page::Home, None)] {
+        app.0.page = page;
+        app.0.download = Some(DownloadProgress::Receiving {
+            received: 12_000_000,
+            total,
+        });
+        ctx.frame(&mut target, &mut app);
+        save(&target, &format!("Download{page:?}"), 640, 600);
+    }
+}
+
+#[test]
 fn actions_report_progress_without_moving_the_page() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
@@ -766,6 +787,12 @@ fn actions_report_progress_without_moving_the_page() {
         assert!(before.iter().any(|&v| v != before[0]), "{name}");
 
         app.0.busy = Some(label);
+        if matches!(action, Action::Download(_)) {
+            app.0.download = Some(DownloadProgress::Receiving {
+                received: 4_000_000,
+                total: Some(9_366_701),
+            });
+        }
         app.0.job = Some(action);
         app.0.progress = Progress::Running;
         let (busy, during) = frame(&mut app, ms + 100, &format!("{name}Busy"));
@@ -773,6 +800,7 @@ fn actions_report_progress_without_moving_the_page() {
         assert!(before == during, "{name} 执行时页面发生了移动");
 
         app.0.busy = None;
+        app.0.download = None;
         let (done, after) = frame(&mut app, ms + 200, &format!("{name}Done"));
         let until = Duration::from_millis(ms + 1200);
         assert_eq!(app.0.progress, Progress::Done(until), "{name}");

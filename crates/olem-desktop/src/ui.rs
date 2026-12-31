@@ -13,11 +13,38 @@ use cpui::{
     Align, Button, Color, CursorIcon, Element, FileDialog, FileDialogOutcome, FontWeight,
     IconName as Icon, Key, Shortcut, Sizing, Theme, Ui,
 };
+use olem_desktop::manager::DownloadProgress;
 use olem_desktop::usage::{Coverage, Day, Report};
 use std::{fmt::Display, path::PathBuf, sync::LazyLock, time::Duration};
 
 const CONTENT_MAX: f32 = 780.;
 const HEADER_H: f32 = 64.;
+
+fn download_status(ui: &mut Ui<'_>, download: DownloadProgress) {
+    let (label, fraction) = match download {
+        DownloadProgress::Connecting => ("正在连接下载服务".to_owned(), None),
+        DownloadProgress::Verifying => ("正在校验程序和配置".to_owned(), None),
+        DownloadProgress::Receiving { received, total } => {
+            let mb = received as f64 / 1_000_000.;
+            match total {
+                Some(size) => {
+                    let fraction = received as f64 / size as f64;
+                    let percent = received * 100 / size;
+                    let total_mb = size as f64 / 1_000_000.;
+                    (
+                        format!("下载 {percent}%  {mb:.1} / {total_mb:.1} MB"),
+                        Some(fraction),
+                    )
+                }
+                None => (format!("已下载 {mb:.1} MB"), None),
+            }
+        }
+    };
+    ui.row().items_center().gap(8).children(|ui| {
+        ui.progress(fraction).w(76.);
+        ui.text(label).text_size(12.).muted();
+    });
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -535,7 +562,11 @@ impl Desktop {
                     ui.text("Olem").text_size(23.).font_semibold();
                     ui.text("Desktop").text_size(16.).text_color(t.dim);
                     ui.spacer();
-                    ui.text(&sync).text_size(12.).muted();
+                    if let Some(download) = self.download {
+                        download_status(ui, download);
+                    } else {
+                        ui.text(&sync).text_size(12.).muted();
+                    }
                 } else {
                     if ui
                         .button("返回")
@@ -553,7 +584,11 @@ impl Desktop {
                             .text_size(19.)
                             .font_weight(FontWeight(550))
                             .truncate();
-                        ui.text(subtitle).w_fill().text_size(12.).muted().truncate();
+                        if let Some(download) = self.download {
+                            download_status(ui, download);
+                        } else {
+                            ui.text(subtitle).w_fill().text_size(12.).muted().truncate();
+                        }
                     });
                 }
                 if self.page == Page::Hosts {

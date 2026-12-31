@@ -339,7 +339,7 @@ impl Manager {
         self.preview(Request::Use(path.to_owned()))
     }
 
-    pub fn preview_rollback(&self) -> Result<Preview> {
+    pub fn preview_rollback(&self, progress: impl FnMut(DownloadProgress)) -> Result<Preview> {
         let state = self.configuration()?;
         let version = state.previous.context("没有可回退的版本")?;
         if let Some(path) = self.selection()?.previous_entry
@@ -352,7 +352,7 @@ impl Manager {
         if self.stored(&version)?.is_file() {
             self.preview_switch(&version)
         } else {
-            self.preview_download(&version)
+            self.preview_download(&version, progress)
         }
     }
 

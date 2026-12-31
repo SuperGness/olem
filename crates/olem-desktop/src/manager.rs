@@ -4,6 +4,8 @@ mod clients;
 mod conflicts;
 mod diagnostics;
 mod discovery;
+mod download;
+pub use download::DownloadProgress;
 mod host_versions;
 mod hosts;
 mod plan;

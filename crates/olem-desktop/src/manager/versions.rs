@@ -129,14 +129,18 @@ impl ReleaseCatalog {
 }
 
 impl Manager {
-    pub fn preview_download(&self, version: &str) -> Result<Preview> {
+    pub fn preview_download(
+        &self,
+        version: &str,
+        progress: impl FnMut(DownloadProgress),
+    ) -> Result<Preview> {
         if let Some(hint) = self.configuration()?.update_hint {
             bail!("请通过原安装工具更新程序。{hint}");
         }
         let version = version_id(version)?;
         let tmp = olem_proto::TempDirGuard::new("olem-dl")?;
         let binary = tmp.path().join(EXE);
-        let report = update::run_update(&update::UpdateOptions {
+        let options = update::UpdateOptions {
             repo: update::DEFAULT_REPO.into(),
             version: version.clone(),
             binary: Some(binary.clone()),
@@ -148,6 +152,9 @@ impl Manager {
             mode_override: None,
             dry_run: false,
             json: true,
+        };
+        let report = update::run_update_with_download(&options, |url, file, sha_url, sha| {
+            download::release(url, file, sha_url, sha, progress)
         })
         .with_context(|| format!("下载或校验 Olem v{version} 失败"))?;
         ensure!(

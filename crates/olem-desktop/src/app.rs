@@ -5,7 +5,7 @@ use chrono::{Local, NaiveDate};
 pub use client::Editor;
 use cpui::{Date, Waker};
 use olem_desktop::{
-    manager::{ConflictPreview, Manager, Preview, Settings, State},
+    manager::{ConflictPreview, DownloadProgress, Manager, Preview, Settings, State},
     usage::{DateRange, History, Report, Snapshot},
 };
 use olem_host::installer::managed::{Operation, Options as ClientOptions};
@@ -140,7 +140,7 @@ impl Action {
             _ => self == other,
         }
     }
-    fn execute(self, m: &Manager) -> Result<Outcome> {
+    fn execute(self, m: &Manager, progress: &mut dyn FnMut(DownloadProgress)) -> Result<Outcome> {
         let preview = match self {
             Self::Scan | Self::Diagnostics => return Ok(Outcome::Done(String::new())),
             Self::Conflict(host, plugin) => {
@@ -152,10 +152,10 @@ impl Action {
                 m.remove(&v)?;
                 return Ok(Outcome::Done(format!("已删除 v{v} 的托管副本")));
             }
-            Self::Download(v) => m.preview_download(&v)?,
+            Self::Download(v) => m.preview_download(&v, progress)?,
             Self::Use(path) | Self::Import(path) => m.preview_use(&path)?,
             Self::Switch(v) => m.preview_switch(&v)?,
-            Self::Rollback => m.preview_rollback()?,
+            Self::Rollback => m.preview_rollback(progress)?,
             Self::Host(id, settings) => m.preview_host(id, settings)?,
             Self::Client(operation) => m.preview_client(operation)?,
             Self::AddCustom(options) => m.preview_custom(options)?,
@@ -371,6 +371,8 @@ pub struct Desktop {
     pub page: Page,
     pub state: State,
     pub busy: Option<&'static str>,
+    pub download: Option<DownloadProgress>,
+    transfers: Receiver<DownloadProgress>,
     pub job: Option<Action>,
     pub progress: Progress,
     pub period: Period,
@@ -420,6 +422,8 @@ impl Desktop {
             page: Page::Home,
             state: State::default(),
             busy: None,
+            download: None,
+            transfers: mpsc::channel().1,
             job: None,
             progress: Progress::Idle,
             period: Period::default(),
@@ -507,11 +511,13 @@ impl Desktop {
     }
     pub fn run(&mut self, action: Action) {
         let trigger = (!matches!(action, Action::Confirm(_))).then(|| action.clone());
-        self.manage(action.label(), trigger, move |m| action.execute(m));
+        self.manage(action.label(), trigger, move |m, progress| {
+            action.execute(m, progress)
+        });
     }
 
     pub fn resolve_conflict(&mut self, preview: ConflictPreview) {
-        self.manage("正在备份配置并停用冲突插件", None, move |m| {
+        self.manage("正在备份配置并停用冲突插件", None, move |m, _| {
             let (name, plugin) = (preview.name, preview.plugin);
             m.resolve_conflict(preview)?;
             Ok(Outcome::Done(format!(
@@ -524,7 +530,9 @@ impl Desktop {
         &mut self,
         label: &'static str,
         trigger: Option<Action>,
-        execute: impl FnOnce(&Manager) -> Result<Outcome> + Send + 'static,
+        execute: impl FnOnce(&Manager, &mut dyn FnMut(DownloadProgress)) -> Result<Outcome>
+        + Send
+        + 'static,
     ) {
         if self.busy.is_some() {
             return;
@@ -542,6 +550,8 @@ impl Desktop {
         self.progress = Progress::Running;
         let (tx, rx) = mpsc::channel();
         self.results = rx;
+        let (updates, transfers) = mpsc::channel();
+        self.transfers = transfers;
         let projects = diagnose.then(|| {
             let mut paths = self.prefs.projects.clone();
             // 旧版 CLI 未登记的工作树也可能已从本机统计中识别出来。
@@ -552,7 +562,20 @@ impl Desktop {
             let manager = Manager::from_env();
             let response = match manager {
                 Ok(m) => {
-                    let result = execute(&m);
+                    let mut last = std::time::Instant::now();
+                    let result = execute(&m, &mut |event| {
+                        // 限制传输中的刷新频率，阶段变化和最后一块立即显示。
+                        if let DownloadProgress::Receiving { received, total } = event
+                            && received > 0
+                            && Some(received) != total
+                            && last.elapsed() < Duration::from_millis(100)
+                        {
+                            return;
+                        }
+                        last = std::time::Instant::now();
+                        let _ = updates.send(event);
+                        waker.wake();
+                    });
                     let mut state = m.state();
                     if let (Ok(state), Some(projects)) = (&mut state, projects) {
                         state.diagnose(projects);
@@ -618,10 +641,17 @@ impl Desktop {
                 }
             }
         }
+        if self.busy.is_some()
+            && let Some(event) = self.transfers.try_iter().last()
+        {
+            self.download = Some(event);
+            changed = true;
+        }
         match self.results.try_recv() {
             Ok(res) => {
             changed = true;
             self.busy = None;
+            self.download = None;
             let keep_checks = matches!(self.job, Some(Action::Conflict(..)))
                 || !matches!(res.result, Ok(Outcome::Done(_)));
             match res.result {
@@ -658,6 +688,7 @@ impl Desktop {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 if self.busy.is_some() {
                     self.busy = None;
+                    self.download = None;
                     self.error("管理后台服务异常退出，请重启客户端");
                     changed = true;
                 }
@@ -714,6 +745,34 @@ fn coalesce_query_skips_stale_filters_but_keeps_clear_barriers() {
     let merged = coalesce_query(&requests, r);
     assert_eq!(merged.id, 11);
     assert!(merged.refresh);
+}
+
+#[test]
+fn download_status_clears_after_failure() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut desktop = Desktop::new(tmp.path().into())?;
+    let (tx, rx) = mpsc::channel();
+    let (updates, transfers) = mpsc::channel();
+    desktop.results = rx;
+    desktop.transfers = transfers;
+    desktop.busy = Some("正在下载并校验程序");
+    let event = DownloadProgress::Receiving {
+        received: 10,
+        total: None,
+    };
+    updates.send(DownloadProgress::Connecting)?;
+    updates.send(event)?;
+    assert!(desktop.receive());
+    assert_eq!(desktop.download, Some(event));
+    tx.send(Response {
+        result: Err(anyhow::anyhow!("下载中断")),
+        state: Ok(State::default()),
+    })
+    .unwrap();
+    assert!(desktop.receive());
+    assert!(desktop.download.is_none());
+    assert_eq!(desktop.notice, Some((true, "下载中断".into())));
+    Ok(())
 }
 
 #[test]
