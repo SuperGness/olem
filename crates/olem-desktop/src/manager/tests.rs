@@ -259,6 +259,42 @@ fn magpie_global_assignments_and_foreign_commands_are_read_only() {
 }
 
 #[test]
+fn pi_mcp_advisories_leave_the_installation_and_other_extensions_alone() -> Result<()> {
+    let (_tmp, manager) = fixture();
+    let gp = &manager.paths;
+    let bin = gp.bin_install_dir.join(EXE);
+    write(&bin, "test");
+    let settings = gp.pi_agent_dir.join("settings.json");
+    let content = r#"{"packages":["npm:pi-hashline",{"source":"npm:pi-mcp-adapter","extensions":["*.ts"]}],"extensions":["-builtin:mcp"]}"#;
+    write(&settings, content);
+    installer::install_pi_global(gp, &bin, OlemMode::Full, Default::default(), false)?;
+    let pi = manager.health("pi")?;
+    assert!(pi.connected() && pi.conflicts.is_empty());
+    assert!(pi.issues.iter().any(|s| s.contains("pi-mcp-adapter")));
+    assert!(
+        manager
+            .hosts()?
+            .iter()
+            .find(|h| h.id == "pi")
+            .unwrap()
+            .issues
+            .is_empty()
+    );
+    assert_eq!(fs::read_to_string(&settings)?, content);
+    write(&settings, r#"{"extensions":["-builtin:mcp"]}"#);
+    assert!(
+        manager
+            .health("pi")?
+            .issues
+            .iter()
+            .any(|s| s.contains("内置 MCP"))
+    );
+    write(&settings, r#"{"packages":["npm:pi-hashline"]}"#);
+    assert!(manager.health("pi")?.issues.is_empty());
+    Ok(())
+}
+
+#[test]
 fn health_groups_only_hard_conflicts_for_connected_hosts() {
     let (_tmp, manager) = fixture();
     let gp = &manager.paths;

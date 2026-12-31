@@ -343,7 +343,7 @@ fn host_report(ws: Option<&Path>, gpaths: Option<GlobalHostPaths>) -> Result<Doc
             host_conflicts
         };
 
-    let mut hooks_healthy = true;
+    let mut integrations_healthy = true;
     let mut hosts = Vec::new();
     let mut recommendations = Vec::new();
 
@@ -497,7 +497,7 @@ fn host_report(ws: Option<&Path>, gpaths: Option<GlobalHostPaths>) -> Result<Doc
                 },
                 _ => continue,
             };
-            hooks_healthy = false;
+            integrations_healthy = false;
             advisories.push(issue);
         }
         let up_to_date = version.as_deref().is_none_or(|v| v == cur_ver);
@@ -509,6 +509,23 @@ fn host_report(ws: Option<&Path>, gpaths: Option<GlobalHostPaths>) -> Result<Doc
             ));
         }
         if id == "pi" {
+            if global_cfg || ws_cfg {
+                let session_server = global_server.is_none() && ws_server.is_none();
+                match installer::pi::mcp_issue(&gp.pi_agent_dir, ws_dir.as_deref(), session_server)
+                {
+                    Ok(Some(issue)) => {
+                        if issue == installer::pi::McpIssue::BuiltinDisabled {
+                            integrations_healthy = false;
+                        }
+                        advisories.push(issue.advice().to_owned());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        integrations_healthy = false;
+                        advisories.push(format!("Cannot inspect Pi MCP settings: {error:#}"));
+                    }
+                }
+            }
             let exposure =
                 |server: &Value| server.get("exposure").and_then(Value::as_str) == Some("direct");
             if (global_ext || ws_ext) && (global_server.is_some() || ws_server.is_some()) {
@@ -656,7 +673,7 @@ fn host_report(ws: Option<&Path>, gpaths: Option<GlobalHostPaths>) -> Result<Doc
         let _ = olem_proto::gc_stale_non_git_workspaces(256, 30 * 86_400);
     }
 
-    let healthy = schema.passed && hosts.iter().all(|h| h.rules_up_to_date) && hooks_healthy;
+    let healthy = schema.passed && hosts.iter().all(|h| h.rules_up_to_date) && integrations_healthy;
 
     Ok(DoctorReport {
         healthy,
@@ -987,6 +1004,62 @@ command = "olem hook session-start --host codex"
         let report = run_doctor(&ws, Some(gp)).await.unwrap();
         assert!(!report.healthy);
         assert!(render_doctor_terminal(&report).contains("hooks.json"));
+    }
+
+    #[tokio::test]
+    async fn pi_advisories_distinguish_proxy_from_a_disabled_builtin_and_respect_scope()
+    -> Result<()> {
+        let tmp = tempdir()?;
+        let gp = GlobalHostPaths::under_home(&tmp.path().join("home"));
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(ws.join(".pi"))?;
+        fs::create_dir_all(&gp.pi_agent_dir)?;
+        fs::create_dir_all(&gp.bin_install_dir)?;
+        let binary = gp
+            .bin_install_dir
+            .join(if cfg!(windows) { "olem.exe" } else { "olem" });
+        fs::write(&binary, b"test")?;
+        let settings = gp.pi_agent_dir.join("settings.json");
+        let local = ws.join(".pi/settings.json");
+        let original = r#"{"extensions":["-builtin:mcp"],"packages":["npm:pi-hashline","npm:pi-mcp-adapter@7.0.1"]}"#;
+        fs::write(&settings, original)?;
+        let installed = install_pi_global(&gp, &binary, OlemMode::Full, Default::default(), false)?;
+        assert!(
+            installed
+                .warnings
+                .iter()
+                .any(|w| w.contains("pi-mcp-adapter"))
+        );
+        assert!(!gp.pi_agent_dir.join("mcp.json").exists());
+        let inspect = |report: DoctorReport| {
+            report
+                .hosts
+                .into_iter()
+                .find(|h| h.host == "pi")
+                .unwrap()
+                .advisories
+                .join("\n")
+        };
+        let proxy = run_doctor(&ws, Some(gp.clone())).await?;
+        assert!(proxy.healthy, "{proxy:?}");
+        assert!(inspect(proxy).contains("pi-mcp-adapter"));
+        fs::write(
+            &local,
+            r#"{"packages":[{"source":"npm:pi-mcp-adapter","extensions":[]}]}"#,
+        )?;
+        let missing = run_doctor(&ws, Some(gp.clone())).await?;
+        assert!(!missing.healthy);
+        assert!(inspect(missing).contains("-builtin:mcp"));
+        fs::write(
+            &local,
+            r#"{"extensions":["+builtin:mcp"],"packages":[{"source":"npm:pi-mcp-adapter","autoload":false,"extensions":["-index.ts"]}]}"#,
+        )?;
+        assert!(inspect(run_doctor(&ws, Some(gp.clone())).await?).is_empty());
+        assert!(inspect(host_report(None, Some(gp.clone()))?).contains("pi-mcp-adapter"));
+        fs::write(&local, "{invalid")?;
+        assert!(inspect(run_doctor(&ws, Some(gp)).await?).contains("settings.json"));
+        assert_eq!(fs::read_to_string(settings)?, original);
+        Ok(())
     }
 
     #[tokio::test]

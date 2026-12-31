@@ -46,11 +46,18 @@ struct Mirror {
     _temp: olem_proto::TempDirGuard,
     paths: GlobalHostPaths,
     entry: PathBuf,
+    legacy_stage: Option<PathBuf>,
     files: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Mirror {
-    fn new(real: &GlobalHostPaths, entry: PathBuf, id: &str, inputs: &mut Inputs) -> Result<Self> {
+    fn new(
+        real: &GlobalHostPaths,
+        entry: PathBuf,
+        version: Option<&str>,
+        id: &str,
+        inputs: &mut Inputs,
+    ) -> Result<Self> {
         let temp = olem_proto::TempDirGuard::new("olem-mirror")?;
         let paths = GlobalHostPaths::under_home(temp.path());
         let real_dir = real.config_dir(id);
@@ -111,10 +118,18 @@ impl Mirror {
             }
             inputs.insert(original.clone(), contents);
         }
+        // v0.1.1–v0.1.8 会把临时目录中的程序复制到安装目录，即使目标就是程序自身。
+        // 让旧安装器在临时用户目录内暂存，实际入口不参与配置写入。
+        let legacy_stage = version
+            .map(SemVer::parse)
+            .transpose()?
+            .filter(|v| (v.major, v.minor, v.patch) < (0, 1, 9))
+            .map(|_| paths.bin_install_dir.join(EXE));
         Ok(Self {
             _temp: temp,
             paths,
             entry,
+            legacy_stage,
             files,
         })
     }
@@ -139,7 +154,12 @@ impl Mirror {
         cmd.current_dir(home)
             .env("HOME", home)
             .env("USERPROFILE", home)
-            .env("OLEM_INSTALL_DIR", bin)
+            .env(
+                "OLEM_INSTALL_DIR",
+                self.legacy_stage
+                    .as_ref()
+                    .map_or(bin, |_| &self.paths.bin_install_dir),
+            )
             .env("OLEM_NO_PATH_UPDATE", "1")
             .env(
                 "PATH",
@@ -232,9 +252,45 @@ impl Mirror {
         }
     }
 
+    fn output(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+        let data = read(path)?;
+        let (Some(staged), Some(contents)) = (&self.legacy_stage, &data) else {
+            return Ok(data);
+        };
+        let extension = path.extension().and_then(|e| e.to_str());
+        if !matches!(extension, Some("json" | "toml" | "yml")) || !staged.is_file() {
+            return Ok(data);
+        }
+        // MCP 配置里是路径，JSON 钩子里是一整条命令。单引号只在 TOML 里表示字符串。
+        let staged = staged.to_str().context("旧版安装器的临时路径需要 UTF-8")?;
+        let entry = self.entry.to_str().context("所选 Olem 路径需要 UTF-8")?;
+        let text = std::str::from_utf8(contents)
+            .with_context(|| format!("旧版配置不是 UTF-8 {}", path.display()))?;
+        let target = serde_json::to_string(entry)?;
+        let mut text = text.replace(&serde_json::to_string(staged)?, &target);
+        if extension == Some("toml") {
+            text = text.replace(&format!("'{staged}'"), &target);
+        } else if extension == Some("json") {
+            let hook_prefix = |program: &str| -> Result<String> {
+                #[cfg(not(windows))]
+                let bin = olem_proto::proc_exec::quote_shell_arg(program);
+                #[cfg(windows)]
+                let bin = format!("\"{program}\"");
+                let mut prefix = serde_json::to_string(&format!("{bin} hook "))?;
+                prefix.pop();
+                Ok(prefix)
+            };
+            text = text.replace(&hook_prefix(staged)?, &hook_prefix(entry)?);
+        }
+        Ok(Some(text.into_bytes()))
+    }
+
     fn reported_files(&self, report: installer::InstallReport) -> Result<Vec<PathBuf>> {
         let mut files = Vec::new();
         for action in report.actions {
+            if self.legacy_stage.as_ref() == Some(&action.path) {
+                continue;
+            }
             let path = self
                 .files
                 .get(&action.path)
@@ -392,7 +448,13 @@ impl Manager {
                 }
                 _ => continue,
             };
-            let mirror = Mirror::new(&self.paths, entry.clone(), host.id, &mut inputs)?;
+            let mirror = Mirror::new(
+                &self.paths,
+                entry.clone(),
+                target.as_deref(),
+                host.id,
+                &mut inputs,
+            )?;
             let mut reason = None;
             let report = if let Some(options) = settings {
                 ensure!(
@@ -565,7 +627,13 @@ impl Manager {
         change: &Change,
     ) -> Result<()> {
         let mut inputs = Inputs::new();
-        let mirror = Mirror::new(&self.paths, preview.entry.clone(), change.id, &mut inputs)?;
+        let mirror = Mirror::new(
+            &self.paths,
+            preview.entry.clone(),
+            preview.target.as_deref(),
+            change.id,
+            &mut inputs,
+        )?;
         ensure!(
             inputs
                 .iter()
@@ -590,7 +658,7 @@ impl Manager {
             written
         );
         for (copy, path) in &mirror.files {
-            let updated = read(copy)?;
+            let updated = mirror.output(copy)?;
             if inputs[path] == updated {
                 continue;
             }
@@ -722,5 +790,99 @@ impl Manager {
             }
         }
         Ok(updates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_mirror_only_accepts_the_temporary_binary() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let real = GlobalHostPaths::under_home(home.path());
+        let entry = home.path().join(EXE);
+        let mirror = |version| {
+            Mirror::new(
+                &real,
+                entry.clone(),
+                Some(version),
+                "codex",
+                &mut Inputs::new(),
+            )
+        };
+        let report = |path| installer::InstallReport {
+            host: "codex".into(),
+            mode: OlemMode::Lite,
+            dry_run: true,
+            actions: vec![installer::FilePlanAction {
+                path,
+                action: "stage".into(),
+                applied: false,
+            }],
+            warnings: vec![],
+        };
+        let legacy = mirror("0.1.8")?;
+        let staged = legacy.paths.bin_install_dir.join(EXE);
+        assert!(legacy.reported_files(report(staged.clone()))?.is_empty());
+        assert!(legacy.reported_files(report(entry.clone())).is_err());
+        assert!(
+            legacy
+                .reported_files(report(staged.with_extension("other")))
+                .is_err()
+        );
+        let current = mirror("0.1.9")?;
+        assert!(
+            current
+                .reported_files(report(current.paths.bin_install_dir.join(EXE)))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_hooks_and_mcp_use_the_selected_executable() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let real = GlobalHostPaths::under_home(home.path());
+        let entry = home.path().join("用户's tools").join(EXE);
+        let mut mirror = Mirror::new(
+            &real,
+            entry.clone(),
+            Some("0.1.0"),
+            "claude",
+            &mut Inputs::new(),
+        )?;
+        let staged = mirror.paths.home_dir.join("temporary home").join(EXE);
+        fs::create_dir_all(staged.parent().unwrap())?;
+        fs::write(&staged, [])?;
+        mirror.legacy_stage = Some(staged.clone());
+        let settings = mirror.paths.claude_json_path.clone();
+        #[cfg(not(windows))]
+        let quoted = |exe: &Path| format!("'{}'", exe.display().to_string().replace('\'', "'\\''"));
+        #[cfg(windows)]
+        let quoted = |exe: &Path| format!("\"{}\"", exe.display());
+        let config = |exe: &Path| {
+            serde_json::json!({
+                "command": exe,
+                "hook": format!("{} hook session-start --host claude", quoted(exe)),
+                "preserved": format!("{}-other", staged.display())
+            })
+        };
+        fs::write(&settings, serde_json::to_vec(&config(&staged))?)?;
+        let updated: serde_json::Value =
+            serde_json::from_slice(&mirror.output(&settings)?.unwrap())?;
+        assert_eq!(updated, config(&entry));
+        for (name, separator) in [("config.toml", " = "), ("cordis.patch.yml", ": ")] {
+            let path = mirror.paths.home_dir.join(name);
+            let line = |exe: &Path| {
+                format!(
+                    "command{separator}{}\n",
+                    serde_json::to_string(exe).unwrap()
+                )
+            };
+            fs::write(&path, line(&staged))?;
+            assert_eq!(mirror.output(&path)?.unwrap(), line(&entry).as_bytes());
+        }
+        Ok(())
     }
 }

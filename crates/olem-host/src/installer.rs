@@ -14,6 +14,7 @@ mod hooks;
 pub mod managed;
 pub mod mcp_config;
 pub mod migration;
+pub mod pi;
 mod policy;
 pub use policy::{
     Installation, effective_installation, installation, legacy_policy, workflow,
@@ -146,6 +147,11 @@ pub struct GlobalHostPaths {
 }
 
 impl GlobalHostPaths {
+    fn staged_binary(&self) -> PathBuf {
+        self.bin_install_dir
+            .join(format!("olem{}", std::env::consts::EXE_SUFFIX))
+    }
+
     pub fn under_home(home: &Path) -> Self {
         #[cfg(windows)]
         let bin_install_dir = home.join("AppData").join("Local").join("olem").join("bin");
@@ -1619,11 +1625,7 @@ pub fn ensure_permanent_global_binary(
     paths: &GlobalHostPaths,
     dry_run: bool,
 ) -> Result<(PathBuf, Option<FilePlanAction>, Vec<String>)> {
-    #[cfg(windows)]
-    let bin_name = "olem.exe";
-    #[cfg(not(windows))]
-    let bin_name = "olem";
-    let staged_dest = paths.bin_install_dir.join(bin_name);
+    let staged_dest = paths.staged_binary();
     let in_path = find_olem_in_path();
     let already_at_staged = current_exe.is_file() && same_canonical_file(current_exe, &staged_dest);
     let needs_stage = current_exe.is_file()
@@ -2518,6 +2520,25 @@ fn install_pi_core(
         .is_some_and(|s| !managed_pi_server(s, extension));
     if custom {
         plan.report.warnings.push("Preserved custom mcpServers.olem. Pi prioritizes it over the extension, so session binding requires matching IDs.".into());
+    }
+    let session_server = !custom && !unmanaged;
+    let entry = if fixed_root.is_some() {
+        GlobalHostPaths::from_env().and_then(|paths| {
+            // A static global registration also takes priority inside the project.
+            let session_server =
+                session_server && json_olem_server(&paths.pi_agent_dir.join("mcp.json")).is_none();
+            pi::mcp_issue(&paths.pi_agent_dir, Some(dir), session_server)
+        })
+    } else {
+        pi::mcp_issue(dir, None, session_server)
+    };
+    match entry {
+        Ok(Some(issue)) => plan.report.warnings.push(issue.advice().into()),
+        Ok(None) => {}
+        Err(error) => plan
+            .report
+            .warnings
+            .push(format!("Cannot inspect Pi MCP settings: {error:#}")),
     }
     // A file registration takes priority over a session-scoped registration.
     let change_static = if custom {

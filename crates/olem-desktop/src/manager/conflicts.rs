@@ -1,6 +1,7 @@
 use super::*;
 use olem_host::ConflictSeverity;
 use olem_host::conflicts::{ConflictPlan, prepare_hard_conflicts, scan_global_host_conflicts};
+use olem_host::installer::pi::{McpIssue, mcp_issue};
 
 // 预览持有配置快照，界面只读取插件、配置位置和备份路径。
 pub struct ConflictPreview {
@@ -43,6 +44,24 @@ impl Host {
 impl Manager {
     pub(super) fn health_hosts(&self) -> Result<Vec<Host>> {
         let mut hosts = self.hosts()?;
+        // 仅提示用户检查 Pi 的路由。适配器可能还管理其他服务，不参与自动停用或安装事务校验。
+        if let Some(pi) = hosts
+            .iter_mut()
+            .find(|h| h.id == "pi" && h.connected() && !h.magpie)
+        {
+            let dir = &self.paths.pi_agent_dir;
+            let session_server = installer::json_olem_server(&dir.join("mcp.json")).is_none();
+            match mcp_issue(dir, None, session_server) {
+                Ok(Some(McpIssue::Adapter)) => pi.issues.push(
+                    "pi-mcp-adapter 可能只提供代理入口。如需直接展示 Olem 工具，请在 pi config 中停用适配器并启用内置 MCP，然后新建会话。".into(),
+                ),
+                Ok(Some(McpIssue::BuiltinDisabled)) => pi.issues.push(
+                    "Pi 已关闭内置 MCP。如未使用其他 MCP 扩展，请在 pi config 中重新启用并新建会话。".into(),
+                ),
+                Ok(None) => {}
+                Err(error) => pi.issues.push(format!("无法检查 Pi 的 MCP 设置。{error:#}")),
+            }
+        }
         if hosts.iter().any(Host::connected) {
             for conflict in scan_global_host_conflicts(&self.paths) {
                 if conflict.severity == ConflictSeverity::HardConflict

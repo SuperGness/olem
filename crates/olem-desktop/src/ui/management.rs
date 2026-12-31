@@ -97,7 +97,7 @@ pub(super) fn settings_panel(ui: &mut Ui<'_>, t: Palette, body: impl FnOnce(&mut
 
 pub(super) fn mode_row(ui: &mut Ui<'_>, mode: &mut OlemMode) {
     let detail = match mode {
-        OlemMode::Full => "提供全部 5 个工具，包括 impact 和 code_mode",
+        OlemMode::Full => "提供全部 6 个工具，包括 impact、code_mode 和 exec",
         OlemMode::Lite => "只提供 explore、apply 和 verify",
     };
     option_row(ui, "工具模式", detail, |ui| {

@@ -8,6 +8,7 @@ use olem_host::installer::{
 };
 use olem_proto::{HostKind, OlemMode, TxLock};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -81,7 +82,7 @@ impl<'a> Pending<'a> {
         for (id, target) in Inventory::registered_targets(paths)? {
             if target.version != VERSION
                 && SemVer::parse(&target.version)? < *current
-                && let Some(command) = matching_command(&target.binary, binary)?
+                && let Some(command) = matching_command(paths, &target.binary, binary)?
             {
                 self.clients
                     .entry(command)
@@ -171,7 +172,8 @@ pub fn migrate(workspace: Option<(&Path, HostKind)>, dry_run: bool) -> Result<()
             report.issues.push(format!("{label}: {error}"));
         } else {
             let action = if dry_run { "would migrate" } else { "migrated" };
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "[olem] {action} {label} configuration to v{VERSION} (mode={})",
                 entry.mode
             );
@@ -187,6 +189,9 @@ pub fn migrate(workspace: Option<(&Path, HostKind)>, dry_run: bool) -> Result<()
 
 pub fn on_start(workspace: Option<(&Path, HostKind)>) {
     if let Err(error) = migrate(workspace, false) {
-        eprintln!("[olem] {error:#}. Check `olem doctor` and retry with `olem migrate`.");
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[olem] {error:#}. Check `olem doctor` and retry with `olem migrate`."
+        );
     }
 }

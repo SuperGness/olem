@@ -22,18 +22,8 @@ pub(super) struct Detected {
 
 // IDE launchers can have the same command name as the standalone CLI.
 fn is_cli(path: &Path) -> bool {
-    if !path.is_absolute() {
+    if !path.is_absolute() || !olem_proto::proc_exec::is_executable_file(path) {
         return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if !path
-            .metadata()
-            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-        {
-            return false;
-        }
     }
     let Ok(real) = path.canonicalize() else {
         return false;

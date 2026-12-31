@@ -237,6 +237,12 @@ fn settings_expand_one_host_at_a_time_and_discard_unsaved_changes() {
         };
         assert_eq!(draft.id.as_deref(), Some(id));
         assert_eq!(draft.mode, OlemMode::Full);
+        assert!(
+            shown
+                .iter()
+                .any(|s| s == "提供全部 6 个工具，包括 impact、code_mode 和 exec"),
+            "{shown:?}"
+        );
         press(&mut ctx, &mut target, &mut app, "精简工具");
         press(&mut ctx, &mut target, &mut app, "严格执行");
         let Some(HostDraft::Client(draft)) = &app.0.editing else {

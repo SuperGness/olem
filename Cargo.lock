@@ -2248,6 +2248,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "ctor",
+ "globset",
  "jsonc-parser",
  "olem-edit",
  "olem-firewall",

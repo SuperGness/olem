@@ -92,9 +92,13 @@ function sandbox(t) {
 function runtime(load, root, id, thirdPartyFirst = false) {
   const handlers = new Map(),
     sections = {},
-    messages = [];
+    messages = [],
+    commands = [],
+    tools = ['mcp__olem__olem_explore'];
   let server, registrations = 0;
   const pi = {
+    getActiveTools: () => tools,
+    getCommands: () => commands,
     on(name, cb) {
       if (!handlers.has(name)) handlers.set(name, []);
       handlers.get(name).push(cb);
@@ -132,6 +136,8 @@ function runtime(load, root, id, thirdPartyFirst = false) {
     handlers,
     emit,
     next,
+    tools,
+    commands,
     sections,
     messages,
     get server() {
@@ -389,6 +395,23 @@ test('migration and upgrades preserve scope-specific choices and user files', as
   assert.deepEqual(JSON.parse(readFileSync(mcp, 'utf8')), custom);
 });
 
+test('project Pi installation accounts for a global static Olem server', async (t) => {
+  for (const staticServer of [false, true]) {
+    const s = sandbox(t);
+    mkdirSync(s.agent, { recursive: true });
+    writeFileSync(join(s.agent, 'settings.json'), JSON.stringify({ packages: ['npm:pi-mcp-adapter'] }));
+    if (staticServer) {
+      writeFileSync(
+        join(s.agent, 'mcp.json'),
+        JSON.stringify({ mcpServers: { olem: { command: 'custom-olem', args: [], exposure: 'direct' } } }),
+      );
+    }
+    const report = JSON.parse(s.install('pi', '--json'));
+    const warnings = JSON.stringify(report);
+    assert.equal(warnings.includes('Detected pi-mcp-adapter'), !staticServer, warnings);
+  }
+});
+
 test('legacy Pi upgrades distinguish generated MCP entries from an edited command', async (t) => {
   for (const [mode, customized] of [['lite', true], ['lite', false], ['ultra', false]]) {
     const s = sandbox(t);
@@ -455,6 +478,10 @@ test('Pi maps native operations to the tools registered for this session', async
       const text = client.sections.olem;
       if (rules === 'off') {
         assert.equal(text, undefined);
+        client.commands.push({ source: 'extension', name: 'mcp-adapter' });
+        client.tools.push('mcp');
+        await client.next();
+        assert.equal(client.sections.olem, undefined);
       } else {
         assert.match(text, /tool_search/);
         assert.doesNotMatch(text, /ToolSearch|mcp__olem__load_tools/);
@@ -466,6 +493,47 @@ test('Pi maps native operations to the tools registered for this session', async
       await client.emit('session_shutdown');
     }
   }
+});
+
+test('Pi uses available MCP routes without changing selected tools or session binding', async (t) => {
+  const s = sandbox(t);
+  s.install('pi', '--mode', 'full', '--rules', 'prefer');
+  const client = runtime(await s.extension(), s.root, 'pi-proxy');
+  await client.emit('session_start', { reason: 'startup' });
+  const original = client.server;
+  const rules = async (...entries) => {
+    const tools = ['read', 'edit', ...entries];
+    client.tools.splice(0, client.tools.length, ...tools);
+    const sections = {};
+    await client.emit('before_agent_start', { systemPromptOptions: { sections } });
+    assert.deepEqual(client.tools, tools);
+    assert.equal(client.server, original);
+    return sections.olem;
+  };
+  // A tool named mcp alone does not identify this adapter.
+  assert.match(await rules('mcp'), /mcp__olem__olem_impact/);
+  client.commands.push({ source: 'extension', name: 'mcp-adapter' });
+  const gateway = await rules('mcp');
+  assert.match(gateway, /Prefer Olem/);
+  assert.ok(gateway.includes('mcp({server:"olem",tool:"olem_impact",args:{...}})'));
+  assert.doesNotMatch(gateway, /mcp__olem__/);
+  const namespace = await rules('mcp', 'mcp__olem');
+  assert.ok(namespace.includes('mcp__olem({tool:"olem_explore",args:{...}})'));
+  assert.doesNotMatch(namespace, /mcp\(\{/);
+  const mixed = await rules('mcp', 'olem_explore', 'mcp__olem__olem_apply', 'mcp__olem_olem_verify', 'olem_olem_impact');
+  assert.match(mixed, /`olem_explore`/);
+  assert.match(mixed, /`mcp__olem__olem_apply`/);
+  assert.match(mixed, /`mcp__olem_olem_verify`/);
+  assert.match(mixed, /`olem_olem_impact`/);
+  // Pi can finish connecting direct tools in a later before_agent_start handler.
+  assert.match(await rules(), /mcp__olem__olem_impact/);
+  for (const route of ['tool_search', 'codemode']) {
+    assert.match(await rules(route), /mcp__olem__olem_impact/);
+  }
+  assert.equal(original.env.OLEM_SESSION_ID, 'pi-proxy');
+  await client.emit('session_shutdown');
+  assert.equal(client.server, original, 'the adapter owns the shutdown of its connection');
+  assert.equal(await client.next(), undefined);
 });
 
 test('DSH initialization uses the worktree policy and the connected server tool set', (t) => {

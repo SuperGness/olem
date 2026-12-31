@@ -16,6 +16,24 @@ function projectOwnsHooks(ctx) {
   }
 }
 
+// The adapter registers /mcp-adapter even when its gateway tool is disabled.
+function usesAdapter(pi) {
+  return pi.getCommands().some(command => command.source === "extension" && command.name === "mcp-adapter");
+}
+
+function sessionRules(pi) {
+  // Pi's own before_agent_start handler may still be waiting for direct MCP tools.
+  if (!usesAdapter(pi)) return CONFIG.rules;
+  const tools = new Set(pi.getActiveTools());
+  return CONFIG.rules.replace(/mcp__olem__(olem_\w+)/g, (native, name) => {
+    const direct = [native, name, "mcp__olem_" + name, "olem_" + name].find(key => tools.has(key));
+    if (direct) return direct;
+    if (tools.has("mcp__olem")) return `mcp__olem({tool:"${name}",args:{...}})`;
+    if (tools.has("mcp")) return `mcp({server:"olem",tool:"${name}",args:{...}})`;
+    return native;
+  });
+}
+
 export default function olemExtension(pi) {
   let active;
   let pending;
@@ -78,7 +96,8 @@ export default function olemExtension(pi) {
 
   pi.on("before_agent_start", (event) => {
     if (!active) return;
-    if (CONFIG.rules) event.systemPromptOptions.sections.olem = CONFIG.rules;
+    const rules = CONFIG.rules && sessionRules(pi);
+    if (rules) event.systemPromptOptions.sections.olem = rules;
     if (pending) {
       const message = pending;
       pending = undefined;
@@ -115,7 +134,9 @@ export default function olemExtension(pi) {
     await prepare(ctx, "tree");
   });
   pi.on("session_shutdown", () => {
-    if (active) pi.unregisterMcpServer("olem");
+    // The adapter closes the session's servers itself. Unregistering here starts
+    // a second asynchronous close that races its shutdown handler.
+    if (active && !usesAdapter(pi)) pi.unregisterMcpServer("olem");
     active = pending = undefined;
   });
   // REWRITE_HANDLER

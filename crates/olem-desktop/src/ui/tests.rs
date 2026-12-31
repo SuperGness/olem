@@ -50,7 +50,8 @@ fn fixture() -> Report {
         ("olem_verify", 105, Some(42366)),
         ("olem_apply", 80, None),
         ("olem_impact", 48, None),
-        ("olem_code_mode", 29, None),
+        ("olem_code_mode", 18, None),
+        ("olem_exec", 11, None),
     ]
     .into_iter()
     .map(|(name, n, saved)| olem_desktop::usage::ToolUsage {
@@ -866,7 +867,8 @@ fn export_preserves_filter_dates_and_missing_values() {
         report.start, report.end
     )));
     assert!(!s.contains("工作树"));
-    assert_eq!(s.lines().count(), 6);
+    assert!(s.contains("\"olem_exec\",11,"));
+    assert_eq!(s.lines().count(), 7);
 }
 
 #[test]

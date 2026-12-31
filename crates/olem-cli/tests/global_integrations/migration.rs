@@ -1,4 +1,5 @@
 use super::*;
+use olem_host::installer::{GlobalHostPaths, migration::matching_command};
 use std::io::Write;
 use std::process::Stdio;
 
@@ -38,6 +39,22 @@ fn stdio(home: &Path, args: &[&str], input: Value) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+}
+
+#[test]
+fn exec_keeps_host_migration_out_of_command_output() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    legacy_codex(home, "olem", "'--global'");
+    let out = command(home)
+        .args(["exec", "--root", ".", "--", OLEM, "--version"])
+        .env_remove("OLEM_EXEC_STREAM")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(String::from_utf8(out.stdout).unwrap().contains(VERSION));
+    assert!(!home.join(".codex/olem-install.json").exists());
 }
 
 #[test]
@@ -283,12 +300,39 @@ fn bare_command_owned_by_another_path_installation_is_not_migrated() {
     );
 }
 
+#[test]
+fn temporary_installer_recognizes_only_its_unchanged_staged_copy() {
+    let dir = tempdir().unwrap();
+    let paths = GlobalHostPaths::under_home(dir.path());
+    let name = format!("olem{}", std::env::consts::EXE_SUFFIX);
+    let binary = dir.path().join("_npx/tool").join(&name);
+    let staged = paths.bin_install_dir.join(&name);
+    let other = dir.path().join("another").join(&name);
+    let mut bytes = vec![1u8; 80_000];
+    for path in [&binary, &staged, &other] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, &bytes).unwrap();
+    }
+    assert_eq!(
+        matching_command(&paths, &staged, &binary).unwrap().as_ref(),
+        Some(&staged)
+    );
+    assert!(matching_command(&paths, &other, &binary).unwrap().is_none());
+    bytes[70_000] = 2;
+    fs::write(&staged, bytes).unwrap();
+    assert!(
+        matching_command(&paths, &staged, &binary)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn npm_launcher_matches_its_native_package_only() {
-    use olem_host::installer::migration::matching_command;
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    let paths = GlobalHostPaths::under_home(&root);
     let cli = root.join("lib/node_modules/@olemer/cli");
     fs::create_dir_all(cli.join("bin")).unwrap();
     fs::write(cli.join("bin/olem.cjs"), "launcher").unwrap();
@@ -300,12 +344,14 @@ fn npm_launcher_matches_its_native_package_only() {
         cli.with_file_name("cli-darwin-arm64/bin/olem"),
     ] {
         assert_eq!(
-            matching_command(&command, &binary).unwrap().as_ref(),
+            matching_command(&paths, &command, &binary)
+                .unwrap()
+                .as_ref(),
             Some(&command)
         );
     }
     assert!(
-        matching_command(&command, &root.join("other/bin/olem"))
+        matching_command(&paths, &command, &root.join("other/bin/olem"))
             .unwrap()
             .is_none()
     );
@@ -314,9 +360,9 @@ fn npm_launcher_matches_its_native_package_only() {
 #[cfg(unix)]
 #[test]
 fn homebrew_upgrade_replaces_a_versioned_command_even_before_cleanup() {
-    use olem_host::installer::migration::matching_command;
     let dir = tempdir().unwrap();
     let prefix = dir.path();
+    let paths = GlobalHostPaths::under_home(prefix);
     let old = prefix.join("Cellar/olem/0.1.11/bin/olem");
     let new = prefix.join("Cellar/olem/0.1.17/bin/olem");
     let link = prefix.join("bin/olem");
@@ -326,8 +372,14 @@ fn homebrew_upgrade_replaces_a_versioned_command_even_before_cleanup() {
     }
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&new, &link).unwrap();
-    assert_eq!(matching_command(&old, &new).unwrap().as_ref(), Some(&link));
-    assert_eq!(matching_command(&link, &new).unwrap().as_ref(), Some(&link));
+    assert_eq!(
+        matching_command(&paths, &old, &new).unwrap().as_ref(),
+        Some(&link)
+    );
+    assert_eq!(
+        matching_command(&paths, &link, &new).unwrap().as_ref(),
+        Some(&link)
+    );
 }
 
 #[cfg(unix)]

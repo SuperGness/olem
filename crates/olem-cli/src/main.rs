@@ -609,9 +609,7 @@ fn main() -> Result<()> {
         Commands::Explore(_)
         | Commands::Apply { .. }
         | Commands::Verify { .. }
-        | Commands::Status { .. }
-        | Commands::Exec { .. }
-        | Commands::ExecSlice { .. } => migration::on_start(None),
+        | Commands::Status { .. } => migration::on_start(None),
         _ => {}
     }
     if is_sync_command(&command) {

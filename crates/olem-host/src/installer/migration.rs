@@ -81,30 +81,76 @@ fn npm_launcher_for(launcher: &Path, binary: &Path) -> bool {
             || package.parent() == Some(&root.join("node_modules/@olemer")))
 }
 
+// A temporary launcher installs a regular file, not a link. Only accept that
+// specific destination and compare the actual bytes before migrating it.
+fn staged_copy(paths: &GlobalHostPaths, command: &Path, binary: &Path) -> Result<bool> {
+    use std::io::Read;
+    if !olem_proto::paths_eq_platform(command, &paths.staged_binary())
+        || (!is_ephemeral_exec_path(binary) && find_olem_in_path().is_some())
+        || !command.try_exists()?
+    {
+        return Ok(false);
+    }
+    let installed = command.symlink_metadata()?;
+    if !installed.is_file() || installed.len() != binary.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut source = fs::File::open(binary)?;
+    let mut copy = fs::File::open(command)?;
+    let (mut a, mut b) = ([0; 32768], [0; 32768]);
+    while let n @ 1.. = source.read(&mut a)? {
+        match copy.read_exact(&mut b[..n]) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(err) => return Err(err.into()),
+        }
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
+    Ok(copy.read(&mut b[..1])? == 0
+        && source.metadata()?.len() == installed.len()
+        && copy.metadata()?.len() == installed.len())
+}
+
 // Keep the configured launcher when the host still uses this installation.
-pub fn matching_command(command: &Path, binary: &Path) -> Result<Option<PathBuf>> {
-    if command.is_relative() {
+pub fn matching_command(
+    paths: &GlobalHostPaths,
+    command: &Path,
+    binary: &Path,
+) -> Result<Option<PathBuf>> {
+    let resolved;
+    let candidate = if command.is_relative() {
         if !matches!(command.to_str(), Some("olem" | "olem.exe" | "olem.cmd")) {
             return Ok(None);
         }
-        let resolved = find_executable_in_path("olem");
-        return Ok(resolved
-            .filter(|p| same_canonical_file(p, binary) || npm_launcher_for(p, binary))
-            .map(|_| command.to_owned()));
-    }
+        let Some(path) = find_executable_in_path("olem") else {
+            return Ok(None);
+        };
+        resolved = path;
+        &resolved
+    } else {
+        command
+    };
     // Homebrew can keep the old keg until after post_install runs.
     if let Some(prefix) = homebrew_prefix(binary)
         && homebrew_prefix(command) == Some(prefix)
     {
         return Ok(Some(prefix.join("bin/olem")));
     }
-    if same_canonical_file(command, binary) || npm_launcher_for(command, binary) {
+    if same_canonical_file(candidate, binary)
+        || npm_launcher_for(candidate, binary)
+        || staged_copy(paths, candidate, binary)
+            .with_context(|| format!("compare staged Olem binary {}", candidate.display()))?
+    {
         return Ok(Some(command.to_owned()));
     }
-    if !matches!(
-        command.file_name().and_then(|s| s.to_str()),
-        Some("olem" | "olem.exe" | "olem.cmd")
-    ) || command.try_exists()?
+    if command.is_relative()
+        || !matches!(
+            command.file_name().and_then(|s| s.to_str()),
+            Some("olem" | "olem.exe" | "olem.cmd")
+        )
+        || command.try_exists()?
     {
         return Ok(None);
     }
@@ -277,7 +323,7 @@ impl<'a> Candidate<'a> {
                     let file = dsh_profile_file(&dir, &name)?;
                     if let Some(server) = dsh_server(&file)?
                         && server.matches(host, true)
-                        && matching_command(Path::new(&server.command), binary)?.is_some()
+                        && matching_command(paths, Path::new(&server.command), binary)?.is_some()
                     {
                         profiles.push(name);
                         first.get_or_insert(server);
@@ -290,7 +336,7 @@ impl<'a> Candidate<'a> {
         let Some(server) = server.filter(|s| s.matches(host, workspace.is_none())) else {
             return Ok(None);
         };
-        let Some(command) = matching_command(Path::new(&server.command), binary)? else {
+        let Some(command) = matching_command(paths, Path::new(&server.command), binary)? else {
             return Ok(None);
         };
         let (version, mode, policy) = if let Some(s) = saved {
@@ -377,5 +423,31 @@ impl<'a> Candidate<'a> {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_copy_requires_the_entire_regular_file_to_match() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = GlobalHostPaths::under_home(dir.path());
+        let command = paths.staged_binary();
+        fs::create_dir_all(command.parent().unwrap())?;
+        let binary = dir.path().join("npx-source/olem");
+        fs::create_dir_all(binary.parent().unwrap())?;
+        fs::write(&binary, vec![b'a'; 32769])?;
+        for (bytes, expected) in [
+            (vec![b'a'; 32769], true),
+            (vec![b'b'; 32769], false),
+            (vec![b'a'; 32768], false),
+            (vec![b'a'; 32770], false),
+        ] {
+            fs::write(&command, bytes)?;
+            assert_eq!(staged_copy(&paths, &command, &binary)?, expected);
+        }
+        Ok(())
     }
 }
