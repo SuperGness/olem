@@ -4,6 +4,138 @@ use olem_proto::{FileEdit, SliceRequest};
 use tempfile::tempdir;
 
 #[tokio::test]
+async fn incomplete_or_unrelated_checks_cannot_create_historical_fix_hints() {
+    use olem_proto::VerifiedCoverage;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let engine = OlemEngine::open(root).unwrap();
+    let wt = discover_repo(root).worktree_id;
+    for name in ["a", "b"] {
+        engine
+            .store
+            .record_pending_failure(&wt, name, format!("{name}.rs"), "failed")
+            .await
+            .unwrap();
+    }
+    let mut report: VerifyResponse = serde_json::from_value(serde_json::json!({
+        "passed": true, "commands_succeeded": true, "exit_code": 0, "scope": "affected",
+        "verified_scope": "explicit_commands", "toolchain": "node", "executed_targets": ["node --test"],
+        "executed_test_count": 1, "selection_rationale": "fixture", "output": "",
+        "raw_bytes": 0, "folded_bytes": 0, "snapshot_isolated": true, "duration_ms": 1
+    })).unwrap();
+    let hints = || {
+        engine.store.query_fix_clues(
+            Some(wt.clone()),
+            vec!["a".into(), "b".into()],
+            vec![],
+            None,
+            2,
+        )
+    };
+    let paths = ["a.rs".into()];
+    for reason in [
+        "explicit",
+        "zero",
+        "unknown",
+        "skipped",
+        "concurrent",
+        "uncovered",
+    ] {
+        let mut partial = report.clone();
+        partial.verified_scope = VerifiedCoverage::AffectedTargets;
+        match reason {
+            "explicit" => partial.verified_scope = VerifiedCoverage::ExplicitCommands,
+            "zero" => partial.executed_test_count = Some(0),
+            "unknown" => partial.executed_test_count = None,
+            "skipped" => partial.uncovered_scope.push("a was skipped".into()),
+            "concurrent" => partial.tainted_by_concurrent_edit = true,
+            _ => partial.verified_scope = VerifiedCoverage::Uncovered,
+        }
+        engine
+            .record_verify_outcome_for_fix_clues(root, &paths, &partial, u64::MAX)
+            .await;
+        assert!(hints().await.unwrap().is_empty(), "{reason}");
+    }
+    report.verified_scope = VerifiedCoverage::AffectedTargets;
+    engine
+        .record_verify_outcome_for_fix_clues(root, &paths, &report, u64::MAX)
+        .await;
+    let fixes = hints().await.unwrap();
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(fixes[0].symbol, "a");
+    report.verified_scope = VerifiedCoverage::FullSuite;
+    report.scope = VerifyScope::Full;
+    engine
+        .record_verify_outcome_for_fix_clues(root, &[], &report, u64::MAX)
+        .await;
+    assert_eq!(hints().await.unwrap().len(), 2);
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_subproject_test_suite_does_not_clear_a_sibling_failure() {
+    use olem_proto::VerifiedCoverage;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let engine = OlemEngine::open(root).unwrap();
+    let wt = discover_repo(root).worktree_id;
+    for name in ["billing", "shipping"] {
+        let project = root.join(name);
+        let source = format!("{name}/src/Main.java");
+        write_file(root.join(&source), "class Main {}");
+        write_file(project.join("pom.xml"), "<project/>");
+        let wrapper = project.join("mvnw");
+        fs::write(&wrapper, "#!/bin/sh\ntest -f src/Main.java || exit 1\necho 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0'\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        engine
+            .store
+            .record_pending_failure(&wt, name, source, "old failure")
+            .await
+            .unwrap();
+    }
+    let request = VerifyRequest {
+        scope: VerifyScope::Affected,
+        changed_files: vec!["billing/src/Main.java".into()],
+        mutate: Some(false),
+        ..Default::default()
+    };
+    let (_, report) = engine.verify_before_fix_clues(&request).await.unwrap();
+    assert!(report.passed, "{report:?}");
+    assert_eq!(report.executed_test_count, Some(1));
+    assert!(report.selection_rationale.contains("billing/"));
+    engine
+        .record_verify_outcome_for_fix_clues(root, &request.changed_files, &report, u64::MAX)
+        .await;
+    let fixes = || {
+        engine.store.query_fix_clues(
+            Some(wt.clone()),
+            vec!["billing".into(), "shipping".into()],
+            vec![],
+            None,
+            2,
+        )
+    };
+    let hints = fixes().await.unwrap();
+    assert_eq!(hints.len(), 1, "{hints:?}");
+    assert_eq!(hints[0].symbol, "billing");
+    assert_eq!(report.verified_scope, VerifiedCoverage::AffectedTargets);
+    let all = engine
+        .verify(VerifyRequest {
+            scope: VerifyScope::Full,
+            mutate: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(all.executed_test_count, Some(2), "{all:?}");
+    assert_eq!(all.verified_scope, VerifiedCoverage::FullSuite);
+    assert_eq!(fixes().await.unwrap().len(), 2);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn failed_verification_recovers_redacted_log_before_line_or_mcp_clipping() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -2009,8 +2141,16 @@ async fn incomplete_semantic_scan_does_not_publish_an_empty_graph() {
     let id = &engine.repo.worktree_id;
     engine.ensure_semantic_snapshots(root).await.unwrap();
     let exports = || engine.store.load_latest_semantic_exports(id, "go");
-    let header = || engine.store.semantic_snapshot_header(id, "go");
-    let published = header().await.unwrap().unwrap();
+    let header = async || {
+        engine
+            .store
+            .semantic_snapshot_headers(id)
+            .await
+            .unwrap()
+            .remove("go")
+            .unwrap()
+    };
+    let published = header().await;
     assert!(
         exports()
             .await
@@ -2030,7 +2170,7 @@ async fn incomplete_semantic_scan_does_not_publish_an_empty_graph() {
             let error = result.expect_err("an unreadable source is still part of the project");
             assert!(format!("{error:#}").contains("src"), "{error:#}");
         }
-        assert_eq!(header().await.unwrap().unwrap(), published);
+        assert_eq!(header().await, published);
         assert!(
             exports()
                 .await

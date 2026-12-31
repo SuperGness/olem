@@ -210,6 +210,7 @@ pub fn index_contracts(root: &Path) -> Result<SemanticIndexSnapshot> {
 
     deduplicate_edges(&mut edges);
     Ok(SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: root.to_string_lossy().into_owned(),
         lang: "contracts".into(),
         config_hash: String::new(),

@@ -222,19 +222,23 @@ pub fn walk_repo_files(
         .collect()
 }
 
-// The ignore walker may omit sensitive files at the requested root.
-pub(crate) fn root_sensitive_paths(
+// 忽略规则可能排除搜索目录里的敏感文件。核对这些文件时一并统计直属条目和子目录。
+pub(crate) fn inspect_walk_root(
     root: &Path,
     start: &Path,
     out: &mut Vec<String>,
-) -> std::io::Result<()> {
+) -> std::io::Result<(usize, usize)> {
+    let (mut entries, mut dirs) = (0, 0);
     for entry in fs::read_dir(start)? {
         let entry = entry?;
-        if entry.file_type()?.is_file() && is_sensitive_path(&entry.path()) {
+        let kind = entry.file_type()?;
+        entries += 1;
+        dirs += usize::from(kind.is_dir());
+        if kind.is_file() && is_sensitive_path(&entry.path()) {
             out.push(rel_slash_string(root, &entry.path()));
         }
     }
-    Ok(())
+    Ok((entries, dirs))
 }
 
 pub fn is_agent_host_config_rel(rel: &str) -> bool {
@@ -1059,7 +1063,7 @@ fn collect_files_fast(
             *partial = true;
         }
     };
-    if let Err(error) = root_sensitive_paths(root, root, redacted_out) {
+    if let Err(error) = inspect_walk_root(root, root, redacted_out) {
         incomplete(&error);
     }
     let config = Arc::new(olem_proto::load_workspace_ignore_config(root));

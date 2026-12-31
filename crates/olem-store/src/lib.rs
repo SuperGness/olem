@@ -3,18 +3,17 @@ use olem_proto::encoding::truncate_chars;
 use olem_proto::{
     CsrSemanticGraph, EncodedSegment, ExportedSymbolSig, HistoricalFixHint, SegmentedDeltaPlan,
     SegmentedGraphBuilder, SegmentedSemanticGraph, SemanticDeltaUpdate, SemanticIndexSnapshot,
-    SpillChunkView, SpillPage, norm_rel_path,
+    SpillChunkView, SpillPage, VerifiedCoverage, norm_rel_path,
 };
 #[cfg(test)]
 use olem_proto::{EdgeKind, SemanticEdge};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, PrepFlags, Statement, Transaction,
+    CachedStatement, Connection, OpenFlags, OptionalExtension, Statement, Transaction,
     TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,106 +56,13 @@ type AstBlobMap = HashMap<(String, String), Vec<u8>>;
 type KvMutateFn = Box<
     dyn FnOnce(Option<String>) -> Result<Option<(String, Vec<(String, String)>)>> + Send + 'static,
 >;
-type CoalescedOp = Box<dyn FnOnce(&CachedConn) -> Result<()> + Send + 'static>;
+type CoalescedOp = Box<dyn FnOnce(&Connection) -> Result<()> + Send + 'static>;
 type CoalescedDone = Box<dyn FnOnce(Result<()>) + Send + 'static>;
 type BatchWrite = (
     CoalescedOp,
     Option<CoalescedDone>,
     Option<OwnedSemaphorePermit>,
 );
-
-struct CachedConn {
-    // Fields drop in declaration order. Finalize every statement before closing SQLite.
-    // Raw `NonNull` prevents moving `CachedConn` from retagging the heap allocation as
-    // unique (`noalias`) while cached `Statement<'static>` entries borrow from it.
-    cache: RefCell<VecDeque<(Box<str>, Statement<'static>)>>,
-    conn: std::ptr::NonNull<Connection>,
-}
-
-// SAFETY: the connection and its statements move together, under exclusive ownership.
-// CachedConn is not Sync, and the heap-allocated connection has a stable address across moves.
-unsafe impl Send for CachedConn {}
-
-impl Drop for CachedConn {
-    fn drop(&mut self) {
-        self.cache.get_mut().clear();
-        // SAFETY: `self.conn` was created via `Box::into_raw` and all cached statements borrowing
-        // from it were finalized above.
-        unsafe {
-            drop(Box::from_raw(self.conn.as_ptr()));
-        }
-    }
-}
-
-impl CachedConn {
-    fn new(conn: Connection) -> Self {
-        Self {
-            cache: RefCell::new(VecDeque::with_capacity(STMT_CACHE_CAPACITY)),
-            conn: std::ptr::NonNull::new(Box::into_raw(Box::new(conn)))
-                .expect("Box::into_raw is non-null"),
-        }
-    }
-
-    fn prepare_cached(&self, sql: &str) -> rusqlite::Result<CachedStmt<'_>> {
-        let sql = sql.trim();
-        let mut cache = self.cache.borrow_mut();
-        let entry = match cache.iter().rposition(|(key, _)| &**key == sql) {
-            Some(i) => cache.remove(i).unwrap(),
-            None => (
-                sql.into(),
-                // SAFETY: `self.conn` stays alive and un-aliased mutably for the lifetime of `self`.
-                unsafe { self.conn.as_ref() }
-                    .prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_PERSISTENT)?,
-            ),
-        };
-        Ok(CachedStmt {
-            owner: self,
-            entry: Some(entry),
-        })
-    }
-}
-
-impl Deref for CachedConn {
-    type Target = Connection;
-    #[inline]
-    fn deref(&self) -> &Connection {
-        // SAFETY: `self.conn` is valid for `&self` until `Drop`.
-        unsafe { self.conn.as_ref() }
-    }
-}
-
-struct CachedStmt<'a> {
-    owner: &'a CachedConn,
-    entry: Option<(Box<str>, Statement<'a>)>,
-}
-
-impl<'a> Deref for CachedStmt<'a> {
-    type Target = Statement<'a>;
-    fn deref(&self) -> &Self::Target {
-        &self.entry.as_ref().unwrap().1
-    }
-}
-
-impl DerefMut for CachedStmt<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.entry.as_mut().unwrap().1
-    }
-}
-
-impl<'a> Drop for CachedStmt<'a> {
-    fn drop(&mut self) {
-        let (key, mut stmt) = self.entry.take().unwrap();
-        stmt.clear_bindings();
-        let mut cache = self.owner.cache.borrow_mut();
-        if cache.len() >= STMT_CACHE_CAPACITY {
-            cache.pop_front();
-        }
-        // SAFETY: only this connection's statements enter its private cache. Their
-        // borrow is shortened to that of the owner when checked out again.
-        let stmt = unsafe { std::mem::transmute::<Statement<'a>, Statement<'static>>(stmt) };
-        cache.push_back((key, stmt));
-    }
-}
 
 /// Returns the lowercase hexadecimal BLAKE3 digest of `bytes`.
 pub fn blake3_hex(bytes: &[u8]) -> String {
@@ -183,7 +89,7 @@ enum KvMutateStep {
 }
 
 enum WriteJobKind {
-    Exclusive(Box<dyn FnOnce(&mut CachedConn) + Send + 'static>),
+    Exclusive(Box<dyn FnOnce(&mut Connection) + Send + 'static>),
     Coalesced {
         op: CoalescedOp,
         done: Option<CoalescedDone>,
@@ -574,7 +480,7 @@ struct CachedAstMaint {
 
 struct ReaderPool {
     target: DbTarget,
-    slots: olem_proto::Lock<VecDeque<Option<CachedConn>>>,
+    slots: olem_proto::Lock<VecDeque<Option<Connection>>>,
     permits: Arc<Semaphore>,
 }
 
@@ -587,7 +493,7 @@ impl ReaderPool {
         }
     }
 
-    fn open_conn(&self) -> Result<CachedConn> {
+    fn open_conn(&self) -> Result<Connection> {
         match &self.target {
             DbTarget::File(path) => open_readonly_connection(path, OpenFlags::empty()),
             DbTarget::SharedMemory(uri) => {
@@ -628,7 +534,7 @@ fn retry_busy<T>(
     }
 }
 
-fn run_coalesced_batch(conn: &mut CachedConn, batch: Vec<BatchWrite>, metrics: &StoreMetrics) {
+fn run_coalesced_batch(conn: &mut Connection, batch: Vec<BatchWrite>, metrics: &StoreMetrics) {
     // Only best-effort telemetry omits the reply channel.
     let mut logged = false;
     let mut finish = |done: Option<CoalescedDone>, result: Result<()>| {
@@ -704,7 +610,7 @@ fn run_coalesced_batch(conn: &mut CachedConn, batch: Vec<BatchWrite>, metrics: &
     }
 }
 
-fn run_writer(mut conn: CachedConn, mut rx: mpsc::Receiver<WriteJob>, metrics: &StoreMetrics) {
+fn run_writer(mut conn: Connection, mut rx: mpsc::Receiver<WriteJob>, metrics: &StoreMetrics) {
     let mut pending = None;
     let mut shutdown = Vec::new();
     let waited = |since: Instant| {
@@ -869,7 +775,7 @@ impl StoreHandle {
     async fn submit_write<T: Send + 'static>(
         &self,
         est_bytes: usize,
-        f: impl FnOnce(&mut CachedConn) -> Result<T> + Send + 'static,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.submit(est_bytes, |reply| {
             WriteJobKind::Exclusive(Box::new(move |conn| {
@@ -882,7 +788,7 @@ impl StoreHandle {
     async fn submit_coalesced(
         &self,
         est_bytes: usize,
-        f: impl FnOnce(&CachedConn) -> Result<()> + Send + 'static,
+        f: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         self.submit(est_bytes, |reply| WriteJobKind::Coalesced {
             op: Box::new(f),
@@ -895,7 +801,7 @@ impl StoreHandle {
 
     async fn with_reader<
         T: Send + 'static,
-        F: FnOnce(&mut CachedConn) -> Result<T> + Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     >(
         &self,
         f: F,
@@ -929,7 +835,7 @@ impl StoreHandle {
         .map_err(|e| anyhow::anyhow!("olem-store reader task failed: {e}"))?
     }
 
-    async fn submit_tx<T: Send + 'static, F: FnMut(&CachedConn) -> Result<T> + Send + 'static>(
+    async fn submit_tx<T: Send + 'static, F: FnMut(&Connection) -> Result<T> + Send + 'static>(
         &self,
         est_bytes: usize,
         f: F,
@@ -1095,7 +1001,7 @@ impl StoreHandle {
     async fn write_ast(
         &self,
         estimate: usize,
-        mut write: impl FnMut(&CachedConn) -> Result<()> + Send + 'static,
+        mut write: impl FnMut(&Connection) -> Result<()> + Send + 'static,
     ) -> Result<()> {
         let cache = Arc::clone(&self.ast_maint_cache);
         self.submit_tx(estimate, move |tx| {
@@ -1230,6 +1136,9 @@ impl StoreHandle {
         &self,
         snapshot: Arc<SemanticIndexSnapshot>,
     ) -> Result<()> {
+        if let Some(issue) = &snapshot.parse_issue {
+            anyhow::bail!("{issue}. Cannot persist a partial semantic index.");
+        }
         let (entry, encoded, legacy_blob, callers, encode_us) =
             tokio::task::spawn_blocking(move || {
                 let start = Instant::now();
@@ -1433,20 +1342,22 @@ impl StoreHandle {
         Ok(Some(exports))
     }
 
-    pub async fn semantic_snapshot_header(
+    /// Select all language revisions in one SQLite read snapshot.
+    pub async fn semantic_snapshot_headers(
         &self,
         worktree_id: impl Into<String>,
-        lang: impl Into<String>,
-    ) -> Result<Option<(String, String, usize)>> {
-        let (w, l) = (worktree_id.into(), lang.into());
+    ) -> Result<HashMap<String, (String, String, usize)>> {
+        let id = worktree_id.into();
         self.with_reader(move |conn| {
-            Ok(db_semantic_header_row(conn, &w, &l)?.map(|h| {
-                (
-                    h.config_hash,
-                    h.tree_stamp,
-                    h.edge_count.saturating_add(h.export_count),
-                )
-            }))
+            let mut stmt = db_semantic_headers(conn)?;
+            let rows = stmt.query_map(params![id, rusqlite::types::Null], |row| {
+                let edges: usize = row.get(2)?;
+                Ok((
+                    row.get(7)?,
+                    (row.get(0)?, row.get(1)?, edges.saturating_add(row.get(3)?)),
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .await
     }
@@ -1483,51 +1394,34 @@ impl StoreHandle {
         .await
     }
 
+    /// Keep the exact segmented graph for any cross-language second hop.
     pub async fn query_semantic_impact_subgraph(
         &self,
-        worktree_id: impl Into<String>,
-        lang: impl Into<String>,
+        worktree: &str,
+        lang: &str,
+        (config, tree): (&str, &str),
         symbols: Vec<String>,
         paths: Vec<String>,
         extra_export_files: Vec<String>,
-    ) -> Result<Option<SemanticIndexSnapshot>> {
-        self.read_semantic(worktree_id.into(), lang.into(), None, move |entry| {
-            entry.graph.query_impact_subgraph(
-                &entry.worktree_id,
-                &entry.lang,
-                &entry.header.config_hash,
-                &entry.header.tree_stamp,
-                &symbols,
-                &paths,
-                &extra_export_files,
-            )
-        })
-        .await
-    }
-
-    pub async fn query_semantic_impact_subgraph_batch(
-        &self,
-        worktree_id: impl Into<String>,
-        lang: impl Into<String>,
-        callers: Vec<(String, String)>,
-        include_overloads: bool,
-    ) -> Result<Option<SemanticIndexSnapshot>> {
-        if callers.is_empty() {
-            return Ok(None);
-        }
-        Ok(self
-            .read_semantic(worktree_id.into(), lang.into(), None, move |entry| {
-                entry.graph.query_second_hop_batch(
+    ) -> Result<Option<(SemanticIndexSnapshot, Arc<SegmentedSemanticGraph>)>> {
+        self.read_semantic(
+            worktree.into(),
+            lang.into(),
+            Some((config.into(), tree.into())),
+            move |entry| {
+                let sub = entry.graph.query_impact_subgraph(
                     &entry.worktree_id,
                     &entry.lang,
                     &entry.header.config_hash,
                     &entry.header.tree_stamp,
-                    &callers,
-                    include_overloads,
-                )
-            })
-            .await?
-            .flatten())
+                    &symbols,
+                    &paths,
+                    &extra_export_files,
+                );
+                (sub, entry.graph)
+            },
+        )
+        .await
     }
 
     pub async fn load_semantic_index(
@@ -1580,7 +1474,9 @@ impl StoreHandle {
             error_sig.into(),
         );
         self.submit_coalesced(w.len() + s.len() + f.len() + e.len(), move |tx| {
-            db_pending_failure_record(tx, &w, &s, &f, &e)
+            import_v7_failures(tx, &w, Some(&s))?;
+            db_pending_failure_record(tx, &w, &s, &f, &e, now_unix_ms())?;
+            update_v7_failure(tx, &w, &s)
         })
         .await
     }
@@ -1590,13 +1486,24 @@ impl StoreHandle {
         worktree_id: impl Into<String>,
         fix_files: Vec<String>,
         verified_targets: Vec<String>,
+        coverage: VerifiedCoverage,
+        started_ms: u64,
     ) -> Result<Vec<HistoricalFixHint>> {
+        let all_files = match coverage {
+            VerifiedCoverage::FullSuite => true,
+            VerifiedCoverage::AffectedTargets if !fix_files.is_empty() => false,
+            _ => return Ok(Vec::new()),
+        };
+        if verified_targets.is_empty() {
+            return Ok(Vec::new());
+        }
         let w = worktree_id.into();
         let est = w.len()
             + fix_files.iter().map(String::len).sum::<usize>()
             + verified_targets.iter().map(String::len).sum::<usize>();
         self.submit_tx(est, move |tx| {
-            db_pending_failure_resolve(tx, &w, &fix_files, &verified_targets)
+            import_v7_failures(tx, &w, None)?;
+            db_pending_failure_resolve(tx, &w, &fix_files, &verified_targets, all_files, started_ms)
         })
         .await
     }
@@ -1751,7 +1658,7 @@ fn ro_file_identity(path: &Path) -> Option<RoFileIdentity> {
     })
 }
 
-fn open_readonly_connection(db_path: &Path, flags: OpenFlags) -> Result<CachedConn> {
+fn open_readonly_connection(db_path: &Path, flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         db_path,
         flags | OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1760,12 +1667,13 @@ fn open_readonly_connection(db_path: &Path, flags: OpenFlags) -> Result<CachedCo
     conn.execute_batch(
         "PRAGMA query_only = ON; PRAGMA busy_timeout = 2000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8192; PRAGMA mmap_size = 33554432;",
     )?;
-    Ok(CachedConn::new(conn))
+    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
+    Ok(conn)
 }
 
 #[cfg(unix)]
 thread_local! {
-    static RO_SPILL_CONN_CACHE: RefCell<Vec<(PathBuf, RoFileIdentity, CachedConn)>> =
+    static RO_SPILL_CONN_CACHE: RefCell<Vec<(PathBuf, RoFileIdentity, Connection)>> =
         const { RefCell::new(Vec::new()) };
 }
 
@@ -1780,7 +1688,7 @@ pub fn query_spill_readonly(
     offset: usize,
     limit: usize,
 ) -> Result<SpillPage> {
-    let query_page = |conn: &CachedConn| db_spill_query(conn, spill_id, query, offset, limit);
+    let query_page = |conn: &Connection| db_spill_query(conn, spill_id, query, offset, limit);
     // Retaining a read handle would prevent Windows from replacing the database.
     #[cfg(unix)]
     if let Some(fid) = ro_file_identity(db_path) {
@@ -1827,22 +1735,32 @@ fn is_rusqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
+/// SQLite's numeric cause is safe for diagnostics even when a trigger's
+/// message contains user-supplied data.
+pub fn sqlite_extended_code(err: &anyhow::Error) -> Option<i32> {
+    Some(
+        err.downcast_ref::<rusqlite::Error>()?
+            .sqlite_error()?
+            .extended_code,
+    )
+}
+
 fn is_anyhow_sqlite_busy(err: &anyhow::Error) -> bool {
     err.downcast_ref::<rusqlite::Error>()
         .is_some_and(is_rusqlite_busy)
 }
 
 fn with_immediate_tx<T>(
-    conn: &mut CachedConn,
-    f: impl FnMut(&CachedConn) -> Result<T>,
+    conn: &mut Connection,
+    f: impl FnMut(&Connection) -> Result<T>,
 ) -> Result<T> {
     with_immediate_tx_metrics(conn, None, f)
 }
 
 fn with_immediate_tx_metrics<T>(
-    conn: &mut CachedConn,
+    conn: &mut Connection,
     metrics: Option<&StoreMetrics>,
-    mut f: impl FnMut(&CachedConn) -> Result<T>,
+    mut f: impl FnMut(&Connection) -> Result<T>,
 ) -> Result<T> {
     retry_busy(metrics, || {
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -1852,7 +1770,7 @@ fn with_immediate_tx_metrics<T>(
     })
 }
 
-fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
+fn open_and_init_connection(target: &DbTarget) -> Result<Connection> {
     let mut conn = match target {
         DbTarget::File(path) => Connection::open(path)
             .with_context(|| format!("failed to open SQLite database {}", path.display()))?,
@@ -1914,10 +1832,17 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
              PRIMARY KEY (worktree_id, file_path, lang),
              FOREIGN KEY (worktree_id, lang) REFERENCES semantic_csr_manifests(worktree_id, lang) ON DELETE CASCADE
          ) WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS pending_test_failures (worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL, error_sig TEXT NOT NULL, failed_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, symbol));
          CREATE TABLE IF NOT EXISTS historical_fix_clues (id INTEGER PRIMARY KEY AUTOINCREMENT, worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL, error_sig TEXT NOT NULL, hint TEXT NOT NULL, match_basis TEXT NOT NULL, created_at INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS idx_fix_clues_sym ON historical_fix_clues(symbol, file_path, created_at DESC);
          CREATE INDEX IF NOT EXISTS idx_fix_clues_created_id ON historical_fix_clues(created_at DESC, id DESC);
+         CREATE TABLE IF NOT EXISTS pending_test_failures (worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL, error_sig TEXT NOT NULL, failed_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, symbol));
+         CREATE TABLE IF NOT EXISTS pending_file_failures (
+             worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL,
+             error_sig TEXT NOT NULL, failed_at INTEGER NOT NULL,
+             PRIMARY KEY (worktree_id, symbol, file_path),
+             FOREIGN KEY (worktree_id, symbol) REFERENCES pending_test_failures(worktree_id, symbol)
+                 ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED
+         ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS telemetry_events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, worktree_id TEXT NOT NULL, tool TEXT NOT NULL, saved_read_bytes INTEGER NOT NULL DEFAULT 0, raw_bytes INTEGER NOT NULL DEFAULT 0, folded_bytes INTEGER NOT NULL DEFAULT 0, redaction_count INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '');
          CREATE INDEX IF NOT EXISTS idx_telemetry_events_wt_ts ON telemetry_events(worktree_id, ts_ms DESC);
          CREATE INDEX IF NOT EXISTS idx_telemetry_events_wt_ts_id ON telemetry_events(worktree_id, ts_ms DESC, id DESC);
@@ -1958,10 +1883,10 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
     }
     conn.busy_timeout(Duration::from_millis(WRITER_STEP_BUSY_TIMEOUT_MS))
         .context("failed to set writer step busy_timeout")?;
-    let mut cached = CachedConn::new(conn);
-    if maintenance_value(&cached, RETENTION_MAINTENANCE_KEY)?.is_none()
+    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
+    if maintenance_value(&conn, RETENTION_MAINTENANCE_KEY)?.is_none()
         && let Err(err) =
-            db_maintain_retention(&mut cached, &RetentionPolicy::default(), false, None, || {})
+            db_maintain_retention(&mut conn, &RetentionPolicy::default(), false, None, || {})
     {
         olem_proto::log_daemon_event(
             "warn",
@@ -1969,7 +1894,7 @@ fn open_and_init_connection(target: &DbTarget) -> Result<CachedConn> {
             &format!("db={} error={err:#}", target.display_name()),
         );
     }
-    Ok(cached)
+    Ok(conn)
 }
 
 fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
@@ -2013,7 +1938,7 @@ fn migrate_schema_if_needed(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-fn maintenance_value(conn: &CachedConn, key: &str) -> Result<Option<String>> {
+fn maintenance_value(conn: &Connection, key: &str) -> Result<Option<String>> {
     let now = now_unix_ms();
     let mut stmt = conn.prepare_cached(
         "SELECT value FROM kv_store WHERE key = ?1 AND updated_at > ?2 AND updated_at <= ?3",
@@ -2027,7 +1952,7 @@ fn maintenance_value(conn: &CachedConn, key: &str) -> Result<Option<String>> {
 }
 
 fn db_maintain_retention(
-    conn: &mut CachedConn,
+    conn: &mut Connection,
     policy: &RetentionPolicy,
     vacuum: bool,
     metrics: Option<&StoreMetrics>,
@@ -2089,6 +2014,10 @@ fn db_maintain_retention(
             "DELETE FROM pending_test_failures WHERE failed_at < ?1",
             params![spill_cut],
         )?;
+        tx.execute(
+            "DELETE FROM pending_file_failures WHERE failed_at < ?1",
+            params![spill_cut],
+        )?;
         for (wt, updated_at) in &vanished {
             // The filesystem probe ran before the write lock. Keep refreshed worktrees.
             if tx.execute(
@@ -2134,14 +2063,14 @@ fn db_maintain_retention(
 
 const KV_UPSERT: &str = "INSERT INTO kv_store(key, value, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
 
-fn db_kv_put(conn: &CachedConn, key: &str, value: &str) -> Result<()> {
+fn db_kv_put(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.prepare_cached(KV_UPSERT)?
         .execute(params![key, value, now_unix_ms()])?;
     Ok(())
 }
 
 fn db_kv_mutate_immediate(
-    conn: &mut CachedConn,
+    conn: &mut Connection,
     key: &str,
     mutate: KvMutateFn,
 ) -> Result<KvMutateStep> {
@@ -2166,7 +2095,7 @@ fn db_kv_mutate_immediate(
     Ok(KvMutateStep::Done(Some(new_value)))
 }
 
-fn db_kv_get(conn: &CachedConn, key: &str) -> Result<Option<String>> {
+fn db_kv_get(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .prepare_cached("SELECT value FROM kv_store WHERE key = ?1")?
         .query_row(params![key], |r| r.get(0))
@@ -2174,7 +2103,7 @@ fn db_kv_get(conn: &CachedConn, key: &str) -> Result<Option<String>> {
 }
 
 fn db_import_legacy_op_kv(
-    dst_conn: &mut CachedConn,
+    dst_conn: &mut Connection,
     legacy_db_path: &Path,
     mark_complete: bool,
 ) -> Result<usize> {
@@ -2239,7 +2168,7 @@ fn db_import_legacy_op_kv(
 }
 
 fn read_ast_rows(
-    conn: &CachedConn,
+    conn: &Connection,
     keys: &[(String, String)],
     columns: &str,
     mut visit: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
@@ -2268,7 +2197,7 @@ fn read_ast_rows(
     Ok(())
 }
 
-fn db_ast_get_batch(conn: &CachedConn, keys: &[(String, String)]) -> Result<AstBlobMap> {
+fn db_ast_get_batch(conn: &Connection, keys: &[(String, String)]) -> Result<AstBlobMap> {
     let mut out = HashMap::with_capacity(keys.len());
     read_ast_rows(conn, keys, "blake3_hash, grammar_id, payload", |row| {
         out.insert((row.get(0)?, row.get(1)?), row.get(2)?);
@@ -2278,7 +2207,7 @@ fn db_ast_get_batch(conn: &CachedConn, keys: &[(String, String)]) -> Result<AstB
 }
 
 fn db_ast_exists_batch(
-    conn: &CachedConn,
+    conn: &Connection,
     keys: &[(String, String)],
 ) -> Result<HashSet<(String, String)>> {
     let mut out = HashSet::with_capacity(keys.len());
@@ -2289,7 +2218,7 @@ fn db_ast_exists_batch(
     Ok(out)
 }
 
-fn db_ast_put_batch(conn: &CachedConn, items: &[(String, String, Vec<u8>)]) -> Result<()> {
+fn db_ast_put_batch(conn: &Connection, items: &[(String, String, Vec<u8>)]) -> Result<()> {
     let now = now_unix_ms();
     let mut stmt = conn.prepare_cached(
         "INSERT INTO ast_blobs(blake3_hash, grammar_id, payload, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(blake3_hash, grammar_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
@@ -2301,7 +2230,7 @@ fn db_ast_put_batch(conn: &CachedConn, items: &[(String, String, Vec<u8>)]) -> R
 }
 
 fn db_ast_maintain(
-    conn: &CachedConn,
+    conn: &Connection,
     max_rows: usize,
     max_bytes: u64,
     force: bool,
@@ -2338,7 +2267,7 @@ fn db_ast_maintain(
 }
 
 fn evict_unreferenced_ast(
-    conn: &CachedConn,
+    conn: &Connection,
     max_rows: usize,
     max_bytes: u64,
     stats: &mut AstCacheMaintenanceStats,
@@ -2407,7 +2336,7 @@ fn evict_unreferenced_ast(
     Ok(())
 }
 
-fn vanished_worktrees(conn: &CachedConn, now_ms: i64) -> Result<Vec<(String, i64)>> {
+fn vanished_worktrees(conn: &Connection, now_ms: i64) -> Result<Vec<(String, i64)>> {
     let cutoff = now_ms.saturating_sub(VANISHED_WORKTREE_GRACE_MS);
     let mut vanished = Vec::new();
     let mut stmt = conn.prepare(
@@ -2428,7 +2357,7 @@ fn vanished_worktrees(conn: &CachedConn, now_ms: i64) -> Result<Vec<(String, i64
 }
 
 fn db_overlay_save(
-    conn: &CachedConn,
+    conn: &Connection,
     worktree_id: &str,
     base_commit: Option<&str>,
     entries: &[OverlayFileEntry],
@@ -2445,7 +2374,7 @@ fn db_overlay_save(
     Ok(())
 }
 
-fn db_overlay_load(conn: &CachedConn, worktree_id: &str) -> Result<Option<WorktreeOverlayRecord>> {
+fn db_overlay_load(conn: &Connection, worktree_id: &str) -> Result<Option<WorktreeOverlayRecord>> {
     let Some((base_commit, json)): Option<(Option<String>, String)> = conn
         .prepare_cached(
             "SELECT base_commit, snapshot_json FROM branch_snapshots WHERE worktree_id = ?1",
@@ -2560,7 +2489,7 @@ pub fn score_spill_chunks(chunks: &[&str], query: &str) -> Vec<(usize, f64)> {
 }
 
 fn db_spill_put_prechunked(
-    conn: &CachedConn,
+    conn: &Connection,
     source: &str,
     content_hash: &str,
     total_bytes: usize,
@@ -2624,7 +2553,7 @@ fn build_trigram_fts_query(raw: &str) -> Option<String> {
 }
 
 fn db_spill_query(
-    conn: &CachedConn,
+    conn: &Connection,
     spill_id: &str,
     query: Option<&str>,
     offset: usize,
@@ -2689,21 +2618,26 @@ fn db_spill_query(
     })
 }
 
+fn db_semantic_headers(conn: &Connection) -> rusqlite::Result<CachedStatement<'_>> {
+    // A legacy shadow can coexist with a segmented index. Prefer the manifest,
+    // and select both alternatives in the same SQLite snapshot.
+    conn.prepare_cached(
+        "SELECT config_hash, tree_stamp, edge_count, export_count, segment_count, next_seq, updated_at, lang
+         FROM semantic_csr_manifests WHERE worktree_id = ?1 AND (?2 IS NULL OR lang = ?2)
+         UNION ALL
+         SELECT config_hash, tree_stamp, edge_count, export_count, NULL, NULL, updated_at, lang
+         FROM semantic_csr_snapshots s WHERE worktree_id = ?1 AND (?2 IS NULL OR lang = ?2)
+           AND NOT EXISTS (SELECT 1 FROM semantic_csr_manifests m
+                           WHERE m.worktree_id = s.worktree_id AND m.lang = s.lang)",
+    )
+}
+
 fn db_semantic_header_row(
-    conn: &CachedConn,
+    conn: &Connection,
     worktree_id: &str,
     lang: &str,
 ) -> Result<Option<SemanticHeader>> {
-    // A legacy shadow can coexist with a segmented index. Prefer the manifest,
-    // and select both alternatives in the same SQLite snapshot.
-    let mut stmt = conn.prepare_cached(
-        "SELECT config_hash, tree_stamp, edge_count, export_count, segment_count, next_seq, updated_at
-         FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2
-         UNION ALL
-         SELECT config_hash, tree_stamp, edge_count, export_count, NULL, NULL, updated_at
-         FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2
-           AND NOT EXISTS (SELECT 1 FROM semantic_csr_manifests WHERE worktree_id = ?1 AND lang = ?2)",
-    )?;
+    let mut stmt = db_semantic_headers(conn)?;
     Ok(stmt
         .query_row(params![worktree_id, lang], |row| {
             let segments = row
@@ -2722,7 +2656,7 @@ fn db_semantic_header_row(
         .optional()?)
 }
 
-fn db_remove_legacy_snapshot(conn: &CachedConn, entry: &StoredGraph) -> Result<bool> {
+fn db_remove_legacy_snapshot(conn: &Connection, entry: &StoredGraph) -> Result<bool> {
     Ok(conn
         .prepare_cached("DELETE FROM semantic_csr_snapshots WHERE worktree_id = ?1 AND lang = ?2")?
         .execute(params![entry.worktree_id, entry.lang])?
@@ -2730,7 +2664,7 @@ fn db_remove_legacy_snapshot(conn: &CachedConn, entry: &StoredGraph) -> Result<b
 }
 
 fn db_semantic_upsert_manifest(
-    conn: &CachedConn,
+    conn: &Connection,
     entry: &StoredGraph,
     updated_at: i64,
 ) -> Result<()> {
@@ -2765,7 +2699,7 @@ fn db_semantic_upsert_manifest(
 }
 
 fn db_semantic_apply_segment_plan<'a>(
-    conn: &CachedConn,
+    conn: &Connection,
     entry: &StoredGraph,
     deletes: impl ExactSizeIterator<Item = &'a String>,
     upserts: impl ExactSizeIterator<Item = &'a (i64, EncodedSegment)>,
@@ -2818,7 +2752,7 @@ fn db_semantic_apply_segment_plan<'a>(
 }
 
 fn db_semantic_save_segments(
-    conn: &CachedConn,
+    conn: &Connection,
     entry: &StoredGraph,
     encoded_segments: &[(i64, EncodedSegment)],
     legacy_blob: Option<&[u8]>,
@@ -2911,7 +2845,7 @@ fn db_semantic_save_segments(
 impl CsrLruCache {
     fn load(
         &self,
-        conn: &CachedConn,
+        conn: &Connection,
         metrics: &StoreMetrics,
         worktree_id: String,
         lang: String,
@@ -2938,7 +2872,7 @@ impl CsrLruCache {
 }
 
 fn db_decode_semantic_graph(
-    conn: &CachedConn,
+    conn: &Connection,
     metrics: &StoreMetrics,
     worktree_id: &str,
     lang: &str,
@@ -3018,64 +2952,121 @@ fn db_decode_semantic_graph(
     Ok(decoded)
 }
 
+// v0.1.20 及更早版本按工作树和符号写入。只导入旧版新写或更新的失败记录。
+fn import_v7_failures(conn: &Connection, worktree_id: &str, symbol: Option<&str>) -> Result<()> {
+    let mut statement = conn.prepare_cached(
+        "SELECT symbol, file_path, error_sig, failed_at FROM pending_test_failures AS p
+         WHERE worktree_id = ?1 AND (?2 IS NULL OR symbol = ?2) AND NOT EXISTS (
+             SELECT 1 FROM pending_file_failures AS f
+             WHERE f.worktree_id=p.worktree_id AND f.symbol=p.symbol AND f.file_path=p.file_path
+               AND f.failed_at=p.failed_at AND f.error_sig=p.error_sig)",
+    )?;
+    let mut rows = statement.query(params![worktree_id, symbol])?;
+    while let Some(row) = rows.next()? {
+        db_pending_failure_record(
+            conn,
+            worktree_id,
+            row.get_ref(0)?.as_str()?,
+            row.get_ref(1)?.as_str()?,
+            row.get_ref(2)?.as_str()?,
+            row.get(3)?,
+        )?;
+    }
+    Ok(())
+}
+
+// 新版在同一事务内先写逐文件明细，再把最近一次失败留给旧版。
+// 旧版验证通过后会删除该符号，外键同步清除明细，避免下一次验证重复归因。
+fn update_v7_failure(conn: &Connection, worktree_id: &str, symbol: &str) -> Result<()> {
+    let saved = conn.prepare_cached(
+        "INSERT INTO pending_test_failures(worktree_id, symbol, file_path, error_sig, failed_at)
+         SELECT worktree_id, symbol, file_path, error_sig, failed_at FROM pending_file_failures
+         WHERE worktree_id=?1 AND symbol=?2 ORDER BY failed_at DESC, file_path LIMIT 1
+         ON CONFLICT(worktree_id, symbol) DO UPDATE SET file_path=excluded.file_path,
+             error_sig=excluded.error_sig, failed_at=excluded.failed_at",
+    )?.execute(params![worktree_id, symbol])?;
+    if saved == 0 {
+        conn.prepare_cached(
+            "DELETE FROM pending_test_failures WHERE worktree_id=?1 AND symbol=?2",
+        )?
+        .execute(params![worktree_id, symbol])?;
+    }
+    Ok(())
+}
+
 fn db_pending_failure_record(
-    conn: &CachedConn,
+    conn: &Connection,
     worktree_id: &str,
     symbol: &str,
     file_path: &str,
     error_sig: &str,
+    failed_at: i64,
 ) -> Result<()> {
     conn.prepare_cached(
-        "INSERT INTO pending_test_failures(worktree_id, symbol, file_path, error_sig, failed_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(worktree_id, symbol) DO UPDATE SET file_path=excluded.file_path, error_sig=excluded.error_sig, failed_at=excluded.failed_at",
+        "INSERT INTO pending_file_failures(worktree_id, symbol, file_path, error_sig, failed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(worktree_id, symbol, file_path) DO UPDATE
+             SET error_sig=excluded.error_sig, failed_at=excluded.failed_at
+             WHERE excluded.failed_at >= pending_file_failures.failed_at",
     )?
     .execute(params![
         worktree_id,
         symbol,
-        file_path,
+        norm_rel_path(file_path),
         error_sig,
-        now_unix_ms()
+        failed_at
     ])?;
     Ok(())
 }
 
 fn db_pending_failure_resolve(
-    conn: &CachedConn,
+    conn: &Connection,
     worktree_id: &str,
     fix_files: &[String],
     verified_targets: &[String],
+    all_files: bool,
+    started_ms: u64,
 ) -> Result<Vec<HistoricalFixHint>> {
-    let pending: Vec<(String, String, String)> = conn
-        .prepare_cached(
-            "SELECT symbol, file_path, error_sig FROM pending_test_failures WHERE worktree_id = ?1",
-        )?
-        .query_map(params![worktree_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    // A passing run cannot explain a failure reported while it was in flight.
+    // Keep ties because failure times are stored at millisecond resolution.
+    let cutoff = i64::try_from(started_ms).unwrap_or(i64::MAX);
+    let mut pending: Vec<(String, String, String)> = Vec::new();
+    let mut take = |sql: &str, values: &[&dyn rusqlite::ToSql]| -> Result<()> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(values)?;
+        while let Some(row) = rows.next()? {
+            pending.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+        Ok(())
+    };
+    if all_files {
+        take(
+            "DELETE FROM pending_file_failures WHERE worktree_id = ?1 AND failed_at < ?2
+              RETURNING symbol, file_path, error_sig",
+            params![worktree_id, cutoff],
+        )?;
+    } else {
+        for file in fix_files {
+            take("DELETE FROM pending_file_failures WHERE worktree_id = ?1 AND failed_at < ?2 AND file_path = ?3
+                  RETURNING symbol, file_path, error_sig", params![worktree_id, cutoff, norm_rel_path(file)])?;
+        }
+    }
     if pending.is_empty() {
         return Ok(Vec::new());
+    }
+    let mut changed = HashSet::new();
+    for (symbol, _, _) in &pending {
+        if changed.insert(symbol) {
+            update_v7_failure(conn, worktree_id, symbol)?;
+        }
     }
     let now = now_unix_ms();
     let files_str = if fix_files.is_empty() {
         "target file".into()
     } else {
-        fix_files
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
+        fix_files[..fix_files.len().min(3)].join(", ")
     };
-    let tests_str = if verified_targets.is_empty() {
-        "verify".into()
-    } else {
-        verified_targets
-            .iter()
-            .take(2)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let tests_str = verified_targets[..verified_targets.len().min(2)].join(", ");
     let mut created = Vec::with_capacity(pending.len());
     {
         let mut ins = conn.prepare_cached(
@@ -3111,13 +3102,11 @@ fn db_pending_failure_resolve(
             });
         }
     }
-    conn.prepare_cached("DELETE FROM pending_test_failures WHERE worktree_id = ?1")?
-        .execute(params![worktree_id])?;
     Ok(created)
 }
 
 fn db_fix_clues_query(
-    conn: &CachedConn,
+    conn: &Connection,
     worktree_id: Option<&str>,
     symbols: &[String],
     files: &[String],
@@ -3218,7 +3207,7 @@ fn db_fix_clues_query(
 
 #[allow(clippy::too_many_arguments)]
 fn db_telemetry_record(
-    conn: &CachedConn,
+    conn: &Connection,
     wt: &str,
     tool: &str,
     saved: u64,
@@ -3245,7 +3234,7 @@ fn db_telemetry_record(
 
 /// An overview may visit many repositories. Do not start writers, migrate their
 /// schemas or create a store in an uninitialized project just to read totals.
-pub struct TelemetryReader(CachedConn);
+pub struct TelemetryReader(Connection);
 
 impl TelemetryReader {
     pub fn open(path: &Path) -> Result<Self> {
@@ -3262,7 +3251,7 @@ impl TelemetryReader {
 }
 
 fn telemetry_totals(
-    conn: &CachedConn,
+    conn: &Connection,
     worktree_id: Option<String>,
     limit: usize,
 ) -> Result<BTreeMap<String, ToolTelemetryTotals>> {
@@ -3286,7 +3275,7 @@ fn telemetry_totals(
 }
 
 fn read_telemetry(
-    conn: &CachedConn,
+    conn: &Connection,
     worktree_id: Option<String>,
     limit: usize,
     mut visit: impl FnMut(TelemetryEvent) -> Result<()>,
@@ -3327,7 +3316,7 @@ fn read_telemetry(
     Ok(())
 }
 
-fn db_log_watermark_save(conn: &CachedConn, wm: &LogWatermark) -> Result<()> {
+fn db_log_watermark_save(conn: &Connection, wm: &LogWatermark) -> Result<()> {
     let updated_at = if wm.updated_at > 0 {
         wm.updated_at
     } else {
@@ -3347,7 +3336,7 @@ fn db_log_watermark_save(conn: &CachedConn, wm: &LogWatermark) -> Result<()> {
     Ok(())
 }
 
-fn db_log_watermark_load(conn: &CachedConn, source_path: &str) -> Result<Option<LogWatermark>> {
+fn db_log_watermark_load(conn: &Connection, source_path: &str) -> Result<Option<LogWatermark>> {
     Ok(conn
         .prepare_cached(
             "SELECT source_path, byte_offset, file_size, mtime_ms, state_json, updated_at FROM log_watermarks WHERE source_path = ?1",
@@ -3661,6 +3650,7 @@ mod tests {
         };
         store
             .save_semantic_index(SemanticIndexSnapshot {
+                parse_issue: None,
                 worktree_id: "wt1".into(),
                 lang: "rust".into(),
                 config_hash: "cfg1".into(),
@@ -3681,13 +3671,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            store.semantic_snapshot_header("wt1", "rust").await.unwrap(),
+            store
+                .semantic_snapshot_headers("wt1")
+                .await
+                .unwrap()
+                .remove("rust"),
             Some(("cfg1".into(), "t1".into(), 3))
         );
-        let sub = store
+        let (sub, _) = store
             .query_semantic_impact_subgraph(
                 "wt1",
                 "rust",
+                ("cfg1", "t1"),
                 vec!["target_fn".into()],
                 vec!["src/core.rs".into()],
                 vec![],
@@ -3700,8 +3695,15 @@ mod tests {
             2,
             "must include both 1-hop and 2-hop callers"
         );
-        let directory = store
-            .query_semantic_impact_subgraph("wt1", "rust", vec![], vec!["src/".into()], vec![])
+        let (directory, _) = store
+            .query_semantic_impact_subgraph(
+                "wt1",
+                "rust",
+                ("cfg1", "t1"),
+                vec![],
+                vec!["src/".into()],
+                vec![],
+            )
             .await
             .unwrap()
             .unwrap();
@@ -4097,6 +4099,7 @@ mod tests {
         assert_eq!(page.chunks.len(), 1);
 
         let snap = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt".into(),
             lang: "rust".into(),
             config_hash: "cfg".into(),
@@ -4137,7 +4140,14 @@ mod tests {
 
         // Warm cache hit vs cold cache miss after clearing cache via reopen.
         let _ = store
-            .query_semantic_impact_subgraph("wt", "rust", vec!["fb".into()], vec![], vec![])
+            .query_semantic_impact_subgraph(
+                "wt",
+                "rust",
+                ("cfg", "t1"),
+                vec!["fb".into()],
+                vec![],
+                vec![],
+            )
             .await
             .unwrap();
         let warm = store.performance_snapshot();
@@ -4167,7 +4177,14 @@ mod tests {
 
         let reopened = StoreHandle::open(&db).unwrap();
         let _ = reopened
-            .query_semantic_impact_subgraph("wt", "rust", vec!["fb".into()], vec![], vec![])
+            .query_semantic_impact_subgraph(
+                "wt",
+                "rust",
+                ("cfg", "t1"),
+                vec!["fb".into()],
+                vec![],
+                vec![],
+            )
             .await
             .unwrap();
         let cold = reopened.performance_snapshot();
@@ -4220,6 +4237,7 @@ mod tests {
         }
         store
             .save_semantic_index(SemanticIndexSnapshot {
+                parse_issue: None,
                 worktree_id: "wt50k".into(),
                 lang: "rust".into(),
                 config_hash: "cfg".into(),
@@ -4290,6 +4308,237 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v7_pending_failures_migrate_once_and_rollback_on_history_write_error() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("v7.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=7;
+             CREATE TABLE pending_test_failures (
+                 worktree_id TEXT NOT NULL, symbol TEXT NOT NULL, file_path TEXT NOT NULL,
+                 error_sig TEXT NOT NULL, failed_at INTEGER NOT NULL, PRIMARY KEY (worktree_id, symbol));
+             INSERT INTO pending_test_failures VALUES ('w','parse','./a/lib.rs','legacy',unixepoch()*1000);",
+        ).unwrap();
+        drop(conn);
+        let store = StoreHandle::open(&db).unwrap();
+        store
+            .record_pending_failure("w", "parse", "b/lib.rs", "current")
+            .await
+            .unwrap();
+        store.shutdown().await;
+        let store = StoreHandle::open(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let pending = || {
+            conn.query_row("SELECT COUNT(*) FROM pending_file_failures", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(pending(), 2);
+        let resolve = |scope, cutoff| {
+            store.resolve_pending_failures(
+                "w",
+                vec!["a/lib.rs".into()],
+                vec!["test".into()],
+                scope,
+                cutoff,
+            )
+        };
+        assert!(
+            resolve(VerifiedCoverage::ExplicitCommands, u64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            resolve(VerifiedCoverage::Uncovered, u64::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let first = conn
+            .query_row(
+                "SELECT MIN(failed_at) FROM pending_file_failures",
+                [],
+                |row| row.get::<_, u64>(0),
+            )
+            .unwrap();
+        assert!(
+            resolve(VerifiedCoverage::FullSuite, first)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        conn.execute_batch("CREATE TRIGGER reject_history BEFORE INSERT ON historical_fix_clues BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+        assert!(
+            resolve(VerifiedCoverage::FullSuite, u64::MAX)
+                .await
+                .is_err()
+        );
+        assert_eq!(pending(), 2);
+        conn.execute_batch("DROP TRIGGER reject_history;").unwrap();
+        let partial = resolve(VerifiedCoverage::AffectedTargets, u64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].error_sig, "legacy");
+        let full = resolve(VerifiedCoverage::FullSuite, u64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].error_sig, "current");
+        assert_eq!(pending(), 0);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v7_writes_after_downgrade_are_imported_atomically_by_worktree() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("versions.db");
+        let store = StoreHandle::open(&db).unwrap();
+        store
+            .record_pending_failure("w", "run", "a.rs", "current")
+            .await
+            .unwrap();
+        let old = Connection::open(&db).unwrap();
+        // 与发布版的冲突目标一致。直接更改旧表主键会导致这条语句无法准备。
+        let downgrade = |wt, path, sig| {
+            old.execute(
+                "INSERT INTO pending_test_failures VALUES (?1, 'run', ?2, ?3, 1)
+                 ON CONFLICT(worktree_id, symbol) DO UPDATE SET file_path=excluded.file_path,
+                     error_sig=excluded.error_sig, failed_at=excluded.failed_at",
+                params![wt, path, sig],
+            )
+            .unwrap();
+        };
+        downgrade("another", "b.rs", "separate");
+        downgrade("w", "./b.rs", "rollback");
+        let resolve = || {
+            store.resolve_pending_failures(
+                "w",
+                vec!["b.rs".into()],
+                vec!["cargo test".into()],
+                VerifiedCoverage::AffectedTargets,
+                u64::MAX,
+            )
+        };
+        old.execute_batch("CREATE TRIGGER reject_import BEFORE INSERT ON pending_file_failures BEGIN SELECT RAISE(ABORT, 'fixture'); END;").unwrap();
+        assert!(resolve().await.is_err());
+        let remaining = || {
+            old.query_row("SELECT COUNT(*) FROM pending_test_failures", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(remaining(), 2);
+        old.execute_batch("DROP TRIGGER reject_import;").unwrap();
+        let partial = resolve().await.unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].error_sig, "rollback");
+        assert_eq!(remaining(), 2);
+        let visible: (String, String) = old
+            .query_row(
+                "SELECT file_path, error_sig FROM pending_test_failures WHERE worktree_id='w'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(visible, ("a.rs".into(), "current".into()));
+        downgrade("w", "./a.rs", "older");
+        let full = store
+            .resolve_pending_failures(
+                "w",
+                vec![],
+                vec!["cargo test".into()],
+                VerifiedCoverage::FullSuite,
+                u64::MAX,
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].error_sig, "current");
+        assert_eq!(remaining(), 1);
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn old_cli_resolving_a_failure_leaves_no_credit_for_unrelated_later_changes() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("downgrade.db");
+        let store = StoreHandle::open(&db).unwrap();
+        store
+            .record_pending_failure("w", "read", "a.rs", "error")
+            .await
+            .unwrap();
+        store
+            .record_pending_failure("other", "read", "b.rs", "separate")
+            .await
+            .unwrap();
+        let old = Connection::open(&db).unwrap();
+        old.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        assert_eq!(
+            old.execute(
+                "DELETE FROM pending_test_failures WHERE worktree_id=?1",
+                ["w"],
+            )
+            .unwrap(),
+            1
+        );
+        let resolve = |wt: &'static str| {
+            store.resolve_pending_failures(
+                wt,
+                vec!["later.rs".into()],
+                vec!["cargo test".into()],
+                VerifiedCoverage::FullSuite,
+                u64::MAX,
+            )
+        };
+        assert!(resolve("w").await.unwrap().is_empty());
+        let remaining = resolve("other").await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].error_sig, "separate");
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pending_failures_survive_partial_verification_and_same_named_symbols() {
+        let dir = tempdir().unwrap();
+        let store = StoreHandle::open(dir.path().join("clues.db")).unwrap();
+        for (wt, path, error) in [
+            ("one", "a/lib.rs", "first"),
+            ("one", "b/lib.rs", "second"),
+            ("two", "a/lib.rs", "third"),
+        ] {
+            store
+                .record_pending_failure(wt, "parse", path, error)
+                .await
+                .unwrap();
+        }
+        let resolve = |wt: &str, paths: &[&str]| {
+            store.resolve_pending_failures(
+                wt.to_owned(),
+                paths.iter().map(|p| p.to_string()).collect(),
+                vec!["cargo test".into()],
+                VerifiedCoverage::AffectedTargets,
+                u64::MAX,
+            )
+        };
+        assert!(resolve("one", &["lib.rs"]).await.unwrap().is_empty());
+        assert!(resolve("one", &[]).await.unwrap().is_empty());
+        let first = resolve("one", &["./a/lib.rs", "a/lib.rs"]).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].error_sig, "first");
+        assert!(resolve("one", &["a/lib.rs"]).await.unwrap().is_empty());
+        let second = resolve("one", &["b/lib.rs"]).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].error_sig, "second");
+        let third = resolve("two", &["a/lib.rs"]).await.unwrap();
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].error_sig, "third");
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn non_ascii_worktree_id_does_not_panic_writer_thread() {
         let dir = tempdir().unwrap();
         let store = StoreHandle::open(dir.path().join("utf8.db")).unwrap();
@@ -4299,7 +4548,13 @@ mod tests {
             .await
             .unwrap();
         let hints = store
-            .resolve_pending_failures(wt, vec!["src/lib.rs".into()], vec!["cargo test".into()])
+            .resolve_pending_failures(
+                wt,
+                vec!["src/lib.rs".into()],
+                vec!["cargo test".into()],
+                VerifiedCoverage::FullSuite,
+                u64::MAX,
+            )
             .await
             .unwrap();
         assert_eq!(hints.len(), 1);
@@ -4317,7 +4572,13 @@ mod tests {
             .await
             .unwrap();
         store
-            .resolve_pending_failures("wt1", vec!["src/mylib.rs".into()], vec!["t".into()])
+            .resolve_pending_failures(
+                "wt1",
+                vec!["src/mylib.rs".into()],
+                vec!["t".into()],
+                VerifiedCoverage::AffectedTargets,
+                u64::MAX,
+            )
             .await
             .unwrap();
         let clues = store

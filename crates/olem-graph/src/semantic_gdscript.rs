@@ -6,15 +6,15 @@ use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::candidate_calls::CandidateSources;
-use crate::grammars::parse_tree;
 use crate::outline::{declaration_line, gdscript_symbol_kind, gdscript_symbol_name};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
     ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, cached_lookup,
-    first_line_header, join_source_path, read_config, relative_source_path, walk_method_body,
+    first_line_header, join_source_path, read_config, recover_tree, relative_source_path,
+    walk_method_body,
 };
 
-pub const GDSCRIPT_SEMANTIC_ANALYZER_VERSION: &str = "gd-sem-v3";
+pub const GDSCRIPT_SEMANTIC_ANALYZER_VERSION: &str = "gd-sem-v4";
 
 pub(crate) fn is_gdscript_source(rel: &str) -> bool {
     rel.ends_with(".gd") || rel.ends_with(".tscn")
@@ -73,6 +73,7 @@ struct GdCallSite {
 
 #[derive(Debug, Clone)]
 struct ParsedGdScript {
+    parse_issue: Option<String>,
     rel: String,
     is_test: bool,
     global_class_name: Option<(String, usize)>,
@@ -440,6 +441,7 @@ fn walk_gd_class_items(
 
 fn parse_gd_script(rel: &str, source: &str) -> ParsedGdScript {
     let mut parsed = ParsedGdScript {
+        parse_issue: None,
         rel: rel.to_string(),
         is_test: is_gd_test_rel(rel),
         global_class_name: None,
@@ -448,7 +450,7 @@ fn parse_gd_script(rel: &str, source: &str) -> ParsedGdScript {
         classes: Vec::new(),
         calls: Vec::new(),
     };
-    if let Some(tree) = parse_tree(GrammarId::Gdscript, source) {
+    if let Some(tree) = recover_tree(rel, GrammarId::Gdscript, source, &mut parsed.parse_issue) {
         walk_gd_class_items(tree.root_node(), source, None, &mut parsed);
     }
     parsed
@@ -686,6 +688,9 @@ fn resolve<'a>(
                 continue;
             }
         };
+        if graph.parse_issue.is_none() {
+            graph.parse_issue.clone_from(&script.parse_issue);
+        }
         let file = script.rel.as_str();
         scripts.push(script);
         let class = if let Some((name, line)) = &script.global_class_name {

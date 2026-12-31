@@ -12,6 +12,7 @@ use std::time::Instant;
 fn benchmark(width: usize, unrelated: usize, split: bool) {
     let file = "src/router.rs";
     let mut snapshot = SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "bench".into(),
         lang: "rust".into(),
         config_hash: String::new(),
@@ -170,6 +171,7 @@ fn paginated_callers() {
     let file = "src/router.rs";
     let width = 8_192;
     let snapshot = SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "bench".into(),
         lang: "rust".into(),
         config_hash: String::new(),

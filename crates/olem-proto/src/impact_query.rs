@@ -356,8 +356,26 @@ impl<'a> ImpactQueries<'a> {
         !self.global.is_empty() && self.global.matches(name)
     }
 
-    // Borrow the existing trie for ordinary name-only queries. A mixed batch
-    // needs a union of active tails only for reverse lookups and unknown files.
+    // Exact IDs are candidates for checking the export line and signature. They
+    // become incoming-edge queries only after matches_export validates them.
+    fn export_tail_ids(&self, arena: &StringArena) -> HashSet<u32> {
+        let mut tails = self.global.tail_ids(arena);
+        for local in self.scoped.values() {
+            let exact = local
+                .ids
+                .iter()
+                .map(|(name, _, _)| crate::symbol_tail_name(name));
+            tails.extend(
+                local
+                    .names
+                    .tails()
+                    .chain(exact)
+                    .filter_map(|name| arena.lookup_tail_id(name)),
+            );
+        }
+        tails
+    }
+
     pub(crate) fn lookup_names(&self) -> Cow<'_, SymbolQueries<'a>> {
         if !self.has_scoped {
             return Cow::Borrowed(&self.global);
@@ -419,27 +437,21 @@ pub fn first_hop<'a>(
         [path] => csr.arena.lookup_file_id(path),
         _ => None,
     });
+    let paths_only = !queries.has_symbols() && !paths.is_empty();
+    let tails =
+        (!paths_only && !csr.exports.is_empty()).then(|| queries.export_tail_ids(&csr.arena));
     let mut files: BTreeSet<_> = paths.iter().map(String::as_str).collect();
     let mut symbols = BTreeSet::new();
     let mut edges = Vec::new();
-    let paths_only = !queries.has_symbols() && !paths.is_empty();
     let mut exports = SymbolQueries::default();
     let mut definitions = Vec::new();
-    // Reject unrelated declarations using their interned tail IDs before
-    // looking up paths or walking the qualifiers of every exported name.
-    let tails = (!paths_only && single.is_none() && !csr.exports.is_empty())
-        .then(|| queries.global().tail_ids(&csr.arena));
-    for exp in &csr.exports {
-        if single.is_some_and(|id| id != exp.file)
-            || tails.as_ref().is_some_and(|ids| {
-                !ids.contains(&csr.arena.sym_tail_id(exp.sym)) && !queries.has_file(exp.file)
-            })
-        {
-            continue;
+    let mut visit_export = |exp: &'a CompactExport| {
+        if single.is_some_and(|id| id != exp.file) {
+            return;
         }
         let file = csr.arena.file_str(exp.file);
-        let symbol = csr.arena.sym_str(exp.sym);
         if in_scope(file) && (paths_only || queries.matches_export(&csr.arena, exp)) {
+            let symbol = csr.arena.sym_str(exp.sym);
             files.insert(file);
             symbols.insert(symbol);
             if paths_only {
@@ -448,6 +460,19 @@ pub fn first_hop<'a>(
                 definitions.push(exp);
             }
         }
+    };
+    if let Some(tails) = tails {
+        // Each export belongs to one bucket. Restore declaration order across buckets.
+        let mut export_ids = Vec::new();
+        for tail in tails {
+            export_ids.extend_from_slice(csr.rev_export_ids_by_tail(tail));
+        }
+        export_ids.sort_unstable();
+        for id in export_ids {
+            visit_export(&csr.exports[id as usize]);
+        }
+    } else {
+        csr.exports.iter().for_each(visit_export);
     }
 
     if paths_only {

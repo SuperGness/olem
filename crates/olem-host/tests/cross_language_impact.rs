@@ -23,6 +23,41 @@ fn call(from: &str, caller: &str, to: &str, target: &str, line: usize) -> Semant
 }
 
 #[tokio::test]
+async fn full_snapshots_with_parse_recovery_do_not_report_a_projection_hop_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let mut rust = "pub fn api() {}\npub fn entry() { caller0(); }\n".to_owned();
+    for id in 0..1026 {
+        rust.push_str(&format!("pub fn caller{id}() {{ api(); }}\n"));
+    }
+    write_file(root.join("api.rs"), &rust);
+    write_file(
+        root.join("app.ts"),
+        "export function bridge() { api(); }\nexport function broken( {\n",
+    );
+    let engine = OlemEngine::open_with_db(&root, root.join("impact.sqlite")).unwrap();
+    let partial = olem_graph::index_typescript_worktree(&root, &engine.repo.worktree_id).unwrap();
+    assert!(partial.parse_issue.is_some());
+    let response = engine
+        .impact(ImpactRequest {
+            symbols: vec!["api".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let analysis = response.analysis.as_ref().unwrap();
+    assert!(response.inferred_edges.len() > 1024);
+    assert!(
+        !analysis
+            .unresolved_reasons
+            .iter()
+            .any(|r| r == "cross_language_hop_limit"),
+        "{analysis:?}"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn equal_size_projections_keep_their_own_callers_without_duplicate_store_reads() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
@@ -32,6 +67,7 @@ async fn equal_size_projections_keep_their_own_callers_without_duplicate_store_r
     engine
         .store
         .save_semantic_index(SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: engine.repo.worktree_id.clone(),
             lang: "rust".into(),
             config_hash,
@@ -206,9 +242,10 @@ async fn scip_relocates_a_stale_definition_on_each_edit_and_after_reopening() {
     assert_eq!(
         reopened
             .store
-            .semantic_snapshot_header(&reopened.repo.worktree_id, "scip")
+            .semantic_snapshot_headers(&reopened.repo.worktree_id)
             .await
-            .unwrap(),
+            .unwrap()
+            .remove("scip"),
         Some((cfg, tree, 0))
     );
     reopened.shutdown().await;
@@ -271,6 +308,7 @@ async fn exact_id_keeps_callers_whose_snapshot_does_not_own_the_definition() {
     let stamps = compute_all_semantic_stamps(&root);
     let make = |lang: &str, (config_hash, tree_stamp): (String, String), exports, edges| {
         SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: engine.repo.worktree_id.clone(),
             lang: lang.into(),
             config_hash,
@@ -458,6 +496,7 @@ async fn cross_language_second_hops_survive_store_projection_and_reopen() {
     let engine = OlemEngine::open_with_db(&root, &db).unwrap();
     let stamps = compute_all_semantic_stamps(&root);
     let mut rust = SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: engine.repo.worktree_id.clone(),
         lang: "rust".into(),
         config_hash: stamps.rust.0,
@@ -473,6 +512,7 @@ async fn cross_language_second_hops_survive_store_projection_and_reopen() {
         }],
     };
     let mut ts = SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: engine.repo.worktree_id.clone(),
         lang: "typescript".into(),
         config_hash: stamps.ts.0,

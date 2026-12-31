@@ -246,8 +246,8 @@ impl OlemEngine {
 
     pub(super) fn apply_orphaned_op_interruption(rec: &mut PersistedOpRecord) {
         let error = format!(
-            "verification for op_id={} was interrupted because the executing process stopped before completion; committed edits remain on disk",
-            rec.op_id
+            "verification receipt interrupted for op_id={} attempt={}. The process stopped without a saved final result. Committed edits remain on disk. Check the logs or re-run only olem_verify",
+            rec.op_id, rec.verify_attempt
         );
         apply_verify_result_to_record(
             rec,
@@ -848,6 +848,7 @@ impl OlemEngine {
     async fn change_verify_record(
         &self,
         op_id: &str,
+        stage: &'static str,
         seed: Option<PersistedOpRecord>,
         change: impl FnOnce(&mut PersistedOpRecord) -> bool + Send + 'static,
     ) -> VerifyWrite {
@@ -875,7 +876,26 @@ impl OlemEngine {
             .await;
         let captured = rx.try_recv().ok();
         match result {
-            Err(err) => VerifyWrite::Failed(err, captured),
+            Err(err) => {
+                let mut detail = format!(
+                    "stage={stage} op_id={} storage=SQLite",
+                    crate::diagnostic_id(Some(op_id)).unwrap_or("unavailable")
+                );
+                if let Some(rec) = &captured {
+                    detail.push_str(&format!(
+                        " worktree={} attempt={} edit={:?} verify={}",
+                        self.worktree_id_for(&rec.worktree_root),
+                        rec.verify_attempt,
+                        rec.response.edit_status,
+                        verify_status_label(rec.response.verify_status)
+                    ));
+                }
+                if let Some(code) = olem_store::sqlite_extended_code(&err) {
+                    detail.push_str(&format!(" sqlite_code={code}"));
+                }
+                olem_proto::log_daemon_event("error", "verify_receipt_write_failed", &detail);
+                VerifyWrite::Failed(err, captured)
+            }
             Ok(None) => captured.map_or(VerifyWrite::Missing, VerifyWrite::Unchanged),
             Ok(Some(_)) => {
                 let mut rec = captured.expect("a write always supplies its receipt");
@@ -890,7 +910,7 @@ impl OlemEngine {
         let req_ns = next_verify_req_ns();
         let instance_id = self.runtime_instance_id.to_string();
         let result = self
-            .change_verify_record(op_id, None, move |rec| {
+            .change_verify_record(op_id, "verify_start", None, move |rec| {
                 if rec.verify_attempt > 0 && req_ns < rec.latest_verify_req_ns {
                     return false;
                 }
@@ -1095,7 +1115,7 @@ impl OlemEngine {
         let report_for_tx = verify_report.clone();
         let error_for_tx = error.clone();
         let result = self
-            .change_verify_record(op_id, None, move |rec| {
+            .change_verify_record(op_id, "verify_finish", None, move |rec| {
                 save(rec, report_for_tx, error_for_tx)
             })
             .await;
@@ -1139,7 +1159,7 @@ impl OlemEngine {
                 };
                 rec.receipt_persisted = false;
                 rec.pending_persist_warning = Some(format!(
-                    "verification completed (verify_status={}) for op_id={op_id}, but failed to persist final verification status in SQLite: {err:#}; verification result will not survive daemon restart",
+                    "verification completed (verify_status={}) for op_id={op_id} attempt={attempt_num}, but failed to persist final verification status in SQLite: {err:#}; verification result will not survive daemon restart",
                     verify_status_label(verify_status)
                 ));
                 rec
@@ -1148,11 +1168,16 @@ impl OlemEngine {
         let warning = rec.pending_persist_warning.clone();
         let clues = verify_report.map(|report| {
             let paths: Vec<_> = rec.response.files.iter().map(|f| f.path.clone()).collect();
-            (rec.worktree_root.clone(), paths, report)
+            (
+                rec.worktree_root.clone(),
+                paths,
+                report,
+                rec.latest_verify_req_ns / 1_000_000,
+            )
         });
         self.recent_ops.lock().upsert(rec);
-        if let Some((root, files, report)) = clues {
-            self.record_verify_outcome_for_fix_clues(&root, &files, &report)
+        if let Some((root, files, report, started_ms)) = clues {
+            self.record_verify_outcome_for_fix_clues(&root, &files, &report, started_ms)
                 .await;
         }
         warning
@@ -1180,7 +1205,7 @@ impl OlemEngine {
         let (expected_attempt, expected_instance) =
             (rec.verify_attempt, rec.active_verify_instance.clone());
         let result = self
-            .change_verify_record(op_id, Some(rec.clone()), move |cur| {
+            .change_verify_record(op_id, "verify_recovery", Some(rec.clone()), move |cur| {
                 if !cur.in_progress
                     || cur.verify_attempt != expected_attempt
                     || cur.active_verify_instance != expected_instance

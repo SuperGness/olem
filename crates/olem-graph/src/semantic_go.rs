@@ -6,16 +6,15 @@ use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::candidate_calls::CandidateSources;
-use crate::grammars::parse_tree;
 use crate::outline::{extract_go_receiver_type, walk_preorder};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
     ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, call_selector,
-    first_line_header, join_source_path, optional_file, read_config, selector_parts,
+    first_line_header, join_source_path, optional_file, read_config, recover_tree, selector_parts,
     walk_method_body,
 };
 
-pub const GO_SEMANTIC_ANALYZER_VERSION: &str = "go-sem-v2";
+pub const GO_SEMANTIC_ANALYZER_VERSION: &str = "go-sem-v3";
 const MAX_DYNAMIC_IMPLS_PER_IFACE: usize = 32;
 
 fn is_go_source(rel: &str) -> bool {
@@ -75,13 +74,13 @@ struct ParsedGoFile {
     struct_fields: HashMap<String, HashMap<String, (String, String)>>,
     interfaces: HashMap<String, (usize, HashSet<String>)>,
     calls: Vec<GoCallSite>,
+    parse_error: Option<String>,
 }
 
 fn rel_parent_dir(rel: &str) -> String {
     rel.rsplit_once('/')
         .map_or_else(String::new, |(d, _)| d.into())
 }
-
 fn unquote_go_string(raw: &str) -> String {
     let t = raw.trim();
     if t.len() >= 2
@@ -268,7 +267,9 @@ fn parse_go_file(rel: &str, source: &str) -> ParsedGoFile {
         is_test: rel.ends_with("_test.go"),
         ..Default::default()
     };
-    let Some(tree) = parse_tree(GrammarId::Go, source) else {
+    let Some(tree) = recover_tree(rel, GrammarId::Go, source, &mut parsed.parse_error)
+        .filter(|_| parsed.parse_error.is_none())
+    else {
         return parsed;
     };
     let text = |node: Node<'_>| source[node.byte_range()].trim();
@@ -583,7 +584,14 @@ fn link_go_implementations(
 pub(crate) fn candidate_calls(
     input: CandidateSources<'_>,
 ) -> Result<Vec<olem_proto::SemanticEdge>> {
-    input.syntax(Some("go.mod"), parse_go_file, resolve)
+    let entries = input.entries("go.mod")?;
+    let parsed: Vec<_> = input
+        .parse(parse_go_file)
+        .into_iter()
+        .filter(|file| file.parse_error.is_none())
+        .collect();
+    let graph = resolve(input.root, &entries, &parsed, ResolutionScope::Candidates)?;
+    Ok(graph.edges)
 }
 
 fn resolve(
@@ -592,6 +600,11 @@ fn resolve(
     files: &[Arc<ParsedGoFile>],
     scope: ResolutionScope,
 ) -> Result<SyntaxGraph> {
+    for file in files {
+        if let Some(error) = file.parse_error.as_deref() {
+            return Err(anyhow::anyhow!(error.to_owned()));
+        }
+    }
     let mut graph = SyntaxGraph::new(scope);
     let mods = parse_go_modules(canon_root, walked, scope)?;
     let mut dirs = HashSet::new();
@@ -877,5 +890,23 @@ func Dispatch(x Outer) {
         assert_eq!(implementations.len(), 32);
         assert_eq!(implementations[0], "Item00");
         assert_eq!(implementations[31], "Item31");
+    }
+
+    #[test]
+    fn syntax_errors_are_reported_instead_of_indexing_partial_go_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("broken.go"),
+            "package p\nfunc Good() {}\nfunc Broken( {\n",
+        )
+        .unwrap();
+
+        let error = index_go_worktree(dir.path(), "go-broken").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("broken.go"), "unexpected error: {message}");
+        assert!(
+            message.contains("Tree-sitter syntax error"),
+            "unexpected error: {message}"
+        );
     }
 }

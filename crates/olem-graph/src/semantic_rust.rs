@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tree_sitter::Node;
 
@@ -21,7 +21,8 @@ use crate::scip_wire::ScipOverlay;
 use crate::search::{WalkedFileEntry, collect_walk_files_cached};
 use crate::semantic_common::{
     CompilerStamps, LocalBindings, ResolutionScope, SemanticParsedFileCache, analyzer_config,
-    compiler_stamps, join_source_path, normalize_sig, report_invalid_stamp, semantic_root,
+    compiler_stamps, join_source_path, normalize_sig, recover_tree, report_invalid_stamp,
+    semantic_root,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,6 +121,7 @@ struct RustCallSite {
     line: usize,
     callee: String,
     is_method: bool,
+    explicit_types: bool,
     on_self: bool,
     receiver_type: Option<String>,
 }
@@ -127,7 +129,7 @@ struct RustCallSite {
 type RustTraitImpl = (String, String, String, usize, Vec<(String, usize)>);
 
 /// Bump whenever Rust semantic resolution rules change so stale SQLite snapshots invalidate.
-pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v18";
+pub const RUST_SEMANTIC_ANALYZER_VERSION: &str = "rust-sem-v20";
 
 static SEMANTIC_POOL_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -149,19 +151,20 @@ pub fn compute_rust_stamps(root: &Path) -> (String, String) {
     run_on_semantic_pool(|| {
         let canon_root = semantic_root(root)?;
         let walked = collect_walk_files_cached(&canon_root)?;
-        rust_stamps_from_walk(&walked, &ScipOverlay::load(&canon_root, "rust")?)
+        rust_stamps_from_walk(&walked, &ScipOverlay::load(&canon_root, "rust")?, |_| None)
+            .map(CompilerStamps::into_stamps)
     })
-    .map(CompilerStamps::into_stamps)
     .unwrap_or_else(report_invalid_stamp)
 }
 
-pub(crate) fn rust_stamps_from_walk(
-    walked: &[crate::search::WalkedFileEntry],
+pub(crate) fn rust_stamps_from_walk<'src>(
+    walked: &'src [WalkedFileEntry],
     scip: &ScipOverlay,
-) -> Result<CompilerStamps> {
+    reuse: impl Fn(&str) -> Option<[u8; 32]> + Sync,
+) -> Result<CompilerStamps<'src>> {
     let mut cfg_files: Vec<(&str, &Path)> = Vec::new();
-    let mut rs_files: Vec<(&str, &Path)> = Vec::new();
-    for entry in walked.iter() {
+    let mut rs_files = Vec::new();
+    for (i, entry) in walked.iter().enumerate() {
         let rel_s = entry.rel_path.as_str();
         if rel_s.ends_with("Cargo.toml")
             || rel_s.ends_with("Cargo.lock")
@@ -172,7 +175,7 @@ pub(crate) fn rust_stamps_from_walk(
         {
             cfg_files.push((rel_s, entry.abs_path.as_path()));
         } else if rel_s.ends_with(".rs") {
-            rs_files.push((rel_s, entry.abs_path.as_path()));
+            rs_files.push(i);
         }
     }
 
@@ -180,7 +183,9 @@ pub(crate) fn rust_stamps_from_walk(
         scip.digest("rust"),
         analyzer_config(RUST_SEMANTIC_ANALYZER_VERSION),
         cfg_files,
+        walked,
         &rs_files,
+        reuse,
     )
 }
 
@@ -577,6 +582,7 @@ struct PreparedRustWorkspace {
     hashes: HashMap<String, [u8; 32]>,
     pkg_layout_key: Arc<str>,
     packages: CargoLayout,
+    watch_seq: Option<u64>,
 }
 
 fn compute_rust_pkg_layout_key(syntax_config: blake3::Hash, packages: &CargoLayout) -> String {
@@ -603,18 +609,28 @@ fn compute_rust_pkg_layout_key(syntax_config: blake3::Hash, packages: &CargoLayo
     h.finalize().to_hex().to_string()
 }
 
-fn prepare_rust_workspace(root: &Path) -> Result<PreparedRustWorkspace> {
-    let root = semantic_root(root)?;
+fn prepare_rust_workspace(
+    root: PathBuf,
+    delta: Option<(&RustWorkspacePrevState, &str)>,
+) -> Result<PreparedRustWorkspace> {
+    // Use only an already-running watcher: starting FSEventStream synchronously here can block
+    // on fseventsd Mach RPC inside sandboxed short-lived workers, and a watcher started now would
+    // not cover earlier walks. Cursor 0 is always outside oldest_cursor so it yields latest_seq.
+    let watch_seq = crate::fswatch::query_watch_delta(&root, 0).sequence();
     let walked = collect_walk_files_cached(&root)?;
-    let scip = ScipOverlay::load(&root, "rust")?;
-    let CompilerStamps {
-        config_hash,
-        tree_stamp,
-        hashes,
-        syntax_config,
-    } = rust_stamps_from_walk(&walked, &scip)?;
+    let scip = ScipOverlay::load(&root, "rust")
+        .with_context(|| format!("stage=scip_overlay root={}", root.display()))?;
+    let stamps = if let Some((previous, expected_tree)) = delta
+        && let Some(changed) = watched_rust_changes(&root, previous.watch_seq)
+    {
+        previous.stamps_after_changes(&walked, &scip, &changed, expected_tree)?
+    } else {
+        rust_stamps_from_walk(&walked, &scip, |_| None)?
+    };
     let packages = collect_rust_cargo_pkgs_from_walk(&root, &walked, ResolutionScope::Worktree)?;
-    let pkg_layout_key = compute_rust_pkg_layout_key(syntax_config, &packages).into();
+    let pkg_layout_key = compute_rust_pkg_layout_key(stamps.syntax_config, &packages).into();
+    let hashes = stamps.file_hashes();
+    let (config_hash, tree_stamp) = stamps.into_stamps();
     Ok(PreparedRustWorkspace {
         root,
         scip,
@@ -624,7 +640,39 @@ fn prepare_rust_workspace(root: &Path) -> Result<PreparedRustWorkspace> {
         hashes,
         pkg_layout_key,
         packages,
+        watch_seq,
     })
+}
+
+fn safe_watch_event_rel_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(rel.to_str()?.replace('\\', "/"))
+}
+
+fn watched_rust_changes(root: &Path, watch_seq: Option<u64>) -> Option<HashSet<String>> {
+    let crate::fswatch::WatchDelta::Events { events, .. } =
+        crate::fswatch::query_watch_delta(root, watch_seq?)
+    else {
+        return None;
+    };
+    let mut changed = HashSet::new();
+    for event in events {
+        if event.is_ignore_file || event.is_structural {
+            return None;
+        }
+        let rel = safe_watch_event_rel_path(root, &event.abs_path)?;
+        if rel.ends_with(".rs") {
+            changed.insert(rel);
+        }
+    }
+    (!changed.is_empty()).then_some(changed)
 }
 
 impl CargoLayout {
@@ -830,35 +878,27 @@ fn expand_use_tree(
 }
 
 fn resolve_relative_rust_path(cur_module: &str, raw_path: &str) -> String {
-    let trimmed = raw_path.trim();
-    if trimmed.starts_with("::") {
-        return trimmed.to_string();
+    let path = raw_path.trim();
+    let mut rest = path;
+    let mut module = cur_module;
+    loop {
+        let (head, tail) = rest.split_once("::").unwrap_or((rest, ""));
+        match head {
+            "super" => {
+                module = module
+                    .rsplit_once("::")
+                    .map_or("crate", |(parent, _)| parent);
+            }
+            "self" => {}
+            // Leave crate names and absolute paths for Cargo dependency resolution.
+            _ if rest == path => return path.to_owned(),
+            _ => return format!("{module}::{rest}"),
+        }
+        if tail.is_empty() {
+            return module.to_owned();
+        }
+        rest = tail;
     }
-    if trimmed.starts_with("crate::") || trimmed == "crate" {
-        return trimmed.to_string();
-    }
-    if trimmed == "self" {
-        return cur_module.to_string();
-    }
-    if let Some(rest) = trimmed.strip_prefix("self::") {
-        return format!("{cur_module}::{rest}");
-    }
-    if trimmed == "super" {
-        return cur_module
-            .rsplit_once("::")
-            .map(|(p, _)| p)
-            .unwrap_or("crate")
-            .to_string();
-    }
-    if let Some(rest) = trimmed.strip_prefix("super::") {
-        let parent = cur_module
-            .rsplit_once("::")
-            .map(|(p, _)| p)
-            .unwrap_or("crate");
-        return resolve_relative_rust_path(parent, rest);
-    }
-    // Preserve explicit crate prefixes (e.g. `aa_review::foo`) so resolution targets that exact Cargo package!
-    trimmed.to_string()
 }
 
 fn extract_use_or_extern_import(
@@ -957,6 +997,9 @@ fn collect_fn_body_imports(
     source: &str,
     imports: &mut Vec<RustImport>,
 ) {
+    if node.child_count() == 0 {
+        return;
+    }
     match node.kind() {
         "mod_item" => return,
         "function_item" => {
@@ -1020,6 +1063,7 @@ struct RustFileAst<'a> {
     calls: Vec<RustCallSite>,
     exports: Vec<ExportedSymbolSig>,
     fields: RustFields,
+    parse_error: Option<String>,
 }
 
 impl<'a> RustFileAst<'a> {
@@ -1031,17 +1075,15 @@ impl<'a> RustFileAst<'a> {
             source,
             ..Self::default()
         };
-        if let Some(tree) = parse_tree(GrammarId::Rust, source) {
-            file.definitions(tree.root_node(), file_module, RustOwner::Free);
-            // Calls can refer to fields declared later in the file.
-            file.collect_calls(
-                tree.root_node(),
-                file_module,
-                None,
-                None,
-                &mut LocalBindings::default(),
-            );
-        }
+        let Some(tree) = recover_tree(path, GrammarId::Rust, source, &mut file.parse_error)
+            .filter(|_| file.parse_error.is_none())
+        else {
+            return file;
+        };
+        let root = tree.root_node();
+        file.definitions(root, file_module, RustOwner::Free);
+        // Calls can refer to fields declared later in the file.
+        file.collect_calls(root, file_module, None, None, &mut LocalBindings::default());
         file.imports.shrink_to_fit();
         file.trait_impls.shrink_to_fit();
         file.calls.shrink_to_fit();
@@ -1144,6 +1186,8 @@ impl<'a> RustFileAst<'a> {
 
         if node.kind() == "function_item"
             && let Some(body) = node.child_by_field_name("body")
+            && (source[body.byte_range()].contains("use")
+                || source[body.byte_range()].contains("extern"))
         {
             collect_fn_body_imports(
                 body,
@@ -1351,26 +1395,126 @@ fn extract_pattern_ident<'a>(pat: Node<'_>, source: &'a str) -> Option<&'a str> 
     }
 }
 
+// A name can be local even when its receiver type is unknown. A callback
+// parameter or closure shadows a same-named function in the enclosing module.
+type RustLocals = LocalBindings<Option<String>>;
+
+// Preserve the receiver through a match that forwards the successful value.
+// A conversion, a new binding or another payload breaks the correspondence.
+fn forwarded_payload<'a>(expr: Node<'a>, source: &str) -> Option<Node<'a>> {
+    use crate::semantic_common::{field, text};
+
+    let body = expr.child_by_field_name("body")?;
+    let mut forwarded = false;
+    for arm in body
+        .named_children(&mut body.walk())
+        .filter(|n| n.kind() == "match_arm")
+    {
+        let mut value = arm.child_by_field_name("value")?;
+        if value.kind() == "block" {
+            for child in value
+                .named_children(&mut value.walk())
+                .filter(|n| !n.is_extra())
+            {
+                if child.kind() == "let_declaration" {
+                    return None;
+                }
+                value = child;
+            }
+        }
+        if text(value, source) == "None" || value.kind() == "return_expression" {
+            continue;
+        }
+        let pattern = arm.child_by_field_name("pattern")?.named_child(0)?;
+        if !matches!(field(pattern, "type", source), Some("Ok" | "Some")) {
+            return None;
+        }
+        let name = pattern
+            .named_child(1)
+            .filter(|n| n.kind() == "identifier")?;
+        if field(value, "function", source) == Some("Some") {
+            value = value.child_by_field_name("arguments")?.named_child(0)?;
+        }
+        if text(value, source) != text(name, source) {
+            return None;
+        }
+        forwarded = true;
+    }
+    forwarded
+        .then(|| expr.child_by_field_name("value"))
+        .flatten()
+}
+
+// 显式类型参数可能跟在类型名或方法名之后。按语法节点取名称，保留接收者和关联函数路径。
+fn rust_callee<'a, 't>(
+    call: Node<'t>,
+    source: &'a str,
+) -> Option<(Cow<'a, str>, Option<Node<'t>>, bool)> {
+    use crate::semantic_common::{field, text};
+
+    let mut func = call.child_by_field_name("function")?;
+    let explicit_types = func.kind() == "generic_function";
+    if explicit_types {
+        func = func.child_by_field_name("function")?;
+    }
+    if func.kind() == "field_expression" {
+        let name = field(func, "field", source)?;
+        return Some((
+            Cow::Borrowed(name),
+            Some(func.child_by_field_name("value")?),
+            explicit_types,
+        ));
+    }
+    let raw = text(func, source);
+    let mut name = if func.kind() == "scoped_identifier"
+        && raw.contains('<')
+        && let Some(path) = func.child_by_field_name("path")
+        && path.kind() == "generic_type"
+    {
+        let ty = field(path, "type", source)?;
+        let item = field(func, "name", source)?;
+        Cow::Owned(format!("{ty}::{item}"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    if name.contains(' ') {
+        name.to_mut().retain(|ch| ch != ' ');
+    }
+    Some((name, None, explicit_types))
+}
+
 fn infer_rust_expr_type(
     expr: Node<'_>,
     source: &str,
     cur_mod: &str,
     owner: Option<&str>,
-    local_types: &LocalBindings<String>,
+    local_types: &RustLocals,
     struct_fields: &RustFields,
     depth: usize,
 ) -> Option<String> {
     if depth > 6 {
         return None;
     }
+    let infer = |inner| {
+        infer_rust_expr_type(
+            inner,
+            source,
+            cur_mod,
+            owner,
+            local_types,
+            struct_fields,
+            depth + 1,
+        )
+    };
     match expr.kind() {
+        "match_expression" => infer(forwarded_payload(expr, source)?),
         "identifier" => {
             let ident = source[expr.start_byte()..expr.end_byte()].trim();
             if ident == "self" {
                 return owner.map(str::to_string);
             }
             if let Some(ty) = local_types.get(ident) {
-                return Some(ty.clone());
+                return ty.clone();
             }
             if ident == "Self" {
                 return owner.map(str::to_string);
@@ -1397,28 +1541,22 @@ fn infer_rust_expr_type(
             let val = expr.child_by_field_name("value")?;
             let fld = expr.child_by_field_name("field")?;
             let fname = source[fld.start_byte()..fld.end_byte()].trim();
-            let val_ty = infer_rust_expr_type(
-                val,
-                source,
-                cur_mod,
-                owner,
-                local_types,
-                struct_fields,
-                depth + 1,
-            )?;
+            let val_ty = infer(val)?;
             let ty_tail = val_ty.rsplit("::").next().unwrap_or(&val_ty);
             struct_fields
                 .get(&(cur_mod.to_string(), ty_tail.to_string()))
                 .and_then(|m| m.get(fname).cloned())
         }
         "call_expression" => {
-            let func = expr.child_by_field_name("function")?;
-            if func.kind() == "field_expression" {
-                let inner_val = func.child_by_field_name("value")?;
-                let fld = func.child_by_field_name("field")?;
-                let mname = source[fld.start_byte()..fld.end_byte()].trim();
+            let (name, receiver, explicit_types) = rust_callee(expr, source)?;
+            let clean_fn = name.as_ref();
+            if let Some(inner_val) = receiver {
+                // read::<T>() 等调用的结果可能是 T，不能据方法名沿用接收者类型。
+                if explicit_types {
+                    return None;
+                }
                 if matches!(
-                    mname,
+                    clean_fn,
                     "clone"
                         | "as_ref"
                         | "as_mut"
@@ -1427,26 +1565,18 @@ fn infer_rust_expr_type(
                         | "deref"
                         | "unwrap"
                         | "expect"
+                        | "context"
+                        | "with_context"
+                        | "map_err"
+                        | "ok"
                         | "lock"
                         | "read"
                         | "write"
                 ) {
-                    return infer_rust_expr_type(
-                        inner_val,
-                        source,
-                        cur_mod,
-                        owner,
-                        local_types,
-                        struct_fields,
-                        depth + 1,
-                    );
+                    return infer(inner_val);
                 }
                 return None;
             }
-            let raw_fn = source[func.start_byte()..func.end_byte()]
-                .trim()
-                .replace(' ', "");
-            let clean_fn = raw_fn.split("::<").next().unwrap_or(&raw_fn);
             if let Some((prefix, method)) = clean_fn.rsplit_once("::") {
                 let prefix_tail = prefix.rsplit("::").next().unwrap_or(prefix);
                 if matches!(prefix_tail, "Box" | "Arc" | "Rc")
@@ -1455,15 +1585,7 @@ fn infer_rust_expr_type(
                 {
                     let mut c = args.walk();
                     if let Some(first_arg) = args.named_children(&mut c).next() {
-                        return infer_rust_expr_type(
-                            first_arg,
-                            source,
-                            cur_mod,
-                            owner,
-                            local_types,
-                            struct_fields,
-                            depth + 1,
-                        );
+                        return infer(first_arg);
                     }
                 }
                 if (prefix_tail == "Self"
@@ -1496,15 +1618,7 @@ fn infer_rust_expr_type(
             let mut c = expr.walk();
             for ch in expr.named_children(&mut c) {
                 if ch.kind() != "mutable_specifier"
-                    && let Some(ty) = infer_rust_expr_type(
-                        ch,
-                        source,
-                        cur_mod,
-                        owner,
-                        local_types,
-                        struct_fields,
-                        depth + 1,
-                    )
+                    && let Some(ty) = infer(ch)
                 {
                     return Some(ty);
                 }
@@ -1608,15 +1722,29 @@ fn macro_argument_tree(
 }
 
 impl RustFileAst<'_> {
+    fn bind_parameters(&self, node: Node<'_>, owner: Option<&str>, locals: &mut RustLocals) {
+        if let Some(params) = node.child_by_field_name("parameters") {
+            for param in params.named_children(&mut params.walk()) {
+                let pattern = param.child_by_field_name("pattern").unwrap_or(param);
+                if let Some(name) = extract_pattern_ident(pattern, self.source) {
+                    let ty = param
+                        .child_by_field_name("type")
+                        .and_then(|n| clean_rust_type_expr(&self.source[n.byte_range()], owner));
+                    locals.bind(name, Some(ty));
+                }
+            }
+        }
+    }
+
     fn collect_calls(
         &mut self,
         node: Node<'_>,
         module: &str,
         owner: Option<&str>,
         current_fn: Option<&str>,
-        locals: &mut LocalBindings<String>,
+        locals: &mut RustLocals,
     ) {
-        if self.exclude_test(node) {
+        if node.child_count() == 0 || self.exclude_test(node) {
             return;
         }
         let source = self.source;
@@ -1655,19 +1783,7 @@ impl RustFileAst<'_> {
                     .unwrap_or("<fn>");
                 let full = owner.map(|o| format!("{o}::{name}"));
                 let mut args = LocalBindings::default();
-                if let Some(params) = node.child_by_field_name("parameters") {
-                    let mut cursor = params.walk();
-                    for param in params.named_children(&mut cursor) {
-                        if param.kind() == "parameter"
-                            && let Some(pat) = param.child_by_field_name("pattern")
-                            && let Some(ident) = extract_pattern_ident(pat, source)
-                            && let Some(ty) = param.child_by_field_name("type")
-                            && let Some(ty) = clean_rust_type_expr(&source[ty.byte_range()], owner)
-                        {
-                            args.bind(ident, Some(ty));
-                        }
-                    }
-                }
+                self.bind_parameters(node, owner, &mut args);
                 self.collect_calls(
                     body,
                     module,
@@ -1675,6 +1791,15 @@ impl RustFileAst<'_> {
                     Some(full.as_deref().unwrap_or(name)),
                     &mut args,
                 );
+                return;
+            }
+            "closure_expression" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    locals.nested(|inner| {
+                        self.bind_parameters(node, owner, inner);
+                        self.collect_calls(body, module, owner, current_fn, inner);
+                    });
+                }
                 return;
             }
             "let_declaration" => {
@@ -1697,39 +1822,28 @@ impl RustFileAst<'_> {
                                 )
                             })
                         });
-                    binding = ty.map(|ty| (ident, ty));
+                    binding = Some((ident, ty));
                 }
             }
             "call_expression" => {
-                if let Some(func) = node.child_by_field_name("function") {
-                    let method = func.kind() == "field_expression";
-                    let callee = if method {
-                        func.child_by_field_name("field")
-                            .map(|n| source[n.byte_range()].trim().to_owned())
-                    } else {
-                        let mut raw = source[func.byte_range()].trim().replace(' ', "");
-                        if let Some(i) = raw.find("::<") {
-                            raw.truncate(i);
-                        }
-                        Some(raw)
-                    };
-                    if let Some(callee) = callee {
-                        let receiver = func.child_by_field_name("value").filter(|_| method);
-                        let on_self = receiver.is_some_and(|v| &source[v.byte_range()] == "self");
-                        let receiver_type = receiver.filter(|_| !on_self).and_then(|v| {
-                            infer_rust_expr_type(v, source, module, owner, locals, &self.fields, 0)
-                        });
-                        self.calls.push(RustCallSite {
-                            caller_fn: current_fn.unwrap_or("<module>").into(),
-                            call_mod: module.into(),
-                            call_byte: node.start_byte(),
-                            line: node.start_position().row + 1,
-                            callee,
-                            is_method: method,
-                            on_self,
-                            receiver_type,
-                        });
-                    }
+                if let Some((callee, receiver, explicit_types)) = rust_callee(node, source)
+                    && (receiver.is_some() || locals.get(callee.as_ref()).is_none())
+                {
+                    let on_self = receiver.is_some_and(|v| &source[v.byte_range()] == "self");
+                    let receiver_type = receiver.filter(|_| !on_self).and_then(|v| {
+                        infer_rust_expr_type(v, source, module, owner, locals, &self.fields, 0)
+                    });
+                    self.calls.push(RustCallSite {
+                        caller_fn: current_fn.unwrap_or("<module>").into(),
+                        call_mod: module.into(),
+                        call_byte: node.start_byte(),
+                        line: node.start_position().row + 1,
+                        callee: callee.into_owned(),
+                        is_method: receiver.is_some(),
+                        explicit_types,
+                        on_self,
+                        receiver_type,
+                    });
                 }
             }
             _ => {}
@@ -1740,9 +1854,19 @@ impl RustFileAst<'_> {
         } else {
             owner
         };
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.collect_calls(child, module, owner, current_fn, locals);
+        let mut visit = |scope: &mut RustLocals| {
+            for child in node.named_children(&mut node.walk()) {
+                self.collect_calls(child, module, owner, current_fn, scope);
+            }
+        };
+        if node.kind() == "block"
+            && node.parent().is_some_and(|parent| {
+                !matches!(parent.kind(), "function_item" | "closure_expression")
+            })
+        {
+            locals.nested(visit);
+        } else {
+            visit(locals);
         }
         // A shadowing initializer still sees the previous binding.
         if let Some((name, ty)) = binding {
@@ -1809,7 +1933,8 @@ pub(crate) fn diff_exported_signatures_matching(
 /// 1. External `index.scip` / `OLEM_SCIP_PATH` for files not modified since it was generated (`EdgeSource::Scip`)
 /// 2. Traceable Tree-sitter cross-file inference for every other file (`EdgeSource::SyntaxInferred`)
 pub fn index_rust_worktree(root: &Path, worktree_id: &str) -> Result<SemanticIndexSnapshot> {
-    index_rust_worktree_with_ra_bin(root, worktree_id, None)
+    RUST_FULL_INDEX_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    run_on_semantic_pool(|| index_rust_worktree_inner(root, worktree_id, rust_workspace_tracker()))
 }
 
 const MAX_INCREMENTAL_DIRTY_FILES: usize = 1_024;
@@ -1883,28 +2008,12 @@ fn push_ident_hash(hashes: &mut Vec<u64>, ident: &str) {
 }
 
 fn compute_rust_file_fingerprints(
-    defs: &[CompactRustDef],
     imports: &[RustImport],
     trait_impls: &[RustTraitImpl],
     calls: &[RustCallSite],
-) -> (u64, u64, u64, RefBloom) {
-    let (mut def_h, mut reexp_h, mut priv_h) = (
-        std::collections::hash_map::DefaultHasher::new(),
-        std::collections::hash_map::DefaultHasher::new(),
-        std::collections::hash_map::DefaultHasher::new(),
-    );
-    for d in defs {
-        (
-            &d.sub_mod,
-            &d.name,
-            &d.qualified,
-            d.kind,
-            d.line,
-            d.is_pub,
-            d.takes_self,
-        )
-            .hash(&mut def_h);
-    }
+) -> (u64, u64, RefBloom) {
+    let mut reexp_h = std::collections::hash_map::DefaultHasher::new();
+    let mut priv_h = std::collections::hash_map::DefaultHasher::new();
     let mut ref_hashes = Vec::new();
     for imp in imports {
         push_ident_hash(&mut ref_hashes, symbol_tail_name(&imp.target_path));
@@ -1937,7 +2046,6 @@ fn compute_rust_file_fingerprints(
         }
     }
     (
-        def_h.finish(),
         reexp_h.finish(),
         priv_h.finish(),
         RefBloom::from_hashes(ref_hashes),
@@ -1952,13 +2060,13 @@ struct RustFileLinks {
     imports: Vec<RustImport>,
     trait_impls: Vec<RustTraitImpl>,
     calls: Vec<RustCallSite>,
+    parse_error: Option<String>,
 }
 
 struct CachedRustFileExtracted {
     links: RustFileLinks,
     blake3_hash: [u8; 32],
     exports: Box<[ExportedSymbolSig]>,
-    defs_fingerprint: u64,
     reexport_fingerprint: u64,
     priv_mod_import_fingerprint: u64,
     ref_bloom: RefBloom,
@@ -1979,6 +2087,7 @@ impl RustFileLinks {
             trait_impls,
             calls,
             exports,
+            parse_error,
             ..
         } = RustFileAst::parse(rel, &mod_path, text, scope);
         let file = Self {
@@ -1989,6 +2098,7 @@ impl RustFileLinks {
             imports,
             trait_impls,
             calls,
+            parse_error,
         };
         (file, exports)
     }
@@ -1997,27 +2107,59 @@ impl RustFileLinks {
         d.sub_mod.as_deref().unwrap_or(&self.mod_path)
     }
 
-    fn compute_def_sym_shapes(&self) -> Box<[(u64, u64)]> {
-        let mut out: Vec<(u64, u64)> = self
-            .defs
+    fn definition_stamps(&self) -> Box<[DefinitionStamp]> {
+        // A method can keep its concrete owner and line yet dispatch through
+        // a different trait. Treat that association as a change to the method.
+        let bindings = self
+            .trait_impls
+            .iter()
+            .flat_map(|(module, owner, tr, _, methods)| {
+                methods
+                    .iter()
+                    .map(move |(name, line)| DefinitionStamp::new(name, *line, (module, owner, tr)))
+            });
+        self.defs
             .iter()
             .map(|d| {
-                let mut sh = std::collections::hash_map::DefaultHasher::new();
-                (
-                    self.def_mod_path_str(d),
-                    d.name.as_ref(),
-                    d.qualified.as_deref(),
-                    d.kind,
-                    d.is_pub,
+                DefinitionStamp::new(
+                    &d.name,
+                    d.line as usize,
+                    (
+                        self.def_mod_path_str(d),
+                        d.qualified.as_deref(),
+                        d.kind,
+                        d.is_pub,
+                        d.takes_self,
+                    ),
                 )
-                    .hash(&mut sh);
-                (hash_ident_u64(&d.name), sh.finish())
             })
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out.into_boxed_slice()
+            .chain(bindings)
+            .collect()
     }
+}
+
+#[derive(Clone, Copy)]
+struct DefinitionStamp {
+    key: (u64, u64),
+    line: usize,
+}
+
+impl DefinitionStamp {
+    fn new(name: &str, line: usize, shape: impl Hash) -> Self {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        shape.hash(&mut hash);
+        Self {
+            key: (hash_ident_u64(name), hash.finish()),
+            line,
+        }
+    }
+}
+
+fn in_module(module: &str, parent: &str) -> bool {
+    module == parent
+        || module
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with("::"))
 }
 
 fn hash_unit_mod(unit_id: &str, mod_path: &str) -> u64 {
@@ -2026,17 +2168,18 @@ fn hash_unit_mod(unit_id: &str, mod_path: &str) -> u64 {
     h.finish()
 }
 
+#[derive(Clone)]
 struct PrevRustFileLinkMeta {
     blake3_hash: [u8; 32],
     unit_mod_fp: u64,
-    defs_fingerprint: u64,
     reexport_fingerprint: u64,
     priv_mod_import_fingerprint: u64,
     ref_bloom: RefBloom,
-    def_sym_shapes: Box<[(u64, u64)]>,
-    outgoing_to_files: Box<[Box<str>]>,
+    definitions: Box<[DefinitionStamp]>,
+    last_target_lines: Box<[(Box<str>, usize)]>,
 }
 
+#[derive(Clone)]
 struct RustWorkspacePrevState {
     root: PathBuf,
     worktree_id: String,
@@ -2044,72 +2187,98 @@ struct RustWorkspacePrevState {
     tree_stamp: String,
     preparation_key: Arc<str>,
     files: HashMap<String, PrevRustFileLinkMeta>,
+    watch_seq: Option<u64>,
 }
 
-type RustWorkspaceTracker = Mutex<Vec<RustWorkspacePrevState>>;
+impl RustWorkspacePrevState {
+    fn stamps_after_changes<'src>(
+        &self,
+        walked: &'src [WalkedFileEntry],
+        scip: &ScipOverlay,
+        changed: &HashSet<String>,
+        expected_tree: &str,
+    ) -> Result<CompilerStamps<'src>> {
+        let stamps = rust_stamps_from_walk(walked, scip, |rel| {
+            if changed.contains(rel) {
+                return None;
+            }
+            self.files.get(rel).map(|meta| meta.blake3_hash)
+        })?;
+        // Native callbacks may lag. Only trust reuse when the caller's full scan agrees.
+        if stamps.tree_stamp == expected_tree && stamps.config_hash == self.config_hash {
+            Ok(stamps)
+        } else {
+            rust_stamps_from_walk(walked, scip, |_| None)
+        }
+    }
+}
+
+type RustWorkspaceTracker = Mutex<Vec<Arc<RustWorkspacePrevState>>>;
 
 fn rust_workspace_tracker() -> &'static RustWorkspaceTracker {
     static TRACKER: OnceLock<RustWorkspaceTracker> = OnceLock::new();
     TRACKER.get_or_init(RustWorkspaceTracker::default)
 }
 
-fn add_symmetric_diff_def_shapes_to_hashes(
-    hashes: &mut Vec<u64>,
-    old_shapes: &[(u64, u64)],
-    new_shapes: &[(u64, u64)],
-) {
-    let (mut i, mut j) = (0, 0);
-    while i < old_shapes.len() && j < new_shapes.len() {
-        match old_shapes[i].cmp(&new_shapes[j]) {
-            std::cmp::Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-            std::cmp::Ordering::Less => {
-                hashes.push(old_shapes[i].0);
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                hashes.push(new_shapes[j].0);
-                j += 1;
-            }
-        }
-    }
-    hashes.extend(
-        old_shapes[i..]
+// Names and declaration order determine resolution. When only lines move,
+// callers whose targets all precede the first move keep exactly the same edges.
+fn first_affected_line(
+    before: &[DefinitionStamp],
+    after: &[DefinitionStamp],
+    affected_names: &mut Vec<u64>,
+) -> Option<usize> {
+    if before.iter().map(|d| d.key).eq(after.iter().map(|d| d.key)) {
+        return before
             .iter()
-            .chain(&new_shapes[j..])
-            .map(|&(h, _)| h),
+            .zip(after)
+            .filter_map(|(old, new)| (old.line != new.line).then_some(old.line))
+            .min();
+    }
+    // Count repeated declarations: adding a second copy can make a name ambiguous.
+    let mut counts = HashMap::<_, isize>::new();
+    for def in before {
+        *counts.entry(def.key).or_default() -= 1;
+    }
+    for def in after {
+        *counts.entry(def.key).or_default() += 1;
+    }
+    affected_names.extend(
+        counts
+            .into_iter()
+            .filter_map(|((name, _), n)| (n != 0).then_some(name)),
     );
+    Some(0)
 }
 
 fn build_prev_file_link_meta(
     ext: &CachedRustFileExtracted,
     edges: &[SemanticEdge],
 ) -> PrevRustFileLinkMeta {
-    let mut targets: Vec<Box<str>> = edges
-        .iter()
-        .map(|e| e.to_file.clone().into_boxed_str())
-        .collect();
-    targets.sort_unstable();
-    targets.dedup();
+    let mut targets = HashMap::new();
+    for edge in edges {
+        let line = targets.entry(edge.to_file.as_str()).or_insert(0);
+        *line = (*line).max(edge.to_line);
+    }
     PrevRustFileLinkMeta {
         blake3_hash: ext.blake3_hash,
         unit_mod_fp: hash_unit_mod(&ext.links.unit_id, &ext.links.mod_path),
-        defs_fingerprint: ext.defs_fingerprint,
         reexport_fingerprint: ext.reexport_fingerprint,
         priv_mod_import_fingerprint: ext.priv_mod_import_fingerprint,
         ref_bloom: ext.ref_bloom.clone(),
-        def_sym_shapes: ext.links.compute_def_sym_shapes(),
-        outgoing_to_files: targets.into_boxed_slice(),
+        definitions: ext.links.definition_stamps(),
+        last_target_lines: targets
+            .into_iter()
+            .map(|(path, line)| (path.into(), line))
+            .collect(),
     }
 }
 
+static RUST_FILE_CACHE: LazyLock<SemanticParsedFileCache<CachedRustFileExtracted>> =
+    LazyLock::new(|| SemanticParsedFileCache::compiler(80));
+
 impl PreparedRustWorkspace {
     fn extract_files(&self) -> Result<Vec<(String, Arc<CachedRustFileExtracted>)>> {
-        static CACHE: LazyLock<SemanticParsedFileCache<CachedRustFileExtracted>> =
-            LazyLock::new(|| SemanticParsedFileCache::compiler(80));
-        CACHE.parse(
+        let files = RUST_FILE_CACHE.parse(
             &self.root,
             &self.walked,
             |rel| rel.ends_with(".rs"),
@@ -2122,8 +2291,7 @@ impl PreparedRustWorkspace {
                     text,
                     ResolutionScope::Worktree,
                 );
-                let (defs_fp, reexp_fp, priv_fp, ref_bloom) = compute_rust_file_fingerprints(
-                    &links.defs,
+                let (reexp_fp, priv_fp, ref_bloom) = compute_rust_file_fingerprints(
                     &links.imports,
                     &links.trait_impls,
                     &links.calls,
@@ -2143,7 +2311,6 @@ impl PreparedRustWorkspace {
                     links,
                     blake3_hash: file_hash,
                     exports: exports.into_boxed_slice(),
-                    defs_fingerprint: defs_fp,
                     reexport_fingerprint: reexp_fp,
                     priv_mod_import_fingerprint: priv_fp,
                     ref_bloom,
@@ -2151,7 +2318,14 @@ impl PreparedRustWorkspace {
                 };
                 (fresh, approx_bytes)
             },
-        )
+        )?;
+        if let Some(error) = files
+            .iter()
+            .find_map(|(_, file)| file.links.parse_error.as_ref())
+        {
+            anyhow::bail!("{error}");
+        }
+        Ok(files)
     }
 }
 
@@ -2161,6 +2335,16 @@ fn resolve_rust_files_subset(
     cargo_pkgs: &CargoLayout,
     exact_covered_from_files: &HashSet<String>,
 ) -> Vec<(usize, Vec<SemanticEdge>)> {
+    // 只有导入、trait 实现和调用会产生出边。仍返回每个变动文件，
+    // 让增量写入替换旧边和导出，无需为没有出边的文件建立全仓库查找表。
+    if let Some(indices) = subset_indices
+        && indices.iter().all(|&i| {
+            let file = &extracted_files[i].1.links;
+            file.imports.is_empty() && file.trait_impls.is_empty() && file.calls.is_empty()
+        })
+    {
+        return indices.iter().map(|&i| (i, Vec::new())).collect();
+    }
     let files: Vec<_> = extracted_files
         .iter()
         .map(|(rel, file)| (rel.as_str(), &file.links))
@@ -2188,6 +2372,7 @@ pub(crate) fn candidate_calls(input: CandidateSources<'_>) -> Result<Vec<Semanti
         .iter()
         .map(|&(rel, _)| rel)
         .zip(&parsed)
+        .filter(|(_, file)| file.parse_error.is_none())
         .collect();
     let linked = resolve_rust_links(&files, None, &packages, &HashSet::new(), scope);
     Ok(linked.into_iter().flat_map(|(_, edges)| edges).collect())
@@ -2363,7 +2548,7 @@ fn resolve_rust_links(
     let mut by_name: HashMap<&str, Vec<DefRef>> = HashMap::new();
     let mut methods_by_file: HashMap<(u32, &str), Vec<DefRef>> = HashMap::new();
     let mut methods_by_mod: HashMap<(&str, &str, &str), Vec<DefRef>> = HashMap::new();
-    let mut methods_by_owner: HashMap<(u32, &str, &str), Vec<DefRef>> = HashMap::new();
+    let mut methods_by_owner: HashMap<(u32, &str), Vec<DefRef>> = HashMap::new();
     // Keep one spare entry because a caller's own method is removed at resolution time.
     const UNIT_METHOD_CANDIDATE_CAP: usize = 6;
     let mut unit_methods_capped: HashMap<(&str, &str), Vec<DefRef>> = HashMap::new();
@@ -2374,27 +2559,28 @@ fn resolve_rust_links(
         let pkg_s: &str = &ext.pkg_dir;
         for (di, d) in ext.defs.iter().enumerate() {
             let d_name = d.name.as_ref();
-            if needed_tails_opt
-                .as_ref()
-                .is_some_and(|t| d.kind != RustItemKind::Trait && !t.contains(d_name))
-            {
-                continue;
-            }
             let dr = DefRef {
                 file_idx: fi as u32,
                 def_idx: di as u32,
             };
             let mpath = ext.def_mod_path_str(d);
-            let bare = (complete || d.qualified.is_none()).then_some(d_name);
-            for name in bare.into_iter().chain(d.qualified.as_deref()) {
-                by_unit_mod_item
-                    .entry((unit_s, mpath, name))
-                    .and_modify(|slot| {
-                        if slot.is_some_and(|prev| prev.file_idx != dr.file_idx) {
-                            *slot = None;
-                        }
-                    })
-                    .or_insert(Some(dr));
+            // An associated item belongs to its owner. Only a free item can
+            // satisfy a path such as functions::read or a use of that path.
+            by_unit_mod_item
+                .entry((unit_s, mpath, d.qualified_str()))
+                .and_modify(|slot| {
+                    if slot.is_some_and(|prev| prev.file_idx != dr.file_idx) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(dr));
+            // A glob import can select an owner the caller never spells out.
+            // Keep module bindings complete and narrow only the secondary indices.
+            if needed_tails_opt
+                .as_ref()
+                .is_some_and(|t| d.kind != RustItemKind::Trait && !t.contains(d_name))
+            {
+                continue;
             }
             if let Some(q) = d.qualified.as_deref() {
                 by_qualified.entry(q).or_default().push(dr);
@@ -2405,7 +2591,7 @@ fn resolve_rust_links(
                 methods_by_mod.entry((unit_s, mpath, d_name)).or_default().push(dr);
                 let owner = d.qualified_str().split("::").next().unwrap();
                 methods_by_owner
-                    .entry((fi as u32, owner, d_name))
+                    .entry((fi as u32, owner))
                     .or_default()
                     .push(dr);
                 let capped = unit_methods_capped.entry((unit_s, d_name)).or_default();
@@ -2441,114 +2627,96 @@ fn resolve_rust_links(
         pkg.normal_deps.get(head).or_else(|| pkg.dev_deps.get(head))
     }
 
-    let resolve_target_in_unit = |start_pkg_dir: &str,
-                                  start_unit: &str,
-                                  raw: &str|
-     -> Option<DefRef> {
-        let mut cur_pkg_dir = start_pkg_dir.to_string();
-        let mut cur_unit = start_unit.to_string();
-        let mut cur = raw.trim().to_string();
-        for _ in 0..6 {
-            let forced_extern = cur.starts_with("::");
-            if forced_extern {
-                cur = cur.trim_start_matches("::").to_string();
-            }
-            if !cur.starts_with("crate::")
-                && cur != "crate"
-                && let Some((head, tail)) = cur.split_once("::")
-            {
-                let root_mapped = (!forced_extern)
-                    .then(|| {
-                        unit_root_extern_crates
-                            .get(&(cur_unit.as_str(), head))
-                            .copied()
-                    })
-                    .flatten();
-                if root_mapped == Some("crate") {
-                    cur = format!("crate::{tail}");
-                } else {
-                    let eff = root_mapped.unwrap_or(head);
-                    let pkg_opt = pkg_by_dir.get(cur_pkg_dir.as_str());
-                    if let Some(pkg) = pkg_opt
-                        && let Some(dep_target) = lookup_pkg_dep(pkg, eff)
-                    {
-                        match dep_target {
-                            CargoDepTarget::WorkspaceLib { pkg_dir, lib_unit } => {
-                                cur_pkg_dir = pkg_dir.clone();
-                                cur_unit = lib_unit.clone();
-                                cur = format!("crate::{tail}");
-                            }
-                            CargoDepTarget::ExternalOrAmbiguous => return None,
-                        }
-                    } else if let Some(pkg) = pkg_opt
-                        && eff == pkg.crate_ident
-                        && pkg.lib_dir.is_some()
-                    {
-                        cur_unit = format!("{}#lib", pkg.pkg_dir);
-                        cur = format!("crate::{tail}");
-                    } else if pkg_opt.is_none_or(|p| !p.has_any_dep_table)
-                        && let Some(lib_units) = crate_ident_to_lib_units.get(eff)
-                    {
-                        if lib_units.len() != 1 {
+    let resolve_target_in_unit =
+        |start_pkg_dir: &str, start_unit: &str, raw: &str| -> Option<DefRef> {
+            let mut pkg_dir = start_pkg_dir;
+            let mut unit = Cow::Borrowed(start_unit);
+            let mut path = Cow::Borrowed(raw.trim());
+            for _ in 0..6 {
+                let forced = path.starts_with("::");
+                let mut cur = path.trim_start_matches("::");
+                let local;
+                if let Some((head, tail)) = cur.split_once("::")
+                    && head != "crate"
+                {
+                    let mapped = (!forced)
+                        .then(|| unit_root_extern_crates.get(&(unit.as_ref(), head)).copied())
+                        .flatten();
+                    let name = mapped.unwrap_or(head);
+                    let pkg = pkg_by_dir.get(pkg_dir);
+                    let as_crate = if mapped == Some("crate") {
+                        true
+                    } else if let Some(dep) = pkg.and_then(|p| lookup_pkg_dep(p, name)) {
+                        let CargoDepTarget::WorkspaceLib {
+                            pkg_dir: dir,
+                            lib_unit,
+                        } = dep
+                        else {
                             return None;
-                        }
-                        cur_unit = lib_units[0].clone();
-                        cur_pkg_dir = cur_unit.strip_suffix("#lib").unwrap_or("").to_string();
-                        cur = format!("crate::{tail}");
+                        };
+                        pkg_dir = dir;
+                        unit = Cow::Borrowed(lib_unit.as_str());
+                        true
+                    } else if let Some(p) = pkg
+                        && name == p.crate_ident
+                        && p.lib_dir.is_some()
+                    {
+                        unit = Cow::Owned(format!("{}#lib", p.pkg_dir));
+                        true
+                    } else if pkg.is_none_or(|p| !p.has_any_dep_table)
+                        && let Some(libs) = crate_ident_to_lib_units.get(name)
+                    {
+                        let [lib] = libs.as_slice() else { return None };
+                        unit = Cow::Borrowed(lib);
+                        pkg_dir = lib.strip_suffix("#lib").unwrap();
+                        true
+                    } else {
+                        false
+                    };
+                    if as_crate {
+                        local = format!("crate::{tail}");
+                        cur = &local;
                     }
                 }
-            }
-            if let Some((mp, t1)) = cur.rsplit_once("::") {
-                if let Some(target) = by_unit_mod_item.get(&(cur_unit.as_str(), mp, t1)) {
+
+                let (module, name) = cur.rsplit_once("::")?;
+                let key = (unit.as_ref(), module, name);
+                if let Some(target) = by_unit_mod_item.get(&key) {
                     return *target;
                 }
-                if let Some((parent, _)) = mp.rsplit_once("::")
+                if let Some((parent, _)) = module.rsplit_once("::")
                     && let Some(Some(dr)) =
-                        by_unit_mod_item.get(&(cur_unit.as_str(), parent, &cur[parent.len() + 2..]))
+                        by_unit_mod_item.get(&(unit.as_ref(), parent, &cur[parent.len() + 2..]))
                 {
                     return Some(*dr);
                 }
-            }
-            let binding = cur
-                .rsplit_once("::")
-                .map(|(module, name)| (cur_unit.as_str(), module, name));
-            if let Some(next) = binding.and_then(|key| unit_reexports.get(&key)) {
-                cur = next.to_string();
-            } else if cur_unit == start_unit
-                && let Some(next) = binding.and_then(|key| unit_private_mod_imports.get(&key))
-            {
-                cur = next.to_string();
-            } else if let Some((unit, module, name)) = binding
-                && let Some(globs) = unit_glob_reexports.get(&(unit, module))
-                && let [glob] = globs.as_slice()
-            {
-                cur = format!("{glob}::{name}");
-            } else if cur.starts_with("crate::") {
-                let mut probe = cur.as_str();
-                let mut rewrote = false;
-                while let Some((prefix, _)) = probe.rsplit_once("::") {
-                    if prefix == "crate" {
-                        break;
-                    }
-                    if let Some((module, symbol)) = prefix.rsplit_once("::")
-                        && let Some(reexp) =
-                            unit_reexports.get(&(cur_unit.as_str(), module, symbol))
-                    {
-                        cur = format!("{reexp}::{}", &cur[prefix.len() + 2..]);
-                        rewrote = true;
-                        break;
-                    }
-                    probe = prefix;
-                }
-                if !rewrote {
+
+                if let Some(next) = unit_reexports.get(&key) {
+                    path = Cow::Borrowed(next);
+                } else if unit == start_unit
+                    && let Some(next) = unit_private_mod_imports.get(&key)
+                {
+                    path = Cow::Borrowed(next);
+                } else if let Some(globs) = unit_glob_reexports.get(&(unit.as_ref(), module))
+                    && let [glob] = globs.as_slice()
+                {
+                    path = Cow::Owned(format!("{glob}::{name}"));
+                } else if cur.starts_with("crate::") {
+                    let mut prefix = module;
+                    let next = loop {
+                        let (parent, symbol) = prefix.rsplit_once("::")?;
+                        if let Some(reexp) = unit_reexports.get(&(unit.as_ref(), parent, symbol)) {
+                            break format!("{reexp}::{}", &cur[prefix.len() + 2..]);
+                        }
+                        prefix = parent;
+                    };
+                    path = Cow::Owned(next);
+                } else {
                     break;
                 }
-            } else {
-                break;
             }
-        }
-        None
-    };
+            None
+        };
 
     let file_of = |dr: DefRef| extracted_files[dr.file_idx as usize].1;
     let definition = |dr: DefRef| &file_of(dr).defs[dr.def_idx as usize];
@@ -2689,6 +2857,9 @@ fn resolve_rust_links(
         };
         let (caller_pkg_dir, caller_unit): (&str, &str) = (&extracted.pkg_dir, &extracted.unit_id);
         let resolve = |target: &str| resolve_target_in_unit(caller_pkg_dir, caller_unit, target);
+        // Join each import to its owner's methods once. The active scope below
+        // still decides which alias is visible at each call site.
+        let mut imported_methods = HashMap::<&str, Vec<(&str, &str, DefRef)>>::new();
         let mut locals = Vec::new();
         for (imp, target) in extracted.imports.iter().zip(&targets[file_idx]) {
             if let Some(span) = imp.fn_span {
@@ -2697,8 +2868,19 @@ fn resolve_rust_links(
             if complete
                 && !imp.is_glob
                 && let Some(dr) = resolve(target)
-                && dr.file_idx as usize != file_idx
             {
+                let owner = imp.alias.as_str();
+                if let Some(methods) = methods_by_owner.get(&(dr.file_idx, owner)) {
+                    for &method in methods {
+                        imported_methods
+                            .entry(&definition(method).name)
+                            .or_default()
+                            .push((owner, target, method));
+                    }
+                }
+                if dr.file_idx as usize == file_idx {
+                    continue;
+                }
                 let kind = if imp.is_pub {
                     EdgeKind::ReExports
                 } else {
@@ -2778,6 +2960,17 @@ fn resolve_rust_links(
                 dr.file_idx as usize == file_idx && definition(dr).qualified_str() == caller_fn
             };
             let mut emit = |target, source, detail| {
+                // Check visibility after ranking. Dropping an inaccessible
+                // method does not prove which type an untyped receiver has.
+                let def = definition(target);
+                let file = file_of(target);
+                if def.qualified.is_some()
+                    && !def.is_pub
+                    && (file.unit_id.as_ref() != caller_unit
+                        || !in_module(call_mod, file.def_mod_path_str(def)))
+                {
+                    return;
+                }
                 if !recursive(target) {
                     link(
                         caller_fn,
@@ -2882,8 +3075,9 @@ fn resolve_rust_links(
                     }
                 }
 
-                if !complete {
-                    // An untyped receiver cannot be resolved by uniqueness in a subset.
+                // 局部图不能证明方法唯一。显式泛型调用也不能仅靠名称推断，
+                // 例如字符串的 parse::<usize>() 可能与项目内的 parse 重名。
+                if !complete || call.explicit_types {
                     continue;
                 }
                 let mut scoped = Vec::new();
@@ -2893,12 +3087,11 @@ fn resolve_rust_links(
                 if let Some(list) = methods_by_mod.get(&(caller_unit, call_mod, callee)) {
                     scoped.extend(list.iter().copied().filter(|&dr| !recursive(dr)));
                 }
-                for (owner, path) in alias_map {
-                    if let Some(target) = resolve(path)
-                        && let Some(list) = methods_by_owner.get(&(target.file_idx, owner, callee))
-                    {
-                        scoped.extend(list.iter().copied().filter(|&dr| !recursive(dr)));
-                    }
+                if let Some(methods) = imported_methods.get(callee) {
+                    scoped.extend(methods.iter().filter_map(|&(owner, target, dr)| {
+                        (alias_map.get(owner).copied() == Some(target) && !recursive(dr))
+                            .then_some(dr)
+                    }));
                 }
                 if !glob_mods.is_empty() {
                     let candidates = ids
@@ -3128,55 +3321,66 @@ fn try_index_rust_worktree_delta_inner(
     new_tree_stamp: &str,
     tracker: &RustWorkspaceTracker,
 ) -> Result<Option<SemanticDeltaUpdate>> {
-    let prepared = prepare_rust_workspace(root)?;
-    if prepared.config_hash != expected_cfg || prepared.tree_stamp != new_tree_stamp {
-        return Ok(None);
-    }
+    let canon_root = semantic_root(root)?;
     let matches_prev = |st: &RustWorkspacePrevState| {
-        st.root == prepared.root
+        st.root == canon_root
             && st.worktree_id == worktree_id
             && st.config_hash == expected_cfg
             && st.tree_stamp == prev_tree_stamp
     };
+    let Some(prev_state) = tracker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|st| matches_prev(st))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let prepared = prepare_rust_workspace(canon_root.clone(), Some((&prev_state, new_tree_stamp)))?;
+    if prepared.config_hash != expected_cfg
+        || prepared.tree_stamp != new_tree_stamp
+        || prev_state.preparation_key != prepared.pkg_layout_key
     {
-        let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(prev) = guard.iter().find(|st| matches_prev(st)) else {
-            return Ok(None);
-        };
-        if prev.preparation_key != prepared.pkg_layout_key {
-            return Ok(None);
-        }
-        let changed_count = prepared
-            .hashes
-            .iter()
-            .filter(|(rel, hash)| prev.files.get(*rel).is_none_or(|f| f.blake3_hash != **hash))
-            .count();
-        if changed_count > MAX_INCREMENTAL_DIRTY_FILES {
-            return Ok(None);
-        }
+        return Ok(None);
+    }
+    let changed_count = prepared
+        .hashes
+        .iter()
+        .filter(|(rel, hash)| {
+            prev_state
+                .files
+                .get(*rel)
+                .is_none_or(|f| f.blake3_hash != **hash)
+        })
+        .take(MAX_INCREMENTAL_DIRTY_FILES + 1)
+        .count();
+    if changed_count > MAX_INCREMENTAL_DIRTY_FILES {
+        return Ok(None);
     }
     let extracted_files = prepared.extract_files()?;
-
     let (dirty_indices, removed_files) = {
-        let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(prev_state) = guard.iter().find(|st| matches_prev(st)) else {
-            return Ok(None);
-        };
-        let (mut removed, mut affected_hashes, mut def_changed_files) =
-            (Vec::new(), Vec::new(), HashSet::new());
+        let (mut removed, mut affected_hashes, mut first_changed) =
+            (Vec::new(), Vec::new(), HashMap::new());
         let empty_fp = std::collections::hash_map::DefaultHasher::new().finish();
+        let mut priv_import_scopes = Vec::new();
 
         for (old_rel, old_meta) in &prev_state.files {
             if !prepared.hashes.contains_key(old_rel) {
                 if old_meta.reexport_fingerprint != empty_fp {
                     return Ok(None);
                 }
+                if old_meta.priv_mod_import_fingerprint != empty_fp {
+                    // The checked Cargo layout still identifies the removed module.
+                    let (_, unit, module) = prepared.packages.classify(old_rel);
+                    priv_import_scopes.push((unit, module));
+                }
                 removed.push(old_rel.clone());
-                def_changed_files.insert(old_rel.clone());
-                affected_hashes.extend(old_meta.def_sym_shapes.iter().map(|&(h, _)| h));
+                first_changed.insert(old_rel.as_str(), 0);
+                affected_hashes.extend(old_meta.definitions.iter().map(|d| d.key.0));
             }
         }
-        let (mut changed_or_added, mut priv_import_scopes) = (Vec::new(), Vec::new());
+        let mut changed_or_added = Vec::new();
         for (fi, (rel, ext)) in extracted_files.iter().enumerate() {
             match prev_state.files.get(rel) {
                 None => {
@@ -3190,9 +3394,7 @@ fn try_index_rust_worktree_delta_inner(
                         ));
                     }
                     changed_or_added.push(fi);
-                    def_changed_files.insert(rel.clone());
-                    affected_hashes
-                        .extend(ext.links.compute_def_sym_shapes().iter().map(|&(h, _)| h));
+                    affected_hashes.extend(ext.links.defs.iter().map(|d| hash_ident_u64(&d.name)));
                 }
                 Some(old_meta) => {
                     if old_meta.blake3_hash != ext.blake3_hash
@@ -3209,13 +3411,12 @@ fn try_index_rust_worktree_delta_inner(
                             ));
                         }
                         changed_or_added.push(fi);
-                        if old_meta.defs_fingerprint != ext.defs_fingerprint {
-                            def_changed_files.insert(rel.clone());
-                            add_symmetric_diff_def_shapes_to_hashes(
-                                &mut affected_hashes,
-                                &old_meta.def_sym_shapes,
-                                &ext.links.compute_def_sym_shapes(),
-                            );
+                        if let Some(line) = first_affected_line(
+                            &old_meta.definitions,
+                            &ext.links.definition_stamps(),
+                            &mut affected_hashes,
+                        ) {
+                            first_changed.insert(rel.as_str(), line);
                         }
                     }
                 }
@@ -3223,6 +3424,48 @@ fn try_index_rust_worktree_delta_inner(
         }
         if removed.len() + changed_or_added.len() > MAX_INCREMENTAL_DIRTY_FILES {
             return Ok(None);
+        }
+        let imports_changed = |file: &RustFileLinks| {
+            priv_import_scopes.iter().any(|(unit, module)| {
+                file.unit_id.as_ref() == unit && in_module(&file.mod_path, module)
+            })
+        };
+        // A caller can use only an alias or the method name. Follow both
+        // kinds of indirection before consulting the per-file reference sets.
+        if !affected_hashes.is_empty() || !priv_import_scopes.is_empty() {
+            let mut dependents = HashMap::<u64, Vec<u64>>::new();
+            for (_, file) in &extracted_files {
+                for import in &file.links.imports {
+                    if import.is_glob || import.fn_span.is_some() {
+                        continue;
+                    }
+                    let name = symbol_tail_name(&import.target_path);
+                    if name != import.alias {
+                        dependents
+                            .entry(hash_ident_u64(name))
+                            .or_default()
+                            .push(hash_ident_u64(&import.alias));
+                    }
+                }
+                for (_, _, tr, _, methods) in &file.links.trait_impls {
+                    let names = methods.iter().map(|(name, _)| hash_ident_u64(name));
+                    if imports_changed(&file.links) {
+                        affected_hashes.extend(names);
+                    } else {
+                        dependents
+                            .entry(hash_ident_u64(symbol_tail_name(tr)))
+                            .or_default()
+                            .extend(names);
+                    }
+                }
+            }
+            let mut i = 0;
+            while i < affected_hashes.len() {
+                if let Some(next) = dependents.remove(&affected_hashes[i]) {
+                    affected_hashes.extend(next);
+                }
+                i += 1;
+            }
         }
         affected_hashes.sort_unstable();
         affected_hashes.dedup();
@@ -3232,20 +3475,11 @@ fn try_index_rust_worktree_delta_inner(
 
         let has_bloom = !affected_hashes.is_empty();
         let mut dirty_set: HashSet<usize> = changed_or_added.into_iter().collect();
-        if has_bloom || !def_changed_files.is_empty() || !priv_import_scopes.is_empty() {
+        if has_bloom || !first_changed.is_empty() || !priv_import_scopes.is_empty() {
             for (fi, (rel, ext)) in extracted_files.iter().enumerate() {
                 if dirty_set.contains(&fi) {
                     continue;
                 }
-                let priv_hit = priv_import_scopes.iter().any(|(u, mp)| {
-                    ext.links.unit_id.as_ref() == u.as_str()
-                        && (ext.links.mod_path.as_ref() == mp.as_str()
-                            || ext
-                                .links
-                                .mod_path
-                                .strip_prefix(mp.as_str())
-                                .is_some_and(|r| r.starts_with("::")))
-                });
                 let dep_hit = prev_state.files.get(rel).map_or_else(
                     || {
                         has_bloom
@@ -3254,18 +3488,19 @@ fn try_index_rust_worktree_delta_inner(
                                 .any(|h| ext.ref_bloom.contains_hash(*h))
                     },
                     |old| {
-                        (!def_changed_files.is_empty()
-                            && old
-                                .outgoing_to_files
-                                .iter()
-                                .any(|tf| def_changed_files.contains(tf.as_ref())))
+                        (!first_changed.is_empty()
+                            && old.last_target_lines.iter().any(|(path, last)| {
+                                first_changed
+                                    .get(path.as_ref())
+                                    .is_some_and(|first| last >= first)
+                            }))
                             || (has_bloom
                                 && affected_hashes
                                     .iter()
                                     .any(|h| old.ref_bloom.contains_hash(*h)))
                     },
                 );
-                if priv_hit || dep_hit {
+                if imports_changed(&ext.links) || dep_hit {
                     dirty_set.insert(fi);
                 }
             }
@@ -3295,9 +3530,11 @@ fn try_index_rust_worktree_delta_inner(
         new_meta_updates.push((rel.clone(), build_prev_file_link_meta(ext, &f_edges)));
         delta_edges.extend(f_edges);
     }
+    drop(prev_state);
     {
         let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev_state) = guard.iter_mut().find(|st| matches_prev(st)) {
+        if let Some(state) = guard.iter_mut().find(|st| matches_prev(st)) {
+            let prev_state = Arc::make_mut(state);
             for rf in &removed_files {
                 prev_state.files.remove(rf);
             }
@@ -3305,6 +3542,7 @@ fn try_index_rust_worktree_delta_inner(
                 prev_state.files.insert(rel, meta);
             }
             prev_state.tree_stamp = new_tree_stamp.to_string();
+            prev_state.watch_seq = prepared.watch_seq;
         }
     }
     Ok(Some(SemanticDeltaUpdate {
@@ -3328,21 +3566,12 @@ pub fn rust_full_index_run_count() -> u64 {
     RUST_FULL_INDEX_RUNS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub fn index_rust_worktree_with_ra_bin(
-    root: &Path,
-    worktree_id: &str,
-    _ra_bin_override: Option<&str>,
-) -> Result<SemanticIndexSnapshot> {
-    RUST_FULL_INDEX_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    run_on_semantic_pool(|| index_rust_worktree_inner(root, worktree_id, rust_workspace_tracker()))
-}
-
 fn index_rust_worktree_inner(
     root: &Path,
     worktree_id: &str,
     tracker: &RustWorkspaceTracker,
 ) -> Result<SemanticIndexSnapshot> {
-    let prepared = prepare_rust_workspace(root)?;
+    let prepared = prepare_rust_workspace(semantic_root(root)?, None)?;
     let extracted_files = prepared.extract_files()?;
     let PreparedRustWorkspace {
         root: canon_root,
@@ -3351,6 +3580,7 @@ fn index_rust_worktree_inner(
         tree_stamp,
         packages,
         pkg_layout_key,
+        watch_seq,
         ..
     } = prepared;
     let exports: Vec<ExportedSymbolSig> = extracted_files
@@ -3358,7 +3588,9 @@ fn index_rust_worktree_inner(
         .flat_map(|(_, ext)| ext.exports.iter().cloned())
         .collect();
 
-    let exact_seed_edges = scip.into_edges(&canon_root).unwrap_or_default();
+    // A missing SCIP overlay is a valid syntax-only indexing mode. Once an
+    // overlay was loaded, extraction errors propagate instead of becoming empty edges.
+    let exact_seed_edges = scip.into_edges(&canon_root)?.unwrap_or_default();
     let exact_covered_from_files: HashSet<String> = exact_seed_edges
         .iter()
         .map(|e| e.from_file.clone())
@@ -3379,14 +3611,15 @@ fn index_rust_worktree_inner(
         while guard.len() >= 8 {
             guard.remove(0);
         }
-        guard.push(RustWorkspacePrevState {
+        guard.push(Arc::new(RustWorkspacePrevState {
             root: canon_root,
             worktree_id: worktree_id.to_string(),
             config_hash: config_hash.clone(),
             tree_stamp: tree_stamp.clone(),
             preparation_key: pkg_layout_key,
             files: tracker_files,
-        });
+            watch_seq,
+        }));
     } else {
         tracker
             .lock()
@@ -3417,6 +3650,7 @@ fn index_rust_worktree_inner(
     }
 
     Ok(SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: worktree_id.to_string(),
         lang: "rust".to_string(),
         config_hash,
@@ -3459,7 +3693,7 @@ mod tests {
             root.join("two").display()
         );
         fs::write(root.join("client/Cargo.toml"), manifest).unwrap();
-        let prepared = prepare_rust_workspace(root).unwrap();
+        let prepared = prepare_rust_workspace(semantic_root(root).unwrap(), None).unwrap();
         let cargo = &prepared.packages;
         assert_eq!(
             cargo.classify("client/custom/main.rs").1,
@@ -3517,6 +3751,76 @@ fn real(s: Box<Snapshot>) { Snapshot::collect(); s.len(); s.consume(); }
                 "{name}: {calls:?}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_type_arguments_preserve_method_receivers_and_associated_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='demo'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            r#"pub struct Parser<T>(T);
+impl<T> Parser<T> {
+    pub fn from_value(v: T) -> Self { Self(v) }
+    pub fn read<U: Default>(&self) -> U { U::default() }
+}
+pub struct Other;
+impl Other { pub fn read<U: Default>(&self) -> U { U::default() } }
+fn parse() {
+    let parser = Parser::<u8>::from_value(1);
+    let value = parser.read::<Vec<u8>>();
+    assert_eq!(parser.read::<u16>(), 0);
+    let _ = value;
+    let _ = "10".parse::<usize>();
+    let _: Vec<_> = (0..5).collect::<Vec<_>>();
+}
+impl Other {
+    pub fn parse<T>(&self, _: T) {}
+    pub fn collect(&self) {}
+}"#,
+        );
+        let graph = index_rust_worktree(root, "demo").unwrap();
+        let mut calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.from_symbol == "parse" && e.kind == EdgeKind::Calls)
+            .map(|e| (e.from_line, e.to_symbol.as_str()))
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            [
+                (9, "Parser::from_value"),
+                (10, "Parser::read"),
+                (11, "Parser::read")
+            ]
+        );
+    }
+
+    #[test]
+    fn generic_read_does_not_transfer_the_parser_type_to_the_result() {
+        let source = r#"struct Parser;
+#[derive(Default)] struct Other;
+impl Parser {
+    fn read<T: Default>(&self) -> T { T::default() }
+    fn finish(&self) {}
+}
+impl Other { fn finish(&self) {} }
+fn parse(parser: Parser) {
+    let value = parser.read::<Other>();
+    value.finish();
+}"#;
+        let ast = RustFileAst::parse("src/lib.rs", "crate", source, ResolutionScope::Worktree);
+        let finish = ast
+            .calls
+            .iter()
+            .find(|call| call.callee == "finish")
+            .unwrap();
+        assert_ne!(finish.receiver_type.as_deref(), Some("Parser"));
     }
 
     #[test]
@@ -3669,6 +3973,556 @@ fn real(s: Box<Snapshot>) { Snapshot::collect(); s.len(); s.consume(); }
     }
 
     #[test]
+    fn changing_a_static_function_to_a_method_invalidates_other_callers() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='scope'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            "mod a; mod b; mod job; fn select() -> a::A { a::A }",
+        );
+        write_file(
+            root.join("src/a.rs"),
+            "pub struct A; impl A { pub fn submit(&self) {} }",
+        );
+        write_file(
+            root.join("src/job.rs"),
+            "fn run() { crate::select().submit(); }",
+        );
+        let other = root.join("src/b.rs");
+        fs::write(&other, "pub struct B; impl B { pub fn submit() {} }").unwrap();
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "scope", &tracker).unwrap();
+        let calls = |edges: &[SemanticEdge]| {
+            edges
+                .iter()
+                .filter(|e| e.from_file == "src/job.rs" && e.to_symbol.ends_with("::submit"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let first = calls(&before.edges);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].to_file, "src/a.rs");
+        fs::write(&other, "pub struct B; impl B { pub fn submit(&self) {} }").unwrap();
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "scope",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        let full = index_rust_worktree_inner(root, "scope", &tracker).unwrap();
+        let expected = calls(&full.edges);
+        assert_eq!(expected.len(), 2, "{expected:?}");
+        assert!(
+            expected
+                .iter()
+                .all(|e| e.source == EdgeSource::DynamicCandidate)
+        );
+        assert!(
+            delta.dirty_files.iter().any(|name| name == "src/job.rs"),
+            "{delta:?}"
+        );
+        assert_eq!(calls(&delta.edges), expected);
+    }
+
+    #[test]
+    fn only_the_unchanged_payload_keeps_the_match_input_type() {
+        for (arm, expected) in [
+            ("Ok(x) => Some(x)", true),
+            ("Ok(x) => { ready(); x }", true),
+            ("Some(x) => { let x = Other; Some(x) }", false),
+            ("Ok(x) => Some(convert(x))", false),
+            ("Err(x) => Some(x)", false),
+            ("Ok(x) => Some(y)", false),
+        ] {
+            let code = format!("fn run() {{ match load() {{ {arm}, _ => None }} }}");
+            let tree = parse_tree(GrammarId::Rust, &code).unwrap();
+            let body = tree
+                .root_node()
+                .named_child(0)
+                .unwrap()
+                .child_by_field_name("body")
+                .unwrap();
+            let mut expr = body.named_child(0).unwrap();
+            if expr.kind() == "expression_statement" {
+                expr = expr.named_child(0).unwrap();
+            }
+            assert_eq!(expr.kind(), "match_expression");
+            assert_eq!(forwarded_payload(expr, &code).is_some(), expected, "{arm}");
+        }
+    }
+
+    #[test]
+    fn result_wrappers_keep_the_receiver_from_the_current_block() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='receivers'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            r#"mod app; mod db;
+use app::Engine;
+fn run() -> anyhow::Result<()> {
+    use anyhow::Context;
+    { let handle = Engine::open().with_context(|| "cannot open")?; handle.shutdown(); }
+    let handle = match db::Store::open() {
+        Ok(value) => { ready(); Some(value) }
+        Err(_) => None,
+    };
+    if let Some(handle) = handle { handle.shutdown(); }
+    Ok(())
+}
+fn ready() {}"#,
+        );
+        for (file, ty) in [("app", "Engine"), ("db", "Store")] {
+            write_file(
+                root.join(format!("src/{file}.rs")),
+                &format!(
+                    "pub struct {ty}; impl {ty} {{ pub fn open() -> std::io::Result<Self> {{ Ok(Self) }} pub fn shutdown(&self) {{}} }}"
+                ),
+            );
+        }
+        let graph = index_rust_worktree(root, "scope").unwrap();
+        let calls: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|e| e.from_symbol == "run" && e.to_symbol.ends_with("::shutdown"))
+            .map(|e| (e.from_line, e.to_symbol.as_str(), e.source))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (5, "Engine::shutdown", EdgeSource::SyntaxInferred),
+                (10, "Store::shutdown", EdgeSource::SyntaxInferred)
+            ]
+        );
+    }
+
+    #[test]
+    fn local_callbacks_shadow_functions_only_within_their_scope() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='callbacks'\nversion='0.1.0'\n",
+        );
+        let client = root.join("src/lib.rs");
+        let body = "mod factory;
+use factory::{open, read};
+fn run() {
+    open();
+    {
+        let open = || ();
+        open();
+    }
+    open();
+    let callback = |read: fn()| read();
+    callback(read);
+    read();
+}
+fn pass(open: impl Fn()) { open(); }
+fn nested() {
+    let _job = || { let read = || (); read(); };
+    read();
+}
+";
+        write_file(
+            root.join("src/factory.rs"),
+            "pub fn open() {} pub fn read() {}",
+        );
+        write_file(client.clone(), body);
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "scope", &tracker).unwrap();
+        let relevant = |edges: &[SemanticEdge]| {
+            edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && e.to_file == "src/factory.rs")
+                .map(|e| (e.from_line, e.to_symbol.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            relevant(&before.edges),
+            [
+                (4, "open".into()),
+                (9, "open".into()),
+                (12, "read".into()),
+                (17, "read".into())
+            ]
+        );
+        fs::write(
+            &client,
+            body.replace("    open();\n    {", "    read();\n    {"),
+        )
+        .unwrap();
+        let (cfg, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "scope",
+            &cfg,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        let full =
+            index_rust_worktree_inner(root, "fresh", &RustWorkspaceTracker::default()).unwrap();
+        assert_eq!(relevant(&delta.edges), relevant(&full.edges));
+        assert_eq!(relevant(&delta.edges)[0], (4, "read".into()));
+    }
+
+    #[test]
+    fn module_functions_and_associated_methods_have_distinct_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='paths'\nversion='0.1.0'\n",
+        );
+        let client = root.join("src/lib.rs");
+        let body = "mod functions;\nuse functions::read as fetch;\nfn job() { functions::read(); fetch(); functions::Span::read(); }";
+        write_file(client.clone(), body);
+        write_file(
+            root.join("src/functions.rs"),
+            "pub struct Span;\nimpl Span { pub fn read() {} }\npub fn read() {}",
+        );
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "paths", &tracker).unwrap();
+        let calls = |edges: &[SemanticEdge]| {
+            edges
+                .iter()
+                .filter(|e| e.from_symbol == "job" && e.kind == EdgeKind::Calls)
+                .map(|e| (e.to_symbol.clone(), e.to_line))
+                .collect::<Vec<_>>()
+        };
+        // Same line, same caller and same target share one edge.
+        assert_eq!(
+            calls(&before.edges),
+            [("read".to_owned(), 3), ("Span::read".to_owned(), 2)]
+        );
+        fs::write(&client, body.replace(" fetch();", "\n fetch();")).unwrap();
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "paths",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        let full =
+            index_rust_worktree_inner(root, "full", &RustWorkspaceTracker::default()).unwrap();
+        assert_eq!(
+            calls(&full.edges),
+            [
+                ("read".to_owned(), 3),
+                ("read".to_owned(), 3),
+                ("Span::read".to_owned(), 2)
+            ]
+        );
+        assert_eq!(calls(&delta.edges), calls(&full.edges));
+    }
+
+    #[test]
+    fn private_methods_are_not_candidates_outside_their_module_tree() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='privacy'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            "mod tools; mod service;\nfn outer(xs: &str) { xs.split(' ').next(); }\nmod fixture { struct Rng; impl Rng { fn next(&self) {} } }",
+        );
+        write_file(
+            root.join("src/tools.rs"),
+            "pub struct Counter; impl Counter { fn inspect_value(&self) {} }\nmod child;",
+        );
+        write_file(
+            root.join("src/tools/child.rs"),
+            "use super::Counter; fn child(c: &Counter) { c.inspect_value(); }",
+        );
+        write_file(
+            root.join("src/service.rs"),
+            "fn sibling(xs: &str) { xs.split(' ').next(); }",
+        );
+        let graph = index_rust_worktree(root, "privacy").unwrap();
+        let refs = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.to_symbol.ends_with("::next"))
+            .collect::<Vec<_>>();
+        assert!(refs.is_empty(), "{refs:?}");
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from_symbol == "child" && e.to_symbol == "Counter::inspect_value"),
+            "{:?}",
+            graph.edges
+        );
+    }
+
+    #[test]
+    fn dropping_a_private_candidate_does_not_confirm_an_unrelated_public_method() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='choices'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            "mod hidden; mod other; fn count(xs: &[u8]) -> usize { xs.len() }",
+        );
+        write_file(
+            root.join("src/hidden.rs"),
+            "struct Internal; impl Internal { fn len(&self) -> usize { 0 } }",
+        );
+        write_file(
+            root.join("src/other.rs"),
+            "pub struct Other; impl Other { pub fn len(&self) -> usize { 0 } }",
+        );
+        let graph = index_rust_worktree(root, "choices").unwrap();
+        let candidates = graph
+            .edges
+            .iter()
+            .filter(|e| e.from_symbol == "count" && e.to_symbol.ends_with("::len"))
+            .map(|e| (e.to_symbol.as_str(), e.source))
+            .collect::<Vec<_>>();
+        assert_eq!(candidates, [("Other::len", EdgeSource::DynamicCandidate)]);
+    }
+
+    #[test]
+    fn changing_implemented_trait_or_its_import_relinks_typed_callers() {
+        for alias in [false, true] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            write_file(
+                root.join("Cargo.toml"),
+                "[package]\nname='binding'\nversion='0.1.0'\n",
+            );
+            let api = "pub trait A { fn submit(&self); }\npub trait B { fn submit(&self); }";
+            let (modules, imports, provider) = if alias {
+                write_file(root.join("src/api.rs"), api);
+                (
+                    "mod api; mod provider;",
+                    "use crate::api::{A, B}; use crate::provider::Worker;",
+                    "provider",
+                )
+            } else {
+                ("mod api;", "use crate::api::{A, B, Worker};", "api")
+            };
+            write_file(root.join("src/lib.rs"), &format!("{modules} mod job;"));
+            write_file(
+                root.join("src/job.rs"),
+                &format!("{imports}\nfn run(w: &Worker) {{ w.submit(); }}"),
+            );
+            let body = |name| {
+                let header = if alias {
+                    format!("use crate::api::{name} as Active;")
+                } else {
+                    api.into()
+                };
+                let implementation = if alias { "Active" } else { name };
+                format!(
+                    "{header}\npub struct Worker;\nimpl {implementation} for Worker {{ fn submit(&self) {{}} }}\n"
+                )
+            };
+            let file = root.join(format!("src/{provider}.rs"));
+            fs::write(&file, body("A")).unwrap();
+            let tracker = RustWorkspaceTracker::default();
+            let before = index_rust_worktree_inner(root, "binding", &tracker).unwrap();
+            let targets = |edges: &[SemanticEdge]| {
+                edges
+                    .iter()
+                    .filter(|e| e.from_file == "src/job.rs" && e.from_symbol == "run")
+                    .map(|e| e.to_symbol.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(targets(&before.edges), ["Worker::submit", "A::submit"]);
+            fs::write(&file, body("B")).unwrap();
+            let (config, tree) = compute_rust_stamps(root);
+            let delta = try_index_rust_worktree_delta_inner(
+                root,
+                "binding",
+                &config,
+                &before.tree_stamp,
+                &tree,
+                &tracker,
+            )
+            .unwrap()
+            .unwrap();
+            let full =
+                index_rust_worktree_inner(root, "full", &RustWorkspaceTracker::default()).unwrap();
+            assert_eq!(targets(&full.edges), ["Worker::submit", "B::submit"]);
+            assert_eq!(
+                targets(&delta.edges),
+                targets(&full.edges),
+                "alias={alias} {:?}",
+                delta.dirty_files
+            );
+        }
+    }
+
+    #[test]
+    fn line_only_changes_relink_callers_after_the_first_moved_definition() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='shift'\nversion='0.1.0'\n",
+        );
+        write_file(root.join("src/lib.rs"), "mod api; mod early; mod both;\n");
+        let path = root.join("src/api.rs");
+        write_file(path.clone(), "pub fn a() {}\npub fn b() {}\n");
+        write_file(root.join("src/early.rs"), "fn run() { crate::api::a(); }\n");
+        write_file(
+            root.join("src/both.rs"),
+            "fn run() { crate::api::a(); crate::api::b(); }\n",
+        );
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "shift", &tracker).unwrap();
+        fs::write(&path, "pub fn a() {}\n\npub fn b() {}\n").unwrap();
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "shift",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(delta.dirty_files, ["src/api.rs", "src/both.rs"]);
+        let full =
+            index_rust_worktree_inner(root, "shift", &RustWorkspaceTracker::default()).unwrap();
+        let mut merged = delta.edges;
+        merged.extend(
+            before
+                .edges
+                .into_iter()
+                .filter(|e| e.from_file == "src/early.rs"),
+        );
+        assert_eq!(merged, full.edges);
+        assert!(merged.iter().any(|e| e.to_symbol == "b" && e.to_line == 3));
+    }
+
+    #[test]
+    fn restored_definition_relinks_callers_of_chained_reexports() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='alias'\nversion='0.1.0'\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            "mod api; mod job; pub use api::exposed as entry;\n",
+        );
+        write_file(root.join("src/job.rs"), "fn run() { crate::entry(); }\n");
+        let api = root.join("src/api.rs");
+        let text = "pub fn original() {}\npub use original as exposed;\n";
+        fs::write(&api, text.replace("fn original", "fn renamed")).unwrap();
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "alias", &tracker).unwrap();
+        assert!(
+            before
+                .edges
+                .iter()
+                .all(|edge| edge.from_file != "src/job.rs")
+        );
+        fs::write(&api, text).unwrap();
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "alias",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        let full =
+            index_rust_worktree_inner(root, "alias", &RustWorkspaceTracker::default()).unwrap();
+        assert!(
+            full.edges.iter().any(|edge| edge.from_file == "src/job.rs"
+                && edge.to_file == "src/api.rs"
+                && edge.to_symbol == "original"),
+            "{:?}",
+            full.edges
+        );
+        assert_eq!(delta.edges, full.edges);
+    }
+
+    #[test]
+    fn changing_a_glob_caller_preserves_method_owner_and_function_scope() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='scope'\nversion='0.1.0'\n",
+        );
+        write_file(root.join("src/lib.rs"), "mod a; mod b; mod job;\n");
+        for ty in ["A", "B"] {
+            write_file(
+                root.join(format!("src/{}.rs", ty.to_lowercase())),
+                &format!(
+                    "pub struct {ty}; impl {ty} {{ pub fn submit(&self) {{}} }} pub fn make() -> {ty} {{ {ty} }}\n"
+                ),
+            );
+        }
+        let job = root.join("src/job.rs");
+        let calls = "fn first() { use crate::a::*; make().submit(); make().submit(); }\nfn second() { use crate::b::*; make().submit(); }\n";
+        fs::write(&job, calls).unwrap();
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "scope", &tracker).unwrap();
+        fs::write(&job, format!("\n{calls}")).unwrap();
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "scope",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        let full =
+            index_rust_worktree_inner(root, "scope", &RustWorkspaceTracker::default()).unwrap();
+        let methods: Vec<_> = full
+            .edges
+            .iter()
+            .filter(|e| e.from_file == "src/job.rs" && e.to_symbol.ends_with("::submit"))
+            .map(|e| (e.from_line, e.to_symbol.as_str(), e.source))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                (2, "A::submit", EdgeSource::SyntaxInferred),
+                (3, "B::submit", EdgeSource::SyntaxInferred),
+            ]
+        );
+        assert_eq!(delta.edges, full.edges);
+    }
+
+    #[test]
     fn calls_reuse_imports_only_within_the_same_function_scope_and_module() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -3718,6 +4572,58 @@ fn after() { choose(); }
                 (15, "src/a.rs"),
             ]
         );
+    }
+
+    #[test]
+    fn removing_parent_import_invalidates_unchanged_child_calls() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='scope'\nversion='0.1.0'\n",
+        );
+        write_file(root.join("src/lib.rs"), "mod api; mod parent;\n");
+        write_file(root.join("src/api.rs"), "pub fn pick() {}\n");
+        let parent = root.join("src/parent/mod.rs");
+        write_file(
+            parent.clone(),
+            "use crate::api::pick as choose; mod child;\n",
+        );
+        let child = "src/parent/child.rs";
+        write_file(
+            root.join(child),
+            "fn run() { super::choose(); }\nfn direct() { super::super::api::pick(); }\n",
+        );
+        let tracker = RustWorkspaceTracker::default();
+        let before = index_rust_worktree_inner(root, "scope", &tracker).unwrap();
+        let callers = |edges: &[SemanticEdge]| {
+            edges
+                .iter()
+                .filter(|e| {
+                    e.from_file == child && e.kind == EdgeKind::Calls && e.to_symbol == "pick"
+                })
+                .map(|e| e.from_symbol.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(callers(&before.edges), ["run", "direct"]);
+
+        fs::remove_file(parent).unwrap();
+        crate::invalidate_walk_cache_for_root(root);
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "scope",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .unwrap();
+        let full = index_rust_worktree_inner(root, "scope", &tracker).unwrap();
+        assert_eq!(callers(&full.edges), ["direct"]);
+        assert!(delta.dirty_files.iter().any(|path| path == child));
+        assert_eq!(delta.edges, full.edges);
     }
 
     #[test]
@@ -3958,6 +4864,25 @@ mod scip_freshness_tests {
     use crate::test_project::write_file;
 
     #[test]
+    fn malformed_scip_is_reported_instead_of_returning_empty_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"broken_scip\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(root.join("src/lib.rs"), "pub fn available() {}\n");
+        fs::write(root.join("index.scip"), [0x12, 0x03, 0x0a]).unwrap();
+
+        let error = index_rust_worktree(root, "broken-scip").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("stage=scip_overlay") && message.contains("invalid SCIP index"),
+            "unexpected SCIP failure: {message}"
+        );
+    }
+
+    #[test]
     fn stale_rust_file_falls_back_to_syntax_inference() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -4025,7 +4950,7 @@ mod scip_freshness_tests {
             1,
         );
         let caller = || {
-            let workspace = prepare_rust_workspace(root).unwrap();
+            let workspace = prepare_rust_workspace(semantic_root(root).unwrap(), None).unwrap();
             let (_, parsed) = workspace
                 .extract_files()
                 .unwrap()
@@ -4046,6 +4971,7 @@ mod scip_freshness_tests {
         set_mtime(&cart, std::time::SystemTime::now());
         let tracker = Mutex::new(Vec::new());
         let base = index_rust_worktree_inner(root, "cart", &tracker).unwrap();
+        let extra_before = RUST_FILE_CACHE.cached(root, "src/extra.rs");
         fs::write(&api, "\n\n\npub fn charge() {}\n").unwrap();
         let (config, tree) = compute_rust_stamps(root);
         let delta = try_index_rust_worktree_delta_inner(
@@ -4058,6 +4984,8 @@ mod scip_freshness_tests {
         )
         .unwrap()
         .expect("syntax-only edit should remain incremental");
+        let extra_after = RUST_FILE_CACHE.cached(root, "src/extra.rs");
+        assert!(Arc::ptr_eq(&extra_before, &extra_after));
         assert!(
             delta
                 .edges
@@ -4067,6 +4995,86 @@ mod scip_freshness_tests {
         assert!(!delta.dirty_files.iter().any(|p| p == "src/extra.rs"));
     }
 
+    #[test]
+    fn removing_the_last_call_still_replaces_the_file_and_its_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\n",
+        );
+        let file = root.join("src/lib.rs");
+        let linked = "pub fn entry() -> u8 { helper() }\nfn helper() -> u8 { 1 }\n";
+        write_file(file.clone(), linked);
+        let tracker = RustWorkspaceTracker::default();
+        let initial = index_rust_worktree_inner(root, "leaf", &tracker).unwrap();
+        assert_eq!(initial.edges.len(), 1);
+        let mut previous = initial.tree_stamp;
+        for body in ["pub fn entry() -> u16 { 1 }\n", linked] {
+            fs::write(&file, body).unwrap();
+            let (config, tree) = compute_rust_stamps(root);
+            let delta = try_index_rust_worktree_delta_inner(
+                root, "leaf", &config, &previous, &tree, &tracker,
+            )
+            .unwrap()
+            .unwrap();
+            let full =
+                index_rust_worktree_inner(root, "full", &RustWorkspaceTracker::default()).unwrap();
+            assert_eq!(delta.dirty_files, ["src/lib.rs"]);
+            assert_eq!(delta.edges, full.edges);
+            assert_eq!(delta.exports, full.exports);
+            assert!(!delta.exports.is_empty());
+            previous = tree;
+        }
+    }
+
+    #[test]
+    fn delta_reuses_unchanged_extracts_and_tracks_rust_file_add_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='delta_files'\nversion='0.1.0'\n",
+        );
+        write_file(root.join("src/lib.rs"), "mod keep;\nmod gone;\n");
+        write_file(root.join("src/keep.rs"), "pub fn kept() {}\n");
+        write_file(root.join("src/gone.rs"), "pub fn gone() {}\n");
+        let tracker = Mutex::new(Vec::new());
+        let before = index_rust_worktree_inner(root, "delta-files", &tracker).unwrap();
+        let keep_before = RUST_FILE_CACHE.cached(root, "src/keep.rs");
+
+        fs::write(root.join("src/lib.rs"), "mod keep;\nmod added;\n").unwrap();
+        fs::remove_file(root.join("src/gone.rs")).unwrap();
+        write_file(
+            root.join("src/added.rs"),
+            "pub fn added() { crate::keep::kept(); }\n",
+        );
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "delta-files",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .expect("single-file add/remove should remain incremental");
+        assert!(delta.removed_files.iter().any(|path| path == "src/gone.rs"));
+        assert!(delta.dirty_files.iter().any(|path| path == "src/added.rs"));
+        {
+            let state = tracker.lock().unwrap();
+            let state = state.first().unwrap();
+            assert!(Arc::ptr_eq(
+                &keep_before,
+                &RUST_FILE_CACHE.cached(root, "src/keep.rs")
+            ));
+            assert!(!state.files.contains_key("src/gone.rs"));
+        }
+        let full =
+            index_rust_worktree_inner(root, "delta-files-full", &Mutex::new(Vec::new())).unwrap();
+        assert_eq!(delta.edges, full.edges);
+    }
     #[test]
     fn same_file_method_wrapper_connects_cross_module_2hop_callers_without_distractor_hijack() {
         let dir = tempfile::tempdir().unwrap();
@@ -4179,5 +5187,177 @@ mod scip_freshness_tests {
             .map(|e| e.from_symbol.as_str())
             .collect();
         assert_eq!(callers_b, vec!["distractor_wrap"]);
+    }
+
+    #[test]
+    fn incomplete_watcher_events_cannot_reuse_a_changed_file_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(root.join("lib.rs"), "mod other;\n");
+        write_file(root.join("other.rs"), "pub fn old() {}\n");
+        let tracker = RustWorkspaceTracker::default();
+        index_rust_worktree_inner(&root, "lag", &tracker).unwrap();
+        let prev = tracker.lock().unwrap()[0].clone();
+
+        let updated = "pub fn renamed() {}\n";
+        write_file(root.join("lib.rs"), "pub mod other;\n");
+        write_file(root.join("other.rs"), updated);
+        let (config, tree) = compute_rust_stamps(&root);
+        let walked = collect_walk_files_cached(&root).unwrap();
+        let scip = ScipOverlay::load(&root, "rust").unwrap();
+        let reported = HashSet::from(["lib.rs".to_owned()]);
+        let stamps = prev
+            .stamps_after_changes(&walked, &scip, &reported, &tree)
+            .unwrap();
+        assert_eq!(
+            stamps.file_hashes()["other.rs"],
+            *blake3::hash(updated.as_bytes()).as_bytes()
+        );
+        assert_eq!(stamps.into_stamps(), (config, tree));
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn watcher_events_hash_only_modified_rust_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='watch_delta'\nversion='0.1.0'\n",
+        );
+        write_file(root.join("src/lib.rs"), "mod changed;\nmod keep;\n");
+        write_file(root.join("src/changed.rs"), "pub fn old() {}\n");
+        write_file(root.join("src/keep.rs"), "pub fn keep() {}\n");
+        let canon = fs::canonicalize(root).unwrap();
+        crate::fswatch::ensure_root_watcher(&canon, None).expect("watcher starts");
+        let tracker = Mutex::new(Vec::new());
+        let before = index_rust_worktree_inner(root, "watch-delta", &tracker).unwrap();
+        let previous = tracker.lock().unwrap().first().unwrap().clone();
+        let watch_seq = previous
+            .watch_seq
+            .expect("full index saves watcher sequence");
+        let keep_before = RUST_FILE_CACHE.cached(root, "src/keep.rs");
+        fs::write(root.join("src/changed.rs"), "pub fn new_name() {}\n").unwrap();
+        let mut saw_event = false;
+        for _ in 0..200 {
+            if let crate::fswatch::WatchDelta::Events { events, .. } =
+                crate::fswatch::query_watch_delta(&canon, watch_seq)
+                && events.iter().any(|event| {
+                    event.abs_path.ends_with("src/changed.rs")
+                        && !event.is_structural
+                        && !event.is_ignore_file
+                })
+            {
+                saw_event = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(saw_event, "watcher did not report the modified Rust file");
+        let (config, tree) = compute_rust_stamps(root);
+        let changed = watched_rust_changes(&canon, Some(watch_seq)).unwrap();
+        assert_eq!(changed, HashSet::from(["src/changed.rs".to_owned()]));
+        let prepared = prepare_rust_workspace(canon.clone(), Some((&previous, &tree))).unwrap();
+        assert!(prepared.watch_seq.is_some());
+        assert_eq!(prepared.tree_stamp, tree);
+        assert_eq!(prepared.config_hash, config);
+        drop(previous);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "watch-delta",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .expect("single Rust edit should remain incremental");
+        assert!(
+            delta
+                .dirty_files
+                .iter()
+                .any(|path| path == "src/changed.rs")
+        );
+        let keep_after = RUST_FILE_CACHE.cached(root, "src/keep.rs");
+        assert!(Arc::ptr_eq(&keep_before, &keep_after));
+    }
+
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
+    #[test]
+    fn structural_watcher_event_falls_back_to_full_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname='watch_structural'\nversion='0.1.0'\n",
+        );
+        write_file(root.join("src/lib.rs"), "mod keep;\n");
+        write_file(root.join("src/keep.rs"), "pub fn keep() {}\n");
+        let canon = fs::canonicalize(root).unwrap();
+        crate::fswatch::ensure_root_watcher(&canon, None).expect("watcher starts");
+        let tracker = Mutex::new(Vec::new());
+        let before = index_rust_worktree_inner(root, "watch-structural", &tracker).unwrap();
+        let watch_seq = tracker
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap()
+            .watch_seq
+            .expect("full index saves watcher sequence");
+        fs::write(root.join("src/lib.rs"), "mod keep;\nmod added;\n").unwrap();
+        write_file(root.join("src/added.rs"), "pub fn added() {}\n");
+        let mut saw_structural = false;
+        for _ in 0..200 {
+            if let crate::fswatch::WatchDelta::Events { events, .. } =
+                crate::fswatch::query_watch_delta(&canon, watch_seq)
+                && events
+                    .iter()
+                    .any(|event| event.abs_path.ends_with("src/added.rs") && event.is_structural)
+            {
+                saw_structural = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            saw_structural,
+            "watcher did not report structural file creation"
+        );
+        let (config, tree) = compute_rust_stamps(root);
+        let delta = try_index_rust_worktree_delta_inner(
+            root,
+            "watch-structural",
+            &config,
+            &before.tree_stamp,
+            &tree,
+            &tracker,
+        )
+        .unwrap()
+        .expect("structural event should safely fall back to full prepare");
+        assert!(delta.dirty_files.iter().any(|path| path == "src/added.rs"));
+    }
+
+    #[test]
+    fn syntax_errors_are_reported_instead_of_indexing_partial_rust_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"broken_rust\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            root.join("src/lib.rs"),
+            "pub fn good() {}\npub fn broken(\n",
+        );
+        let error = index_rust_worktree(root, "rust-broken").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("src/lib.rs"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("Tree-sitter syntax error"),
+            "unexpected error: {message}"
+        );
     }
 }

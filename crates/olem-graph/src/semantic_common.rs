@@ -98,6 +98,7 @@ impl SyntaxLanguage {
             };
             graph.deduplicate();
             Ok(SemanticIndexSnapshot {
+                parse_issue: graph.parse_issue,
                 worktree_id: worktree_id.into(),
                 lang: self.name.into(),
                 config_hash,
@@ -206,6 +207,27 @@ fn get_or_compute_lang_stamps(
     Ok((root, walked, config_hash, tree_stamp))
 }
 
+// Compiler stamps and parser input are read separately. Never associate a
+// successful parse with the digest of a different version of the file.
+fn checked_compiler_source(path: &Path, hash: [u8; 32]) -> Result<Arc<str>> {
+    if let Some(text) = try_load_search_text(path)?
+        && blake3::hash(text.as_bytes()).as_bytes() == &hash
+    {
+        return Ok(text);
+    }
+    // BOMs and legacy encodings make the decoded text differ from the raw
+    // digest. Hash and decode the same bytes, including large compiler inputs.
+    let bytes = olem_proto::read_regular_file(path)?;
+    anyhow::ensure!(
+        blake3::hash(&bytes).as_bytes() == &hash,
+        "file changed during semantic indexing"
+    );
+    Ok(match crate::search::decode_file_bytes_cow(&bytes) {
+        Some(text) => Arc::from(text.as_ref()),
+        None => Arc::from(olem_proto::DecodedFile::decode_text_owned(bytes)),
+    })
+}
+
 struct CachedParsedFile<T> {
     blake3_hash: [u8; 32],
     parsed: Arc<T>,
@@ -243,6 +265,11 @@ impl<T: Send + Sync> SemanticParsedFileCache<T> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached(&self, root: &Path, rel: &str) -> Arc<T> {
+        Arc::clone(&self.entries.read()[&root.canonicalize().unwrap()][rel].parsed)
+    }
+
     pub fn parse(
         &self,
         root: &Path,
@@ -262,7 +289,7 @@ impl<T: Send + Sync> SemanticParsedFileCache<T> {
                 let path = &file.abs_path;
                 let hash = match hashes {
                     Some(digests) => digests[rel],
-                    None => cached_file_blake3(path)?,
+                    None => cached_file_blake3(path, true)?,
                 };
                 if let Some(hit) = self
                     .entries
@@ -277,13 +304,12 @@ impl<T: Send + Sync> SemanticParsedFileCache<T> {
                     return Ok(Some((rel.clone(), Arc::clone(&hit.parsed), None)));
                 }
                 let context = || format!("stage=semantic_read path={}", path.display());
-                let text = match try_load_search_text(path).with_context(context)? {
-                    Some(text) => text,
-                    // Rust and TS also parse inputs outside the search decoder's size or encoding limits.
-                    None if hashes.is_some() => Arc::from(olem_proto::DecodedFile::decode_text(
-                        &fs::read(path).with_context(context)?,
-                    )),
-                    None => return Ok(None),
+                let text = if hashes.is_some() {
+                    checked_compiler_source(path, hash).with_context(context)?
+                } else if let Some(text) = try_load_search_text(path).with_context(context)? {
+                    text
+                } else {
+                    return Ok(None);
                 };
                 let (data, bytes) = parse(file, &text, hash);
                 Ok(Some((rel.clone(), Arc::new(data), Some((hash, bytes)))))
@@ -596,6 +622,61 @@ pub(crate) fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source[node.byte_range()].trim()
 }
 
+/// A recovered tree still contains useful definitions. Its absence of a
+/// caller is not evidence that the caller does not exist.
+pub(crate) fn recover_tree(
+    rel: &str,
+    grammar: olem_proto::GrammarId,
+    source: &str,
+    issue: &mut Option<String>,
+) -> Option<tree_sitter::Tree> {
+    let Some(tree) = crate::parse_candidate_tree(grammar, source) else {
+        *issue = Some(format!(
+            "stage=semantic_parse Tree-sitter failed to parse {rel}"
+        ));
+        return None;
+    };
+    if tree.root_node().has_error() {
+        *issue = Some(tree_sitter_error_context(rel, tree.root_node()));
+    }
+    Some(tree)
+}
+
+fn tree_sitter_error_context(rel: &str, root: Node<'_>) -> String {
+    fn first_error(root: Node<'_>) -> Option<Node<'_>> {
+        let mut cursor = root.walk();
+        loop {
+            let node = cursor.node();
+            if node.is_error() || node.is_missing() {
+                return Some(node);
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // This diagnostic can reach the daemon log. Report the grammar and
+    // location only, even when the error token contains ordinary source.
+    let node = first_error(root).unwrap_or(root);
+    let at = node.start_position();
+    let mut message = format!(
+        "stage=semantic_parse Tree-sitter syntax error in {rel} at line {}, byte column {}",
+        at.row + 1,
+        at.column + 1,
+    );
+    if node.is_missing() {
+        message.push_str(", missing ");
+        message.push_str(node.kind());
+    }
+    message
+}
+
 pub(crate) fn field<'a>(node: Node<'_>, name: &str, source: &'a str) -> Option<&'a str> {
     node.child_by_field_name(name)
         .map(|n| text(n, source))
@@ -611,6 +692,7 @@ pub(crate) fn first_line_header(node: Node<'_>, source: &str) -> String {
 
 #[derive(Default)]
 pub(crate) struct SyntaxGraph {
+    pub parse_issue: Option<String>,
     scope: ResolutionScope,
     pub edges: Vec<SemanticEdge>,
     exports: Vec<ExportedSymbolSig>,
@@ -737,26 +819,36 @@ pub(crate) fn optional_file(path: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) struct CompilerStamps {
+pub(crate) struct CompilerStamps<'src> {
     pub config_hash: String,
     pub tree_stamp: String,
-    pub hashes: HashMap<String, [u8; 32]>,
+    walk: &'src [WalkedFileEntry],
+    hashes: Vec<(usize, [u8; 32])>,
     /// Project configuration before adding graph-only SCIP inputs.
     pub syntax_config: blake3::Hash,
 }
 
-impl CompilerStamps {
+impl CompilerStamps<'_> {
     pub(crate) fn into_stamps(self) -> (String, String) {
         (self.config_hash, self.tree_stamp)
     }
+
+    pub(crate) fn file_hashes(&self) -> HashMap<String, [u8; 32]> {
+        self.hashes
+            .iter()
+            .map(|&(i, hash)| (self.walk[i].rel_path.clone(), hash))
+            .collect()
+    }
 }
 
-pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
+pub(crate) fn compiler_stamps<'a, 'src, P: AsRef<Path>>(
     scip: Option<blake3::Hash>,
     mut config: blake3::Hasher,
     config_files: impl IntoIterator<Item = (&'a str, P)>,
-    sources: &[(&str, &Path)],
-) -> Result<CompilerStamps> {
+    walk: &'src [WalkedFileEntry],
+    sources: &[usize],
+    reuse: impl Fn(&str) -> Option<[u8; 32]> + Sync,
+) -> Result<CompilerStamps<'src>> {
     fn record(hasher: &mut blake3::Hasher, path: &str, hash: &[u8; 32]) {
         hasher
             .update(path.as_bytes())
@@ -765,7 +857,7 @@ pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
             .update(b"\n");
     }
     for (rel, path) in config_files {
-        record(&mut config, rel, &cached_file_blake3(path.as_ref())?);
+        record(&mut config, rel, &cached_file_blake3(path.as_ref(), false)?);
     }
     let syntax_config = config.finalize();
     let graph_config = if let Some(digest) = scip {
@@ -775,20 +867,23 @@ pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
     };
 
     let io_bucket = olem_proto::current_disk_io_bucket();
-    let digests = sources
+    let hashes = sources
         .par_iter()
-        .map(|&(_, path)| {
+        .map(|&i| {
+            let file = &walk[i];
+            if let Some(hash) = reuse(&file.rel_path) {
+                return Ok((i, hash));
+            }
             let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
-            cached_file_blake3(path)
+            cached_file_blake3(&file.abs_path, true).map(|hash| (i, hash))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut tree = blake3::Hasher::new();
-    let mut hashes = HashMap::with_capacity(sources.len());
-    for (&(rel, _), hash) in sources.iter().zip(digests) {
-        record(&mut tree, rel, &hash);
-        hashes.insert(rel.to_owned(), hash);
+    for &(i, ref hash) in &hashes {
+        record(&mut tree, &walk[i].rel_path, hash);
     }
     Ok(CompilerStamps {
+        walk,
         config_hash: graph_config.to_hex().to_string(),
         tree_stamp: tree.finalize().to_hex().to_string(),
         hashes,
@@ -796,8 +891,35 @@ pub(crate) fn compiler_stamps<'a, P: AsRef<Path>>(
     })
 }
 
+/// Per-request digests from the stamp scan. Keep indices into the existing
+/// sorted walk instead of copying paths or retaining another source cache.
+#[derive(Default)]
+pub struct SourceVersions {
+    pub(crate) lang: &'static str,
+    version: (String, String),
+    walk: Arc<Vec<WalkedFileEntry>>,
+    files: Vec<(usize, [u8; 32])>,
+}
+
+impl SourceVersions {
+    pub(crate) fn matches(&self, snapshot: &SemanticIndexSnapshot) -> bool {
+        snapshot.lang == self.lang
+            && snapshot.parse_issue.is_none()
+            && snapshot.config_hash == self.version.0
+            && snapshot.tree_stamp == self.version.1
+            && !self.files.is_empty()
+    }
+
+    pub(crate) fn contains(&self, path: &str, text: &str) -> bool {
+        self.files
+            .binary_search_by(|&(i, _)| self.walk[i].rel_path.as_str().cmp(path))
+            .is_ok_and(|idx| blake3::hash(text.as_bytes()).as_bytes() == &self.files[idx].1)
+    }
+}
+
 pub struct AllSemanticStamps {
     pub rust: (String, String),
+    pub source_versions: [SourceVersions; 2],
     pub ts: (String, String),
     pub go: (String, String),
     pub java: (String, String),
@@ -825,7 +947,8 @@ fn stamp_languages<const N: usize>(
                 return None;
             }
             let _io_guard = olem_proto::attach_disk_io_bucket(io_bucket.clone());
-            Some(cached_file_blake3(&entry.abs_path).map(|hash| (path, hash, roles)))
+            let source = roles.iter().any(|&(_, source)| source);
+            Some(cached_file_blake3(&entry.abs_path, source).map(|hash| (path, hash, roles)))
         })
         .collect::<Result<_>>()?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -859,10 +982,15 @@ impl AllSemanticStamps {
             let canon_root = semantic_root(root)?;
             let walked = collect_walk_files_cached(&canon_root)?;
             let overlay = crate::scip_wire::ScipOverlay::load(&canon_root, "all")?;
-            let rust =
-                crate::semantic_rust::rust_stamps_from_walk(&walked, &overlay)?.into_stamps();
+            let rust = crate::semantic_rust::rust_stamps_from_walk(&walked, &overlay, |_| None)?;
             let (ts, _) = crate::semantic_ts::ts_stamps_from_walk(&canon_root, &walked, &overlay)?;
-            let ts = ts.into_stamps();
+            let sources = |lang, stamps: CompilerStamps<'_>| SourceVersions {
+                lang,
+                version: (stamps.config_hash, stamps.tree_stamp),
+                walk: Arc::clone(&walked),
+                files: stamps.hashes,
+            };
+            let source_versions = [sources("rust", rust), sources("typescript", ts)];
 
             let [go, java, python, cpp, gdscript, php] = stamp_languages(
                 &walked,
@@ -876,8 +1004,9 @@ impl AllSemanticStamps {
                 ],
             )?;
             Ok(Self {
-                rust,
-                ts,
+                rust: source_versions[0].version.clone(),
+                ts: source_versions[1].version.clone(),
+                source_versions,
                 go,
                 java,
                 python,
@@ -898,6 +1027,7 @@ pub fn compute_all_semantic_stamps(root: &Path) -> AllSemanticStamps {
         olem_proto::log_daemon_event("warn", "semantic_batch_failed", &format!("{error:#}"));
         AllSemanticStamps {
             rust: crate::compute_rust_stamps(root),
+            source_versions: Default::default(),
             ts: crate::compute_ts_stamps(root),
             go: crate::compute_go_stamps(root),
             java: crate::compute_java_stamps(root),
@@ -996,6 +1126,24 @@ mod tests {
                 .collect();
             assert_eq!(origins, [2], "{}", graph.lang);
         }
+    }
+
+    #[test]
+    fn batch_stamps_consult_tsconfig_only_for_js_or_ts_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("lib.rs"), "pub fn run() {}\n");
+        write_file(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":42}}"#,
+        );
+        let stamps = AllSemanticStamps::load(root).unwrap();
+        assert_eq!(stamps.ts.1, empty_tree_stamp());
+        assert_eq!(stamps.rust, crate::compute_rust_stamps(root));
+        write_file(root.join("main.js"), "export function run() {}\n");
+        crate::invalidate_walk_cache_for_root(root);
+        let error = AllSemanticStamps::load(root).err().unwrap();
+        assert!(format!("{error:#}").contains("field=paths"), "{error:#}");
     }
 
     #[test]
@@ -1258,6 +1406,67 @@ class Example {
         assert_eq!(details, ["line 8", "line 9"]);
         assert_eq!(graph.exports.len(), 1);
         assert_eq!(graph.exports[0].signature, "run(x)");
+    }
+
+    #[test]
+    fn compiler_stamps_and_parser_read_a_small_utf8_source_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = WalkedFileEntry {
+            abs_path: dir.path().join("a.rs"),
+            rel_path: "a.rs".into(),
+            grammar: olem_proto::GrammarId::Rust,
+        };
+        let source = "pub fn example() { println!(\"你好\"); }\r\n";
+        fs::write(&file.abs_path, source).unwrap();
+        let io = Arc::new(olem_proto::DiskIoBucket::default());
+        let _guard = olem_proto::attach_disk_io_bucket(Some(io.clone()));
+        let stamps = compiler_stamps(
+            None,
+            blake3::Hasher::new(),
+            std::iter::empty::<(&str, &Path)>(),
+            std::slice::from_ref(&file),
+            &[0],
+            |_| None,
+        )
+        .unwrap();
+        let hash = stamps.hashes[0].1;
+        assert_eq!(hash, *blake3::hash(source.as_bytes()).as_bytes());
+        assert_eq!(
+            checked_compiler_source(&file.abs_path, hash)
+                .unwrap()
+                .as_ref(),
+            source
+        );
+        assert_eq!(io.snapshot().read_files, 1);
+        assert_eq!(io.snapshot().read_bytes, source.len() as u64);
+        fs::write(&file.abs_path, "pub fn changed() {}").unwrap();
+        assert!(checked_compiler_source(&file.abs_path, hash).is_err());
+    }
+
+    #[test]
+    fn compiler_source_binds_parser_input_to_the_expected_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        for raw in [
+            b"fn f() {}\r\n".as_slice(),
+            b"\xef\xbb\xbffn f() {}\r\n",
+            b"\xff\xfen\0a\0m\0e\0",
+        ] {
+            fs::write(&path, raw).unwrap();
+            let hash = *blake3::hash(raw).as_bytes();
+            let text = checked_compiler_source(&path, hash).unwrap();
+            assert_eq!(
+                text.as_ref(),
+                crate::search::decode_file_bytes_cow(raw).unwrap()
+            );
+            fs::write(&path, "fn updated() {}").unwrap();
+            assert!(
+                checked_compiler_source(&path, hash)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("file changed")
+            );
+        }
     }
 
     #[test]

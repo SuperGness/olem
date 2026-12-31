@@ -992,6 +992,20 @@ fn scan(graphs: &[Graph], request: &ImpactRequest, limit: usize, track_files: bo
     }
 }
 
+pub(crate) fn note_parse_issue(response: &mut ImpactResponse, issue: &str) {
+    response
+        .analysis
+        .as_mut()
+        .expect("call analysis")
+        .incomplete("semantic_parse");
+    response.warnings.push(issue.to_owned());
+    if let Some(walk) = &mut response.traversal
+        && walk.path_found == Some(false)
+    {
+        walk.path_found = None;
+    }
+}
+
 fn analyze_indexed_calls(
     graphs: &[Graph],
     request: &ImpactRequest,
@@ -1020,6 +1034,9 @@ fn analyze_indexed_calls(
         duration_ms: started.elapsed().as_millis() as u64,
         ..Default::default()
     };
+    for issue in graphs.iter().filter_map(|g| g.parse_issue.as_deref()) {
+        note_parse_issue(&mut response, issue);
+    }
     if let Some(freshness) = freshness {
         freshness.annotate_with_visits(request, &mut response, walk.visited.iter());
     }
@@ -1085,7 +1102,18 @@ pub fn query_calls(
                     .incomplete("source_unavailable");
                 continue;
             }
-            let Some(text) = crate::search::try_load_search_text(&path)? else {
+            let text = match crate::search::try_load_search_text(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "calls_source_unavailable",
+                        &format!("file={file}: {err}"),
+                    );
+                    None
+                }
+            };
+            let Some(text) = text else {
                 response
                     .analysis
                     .as_mut()

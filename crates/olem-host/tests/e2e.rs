@@ -1335,6 +1335,7 @@ async fn ts_disk_cache_upgrade_invalidates_stale_pre_v2_sqlite_snapshot() {
     engine
         .store
         .save_semantic_index(olem_proto::SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: wt_id,
             lang: "typescript".into(),
             config_hash: legacy_cfg,
@@ -2610,6 +2611,7 @@ test('value equals two', () => assert.equal(value(), 2));\n",
     assert!(
         resp.error.as_deref().is_some_and(|e| {
             e.contains("injected terminal status write failure")
+                && e.contains("attempt=1")
                 && e.contains("will not survive daemon restart")
         }),
         "expected terminal status persistence warning, got {:?}",
@@ -2633,6 +2635,15 @@ test('value equals two', () => assert.equal(value(), 2));\n",
     let (after_prog, after_resp) = engine_b.get_operation(&op_id).await.unwrap().unwrap();
     assert!(!after_prog);
     assert_eq!(after_resp.verify_status, VerifyStatus::InfraError);
+    let warning = after_resp.error.unwrap();
+    assert!(
+        warning.contains("without a saved final result") && warning.contains("only olem_verify"),
+        "{warning}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("src/value.cjs")).unwrap(),
+        VALUE_SOURCE.replace("{ return 1; }", "{ return 2; }")
+    );
     engine_b.shutdown().await;
 }
 

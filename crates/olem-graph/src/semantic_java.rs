@@ -8,14 +8,13 @@ use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::candidate_calls::CandidateSources;
-use crate::grammars::parse_tree;
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
     ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, cached_lookup, field,
-    first_line_header, text, walk_method_body,
+    first_line_header, recover_tree, text, walk_method_body,
 };
 
-pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v5";
+pub const JAVA_SEMANTIC_ANALYZER_VERSION: &str = "java-sem-v6";
 
 fn is_java_source(rel: &str) -> bool {
     rel.ends_with(".java")
@@ -126,8 +125,8 @@ struct ParsedJavaFile {
     import_lines: Vec<(String, usize)>,
     types: Vec<JavaTypeInfo>,
     calls: Vec<JavaCallSite>,
+    parse_error: Option<String>,
 }
-
 fn strip_java_type_name(raw: &str) -> Option<String> {
     let mut s = raw.trim().trim_end_matches("...").trim();
     if matches!(s, "" | "void" | "var") {
@@ -655,7 +654,9 @@ fn parse_java_file(rel: &str, source: &str) -> ParsedJavaFile {
         rel: rel.into(),
         ..Default::default()
     };
-    let Some(tree) = parse_tree(GrammarId::Java, source) else {
+    let Some(tree) = recover_tree(rel, GrammarId::Java, source, &mut parsed.parse_error)
+        .filter(|_| parsed.parse_error.is_none())
+    else {
         return parsed;
     };
     let root = tree.root_node();
@@ -713,7 +714,13 @@ pub fn index_java_worktree(root: &Path, worktree_id: &str) -> Result<SemanticInd
 pub(crate) fn candidate_calls(
     input: CandidateSources<'_>,
 ) -> Result<Vec<olem_proto::SemanticEdge>> {
-    input.syntax(None, parse_java_file, resolve)
+    let parsed: Vec<_> = input
+        .parse(parse_java_file)
+        .into_iter()
+        .filter(|file| file.parse_error.is_none())
+        .collect();
+    let graph = resolve(input.root, &[], &parsed, ResolutionScope::Candidates)?;
+    Ok(graph.edges)
 }
 
 fn resolve(
@@ -722,6 +729,11 @@ fn resolve(
     parsed_files: &[Arc<ParsedJavaFile>],
     scope: ResolutionScope,
 ) -> Result<SyntaxGraph> {
+    for file in parsed_files {
+        if let Some(error) = file.parse_error.as_deref() {
+            return Err(anyhow::anyhow!(error.to_owned()));
+        }
+    }
     let mut graph = SyntaxGraph::new(scope);
     let mut by_fqn = HashMap::new();
     let mut duplicates = HashSet::new();
@@ -1245,6 +1257,27 @@ class Client {
             snap.edges.iter().any(|e| e.from_line == 10
                 && e.to_symbol == "run"
                 && e.unresolved_reason().is_some())
+        );
+    }
+
+    #[test]
+    fn syntax_errors_are_reported_instead_of_indexing_partial_java_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("Broken.java"),
+            "class Good { void run() {} }\nclass Broken { void bad( }\n",
+        )
+        .unwrap();
+
+        let error = index_java_worktree(dir.path(), "java-broken").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Broken.java"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("Tree-sitter syntax error"),
+            "unexpected error: {message}"
         );
     }
 }

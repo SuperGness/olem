@@ -82,6 +82,8 @@ pub struct ChangeSnapshot {
     #[serde(default)]
     pub retain: bool,
     pub scope: ChangeScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_issue: Option<String>,
     facts: BTreeSet<Fact>,
 }
 
@@ -171,6 +173,7 @@ impl ChangeSnapshot {
         let view = Self {
             revision: crate::next_unique_id("rev"),
             retain: false,
+            parse_issue: graphs.iter().find_map(|g| g.parse_issue.clone()),
             scope,
             facts,
         };
@@ -182,13 +185,30 @@ impl ChangeSnapshot {
     }
 
     pub fn report(&self, before: Option<&Self>, summary: bool) -> Result<String> {
-        let Some(old) = before else {
-            if summary {
-                return Ok(serde_json::json!({"status":"baseline","revision":self.revision,"total":self.facts.len()}).to_string());
+        let render = |mut output: serde_json::Value| {
+            let warnings: Vec<_> = before
+                .into_iter()
+                .chain([self])
+                .filter_map(|view| {
+                    view.parse_issue
+                        .as_ref()
+                        .map(|message| format!("{}: {message}", view.revision))
+                })
+                .collect();
+            if !warnings.is_empty() {
+                output["complete"] = false.into();
+                output["warnings"] = warnings.into();
             }
-            return Ok(serde_json::to_string(&serde_json::json!({
-                "status":"baseline", "revision":self.revision, "items":self.facts
-            }))?);
+            Ok(serde_json::to_string(&output)?)
+        };
+        let Some(old) = before else {
+            let mut output = serde_json::json!({"status":"baseline", "revision":self.revision});
+            if summary {
+                output["total"] = self.facts.len().into();
+            } else {
+                output["items"] = serde_json::to_value(&self.facts)?;
+            }
+            return render(output);
         };
         // Compare equal rows first. Pair only unique remaining sites for the
         // same declaration or edge, never guess between multiple overloads.
@@ -222,19 +242,18 @@ impl ChangeSnapshot {
             }
         }
         if summary {
-            return Ok(
+            return render(
                 serde_json::json!({"status":"delta","revision":self.revision,"since":old.revision,
-                "added":added.len(),"removed":removed.len(),"changed":changed.len()})
-                .to_string(),
+                "added":added.len(),"removed":removed.len(),"changed":changed.len()}),
             );
         }
         let changed: Vec<_> = changed
             .into_iter()
             .map(|(a, b)| serde_json::json!({"before":a,"after":b}))
             .collect();
-        Ok(serde_json::to_string(&serde_json::json!({
+        render(serde_json::json!({
             "status":"delta", "revision":self.revision, "since":old.revision,
             "added":added, "removed":removed, "changed":changed
-        }))?)
+        }))
     }
 }

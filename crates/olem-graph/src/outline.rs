@@ -222,7 +222,7 @@ fn collect_tree_symbols(
 ) -> Vec<SymbolSpan> {
     let mut out = Vec::new();
     let mut scopes: Vec<(u32, &str)> = Vec::new();
-    let mut visit = |node: Node<'_>, depth| {
+    let visit = |node: Node<'_>, depth| {
         if !node.is_named() {
             return false;
         }
@@ -236,31 +236,39 @@ fn collect_tree_symbols(
         true
     };
     if let Some(offsets) = offsets {
-        // Matches are in source order. Keep the common ancestors on the
-        // cursor so each enclosing declaration is visited at most once.
-        let mut cursor = tree.walk();
-        let mut skip_to = 0;
-        for offset in offsets {
-            if offset < skip_to {
-                continue;
-            }
-            while cursor.node().end_byte() <= offset && cursor.goto_parent() {}
-            while cursor.goto_first_child_for_byte(offset).is_some() {
-                let node = cursor.node();
-                if node.start_byte() > offset {
-                    cursor.goto_parent();
-                    break;
-                }
-                if !visit(node, cursor.depth()) {
-                    skip_to = node.end_byte();
-                    break;
-                }
-            }
-        }
+        walk_at_offsets(tree.root_node(), offsets, visit);
     } else {
         walk_preorder(tree.root_node(), visit);
     }
     out
+}
+
+pub(crate) fn walk_at_offsets<'tree>(
+    root: Node<'tree>,
+    offsets: impl IntoIterator<Item = usize>,
+    mut visit: impl FnMut(Node<'tree>, u32) -> bool,
+) {
+    // Matches are in source order. Keep the common ancestors on the
+    // cursor so each enclosing declaration is visited at most once.
+    let mut cursor = root.walk();
+    let mut skip_to = 0;
+    for offset in offsets {
+        if offset < skip_to {
+            continue;
+        }
+        while cursor.node().end_byte() <= offset && cursor.goto_parent() {}
+        while cursor.goto_first_child_for_byte(offset).is_some() {
+            let node = cursor.node();
+            if node.start_byte() > offset {
+                cursor.goto_parent();
+                break;
+            }
+            if !visit(node, cursor.depth()) {
+                skip_to = node.end_byte();
+                break;
+            }
+        }
+    }
 }
 
 pub fn walk_preorder<'tree>(

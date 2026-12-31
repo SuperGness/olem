@@ -328,6 +328,7 @@ struct SdkBridge {
     cancel_flag: Arc<AtomicBool>,
     sdk_calls: AtomicUsize,
     warnings: Mutex<Vec<String>>,
+    #[cfg(any(debug_assertions, test, feature = "test-hooks"))]
     retained_native: Mutex<Vec<Vec<u8>>>,
     eval_armed: AtomicBool,
     interrupted: AtomicBool,
@@ -617,13 +618,26 @@ impl SdkBridge {
             self.check_deadline()?;
             context_redactor.redact_search_item(&self.worktree_root, item, |redactor, path| {
                 self.check_deadline()?;
-                if let Some(tree) = &snapshot
-                    && seeded.insert(path.to_owned())
-                {
-                    let bytes = tree.read(path, olem_proto::MAX_EXPLORE_FILE_BYTES)?;
-                    redactor.seed_in_memory(path, &DecodedFile::decode_text_owned(bytes));
+                if seeded.contains(path) {
+                    return Ok(true);
                 }
-                Ok(())
+                if let Some(tree) = &snapshot {
+                    match tree.read(path, olem_proto::MAX_EXPLORE_FILE_BYTES) {
+                        Ok(bytes) => {
+                            seeded.insert(path.to_owned());
+                            redactor.seed_in_memory(path, &DecodedFile::decode_text_owned(bytes));
+                        }
+                        Err(err) => {
+                            olem_proto::log_daemon_event(
+                                "warn",
+                                "redact_search_context",
+                                &format!("path={path}: {err}"),
+                            );
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
             })?;
         }
         self.explore_result(&resp)
@@ -871,7 +885,7 @@ impl SdkBridge {
         for indexer in indexers {
             self.check_deadline()?;
             let snap = indexer(&self.worktree_root, &wt.worktree_id)?;
-            if !snap.edges.is_empty() || !snap.exports.is_empty() {
+            if snap.parse_issue.is_some() || !snap.edges.is_empty() || !snap.exports.is_empty() {
                 snaps.push(snap);
             }
         }
@@ -1091,6 +1105,7 @@ impl SdkBridge {
     /// Parses `source` natively (Tree-sitter + retained Rust heap payload) and holds the resulting
     /// native allocations in the worker's managed Rust heap so combined JS + native `128 MB` quota
     /// enforcement is deterministic and fallible (never `SIGABRT`).
+    #[cfg(any(debug_assertions, test, feature = "test-hooks"))]
     fn retain_native_parse(&self, source: &str, repeat_mb: usize) -> Result<usize> {
         self.bump_call()?;
         // Actually run a native Tree-sitter parse so real native parser work executes
@@ -1373,6 +1388,7 @@ fn execute_worker_envelope_at(
         counters,
         sdk_calls: AtomicUsize::new(0),
         warnings: Mutex::new(warnings),
+        #[cfg(any(debug_assertions, test, feature = "test-hooks"))]
         retained_native: Mutex::new(Vec::new()),
         eval_armed: AtomicBool::new(false),
         interrupted: AtomicBool::new(false),

@@ -8,13 +8,12 @@ use tree_sitter::Node;
 use crate::candidate_calls::{
     CallBindings, CandidateCall, CandidateForwarder, CandidateSources, ForwardRoutes, StaticBinding,
 };
-use crate::grammars::parse_tree;
 use crate::semantic_common::{
     ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, call_selector, field,
-    first_line_header, selector_parts, text,
+    first_line_header, recover_tree, selector_parts, text,
 };
 
-pub const PYTHON_SEMANTIC_ANALYZER_VERSION: &str = "py-sem-v2";
+pub const PYTHON_SEMANTIC_ANALYZER_VERSION: &str = "py-sem-v3";
 
 fn is_python_source(rel: &str) -> bool {
     rel.ends_with(".py") || rel.ends_with(".pyi")
@@ -86,6 +85,7 @@ struct ParsedPyFile {
     defs: Vec<PyDef>,
     classes: Vec<PyClassInfo>,
     calls: Vec<PyCallSite>,
+    parse_error: Option<String>,
 }
 
 fn strip_py_type_annotation(raw: &str) -> Option<String> {
@@ -617,7 +617,9 @@ fn parse_py_file(rel: &str, source: &str, resolution: ResolutionScope) -> Parsed
             || rel.contains("/tests/"),
         ..Default::default()
     };
-    let Some(tree) = parse_tree(GrammarId::Python, source) else {
+    let Some(tree) = recover_tree(rel, GrammarId::Python, source, &mut parsed.parse_error)
+        .filter(|_| parsed.parse_error.is_none())
+    else {
         return parsed;
     };
     let name = |node: Node<'_>| {
@@ -880,14 +882,18 @@ pub(crate) fn candidate_calls(
     mixed_callers: &mut HashSet<&str>,
 ) -> Result<Vec<olem_proto::SemanticEdge>> {
     let parsed = input.parse(|rel, source| parse_py_file(rel, source, ResolutionScope::Candidates));
-    if !mixed_callers.is_empty() {
-        for file in &parsed {
-            if file.calls.is_empty() {
-                mixed_callers.remove(file.rel.as_str());
-            }
+    let mut clean = Vec::with_capacity(parsed.len());
+    for file in parsed {
+        if file.parse_error.is_some() {
+            mixed_callers.remove(file.rel.as_str());
+            continue;
         }
+        if !mixed_callers.is_empty() && file.calls.is_empty() {
+            mixed_callers.remove(file.rel.as_str());
+        }
+        clean.push(file);
     }
-    Ok(resolve(&parsed, ResolutionScope::Candidates, forwarders)?.edges)
+    Ok(resolve(&clean, ResolutionScope::Candidates, forwarders)?.edges)
 }
 
 fn resolve<'a>(
@@ -895,6 +901,11 @@ fn resolve<'a>(
     scope: ResolutionScope,
     forwarders: &[&'a CandidateForwarder],
 ) -> Result<SyntaxGraph> {
+    for file in parsed_files {
+        if let Some(error) = file.parse_error.as_deref() {
+            return Err(anyhow::anyhow!(error.to_owned()));
+        }
+    }
     let mut graph = SyntaxGraph::new(scope);
     let summaries = forwarders.iter().filter_map(|module| match &module.routes {
         ForwardRoutes::Python(imports) => Some((module.path(), imports.as_slice())),
@@ -1188,5 +1199,23 @@ mod tests {
             .map(|e| e.from_line)
             .collect();
         assert_eq!(calls, [4, 6]);
+    }
+
+    #[test]
+    fn syntax_errors_are_reported_instead_of_indexing_partial_python_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("broken.py"),
+            "def good():\n    pass\ndef broken(\n",
+        )
+        .unwrap();
+
+        let error = index_python_worktree(dir.path(), "python-broken").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("broken.py"), "unexpected error: {message}");
+        assert!(
+            message.contains("Tree-sitter syntax error"),
+            "unexpected error: {message}"
+        );
     }
 }

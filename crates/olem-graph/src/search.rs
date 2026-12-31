@@ -24,15 +24,18 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 use crate::grammars::{AstLang, BUILTIN_GRAMMARS, builtin_slot, parse_tree};
-use crate::map::{rel_slash_string, repo_walker, root_sensitive_paths};
+use crate::map::{inspect_walk_root, rel_slash_string, repo_walker};
 use crate::outline::{extract_outline, extract_outline_with_tree};
 use crate::rank::select_ranked_matches_with_inline_tests;
 
 const DEFAULT_MAX_RESULTS: usize = 50;
 const FILE_CACHE_SHARDS: usize = 16;
 pub(crate) const FILE_CACHE_MAX_FILE_BYTES: u64 = 512 * 1024;
-const FILE_CACHE_MAX_BYTES_PER_SHARD: usize = 1024 * 1024; // 16 MB total across 16 shards with LRU eviction
-const FILE_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
+// Group text separately: a pair of large source files plus their line tables
+// can exhaust a 1 MiB shard even when most of the 16 MiB budget is unused.
+const TEXT_SHARDS: usize = 4;
+const TEXT_ENTRIES_PER_SHARD: usize = 65_536 / TEXT_SHARDS;
+const MAX_TEXT_ENTRY_BYTES: usize = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const FILE_HASH_MAX_ENTRIES_PER_SHARD: usize = 8192;
 const WALK_CACHE_MAX_ENTRIES: usize = 64;
@@ -151,10 +154,10 @@ pub(crate) fn path_stamp(path: &Path) -> Option<FileStamp> {
         .and_then(|m| file_stamp_from_meta(path, &m))
 }
 
-fn path_shard_index(path: &Path) -> usize {
+fn path_shard_index(path: &Path, shards: usize) -> usize {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
-    (hasher.finish() as usize) & (FILE_CACHE_SHARDS - 1)
+    hasher.finish() as usize % shards
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184,14 +187,14 @@ struct FileCacheShard<T, S> {
     clock: AtomicU64,
 }
 
-struct FileCache<T, S = FileStamp> {
-    shards: [RwLock<FileCacheShard<T, S>>; FILE_CACHE_SHARDS],
+struct FileCache<T, S = FileStamp, const N: usize = FILE_CACHE_SHARDS> {
+    shards: [RwLock<FileCacheShard<T, S>>; N],
     max_entries: usize,
     keep_on_overflow: usize,
     max_bytes: usize,
 }
 
-impl<T: Clone, S: PartialEq> FileCache<T, S> {
+impl<T: Clone, S: PartialEq, const N: usize> FileCache<T, S, N> {
     fn new(max_entries: usize, keep_on_overflow: usize, max_bytes: usize) -> Self {
         Self {
             shards: std::array::from_fn(|_| {
@@ -208,7 +211,7 @@ impl<T: Clone, S: PartialEq> FileCache<T, S> {
     }
 
     fn get(&self, path: &Path, stamp: S) -> Option<T> {
-        let shard = self.shards[path_shard_index(path)].read().ok()?;
+        let shard = self.shards[path_shard_index(path, N)].read().ok()?;
         let entry = shard.entries.get(path)?;
         if entry.stamp != stamp {
             return None;
@@ -221,7 +224,7 @@ impl<T: Clone, S: PartialEq> FileCache<T, S> {
     }
 
     fn insert(&self, path: &Path, stamp: S, content: T, byte_len: usize) {
-        let Ok(mut shard) = self.shards[path_shard_index(path)].write() else {
+        let Ok(mut shard) = self.shards[path_shard_index(path, N)].write() else {
             return;
         };
         if let Some(old) = shard.entries.remove(path) {
@@ -266,13 +269,14 @@ impl<T: Clone, S: PartialEq> FileCache<T, S> {
     }
 }
 
-static TEXT_FILES: LazyLock<FileCache<CachedFileContent>> = LazyLock::new(|| {
-    FileCache::new(
-        FILE_CACHE_MAX_ENTRIES_PER_SHARD,
-        FILE_CACHE_MAX_ENTRIES_PER_SHARD * 3 / 4 - 1,
-        FILE_CACHE_MAX_BYTES_PER_SHARD,
-    )
-});
+static TEXT_FILES: LazyLock<FileCache<CachedFileContent, FileStamp, TEXT_SHARDS>> =
+    LazyLock::new(|| {
+        FileCache::new(
+            TEXT_ENTRIES_PER_SHARD,
+            TEXT_ENTRIES_PER_SHARD * 3 / 4 - 1,
+            16 * 1024 * 1024 / TEXT_SHARDS,
+        )
+    });
 static FILE_HASHES: LazyLock<FileCache<[u8; 32]>> = LazyLock::new(|| {
     FileCache::new(
         FILE_HASH_MAX_ENTRIES_PER_SHARD,
@@ -399,6 +403,7 @@ pub(crate) fn try_load_search_text(abs_path: &Path) -> std::io::Result<Option<Ar
     Ok(load_cached_search_entry_with_stamp(abs_path)?.map(|(text, _, _)| text))
 }
 
+#[cfg(test)]
 pub(crate) fn load_cached_search_text(abs_path: &Path) -> Option<Arc<str>> {
     match try_load_search_text(abs_path) {
         Ok(entry) => entry,
@@ -456,7 +461,13 @@ pub(crate) fn is_large_file_known_binary_head(abs_path: &Path, stamp: Option<Fil
 }
 
 fn load_cached_search_entry_with_stamp(abs_path: &Path) -> std::io::Result<Option<SearchEntry>> {
-    let meta = std::fs::metadata(abs_path)?;
+    load_search_entry_with_meta(abs_path, std::fs::metadata(abs_path)?)
+}
+
+pub(crate) fn load_search_entry_with_meta(
+    abs_path: &Path,
+    meta: std::fs::Metadata,
+) -> std::io::Result<Option<SearchEntry>> {
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -508,12 +519,25 @@ fn load_cached_search_entry_with_stamp(abs_path: &Path) -> std::io::Result<Optio
         record_binary(abs_path, stamp);
         return Ok(None);
     };
+    Ok(Some(search_text_entry(
+        abs_path,
+        stamp,
+        opened.len() <= FILE_CACHE_MAX_FILE_BYTES,
+        text,
+    )))
+}
+
+fn search_text_entry(
+    abs_path: &Path,
+    stamp: Option<FileStamp>,
+    cacheable: bool,
+    text: String,
+) -> SearchEntry {
     let text: Arc<str> = Arc::from(text);
-    let ends = (opened.len() <= FILE_CACHE_MAX_FILE_BYTES)
-        .then(|| Arc::<[u32]>::from(build_line_ends(text.as_bytes())));
+    let ends = cacheable.then(|| Arc::<[u32]>::from(build_line_ends(text.as_bytes())));
     if let (Some(st), Some(ends)) = (stamp, &ends) {
         let byte_len = text.len() + std::mem::size_of_val(&**ends);
-        if byte_len <= FILE_CACHE_MAX_BYTES_PER_SHARD {
+        if byte_len <= MAX_TEXT_ENTRY_BYTES {
             TEXT_FILES.insert(
                 abs_path,
                 st,
@@ -522,30 +546,46 @@ fn load_cached_search_entry_with_stamp(abs_path: &Path) -> std::io::Result<Optio
             );
         }
     }
-    Ok(Some((text, ends, stamp)))
+    (text, ends, stamp)
 }
 
 /// Computes BLAKE3 hash of `abs_path`, reusing a metadata-validated cache when live filesystem
 /// `(mtime, ctime, ino, len)` matches identically.
-pub(crate) fn cached_file_blake3(abs_path: &Path) -> Result<[u8; 32]> {
+pub(crate) fn cached_file_blake3(abs_path: &Path, parser_input: bool) -> Result<[u8; 32]> {
     let context = || format!("stage=semantic_hash path={}", abs_path.display());
     let meta = std::fs::metadata(abs_path).with_context(context)?;
-    cached_file_blake3_with_meta(abs_path, &meta)
+    cached_file_blake3_with_meta(abs_path, &meta, parser_input)
 }
 
 pub(crate) fn cached_file_blake3_with_meta(
     abs_path: &Path,
     meta: &std::fs::Metadata,
+    parser_input: bool,
 ) -> Result<[u8; 32]> {
     let context = || format!("stage=semantic_hash path={}", abs_path.display());
     let stamp = file_stamp_from_meta(abs_path, meta);
     if let Some(hash) = stamp.and_then(|s| FILE_HASHES.get(abs_path, s)) {
         return Ok(hash);
     }
-    let (file, opened) = open_regular_file(abs_path).with_context(context)?;
+    let (mut file, opened) = open_regular_file(abs_path).with_context(context)?;
     let stamp = file_stamp_from_meta(abs_path, &opened);
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(file).with_context(context)?;
+    if parser_input && stamp.is_some() && opened.len() <= FILE_CACHE_MAX_FILE_BYTES {
+        // 摘要始终以原始字节为准。解析器随后按文件版本取回解码文本并核对摘要。
+        let mut bytes = Vec::with_capacity(opened.len() as usize);
+        (&mut file)
+            .take(FILE_CACHE_MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(context)?;
+        hasher.update(&bytes);
+        if bytes.len() as u64 > FILE_CACHE_MAX_FILE_BYTES {
+            hasher.update_reader(file).with_context(context)?;
+        } else if let Some(text) = decode_file_bytes_owned(bytes) {
+            search_text_entry(abs_path, stamp, true, text);
+        }
+    } else {
+        hasher.update_reader(file).with_context(context)?;
+    }
     olem_proto::record_disk_read(hasher.count());
     let hash = *hasher.finalize().as_bytes();
     if let Some(stamp) = stamp {
@@ -776,7 +816,7 @@ struct PerQueryFileHits {
     count: usize,
     spans: Vec<InlineMatchSpan>,
 }
-
+#[derive(Clone)]
 pub(crate) struct WalkedFileEntry {
     pub(crate) abs_path: PathBuf,
     pub(crate) rel_path: String,
@@ -2962,7 +3002,7 @@ impl QueryResults {
 }
 
 struct ScannedFile<'a> {
-    path: &'a str,
+    file: &'a WalkedFileEntry,
     text: Option<Arc<str>>,
     test_ranges: Vec<(usize, usize)>,
     found: Vec<(usize, PerQueryFileHits)>,
@@ -3139,39 +3179,71 @@ fn scan_file<'a>(
         return Ok(None);
     }
     let has_content = found.iter().any(|(_, h)| !h.spans.is_empty());
-    let test_ranges = if has_content && file.grammar == GrammarId::Rust {
-        rust_cfg_test_line_ranges(&text)
-    } else {
-        Vec::new()
-    };
     Ok(Some(ScannedFile {
-        path: &file.rel_path,
+        file,
         text: has_content.then_some(text),
-        test_ranges,
+        test_ranges: Vec::new(),
         found,
     }))
 }
 
+// Reserve the same candidate prefix as the ordered merge, keeping exact hit
+// counts even for files beyond the ranking window. Earlier batches must mark
+// inline tests before dropping their source, since later hits may force ranking.
+fn prepare_ranking(
+    scanned: &mut [Option<ScannedFile<'_>>],
+    queries: &[CompiledQuery],
+    results: &[QueryResults],
+    last_batch: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    let mut pool_lens: Vec<_> = results.iter().map(|r| r.matches.len()).collect();
+    let mut rust_files = Vec::new();
+    for scan in scanned.iter_mut().flatten() {
+        for (i, hits) in &mut scan.found {
+            hits.spans
+                .truncate(queries[*i].max_results.saturating_sub(pool_lens[*i]));
+            pool_lens[*i] += hits.spans.len();
+        }
+        if scan.file.grammar == GrammarId::Rust && scan.text.is_some() {
+            rust_files.push(scan);
+        }
+    }
+    rust_files.retain(|scan| {
+        scan.found.iter().any(|(i, hits)| {
+            !hits.spans.is_empty() && (!last_batch || pool_lens[*i] > queries[*i].result_cap)
+        })
+    });
+    rust_files.into_par_iter().try_for_each(|scan| {
+        check_scan(cancel)?;
+        scan.test_ranges = rust_cfg_test_line_ranges(scan.text.as_deref().unwrap());
+        Ok(())
+    })
+}
+
 fn accumulate_scanned_files(
-    scanned: Vec<Option<ScannedFile<'_>>>,
+    mut scanned: Vec<Option<ScannedFile<'_>>>,
     queries: &[CompiledQuery],
     results: &mut [QueryResults],
-) {
+    last_batch: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    prepare_ranking(&mut scanned, queries, results, last_batch, cancel)?;
     for ScannedFile {
-        path,
+        file,
         text,
         test_ranges,
         found,
     } in scanned.into_iter().flatten()
     {
+        let path = &file.rel_path;
         for (query_index, hits) in found {
             let query = &queries[query_index];
             let result = &mut results[query_index];
             result.total += hits.count;
             match query.output_mode {
                 SearchOutputMode::Content => {
-                    let remaining = query.max_results.saturating_sub(result.matches.len());
-                    for span in hits.spans.into_iter().take(remaining) {
+                    for span in hits.spans {
                         let raw = &text.as_ref().unwrap()[span.start as usize..span.end as usize];
                         let line = span.line as usize;
                         let column = span.col as usize;
@@ -3197,6 +3269,7 @@ fn accumulate_scanned_files(
             }
         }
     }
+    Ok(())
 }
 
 fn execute_query_group_single_pass(
@@ -3255,8 +3328,10 @@ fn execute_query_group_single_pass(
     let mut results: Vec<_> = queries.iter().map(|_| QueryResults::default()).collect();
     let io_bucket = olem_proto::current_disk_io_bucket();
     const CHUNK: usize = 256;
-    for (chunk_index, chunk) in candidates.chunks(CHUNK).enumerate() {
+    let mut chunks = candidates.chunks(CHUNK);
+    while let Some(chunk) = chunks.next() {
         check_scan(cancel)?;
+        let last_chunk = chunks.len() == 0;
         let active = results
             .iter()
             .take(64)
@@ -3269,8 +3344,8 @@ fn execute_query_group_single_pass(
         if let Some(tree) = snapshot {
             snapshot::scan_chunk(
                 tree,
-                files,
-                chunk,
+                chunk.iter().map(|&(i, _)| &files[i]),
+                last_chunk,
                 &plan,
                 &git_trigrams,
                 &mut results,
@@ -3292,9 +3367,9 @@ fn execute_query_group_single_pass(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            accumulate_scanned_files(scanned, queries, &mut results);
+            accumulate_scanned_files(scanned, queries, &mut results, last_chunk, cancel)?;
         }
-        if candidates.len() > 512 && (chunk_index + 1) * CHUNK < candidates.len() {
+        if candidates.len() > 512 && !last_chunk {
             for (q, r) in queries.iter().zip(&mut results) {
                 r.truncated = match q.output_mode {
                     SearchOutputMode::Content => r.matches.len() >= q.max_results,
@@ -3428,13 +3503,10 @@ pub fn is_rust_test_attribute(raw: &str) -> bool {
     matches!(tokens.as_slice(), [b'#', b'[', body @ .., b']'] if test_attribute(body))
 }
 
-pub(crate) fn rust_cfg_test_line_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    if !text.contains("test") || !text.contains('#') {
-        return ranges;
-    }
-    let mut tokens = rust_code(text).peekable();
-    let mut attr = Vec::new();
+fn next_test_item(
+    tokens: &mut std::iter::Peekable<impl Iterator<Item = (usize, u8)>>,
+    attr: &mut Vec<u8>,
+) -> Option<(usize, u8)> {
     let mut pending = false;
     while let Some((line, c)) = tokens.next() {
         if c == b'#' && tokens.next_if(|&(_, b)| b == b'[').is_some() {
@@ -3451,28 +3523,46 @@ pub(crate) fn rust_cfg_test_line_ranges(text: &str) -> Vec<(usize, usize)> {
                 }
                 attr.push(b);
             }
-            pending |= test_attribute(&attr);
+            pending |= test_attribute(attr);
         } else if pending {
-            let mut depth = 0usize;
-            let mut end = usize::MAX;
-            for (n, b) in std::iter::once((line, c)).chain(&mut tokens) {
-                match b {
-                    b'{' => depth += 1,
-                    b'}' if depth == 1 => {
-                        end = n;
-                        break;
-                    }
-                    b'}' => depth = depth.saturating_sub(1),
-                    b';' if depth == 0 => {
-                        end = n;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            ranges.push((line, end));
-            pending = false;
+            return Some((line, c));
         }
+    }
+    None
+}
+
+pub(crate) fn has_rust_test_item(text: &str) -> bool {
+    text.contains("test")
+        && text.contains('#')
+        && next_test_item(&mut rust_code(text).peekable(), &mut Vec::new()).is_some()
+}
+
+pub(crate) fn rust_cfg_test_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if !text.contains("test") || !text.contains('#') {
+        return ranges;
+    }
+    let mut tokens = rust_code(text).peekable();
+    let mut attr = Vec::new();
+    while let Some((line, c)) = next_test_item(&mut tokens, &mut attr) {
+        let mut depth = 0usize;
+        let mut end = usize::MAX;
+        for (n, b) in std::iter::once((line, c)).chain(&mut tokens) {
+            match b {
+                b'{' => depth += 1,
+                b'}' if depth == 1 => {
+                    end = n;
+                    break;
+                }
+                b'}' => depth = depth.saturating_sub(1),
+                b';' if depth == 0 => {
+                    end = n;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        ranges.push((line, end));
     }
     ranges
 }
@@ -4250,7 +4340,15 @@ fn walk_scope(
         HashMap::new()
     };
 
-    let threads = rayon::current_num_threads().clamp(2, 8);
+    let mut local_redacted = Vec::new();
+    let (entries, dirs) = inspect_walk_root(canon_root, &search_root, &mut local_redacted)
+        .with_context(|| format!("stage=search_walk root={}", search_root.display()))?;
+    // 小目录遍历完成时，其他线程常常仍在等待任务。文件内容的并行扫描不受影响。
+    let threads = if !is_root_walk && dirs <= 1 && entries <= 128 {
+        1
+    } else {
+        rayon::current_num_threads().clamp(2, 8)
+    };
     builder.threads(threads).build_parallel().run(|| {
         let mut worker = WalkWorker {
             collected: &collector,
@@ -4320,7 +4418,6 @@ fn walk_scope(
         .map_err(|_| anyhow::anyhow!("stage=search_walk file collector failed"))?;
     let total_files: usize = batches.iter().map(|b| b.files.len()).sum();
     let mut files = Vec::with_capacity(total_files);
-    let mut local_redacted = Vec::new();
     let mut watched_dirs = Vec::new();
     let mut watched_ignores = base_ignores;
     let cache_overflow = batches.iter().any(|b| b.overflow);
@@ -4339,8 +4436,6 @@ fn walk_scope(
     } else {
         files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     }
-    root_sensitive_paths(canon_root, &search_root, &mut local_redacted)
-        .with_context(|| format!("stage=search_walk root={}", search_root.display()))?;
     local_redacted.sort();
     local_redacted.dedup();
     if !local_redacted.is_empty()
@@ -5168,6 +5263,35 @@ print("$NAME")
     }
 
     #[test]
+    fn scoped_walk_preserves_ignores_and_sensitive_paths_when_the_directory_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let scope = root.join("src");
+        std::fs::create_dir_all(scope.join("one")).unwrap();
+        std::fs::write(scope.join(".ignore"), ".env\nexcluded.rs\n").unwrap();
+        std::fs::write(scope.join(".env"), "SECRET=hidden").unwrap();
+        std::fs::write(scope.join("excluded.rs"), "ignored").unwrap();
+        std::fs::write(scope.join("one/a.rs"), "visible").unwrap();
+        let check = |expected: &[&str]| {
+            let redacted = Mutex::new(Vec::new());
+            let found =
+                collect_walk_files(&root, Some("src"), Some("*.rs"), &redacted, None).unwrap();
+            let paths: Vec<_> = found
+                .indices()
+                .map(|i| found.files[i].rel_path.as_str())
+                .collect();
+            assert_eq!(paths, expected);
+            assert_eq!(redacted.into_inner().unwrap(), ["src/.env"]);
+        };
+        check(&["src/one/a.rs"]);
+        std::fs::create_dir(scope.join("two")).unwrap();
+        std::fs::write(scope.join("two/b.rs"), "visible").unwrap();
+        check(&["src/one/a.rs", "src/two/b.rs"]);
+        std::fs::remove_dir_all(scope.join("one")).unwrap();
+        check(&["src/two/b.rs"]);
+    }
+
+    #[test]
     fn small_root_walk_observes_creates_and_deletes_without_an_event_stream() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -5339,6 +5463,88 @@ print("$NAME")
     }
 
     #[test]
+    fn only_rust_files_in_a_ranked_pool_need_test_ranges_in_the_final_batch() {
+        let file = WalkedFileEntry {
+            abs_path: "lib.rs".into(),
+            rel_path: "lib.rs".into(),
+            grammar: GrammarId::Rust,
+        };
+        let queries = ["single", "many"].map(|pattern| CompiledQuery {
+            query_index: 0,
+            pattern_raw: pattern,
+            max_results: scan_cap(1, None),
+            result_cap: 1,
+            output_mode: SearchOutputMode::Content,
+            matcher: CompiledMatcher::PlainLiteral(memchr::memmem::Finder::new(pattern)),
+        });
+        let plan = FileQueries::new(&queries);
+        let results = [QueryResults::default(), QueryResults::default()];
+        let mut scanned = [
+            "#[test] fn single() {}",
+            "#[cfg(test)] mod m {\nfn many_a() {}\nfn many_b() {}\nfn many_c() {}\n}",
+            "#[test] fn many_d() {}\n#[test] fn many_e() {}",
+            "#[test] fn many_f() {}",
+        ]
+        .map(|source| {
+            scan_file(&file, u64::MAX, &plan, &results, || {
+                Ok(Some((Arc::from(source), None, None)))
+            })
+            .unwrap()
+        });
+        assert!(scanned.iter().flatten().all(|s| s.test_ranges.is_empty()));
+        prepare_ranking(&mut scanned, &queries, &results, true, None).unwrap();
+        let [single, first, boundary, beyond] = scanned.map(Option::unwrap);
+        assert!(single.test_ranges.is_empty());
+        assert_eq!(first.test_ranges, [(1, 5)]);
+        assert_eq!(boundary.test_ranges, [(1, 1), (2, 2)]);
+        assert_eq!(boundary.found[0].1.spans.len(), 1);
+        assert_eq!(boundary.found[0].1.count, 2);
+        assert!(beyond.test_ranges.is_empty());
+        assert!(beyond.found[0].1.spans.is_empty());
+        assert_eq!(beyond.found[0].1.count, 1);
+    }
+
+    #[test]
+    fn ranking_keeps_duplicate_and_omitted_counts_beyond_the_candidate_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path().join("lib.rs"),
+            "fn run() {\n    marker();\n    marker();\n}\n#[test]\nfn marker_test() {}\n",
+        );
+        write_file(dir.path().join("z.rs"), &"// marker\n".repeat(7));
+        let req = serde_json::from_value(serde_json::json!({"queries":[
+            {"kind":"lexical", "pattern":"marker", "max_results":2}
+        ]}))
+        .unwrap();
+        let response = execute_explore(dir.path(), &req).unwrap();
+        let ExploreResultItem::Matches {
+            matches,
+            total_matches: 10,
+            count_truncated: false,
+            not_shown,
+            ..
+        } = &response.results[0]
+        else {
+            panic!("{response:?}");
+        };
+        assert_eq!(
+            matches
+                .iter()
+                .map(|m| (m.path.as_str(), m.line))
+                .collect::<Vec<_>>(),
+            [("lib.rs", 2), ("z.rs", 1)]
+        );
+        assert_eq!(
+            not_shown,
+            &[
+                ("z.rs".into(), 4),
+                ("lib.rs".into(), 2),
+                ("(other files)".into(), 2)
+            ]
+        );
+    }
+
+    #[test]
     fn rust_test_attributes_do_not_consume_adjacent_production_items() {
         let source = r###"const DOC: &str = r#"
 #[cfg(test)]
@@ -5363,6 +5569,13 @@ fn after() {}
             rust_cfg_test_line_ranges(source),
             [(5, 5), (9, 11), (15, 15), (17, 17)]
         );
+        for prefix in source.match_indices('\n').map(|(i, _)| &source[..i]) {
+            assert_eq!(
+                has_rust_test_item(prefix),
+                !rust_cfg_test_line_ranges(prefix).is_empty(),
+                "{prefix:?}"
+            );
+        }
     }
 
     #[test]
@@ -5914,10 +6127,10 @@ pub fn after_tests_dedup() {}
     fn file_cache_replacement_and_stale_reads_do_not_evict_a_hot_file() {
         let paths: Vec<_> = (0..)
             .map(|i| PathBuf::from(format!("file-{i}")))
-            .filter(|path| path_shard_index(path) == 0)
+            .filter(|path| path_shard_index(path, FILE_CACHE_SHARDS) == 0)
             .take(3)
             .collect();
-        let cache = FileCache::new(4, 3, 12);
+        let cache: FileCache<_, _> = FileCache::new(4, 3, 12);
         let [a, b, c] = paths.as_slice() else {
             unreachable!()
         };
@@ -5989,7 +6202,7 @@ pub fn after_tests_dedup() {}
         let bin_stamp = file_stamp_from_meta(&big_bin, &std::fs::metadata(&big_bin).unwrap())
             .expect("binary stamp");
         {
-            let shard = &TEXT_FILES.shards[path_shard_index(&big_bin)];
+            let shard = &TEXT_FILES.shards[path_shard_index(&big_bin, TEXT_SHARDS)];
             let guard = shard.read().unwrap();
             let cached = guard
                 .entries
@@ -6030,7 +6243,10 @@ pub fn after_tests_dedup() {}
 
         // 4. Streaming cached_file_blake3 matches direct blake3::hash.
         let expected_hash = *blake3::hash(&u16_bytes).as_bytes();
-        assert_eq!(cached_file_blake3(&utf16_path).unwrap(), expected_hash);
+        assert_eq!(
+            cached_file_blake3(&utf16_path, true).unwrap(),
+            expected_hash
+        );
     }
 
     #[test]

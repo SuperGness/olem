@@ -33,6 +33,7 @@ async fn persisted_candidates_preserve_full_graph_results() {
     })
     .collect();
     let full = Arc::new(SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "wt".into(),
         lang: "rust".into(),
         config_hash: "cfg".into(),
@@ -56,8 +57,15 @@ async fn persisted_candidates_preserve_full_graph_results() {
             .into_iter()
             .collect();
         let symbols = vec![symbol.to_owned()];
-        let sub = store
-            .query_semantic_impact_subgraph("wt", "rust", symbols.clone(), paths.clone(), vec![])
+        let (sub, _) = store
+            .query_semantic_impact_subgraph(
+                "wt",
+                "rust",
+                ("cfg", "t"),
+                symbols.clone(),
+                paths.clone(),
+                vec![],
+            )
             .await
             .unwrap()
             .unwrap();

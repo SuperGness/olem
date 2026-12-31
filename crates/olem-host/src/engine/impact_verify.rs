@@ -333,12 +333,13 @@ enum IndexRead {
     Empty,
     Calls(Arc<SegmentedSemanticGraph>),
     Full(Arc<SemanticIndexSnapshot>),
-    Projection(SemanticIndexSnapshot),
+    Projection(SemanticIndexSnapshot, Arc<SegmentedSemanticGraph>),
 }
 
 struct SemanticRefreshCtx<'a> {
     calls: bool,
     prebuild_csr: bool,
+    headers: HashMap<String, (String, String, usize)>,
     canon_root: &'a Path,
     wt_id: &'a str,
     empty_hash: &'a str,
@@ -348,10 +349,11 @@ struct SemanticRefreshCtx<'a> {
 
 struct SemanticInputs {
     freshness: olem_graph::IndexFreshness,
+    source_versions: [olem_graph::SourceVersions; 2],
     snapshots: Vec<Arc<SemanticIndexSnapshot>>,
     prev_exports: Vec<ExportedSymbolSig>,
     graphs: Vec<Arc<SegmentedSemanticGraph>>,
-    cross_language_hop_limit_reached: bool,
+    projected: Vec<(usize, Arc<SegmentedSemanticGraph>)>,
 }
 
 impl OlemEngine {
@@ -365,8 +367,9 @@ impl OlemEngine {
     }
 
     pub async fn verify(&self, req: VerifyRequest) -> Result<VerifyResponse> {
+        let started_ms = olem_proto::now_epoch_ms();
         let (root, vresp) = self.verify_before_fix_clues(&req).await?;
-        self.record_verify_outcome_for_fix_clues(&root, &req.changed_files, &vresp)
+        self.record_verify_outcome_for_fix_clues(&root, &req.changed_files, &vresp, started_ms)
             .await;
         Ok(vresp)
     }
@@ -393,6 +396,7 @@ impl OlemEngine {
         root: &Path,
         changed_files: &[String],
         vresp: &VerifyResponse,
+        started_ms: u64,
     ) {
         if vresp.tainted_by_concurrent_edit
             || vresp.zero_tests_executed
@@ -400,16 +404,48 @@ impl OlemEngine {
         {
             return;
         }
+        // A successful command or a skipped suite is not evidence that a
+        // previous failure was fixed. Free-form coverage warnings cannot be
+        // mapped back to individual changed files safely.
+        if vresp.passed
+            && (!vresp.commands_succeeded
+                || !vresp.uncovered_scope.is_empty()
+                || vresp.executed_test_count.is_none_or(|count| count == 0)
+                || !matches!(
+                    vresp.verified_scope,
+                    olem_proto::VerifiedCoverage::FullSuite
+                        | olem_proto::VerifiedCoverage::AffectedTargets
+                ))
+        {
+            return;
+        }
         let wt = discover_repo(root);
+        let warn = |stage: &str, err: anyhow::Error| {
+            let reason = redact_secrets(&err.to_string()).0;
+            olem_proto::log_daemon_event(
+                "warn",
+                "verify_history_write_failed",
+                &format!(
+                    "stage={stage} worktree={} error={}",
+                    wt.worktree_id,
+                    truncate_chars(&reason, 200, "…")
+                ),
+            );
+        };
         if vresp.passed {
-            let _ = self
+            if let Err(err) = self
                 .store
                 .resolve_pending_failures(
                     &wt.worktree_id,
                     changed_files.to_vec(),
                     vresp.executed_targets.clone(),
+                    vresp.verified_scope,
+                    started_ms,
                 )
-                .await;
+                .await
+            {
+                warn("resolve_failures", err);
+            }
             return;
         }
         let err_sig = extract_redacted_error_signature(&vresp.output);
@@ -417,10 +453,13 @@ impl OlemEngine {
             .into_iter()
             .take(8)
         {
-            let _ = self
+            if let Err(err) = self
                 .store
                 .record_pending_failure(&wt.worktree_id, sym, file, err_sig.clone())
-                .await;
+                .await
+            {
+                warn("record_failure", err);
+            }
         }
     }
 
@@ -444,6 +483,13 @@ impl OlemEngine {
         let inputs = self
             .prepare_impact_semantic_inputs(discover_repo(root), &[], &[], false)
             .await?;
+        if let Some(issue) = inputs
+            .snapshots
+            .iter()
+            .find_map(|s| s.parse_issue.as_deref())
+        {
+            anyhow::bail!("{issue}");
+        }
         Ok((inputs.snapshots, inputs.prev_exports))
     }
 
@@ -474,27 +520,32 @@ impl OlemEngine {
     ) -> Result<(IndexRead, Vec<ExportedSymbolSig>)> {
         let id = ctx.wt_id;
         let key = (id.to_owned(), lang.to_owned());
-        let previous = async |stage| {
-            semantic_read_or_miss(
-                self.store
-                    .load_latest_semantic_exports(id, lang)
-                    .await
-                    .map(Some),
-                lang,
-                stage,
-                id,
-            )
-            .unwrap_or_default()
+        let previous = async |stage: &'static str| {
+            self.store
+                .load_latest_semantic_exports(id, lang)
+                .await
+                .with_context(|| format!("stage={stage} lang={lang} worktree={id}"))
         };
-        let header = self.store.semantic_snapshot_header(id, lang).await;
-        let no_previous = matches!(header, Ok(None));
+        let header = ctx.headers.get(lang).cloned();
+        // A damaged graph for the same revision can be rebuilt from source. After
+        // an edit, only the stored version can supply the previous signatures.
+        let need_previous = !ctx.calls
+            && lang != "scip"
+            && header
+                .as_ref()
+                .is_some_and(|(saved_cfg, saved_tree, _)| saved_cfg != &cfg || saved_tree != &tree);
         if tree == ctx.empty_hash {
-            let removed = if let Some((_, saved, _)) = header?
+            let removed = if let Some((_, saved, _)) = header
                 && saved != tree
             {
-                let exports = previous("previous_exports_before_clear").await;
+                let exports = if need_previous {
+                    previous("previous_exports_before_clear").await?
+                } else {
+                    Vec::new()
+                };
                 self.store
                     .save_semantic_index(SemanticIndexSnapshot {
+                        parse_issue: None,
                         worktree_id: id.to_owned(),
                         lang: lang.to_owned(),
                         config_hash: cfg,
@@ -516,6 +567,7 @@ impl OlemEngine {
             self.store.query_semantic_impact_subgraph(
                 id,
                 lang,
+                (&cfg, &tree),
                 ctx.symbols.to_vec(),
                 ctx.paths.to_vec(),
                 dirty,
@@ -543,8 +595,7 @@ impl OlemEngine {
                 })?;
             anyhow::Ok((IndexRead::Calls(graph), Vec::new()))
         };
-        if let Some((saved_cfg, saved_tree, size)) =
-            semantic_read_or_miss(header, lang, "header", id)
+        if let Some((saved_cfg, saved_tree, size)) = header
             && saved_cfg == cfg
         {
             if saved_tree == tree {
@@ -570,10 +621,10 @@ impl OlemEngine {
                     }
                     let large = size > SEMANTIC_FULL_LOAD_MAX_ITEMS;
                     if (large || !ctx.symbols.is_empty() || !ctx.paths.is_empty())
-                        && let Some(sub) =
+                        && let Some((sub, graph)) =
                             semantic_read_or_miss(project(Vec::new()).await, lang, "subgraph", id)
                     {
-                        return Ok((IndexRead::Projection(sub), Vec::new()));
+                        return Ok((IndexRead::Projection(sub, graph), Vec::new()));
                     }
                     if !large
                         && let Some(hit) = semantic_read_or_miss(
@@ -617,10 +668,10 @@ impl OlemEngine {
                         if ctx.calls {
                             return read_graph().await;
                         }
-                        if let Some(sub) =
+                        if let Some((sub, graph)) =
                             semantic_read_or_miss(project(touched).await, lang, "subgraph", id)
                         {
-                            return Ok((IndexRead::Projection(sub), exports));
+                            return Ok((IndexRead::Projection(sub, graph), exports));
                         }
                         // A retry now reads the new revision. Keep the pre-commit exports.
                         before_delta = Some(exports);
@@ -630,9 +681,9 @@ impl OlemEngine {
         }
 
         let prior = match before_delta {
-            _ if ctx.calls || no_previous => Vec::new(),
+            _ if !need_previous => Vec::new(),
             Some(exports) => exports,
-            None => previous("previous_exports").await,
+            None => previous("previous_exports").await?,
         };
         let root = ctx.canon_root.to_path_buf();
         let worktree_id = id.to_owned();
@@ -641,6 +692,20 @@ impl OlemEngine {
         else {
             return Ok((IndexRead::Empty, prior));
         };
+        if fresh.parse_issue.is_some() {
+            // Keep positive evidence for this request. Leave the last complete
+            // revision untouched and do not infer removals from missing exports.
+            let partial = if ctx.calls {
+                let graph = tokio::task::spawn_blocking(move || {
+                    SegmentedSemanticGraph::from_indexed_snapshots(&[fresh])
+                })
+                .await?;
+                IndexRead::Calls(Arc::new(graph))
+            } else {
+                IndexRead::Full(Arc::new(fresh))
+            };
+            return Ok((partial, Vec::new()));
+        }
         let fresh = Arc::new(fresh);
         let size = fresh.edges.len() + fresh.exports.len();
         let save = self.store.save_semantic_index_shared(Arc::clone(&fresh));
@@ -684,7 +749,7 @@ impl OlemEngine {
         }
         drop(fresh);
         olem_proto::release_process_freed_memory();
-        let sub = project(Vec::new())
+        let (sub, graph) = project(Vec::new())
             .await
             .with_context(|| format!("stage=semantic_reload worktree={id} lang={lang}"))?
             .with_context(|| {
@@ -692,7 +757,7 @@ impl OlemEngine {
                     "stage=semantic_reload worktree={id} lang={lang}: index missing after rebuild"
                 )
             })?;
-        Ok((IndexRead::Projection(sub), prior))
+        Ok((IndexRead::Projection(sub, graph), prior))
     }
 
     async fn prepare_impact_semantic_inputs_locked(
@@ -727,6 +792,7 @@ impl OlemEngine {
         let ctx = SemanticRefreshCtx {
             calls,
             prebuild_csr,
+            headers: self.store.semantic_snapshot_headers(&wt_id).await?,
             canon_root: &wt.worktree_root,
             wt_id: &wt_id,
             empty_hash: &empty_hash,
@@ -743,7 +809,7 @@ impl OlemEngine {
         );
         let mut snapshots = Vec::new();
         let mut prev_exports = Vec::new();
-        let mut projected_langs = Vec::new();
+        let mut projected = Vec::new();
         let mut graphs = Vec::new();
         let mut append = |(read, exports): (IndexRead, Vec<ExportedSymbolSig>)| {
             prev_exports.extend(exports);
@@ -751,8 +817,8 @@ impl OlemEngine {
                 IndexRead::Empty => {}
                 IndexRead::Calls(graph) => graphs.push(graph),
                 IndexRead::Full(data) => snapshots.push(data),
-                IndexRead::Projection(sub) => {
-                    projected_langs.push(sub.lang.clone());
+                IndexRead::Projection(sub, graph) => {
+                    projected.push((snapshots.len(), graph));
                     snapshots.push(Arc::new(sub));
                 }
             }
@@ -780,47 +846,13 @@ impl OlemEngine {
                     .await?,
             );
         }
-        let mut cross_language_hop_limit_reached = false;
-        // Each stored projection already contains its own second hop.
-        if !projected_langs.is_empty()
-            && snapshots.len() > 1
-            && (!symbols.is_empty() || !paths.is_empty())
-        {
-            let csr = CsrSemanticGraph::from_snapshots(snapshots.iter().map(Arc::as_ref));
-            let caller_pairs = first_hop_callers(&csr, symbols, paths);
-            if caller_pairs.len() > 1_024 {
-                cross_language_hop_limit_reached = true;
-                olem_proto::log_daemon_event(
-                    "warn",
-                    "impact_cross_language_hop_limit",
-                    &format!(
-                        "worktree={wt_id} caller_pairs={} limit=1024; cross-language second-hop lookup skipped",
-                        caller_pairs.len()
-                    ),
-                );
-            } else if !caller_pairs.is_empty() {
-                for lang in projected_langs {
-                    if let Some(sub) = self
-                        .store
-                        .query_semantic_impact_subgraph_batch(
-                            &wt_id,
-                            lang,
-                            caller_pairs.clone(),
-                            symbols.len() > 1,
-                        )
-                        .await?
-                    {
-                        snapshots.push(Arc::new(sub));
-                    }
-                }
-            }
-        }
         Ok(SemanticInputs {
             freshness: all.freshness,
+            source_versions: all.source_versions,
             snapshots,
             prev_exports,
             graphs,
-            cross_language_hop_limit_reached,
+            projected,
         })
     }
 
@@ -851,10 +883,11 @@ impl OlemEngine {
         let worktree_id = wt.worktree_id.clone();
         let SemanticInputs {
             freshness,
-            snapshots,
+            source_versions,
+            mut snapshots,
             prev_exports,
             graphs,
-            cross_language_hop_limit_reached,
+            projected,
         } = self
             .prepare_impact_semantic_inputs(
                 wt,
@@ -889,8 +922,45 @@ impl OlemEngine {
 
         let csr_cache = Arc::clone(&self.impact_csr_cache);
 
-        let (mut resp, req, root) = olem_proto::spawn_blocking_with_disk_io(move || {
-            let csr = if let Some(cached) = csr_cache.lock().as_ref()
+        let (mut resp, req, root, cross_language_hop_limit_reached) = olem_proto::spawn_blocking_with_disk_io(move || {
+            let mut hop_limit = false;
+            let csr = if !projected.is_empty() || snapshots.iter().any(|s| s.parse_issue.is_some()) {
+                // Projections have request-local identities. Reuse this CSR for
+                // the final traversal unless a different language adds edges.
+                let mut csr = CsrSemanticGraph::from_snapshots(snapshots.iter().map(Arc::as_ref));
+                let count = snapshots.len();
+                if !projected.is_empty()
+                    && count > 1
+                    && (!req.symbols.is_empty() || !req.paths.is_empty())
+                {
+                    let callers = first_hop_callers(&csr, &req.symbols, &req.paths);
+                    if callers.len() > 1_024 {
+                        hop_limit = true;
+                        olem_proto::log_daemon_event(
+                            "warn",
+                            "impact_cross_language_hop_limit",
+                            &format!(
+                                "worktree={} caller_pairs={} limit=1024; cross-language second-hop lookup skipped",
+                                snapshots[0].worktree_id, callers.len()
+                            ),
+                        );
+                    } else if !callers.is_empty() {
+                        for (index, graph) in projected {
+                            let s = &snapshots[index];
+                            if let Some(sub) = graph.query_second_hop_batch(
+                                &s.worktree_id, &s.lang, &s.config_hash, &s.tree_stamp,
+                                &callers, req.symbols.len() > 1,
+                            ) {
+                                snapshots.push(Arc::new(sub));
+                            }
+                        }
+                    }
+                    if count != snapshots.len() {
+                        csr = CsrSemanticGraph::from_snapshots(snapshots.iter().map(Arc::as_ref));
+                    }
+                }
+                Arc::new(csr)
+            } else if let Some(cached) = csr_cache.lock().as_ref()
                 && cached.matches(&snapshots)
             {
                 Arc::clone(&cached.graph)
@@ -911,9 +981,10 @@ impl OlemEngine {
                     var: req.var.as_deref(),
                 },
                 &csr,
+                &source_versions,
             )?;
             freshness.annotate(&req, &mut resp);
-            anyhow::Ok((resp, req, root))
+            anyhow::Ok((resp, req, root, hop_limit))
         })
         .await??;
         if cross_language_hop_limit_reached {

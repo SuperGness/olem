@@ -1846,6 +1846,7 @@ mod tests {
             graph: Arc::new(
                 olem_proto::SegmentedSemanticGraph::build_and_encode_snapshot(
                     &SemanticIndexSnapshot {
+                        parse_issue: None,
                         worktree_id: "unit".into(),
                         lang: "python".into(),
                         config_hash: "cfg".into(),

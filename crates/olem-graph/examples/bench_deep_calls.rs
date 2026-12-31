@@ -22,6 +22,7 @@ fn benchmark(layout: &str, unrelated: usize, width: usize, depths: &[usize]) {
         _ => format!("crate::Service{level}_{lane}::run"),
     };
     let mut snapshot = SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "bench".into(),
         lang: "rust".into(),
         config_hash: String::new(),

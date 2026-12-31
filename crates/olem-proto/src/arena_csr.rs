@@ -49,6 +49,11 @@ pub fn norm_rel_path(path: &str) -> String {
     norm_rel_path_cow(path).into_owned()
 }
 
+#[inline]
+fn csr_u32(value: usize, what: &str) -> u32 {
+    u32::try_from(value).unwrap_or_else(|_| panic!("CSR {what} exceeds u32 capacity: {value}"))
+}
+
 /// Canonical slash form for relative query paths, borrowing the original when possible.
 pub fn norm_rel_path_cow(path: &str) -> Cow<'_, str> {
     if path.contains('\\') {
@@ -59,26 +64,6 @@ pub fn norm_rel_path_cow(path: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(path.trim_start_matches("./"))
     }
-}
-
-#[inline]
-pub fn pack_kind_source(kind: EdgeKind, source: EdgeSource) -> u16 {
-    ((kind as u16) << 8) | source as u16
-}
-
-#[inline]
-pub fn unpack_kind_source(bits: u16) -> (EdgeKind, EdgeSource) {
-    let [kind, source] = bits.to_be_bytes();
-    (
-        EdgeKind::BY_CODE
-            .get(kind as usize)
-            .copied()
-            .unwrap_or(EdgeKind::References),
-        EdgeSource::BY_CODE
-            .get(source as usize)
-            .copied()
-            .unwrap_or(EdgeSource::SyntaxInferred),
-    )
 }
 
 #[repr(C)]
@@ -98,7 +83,8 @@ pub struct CompactEdge {
     pub to_sym: u32,
     pub from_line: u32,
     pub to_line: u32,
-    pub kind_src: u16,
+    // Only the typed constructor and the validated CSR decoder set this field.
+    pub(crate) kind_src: u16,
     pub detail_id: u32,
 }
 
@@ -112,12 +98,12 @@ impl CompactEdge {
 
     #[inline]
     pub fn kind(&self) -> EdgeKind {
-        unpack_kind_source(self.kind_src).0
+        EdgeKind::BY_CODE[(self.kind_src >> 8) as usize]
     }
 
     #[inline]
     pub fn source(&self) -> EdgeSource {
-        unpack_kind_source(self.kind_src).1
+        EdgeSource::BY_CODE[(self.kind_src & 0xff) as usize]
     }
 }
 
@@ -148,7 +134,6 @@ pub struct StringArena {
 
 impl StringArena {
     pub fn materialize_edge(&self, e: CompactEdge) -> SemanticEdge {
-        let (kind, source) = unpack_kind_source(e.kind_src);
         SemanticEdge::new(
             (
                 self.file_str(e.from_file),
@@ -160,8 +145,8 @@ impl StringArena {
                 self.sym_str(e.to_sym),
                 e.to_line as usize,
             ),
-            kind,
-            source,
+            e.kind(),
+            e.source(),
             self.detail_str(e.detail_id),
         )
     }
@@ -321,9 +306,9 @@ impl ArenaBuilder {
         let from_sym = self.intern_sym(&edge.from_symbol);
         let to_file = self.intern_file(&edge.to_file);
         let to_sym = self.intern_sym(&edge.to_symbol);
-        let from_line = edge.from_line.min(u32::MAX as usize) as u32;
-        let to_line = edge.to_line.min(u32::MAX as usize) as u32;
-        let kind_src = pack_kind_source(edge.kind, edge.source);
+        let from_line = csr_u32(edge.from_line, "edge source line");
+        let to_line = csr_u32(edge.to_line, "edge target line");
+        let kind_src = u16::from_be_bytes([edge.kind as u8, edge.source as u8]);
         if !seen.insert((
             from_file, from_sym, from_line, to_file, to_sym, to_line, kind_src,
         )) {
@@ -359,14 +344,23 @@ impl ArenaBuilder {
             sig_len,
             hash_off,
             hash_len,
-            line: export.line.min(u32::MAX as usize) as u32,
+            line: csr_u32(export.line, "export line"),
         }
     }
 
     pub(crate) fn push_raw(&mut self, s: &str) -> (u32, u32) {
-        let off = self.arena.text.len() as u32;
+        let start = self.arena.text.len();
+        let end = start
+            .checked_add(s.len())
+            .unwrap_or_else(|| panic!("CSR string arena length overflow: {start}+{}", s.len()));
+        assert!(
+            end <= u32::MAX as usize,
+            "CSR string arena exceeds u32 capacity: {end} bytes"
+        );
+        let off = csr_u32(start, "string arena offset");
+        let len = csr_u32(s.len(), "string value length");
         self.arena.text.push_str(s);
-        (off, s.len() as u32)
+        (off, len)
     }
 
     pub(crate) fn intern_file(&mut self, raw_path: &str) -> u32 {
@@ -374,7 +368,7 @@ impl ArenaBuilder {
         if let Some(&id) = self.arena.file_index.get(norm.as_ref()) {
             return id;
         }
-        let id = self.arena.files.len() as u32;
+        let id = csr_u32(self.arena.files.len(), "file id");
         let span = self.push_raw(&norm);
         self.arena.files.push(span);
         self.arena.file_index.insert(norm.into_owned(), id);
@@ -385,7 +379,7 @@ impl ArenaBuilder {
         if let Some(&id) = self.arena.tail_index.get(tail) {
             return id;
         }
-        let id = self.arena.tails.len() as u32;
+        let id = csr_u32(self.arena.tails.len(), "symbol tail id");
         let span = self.push_raw(tail);
         self.arena.tails.push(span);
         self.arena.tail_index.insert(tail.to_string(), id);
@@ -398,7 +392,7 @@ impl ArenaBuilder {
         }
         let tail_key = symbol_tail_name(sym);
         let tail_id = self.intern_tail(tail_key);
-        let id = self.arena.syms.len() as u32;
+        let id = csr_u32(self.arena.syms.len(), "symbol id");
         let (full_off, full_len) = self.push_raw(sym);
         self.arena.syms.push(SymEntry {
             full_off,
@@ -413,7 +407,7 @@ impl ArenaBuilder {
         if let Some(&id) = self.detail_index.get(detail) {
             return id;
         }
-        let id = self.arena.details.len() as u32;
+        let id = csr_u32(self.arena.details.len(), "detail id");
         let span = self.push_raw(detail);
         self.arena.details.push(span);
         self.detail_index.insert(detail.to_string(), id);
@@ -424,7 +418,7 @@ impl ArenaBuilder {
         if let Some(&id) = self.kind_index.get(kind) {
             return id;
         }
-        let id = self.arena.kinds.len() as u32;
+        let id = csr_u32(self.arena.kinds.len(), "kind id");
         let span = self.push_raw(kind);
         self.arena.kinds.push(span);
         self.kind_index.insert(kind.to_string(), id);
@@ -445,15 +439,19 @@ pub struct CsrSemanticGraph {
     pub rev_tail_edge_ids: Box<[u32]>,
     pub rev_file_offsets: Box<[u32]>,
     pub rev_file_edge_ids: Box<[u32]>,
+    pub rev_export_tail_offsets: Box<[u32]>,
+    pub rev_export_ids: Box<[u32]>,
 }
 
-fn reverse_index(
-    edges: &[CompactEdge],
+fn reverse_index<T>(
+    items: &[T],
     bucket_count: usize,
-    bucket: impl Fn(&CompactEdge) -> Option<u32>,
+    bucket: impl Fn(&T) -> Option<u32>,
 ) -> (Box<[u32]>, Box<[u32]>) {
+    // Each item contributes at most once, so this also bounds every prefix sum.
+    csr_u32(items.len(), "reverse index length");
     let mut offsets = vec![0u32; bucket_count + 1];
-    for key in edges.iter().filter_map(&bucket) {
+    for key in items.iter().filter_map(&bucket) {
         offsets[key as usize] += 1;
     }
     for i in 1..offsets.len() {
@@ -463,8 +461,8 @@ fn reverse_index(
     // Fill each bucket backwards. Its end offset becomes its start offset,
     // preserving input order without another array of write positions.
     let mut ids = vec![0; offsets[bucket_count] as usize];
-    for (id, edge) in edges.iter().enumerate().rev() {
-        if let Some(key) = bucket(edge) {
+    for (id, item) in items.iter().enumerate().rev() {
+        if let Some(key) = bucket(item) {
             let end = &mut offsets[key as usize];
             *end -= 1;
             ids[*end as usize] = id as u32;
@@ -519,6 +517,10 @@ impl CsrSemanticGraph {
         });
         let (rev_file_offsets, rev_file_edge_ids) =
             reverse_index(&edges, arena.files.len(), |e| Some(e.to_file));
+        let (rev_export_tail_offsets, rev_export_ids) =
+            reverse_index(&exports, arena.tails.len(), |e| {
+                Some(arena.sym_tail_id(e.sym))
+            });
 
         Self {
             has_implementations,
@@ -529,6 +531,8 @@ impl CsrSemanticGraph {
             rev_tail_edge_ids,
             rev_file_offsets,
             rev_file_edge_ids,
+            rev_export_tail_offsets,
+            rev_export_ids,
         }
     }
 
@@ -541,7 +545,20 @@ impl CsrSemanticGraph {
         let end = self.rev_tail_offsets[tid as usize + 1] as usize;
         &self.rev_tail_edge_ids[start..end]
     }
+    pub fn exports_by_tail(&self, name: &str) -> impl Iterator<Item = &CompactExport> {
+        self.arena
+            .lookup_tail_id(name)
+            .into_iter()
+            .flat_map(|id| self.rev_export_ids_by_tail(id))
+            .map(|&id| &self.exports[id as usize])
+    }
 
+    #[inline]
+    pub(crate) fn rev_export_ids_by_tail(&self, tail: u32) -> &[u32] {
+        let start = self.rev_export_tail_offsets[tail as usize] as usize;
+        let end = self.rev_export_tail_offsets[tail as usize + 1] as usize;
+        &self.rev_export_ids[start..end]
+    }
     #[inline]
     pub fn rev_file_edges_by_name(&self, norm_file: &str) -> &[u32] {
         let Some(fid) = self.arena.lookup_file_id(norm_file) else {
@@ -573,6 +590,7 @@ impl CsrSemanticGraph {
         tree_stamp: String,
     ) -> SemanticIndexSnapshot {
         SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id,
             lang,
             config_hash,
@@ -635,21 +653,21 @@ pub(crate) fn encode_csr_parts(
     put_u32(&mut out, CSR_VERSION);
     put_bytes(&mut out, arena.text.as_bytes());
     for spans in tables {
-        put_u32(&mut out, spans.len() as u32);
+        put_u32(&mut out, csr_u32(spans.len(), "span count"));
         for &(offset, len) in spans {
             put_u32(&mut out, offset);
             put_u32(&mut out, len);
         }
     }
 
-    put_u32(&mut out, arena.syms.len() as u32);
+    put_u32(&mut out, csr_u32(arena.syms.len(), "symbol count"));
     for s in &arena.syms {
         put_u32(&mut out, s.full_off);
         put_u32(&mut out, s.full_len);
         put_u32(&mut out, s.tail_id);
     }
 
-    put_u32(&mut out, edges.len() as u32);
+    put_u32(&mut out, csr_u32(edges.len(), "edge count"));
     for e in edges.iter() {
         put_u32(&mut out, e.from_file);
         put_u32(&mut out, e.from_sym);
@@ -661,7 +679,7 @@ pub(crate) fn encode_csr_parts(
         put_u32(&mut out, e.detail_id);
     }
 
-    put_u32(&mut out, exports.len() as u32);
+    put_u32(&mut out, csr_u32(exports.len(), "export count"));
     for exp in exports.iter() {
         put_u32(&mut out, exp.file);
         put_u32(&mut out, exp.sym);
@@ -1044,9 +1062,17 @@ mod tests {
     use super::*;
     use crate::test_semantic;
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "CSR test exceeds u32 capacity")]
+    fn csr_rejects_u32_overflow_before_corrupting_offsets() {
+        let _ = csr_u32(u32::MAX as usize + 1, "test");
+    }
+
     #[test]
     fn csr_roundtrip_encode_decode_and_reverse_lookup() {
         let mut snap = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt1".into(),
             lang: "rust".into(),
             config_hash: "cfg".into(),
@@ -1075,10 +1101,15 @@ mod tests {
         snap.edges.push(reference);
         let csr = CsrSemanticGraph::from_snapshots([&snap, &snap]);
         assert_eq!(csr.rev_tail_edges_by_name("add"), &[0, 1]);
+        let add_tail = csr.arena.lookup_tail_id("add").unwrap();
+        assert_eq!(csr.rev_export_ids_by_tail(add_tail), &[0, 1]);
+        assert_eq!(csr.exports_by_tail("add").count(), 2);
+        assert!(csr.exports_by_tail("absent").next().is_none());
         assert_eq!(csr.rev_file_edges_by_name("src/lib.rs"), &[0, 1]);
         let blob = csr.encode();
         let decoded = CsrSemanticGraph::decode(&blob).unwrap();
         assert_eq!(decoded.rev_tail_edges_by_name("add"), &[0, 1]);
+        assert_eq!(decoded.rev_export_ids_by_tail(add_tail), &[0, 1]);
         let mat = decoded.materialize_edge(0);
         assert_eq!(mat.from_file, "src/app.rs");
         assert_eq!(mat.to_symbol, "crate::calc::add");

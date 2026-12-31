@@ -1389,13 +1389,6 @@ impl EdgeKind {
         Self::ReExports,
         Self::TypeRef,
     ];
-
-    pub fn from_db_str(s: &str) -> Self {
-        Self::BY_CODE
-            .into_iter()
-            .find(|value| value.as_str() == s)
-            .unwrap_or(Self::References)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1445,13 +1438,6 @@ impl EdgeSource {
         Self::GitCoChange,
         Self::SvnCoChange,
     ];
-
-    pub fn from_db_str(s: &str) -> Self {
-        Self::BY_CODE
-            .into_iter()
-            .find(|value| value.as_str() == s)
-            .unwrap_or(Self::SyntaxInferred)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1515,6 +1501,10 @@ pub struct ExportedSymbolSig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticIndexSnapshot {
+    /// Recovered syntax can supply evidence, but cannot establish absence
+    /// or replace a complete stored revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_issue: Option<String>,
     pub worktree_id: String,
     pub lang: String,
     pub config_hash: String,

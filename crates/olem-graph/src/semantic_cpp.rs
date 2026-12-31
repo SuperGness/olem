@@ -6,15 +6,14 @@ use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::candidate_calls::CandidateSources;
-use crate::grammars::parse_tree;
 use crate::outline::{c_declarator_name, c_parameter_list};
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
     ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage, cached_lookup, field,
-    find_in_hierarchy, first_line_header, relative_source_path, walk_method_body,
+    find_in_hierarchy, first_line_header, recover_tree, relative_source_path, walk_method_body,
 };
 
-pub const CPP_SEMANTIC_ANALYZER_VERSION: &str = "cpp-sem-v2";
+pub const CPP_SEMANTIC_ANALYZER_VERSION: &str = "cpp-sem-v3";
 
 fn is_cpp_source(rel: &str) -> bool {
     matches!(
@@ -78,6 +77,7 @@ struct CppCallSite {
 
 #[derive(Debug, Clone, Default)]
 struct ParsedCppFile {
+    parse_issue: Option<String>,
     rel: String,
     is_test: bool,
     includes: Vec<CppInclude>,
@@ -376,7 +376,7 @@ fn parse_cpp_file(rel: &str, source: &str) -> ParsedCppFile {
     } else {
         GrammarId::Cpp
     };
-    if let Some(tree) = parse_tree(grammar, source) {
+    if let Some(tree) = recover_tree(rel, grammar, source, &mut parsed.parse_issue) {
         walk_cpp_top(tree.root_node(), source, None, &HashMap::new(), &mut parsed);
     }
     parsed
@@ -452,6 +452,7 @@ fn resolve(
     scope: ResolutionScope,
 ) -> Result<SyntaxGraph> {
     let mut graph = SyntaxGraph::new(scope);
+    graph.parse_issue = parsed_files.iter().find_map(|f| f.parse_issue.clone());
     let mut declarations = HashMap::new();
     let mut ambiguous = HashSet::new();
     let mut by_name: HashMap<_, Vec<_>> = HashMap::new();

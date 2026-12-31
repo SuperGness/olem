@@ -212,6 +212,7 @@ impl LoadedSegment {
 /// Supports `O(dirty_files)` incremental updates and `O(1)` reverse caller lookups.
 #[derive(Debug, Clone)]
 pub struct SegmentedSemanticGraph {
+    pub parse_issue: Option<String>,
     revision: OnceLock<[u8; 32]>,
     interner: Arc<RwLock<ArenaBuilder>>,
     seg_by_seq: ChunkedVec<Option<Arc<LoadedSegment>>>,
@@ -677,6 +678,7 @@ impl SegmentedGraphBuilder {
         let (rev_tail, fwd_tail, export_by_tail, rev_file, implementation_count) =
             build_reverse_indices(&self.interner.arena, &seg_by_seq);
         SegmentedSemanticGraph {
+            parse_issue: None,
             revision: OnceLock::new(),
             interner: Arc::new(RwLock::new(self.interner)),
             seg_by_seq,
@@ -788,11 +790,11 @@ impl SegmentedSemanticGraph {
         Ok(builder.finish())
     }
 
-    /// The standalone worker already has the input stamps of each complete
-    /// language index. Reuse them instead of re-encoding every file for a cursor.
+    /// Reuse input stamps instead of re-encoding every file for a cursor.
     pub fn from_indexed_snapshots(snapshots: &[SemanticIndexSnapshot]) -> Self {
         let csr = CsrSemanticGraph::from_snapshots(snapshots);
         let mut graph = Self::from_legacy_csr(&csr);
+        graph.parse_issue = snapshots.iter().find_map(|s| s.parse_issue.clone());
         let mut hash = blake3::Hasher::new();
         for snapshot in snapshots {
             for field in [&snapshot.lang, &snapshot.config_hash, &snapshot.tree_stamp] {
@@ -1341,6 +1343,7 @@ impl SegmentedSemanticGraph {
         }
 
         SemanticIndexSnapshot {
+            parse_issue: self.parse_issue.clone(),
             worktree_id: worktree_id.into(),
             lang: lang.into(),
             config_hash: config_hash.into(),
@@ -1454,6 +1457,7 @@ impl SegmentedSemanticGraph {
             .map(|key| arena.materialize_edge(self.edge_at(key)))
             .collect();
         Some(SemanticIndexSnapshot {
+            parse_issue: self.parse_issue.clone(),
             worktree_id: worktree_id.into(),
             lang: lang.into(),
             config_hash: config_hash.into(),
@@ -1764,6 +1768,7 @@ impl SegmentedSemanticGraph {
         }
         let exports = self.collect_exports(arena);
         SemanticIndexSnapshot {
+            parse_issue: self.parse_issue.clone(),
             worktree_id,
             lang,
             config_hash,
@@ -2263,6 +2268,7 @@ mod tests {
             "",
         ));
         let graph = SegmentedSemanticGraph::from_indexed_snapshots(&[SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt".into(),
             lang: "rust".into(),
             config_hash: "cfg".into(),

@@ -1,4 +1,4 @@
-use super::{CachedConn, StoreHandle, StoredGraph};
+use super::{Connection, StoreHandle, StoredGraph};
 use anyhow::Result;
 use olem_proto::{
     CompactEdge, EdgeKind, EdgeSource, HIGH_IMPACT_CALLERS, SegmentedDeltaPlan,
@@ -167,7 +167,7 @@ impl CallerSummaries {
             .sum()
     }
 
-    pub(super) fn save(&self, conn: &CachedConn, entry: &StoredGraph) -> Result<()> {
+    pub(super) fn save(&self, conn: &Connection, entry: &StoredGraph) -> Result<()> {
         let (worktree, lang) = (&entry.worktree_id, &entry.lang);
         let mut stale = Vec::new();
         let deletes = if let Some(deletes) = &self.deletes {

@@ -8,6 +8,240 @@ use std::fs;
 use std::path::Path;
 
 #[tokio::test]
+async fn published_partial_indexes_cannot_hide_syntax_errors_after_upgrade() {
+    for (lang, file, source, version) in [
+        (
+            "go",
+            "broken.go",
+            "package p\nfunc PRIVATE_BODY_MARKER( {",
+            "go-sem-v2\0",
+        ),
+        (
+            "java",
+            "Broken.java",
+            "class Broken { void PRIVATE_BODY_MARKER( }",
+            "java-sem-v5\0",
+        ),
+        (
+            "python",
+            "broken.py",
+            "def PRIVATE_BODY_MARKER(\n",
+            "py-sem-v2\0",
+        ),
+        (
+            "rust",
+            "broken.rs",
+            "pub fn PRIVATE_BODY_MARKER( {",
+            "analyzer:rust-sem-v18\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(file), source).unwrap();
+        let stamps = olem_graph::AllSemanticStamps::load(root).unwrap();
+        let tree_stamp = match lang {
+            "go" => stamps.go.1,
+            "java" => stamps.java.1,
+            "python" => stamps.python.1,
+            "rust" => stamps.rust.1,
+            _ => unreachable!(),
+        };
+        let engine = OlemEngine::open_with_db(root, root.join("semantic.sqlite")).unwrap();
+        engine
+            .store
+            .save_semantic_index(olem_proto::SemanticIndexSnapshot {
+                parse_issue: None,
+                worktree_id: engine.repo.worktree_id.clone(),
+                lang: lang.into(),
+                config_hash: blake3::hash(version.as_bytes()).to_hex().to_string(),
+                tree_stamp,
+                edges: vec![],
+                exports: vec![],
+            })
+            .await
+            .unwrap();
+        let error = engine.ensure_semantic_snapshots(root).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("syntax error") && message.contains(file),
+            "{message}"
+        );
+        assert!(message.contains("stage=semantic_parse"), "{message}");
+        assert!(
+            message.contains("at line ") && message.contains("byte column "),
+            "{message}"
+        );
+        assert!(!message.contains("PRIVATE_BODY_MARKER"), "{message}");
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn recovered_syntax_does_not_replace_a_complete_index_or_hide_missing_edges() {
+    for (lang, path, clean, suffix) in [
+        (
+            "typescript",
+            "lib.ts",
+            "export function good() {}\n",
+            "export function PRIVATE_BODY_MARKER(",
+        ),
+        (
+            "typescript",
+            "lib.mjs",
+            "export function good() {}\n",
+            "export function PRIVATE_BODY_MARKER(",
+        ),
+        (
+            "cpp",
+            "lib.cpp",
+            "int good(){return 0;}\n",
+            "void PRIVATE_BODY_MARKER(",
+        ),
+        (
+            "cpp",
+            "lib.c",
+            "int good(){return 0;}\n",
+            "void PRIVATE_BODY_MARKER(",
+        ),
+        (
+            "gdscript",
+            "lib.gd",
+            "func good():\n    pass\n",
+            "func PRIVATE_BODY_MARKER(",
+        ),
+        (
+            "php",
+            "lib.php",
+            "<?php function good(){}\n",
+            "function PRIVATE_BODY_MARKER(",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let file = root.join(path);
+        fs::write(&file, clean).unwrap();
+        let open = || OlemEngine::open_with_db(&root, root.join("semantic.sqlite")).unwrap();
+        let req = || ImpactRequest {
+            symbols: vec!["good".into()],
+            paths: vec![path.into()],
+            ..Default::default()
+        };
+        let engine = open();
+        engine.impact(req()).await.unwrap();
+        let id = engine.repo.worktree_id.clone();
+        let initial = engine.store.semantic_snapshot_headers(&id).await.unwrap();
+        assert!(initial.contains_key(lang), "{path}");
+        let mut scope = olem_proto::ChangeScope::default();
+        scope.normalize().unwrap();
+        let changes = || ImpactRequest {
+            changes: Some(scope.clone()),
+            ..Default::default()
+        };
+        let clean_view = engine.impact(changes()).await.unwrap().revision.unwrap();
+        assert!(clean_view.parse_issue.is_none());
+        fs::write(&file, format!("{clean}{suffix}")).unwrap();
+        invalidate_walk_cache_for_root(&root);
+        for engine in [engine, open()] {
+            for calls in [None, Some(olem_proto::CallQuery::default())] {
+                let mut response = engine
+                    .impact(ImpactRequest {
+                        calls: calls.clone(),
+                        ..req()
+                    })
+                    .await
+                    .unwrap();
+                if let Some(query) = calls {
+                    let page = response.call_json(16_384, &query).unwrap();
+                    assert!(
+                        page.contains("stage=semantic_parse") && page.contains(path),
+                        "{page}"
+                    );
+                    assert!(!page.contains("PRIVATE_BODY_MARKER"), "{page}");
+                }
+                let analysis = response.analysis.unwrap();
+                assert!(!analysis.scan_complete, "{path}");
+                assert!(
+                    analysis
+                        .unresolved_reasons
+                        .iter()
+                        .any(|s| s == "semantic_parse"),
+                    "{path}: {analysis:?}"
+                );
+                assert!(
+                    response.warnings.iter().any(|s| s.contains(path)
+                        && s.contains("at line ")
+                        && !s.contains("PRIVATE_BODY_MARKER")),
+                    "{path}: {:?}",
+                    response.warnings
+                );
+                assert!(response.signature_changes.is_empty());
+            }
+            let partial = engine.impact(changes()).await.unwrap().revision.unwrap();
+            for summary in [false, true] {
+                for (view, before) in [
+                    (&partial, None),
+                    (&partial, Some(clean_view.as_ref())),
+                    (&clean_view, Some(partial.as_ref())),
+                ] {
+                    let report: serde_json::Value =
+                        serde_json::from_str(&view.report(before, summary).unwrap()).unwrap();
+                    assert_eq!(
+                        report["status"],
+                        if before.is_none() {
+                            "baseline"
+                        } else {
+                            "delta"
+                        }
+                    );
+                    assert_eq!(report["complete"], false);
+                    let warning = report["warnings"][0].as_str().unwrap();
+                    assert!(
+                        warning.contains(&partial.revision)
+                            && warning.contains("stage=semantic_parse")
+                            && warning.contains(path),
+                        "{warning}"
+                    );
+                }
+            }
+            assert_eq!(
+                engine
+                    .store
+                    .semantic_snapshot_headers(&id)
+                    .await
+                    .unwrap()
+                    .get(lang),
+                initial.get(lang),
+                "{path}"
+            );
+            engine.shutdown().await;
+        }
+        fs::write(&file, format!("{clean}\n")).unwrap();
+        invalidate_walk_cache_for_root(&root);
+        let engine = open();
+        let response = engine.impact(req()).await.unwrap();
+        assert!(
+            !response
+                .analysis
+                .unwrap()
+                .unresolved_reasons
+                .iter()
+                .any(|s| s == "semantic_parse")
+        );
+        assert_ne!(
+            engine
+                .store
+                .semantic_snapshot_headers(&id)
+                .await
+                .unwrap()
+                .get(lang),
+            initial.get(lang),
+            "{path}"
+        );
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn rebuilding_a_large_index_keeps_changes_and_omits_unrelated_exports() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

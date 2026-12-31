@@ -129,7 +129,11 @@ async fn delta_updates_both_targets_atomically_and_full_save_clears_stale_rows()
     )?;
     assert!(store.apply_semantic_delta(delta.clone()).await.is_err());
     assert_eq!(read(&store).await?, before);
-    let header = store.semantic_snapshot_header("wt", "rust").await?.unwrap();
+    let header = store
+        .semantic_snapshot_headers("wt")
+        .await?
+        .remove("rust")
+        .unwrap();
     assert_eq!(header.1, "base");
     conn.execute_batch("DROP TRIGGER reject_summary;")?;
     assert!(store.apply_semantic_delta(delta).await?.is_some());

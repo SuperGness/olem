@@ -26,6 +26,7 @@ fn call(from: &str, line: usize, to: &str, dest: usize) -> SemanticEdge {
 }
 fn fixture() -> SemanticIndexSnapshot {
     SemanticIndexSnapshot {
+        parse_issue: None,
         lang: "typescript".into(),
         worktree_id: "wt".into(),
         config_hash: "cfg".into(),

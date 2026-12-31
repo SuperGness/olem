@@ -55,7 +55,7 @@ async fn negative_manifest_counts_do_not_validate_an_existing_graph() {
         .unwrap()
         .execute("UPDATE semantic_csr_manifests SET edge_count = -1", [])
         .unwrap();
-    assert!(store.semantic_snapshot_header("wt", "rust").await.is_err());
+    assert!(store.semantic_snapshot_headers("wt").await.is_err());
     assert!(
         store
             .load_semantic_index("wt", "rust", "cfg", "base")
@@ -91,7 +91,11 @@ async fn failed_commit_never_exposes_the_delta_and_can_be_retried() {
     assert_eq!(store.performance_snapshot().csr_segments_rewritten, 0);
     assert_eq!(store.performance_snapshot().csr_bytes_written, 0);
     assert_eq!(
-        store.semantic_snapshot_header("wt", "rust").await.unwrap(),
+        store
+            .semantic_snapshot_headers("wt")
+            .await
+            .unwrap()
+            .remove("rust"),
         Some(("cfg".into(), "base".into(), 1))
     );
     assert_eq!(exports_at(&store, "new").await, None);
@@ -189,6 +193,46 @@ fn edge_between(from_file: &str, from_sym: &str, to_file: &str, to_sym: &str) ->
 }
 
 #[tokio::test]
+async fn second_hop_keeps_the_first_revision_across_a_concurrent_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("graph.sqlite");
+    let reader = StoreHandle::open(&path).unwrap();
+    let writer = StoreHandle::open(&path).unwrap();
+    let graph = |version: &str| SemanticIndexSnapshot {
+        edges: vec![edge_between("entry.rs", version, "bridge.rs", "bridge")],
+        ..test_semantic::rust_snapshot(version)
+    };
+    writer.save_semantic_index(graph("before")).await.unwrap();
+    let project = |stamp| {
+        reader.query_semantic_impact_subgraph(
+            "wt",
+            "rust",
+            ("cfg", stamp),
+            vec!["foreign".into()],
+            vec![],
+            vec![],
+        )
+    };
+    let (sub, pinned) = project("before").await.unwrap().unwrap();
+    assert!(sub.edges.is_empty());
+    writer.save_semantic_index(graph("after")).await.unwrap();
+    assert!(project("before").await.unwrap().is_none());
+    let (_, current) = project("after").await.unwrap().unwrap();
+    let callers = [("bridge.rs".into(), "bridge".into())];
+    for (graph, version) in [(pinned, "before"), (current, "after")] {
+        let links = graph
+            .query_second_hop_batch("wt", "rust", "cfg", version, &callers, false)
+            .unwrap();
+        assert_eq!(
+            links.edges,
+            [edge_between("entry.rs", version, "bridge.rs", "bridge")]
+        );
+    }
+    writer.shutdown().await;
+    reader.shutdown().await;
+}
+
+#[tokio::test]
 async fn segmented_deltas_preserve_untouched_bytes_and_delete_removed_or_emptied_files() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("segments.sqlite");
@@ -275,10 +319,11 @@ async fn segmented_deltas_preserve_untouched_bytes_and_delete_removed_or_emptied
 
     // 3. Reopen verifies persisted manifest + segments match cleanly.
     let reopened = StoreHandle::open(&db).unwrap();
-    let sub = reopened
+    let (sub, _) = reopened
         .query_semantic_impact_subgraph(
             "wt",
             "rust",
+            ("cfg", "t2"),
             vec!["fc".into()],
             vec!["src/c.rs".into()],
             vec![],
@@ -318,11 +363,22 @@ async fn legacy_monolithic_snapshot_reads_and_lazy_migrates_atomically_on_delta(
 
     // Reads work transparently via legacy fallback without modifying storage.
     assert_eq!(
-        store.semantic_snapshot_header("wt", "rust").await.unwrap(),
+        store
+            .semantic_snapshot_headers("wt")
+            .await
+            .unwrap()
+            .remove("rust"),
         Some(("cfg".into(), "legacy_t0".into(), 3))
     );
-    let sub = store
-        .query_semantic_impact_subgraph("wt", "rust", vec!["api".into()], vec![], vec![])
+    let (sub, _) = store
+        .query_semantic_impact_subgraph(
+            "wt",
+            "rust",
+            ("cfg", "legacy_t0"),
+            vec!["api".into()],
+            vec![],
+            vec![],
+        )
         .await
         .unwrap()
         .unwrap();
@@ -357,7 +413,11 @@ async fn legacy_monolithic_snapshot_reads_and_lazy_migrates_atomically_on_delta(
         .unwrap();
     assert_eq!(legacy_count, 1, "failed migration must preserve legacy row");
     assert_eq!(
-        store.semantic_snapshot_header("wt", "rust").await.unwrap(),
+        store
+            .semantic_snapshot_headers("wt")
+            .await
+            .unwrap()
+            .remove("rust"),
         Some(("cfg".into(), "legacy_t0".into(), 3))
     );
 

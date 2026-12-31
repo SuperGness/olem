@@ -2,6 +2,7 @@ use super::{ExportedSymbolSig, SemanticDeltaUpdate, SemanticIndexSnapshot};
 
 pub fn rust_snapshot(stamp: &str) -> SemanticIndexSnapshot {
     SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "wt".into(),
         lang: "rust".into(),
         config_hash: "cfg".into(),

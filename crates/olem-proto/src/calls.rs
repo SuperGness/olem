@@ -452,7 +452,7 @@ impl ImpactResponse {
         loop {
             let json = match script_page.take() {
                 Some(full) => Cow::Borrowed(full),
-                None => Cow::Owned(render_calls(analysis, traversal, compact)?),
+                None => Cow::Owned(render_calls(analysis, traversal, compact, &self.warnings)?),
             };
             // Keep the existing transport ceiling. Only initialize the offline
             // vocabulary when a token limit could actually be exceeded.
@@ -652,7 +652,12 @@ impl<'a> From<&'a CallStep> for CompactSite<'a> {
     }
 }
 
-fn render_calls(analysis: &CallAnalysis, walk: &CallTraversal, compact: bool) -> Result<String> {
+fn render_calls(
+    analysis: &CallAnalysis,
+    walk: &CallTraversal,
+    compact: bool,
+    warnings: &[String],
+) -> Result<String> {
     #[derive(Serialize)]
     struct PageInfo {
         returned: usize,
@@ -665,6 +670,8 @@ fn render_calls(analysis: &CallAnalysis, walk: &CallTraversal, compact: bool) ->
     #[derive(Serialize)]
     struct Output<'a> {
         analysis: &'a CallAnalysis,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warnings: Option<&'a [String]>,
         edges: Edges<'a>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         references: &'a Vec<CallStep>,
@@ -688,6 +695,7 @@ fn render_calls(analysis: &CallAnalysis, walk: &CallTraversal, compact: bool) ->
     };
     Ok(serde_json::to_string(&Output {
         analysis,
+        warnings: (!warnings.is_empty()).then_some(warnings),
         edges,
         references: &walk.references,
         candidates: &walk.candidates,

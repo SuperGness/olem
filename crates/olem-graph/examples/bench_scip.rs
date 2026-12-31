@@ -68,7 +68,8 @@ fn benchmark(count: usize, stale: bool, calls: usize) {
         let start = Instant::now();
         let edges =
             extract_edges_from_scip(dir.path(), &index, "rust", EdgeSource::Scip, Some(stamp))
-                .unwrap();
+                .unwrap()
+                .expect("SCIP documents should be present");
         let elapsed = start.elapsed();
         assert_eq!(edges.len(), count);
         for (i, edge) in edges.iter().enumerate() {

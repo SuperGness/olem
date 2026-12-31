@@ -140,6 +140,7 @@ mod tests {
 
     fn graph() -> CsrSemanticGraph {
         let snapshot = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "work".into(),
             lang: "rust".into(),
             config_hash: String::new(),

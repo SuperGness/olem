@@ -33,6 +33,7 @@ fn main() {
             targets.min(path_count)
         };
         let snapshot = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "bench".into(),
             lang: "rust".into(),
             config_hash: String::new(),

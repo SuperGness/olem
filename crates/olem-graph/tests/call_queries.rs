@@ -26,6 +26,7 @@ fn def(name: &str, line: usize, signature: &str) -> ExportedSymbolSig {
 }
 fn graph(edges: Vec<SemanticEdge>, exports: Vec<ExportedSymbolSig>) -> Arc<SegmentedSemanticGraph> {
     let snap = SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "wt".into(),
         lang: "typescript".into(),
         config_hash: "cfg".into(),
@@ -969,6 +970,43 @@ fn query_calls_validates_missing_query_and_degrades_deleted_source() {
     let resp = olem_graph::calls::query_calls(dir.path(), vec![g], &detailed, &freshness, |s| {
         (s.to_owned(), 0)
     })
+    .unwrap();
+    let analysis = resp.analysis.unwrap();
+    assert!(!analysis.scan_complete);
+    assert!(
+        analysis
+            .unresolved_reasons
+            .iter()
+            .any(|r| r == "source_unavailable"),
+        "{analysis:?}"
+    );
+}
+
+#[test]
+fn query_calls_degrades_non_regular_source_preview_instead_of_failing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("flow.ts")).unwrap();
+    let g = graph(
+        vec![edge("caller", 1, "callee")],
+        vec![def("callee", 1, "fn callee()")],
+    );
+    let detailed = ImpactRequest {
+        symbols: vec!["callee".into()],
+        calls: Some(CallQuery {
+            direction: CallDirection::Callers,
+            depth: 1,
+            include_source: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let resp = olem_graph::calls::query_calls(
+        dir.path(),
+        vec![g],
+        &detailed,
+        &olem_graph::IndexFreshness::default(),
+        |s| (s.to_owned(), 0),
+    )
     .unwrap();
     let analysis = resp.analysis.unwrap();
     assert!(!analysis.scan_complete);

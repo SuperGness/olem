@@ -2,8 +2,9 @@
 //! Run: `cargo run --release --locked -p olem-graph --example bench_wave2`
 use olem_graph::trigram::clear_trigram_caches;
 use olem_graph::{
-    ImpactInput, analyze_impact, compute_all_semantic_stamps, compute_cochanges, execute_explore,
-    index_go_worktree, index_python_worktree, invalidate_walk_cache_for_root, parse_tree,
+    ImpactInput, analyze_impact, compute_all_semantic_stamps, compute_cochanges,
+    compute_rust_stamps, execute_explore, index_go_worktree, index_python_worktree,
+    index_rust_worktree, invalidate_walk_cache_for_root, parse_tree, try_index_rust_worktree_delta,
 };
 use olem_proto::{
     EdgeKind, EdgeSource, ExploreQuery, ExploreRequest, GrammarId, SemanticEdge,
@@ -264,12 +265,43 @@ fn main() -> anyhow::Result<()> {
     }
     println!("all_semantic_stamps_us={:.1}", median_us(stamp_samples));
 
-    // Prime Go & Python once, then mutate 1 file each round to test incremental re-index
+    // Prime Rust, Go & Python once, then mutate 1 file each round to test incremental re-index
+    fs::create_dir_all(dir.path().join("src"))?;
+    fs::write(dir.path().join("src/lib.rs"), "pub fn bench_root() {}\n")?;
+    let base_rust = index_rust_worktree(dir.path(), "wt")?;
+    let expected_rust_cfg = base_rust.config_hash.clone();
+    let mut previous_rust_tree = base_rust.tree_stamp.clone();
     let _ = index_go_worktree(dir.path(), "wt")?;
     let _ = index_python_worktree(dir.path(), "wt")?;
+    let mut rust_warm = Vec::new();
+    let mut rust_with_stamps = Vec::new();
     let mut go_warm = Vec::new();
     let mut py_warm = Vec::new();
     for r in 0..9 {
+        let dirty_rust = "crates/mod_5/src/file_100.rs";
+        fs::write(
+            dir.path().join(dirty_rust),
+            format!("pub fn target_0() -> usize {{ {r} }}\n"),
+        )?;
+        invalidate_walk_cache_for_root(dir.path());
+        let t_with_stamps = Instant::now();
+        let (rust_cfg, new_rust_tree) = compute_rust_stamps(dir.path());
+        let t_rust = Instant::now();
+        let delta = try_index_rust_worktree_delta(
+            dir.path(),
+            "wt",
+            &expected_rust_cfg,
+            &previous_rust_tree,
+            &new_rust_tree,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("Rust incremental delta was unavailable"))?;
+        let dt_rust = t_rust.elapsed();
+        let dt_with_stamps = t_with_stamps.elapsed();
+        assert_eq!(rust_cfg, expected_rust_cfg);
+        assert_ne!(new_rust_tree, previous_rust_tree);
+        assert!(delta.dirty_files.iter().any(|file| file == dirty_rust));
+        previous_rust_tree = new_rust_tree;
+
         fs::write(
             dir.path().join("go_svc/pkg_0/handler_0.go"),
             format!(
@@ -292,10 +324,17 @@ fn main() -> anyhow::Result<()> {
         let dt_py = t1.elapsed();
         assert!(!snap_py.exports.is_empty());
         if r >= 2 {
+            rust_warm.push(dt_rust);
+            rust_with_stamps.push(dt_with_stamps);
             go_warm.push(dt_go);
             py_warm.push(dt_py);
         }
     }
+    println!("index_rust_1file_dirty_us={:.1}", median_us(rust_warm));
+    println!(
+        "index_rust_1file_dirty_with_stamps_us={:.1}",
+        median_us(rust_with_stamps)
+    );
     println!("index_go_1file_dirty_us={:.1}", median_us(go_warm));
     println!("index_py_1file_dirty_us={:.1}", median_us(py_warm));
 
@@ -315,6 +354,7 @@ fn main() -> anyhow::Result<()> {
         ));
     }
     let snap = SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "wt".into(),
         lang: "rust".into(),
         config_hash: "c".into(),

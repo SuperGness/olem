@@ -70,7 +70,7 @@ pub use search::{
     execute_explore, execute_explore_indexed, execute_explore_indexed_cancellable,
     fallback_multiword_lexical_search, invalidate_walk_cache_for_root, is_sensitive_path,
 };
-pub use semantic_common::{AllSemanticStamps, compute_all_semantic_stamps};
+pub use semantic_common::{AllSemanticStamps, SourceVersions, compute_all_semantic_stamps};
 pub use semantic_cpp::{compute_cpp_stamps, index_cpp_worktree};
 pub use semantic_gdscript::{compute_gdscript_stamps, index_gdscript_worktree};
 pub use semantic_go::{compute_go_stamps, index_go_worktree};
@@ -79,8 +79,8 @@ pub use semantic_php::{compute_php_stamps, index_php_worktree};
 pub use semantic_python::{compute_python_stamps, index_python_worktree};
 pub use semantic_rust::{
     compute_rust_stamps, diff_exported_signatures, diff_exported_signatures_refs,
-    index_rust_worktree, index_rust_worktree_with_ra_bin, rust_full_index_run_count,
-    semantic_pool_install_count, try_index_rust_worktree_delta,
+    index_rust_worktree, rust_full_index_run_count, semantic_pool_install_count,
+    try_index_rust_worktree_delta,
 };
 pub use semantic_ts::{compute_ts_stamps, index_typescript_worktree, load_tsconfig_resolved};
 pub use slice::backward_slice;

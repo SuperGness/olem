@@ -47,6 +47,59 @@ fn split_default_export_preserves_locations_and_unrelated_parse_errors() {
 }
 
 #[test]
+fn candidate_calls_skip_only_broken_sources_without_dropping_clean_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("go.mod"), "module shop\n").unwrap();
+
+    assert_calls(
+        root,
+        &[
+            ("src/owner.rs", "pub fn pay() {}"),
+            ("src/path.rs", "fn f() {crate::owner::pay()}"),
+            ("src/broken.rs", "pub fn broken("),
+        ],
+        &[("src/path.rs", "src/owner.rs", "pay")],
+    );
+    assert_calls(
+        root,
+        &[
+            ("owner.py", "def pay(): pass\n"),
+            ("a.py", "from owner import pay as run\ndef f(): run()\n"),
+            ("broken.py", "def broken(:\n    pass\n"),
+        ],
+        &[("a.py", "owner.py", "pay")],
+    );
+    assert_calls(
+        root,
+        &[
+            ("bank/api.go", "package bank\nfunc Pay() {}"),
+            (
+                "use.go",
+                "package shop\nimport b \"shop/bank\"\nfunc Uses(){b.Pay()}",
+            ),
+            ("broken.go", "package shop\nfunc Broken( {\n"),
+        ],
+        &[("use.go", "bank/api.go", "Pay")],
+    );
+    assert_calls(
+        root,
+        &[
+            (
+                "Bank.java",
+                "package bank; public class Bank {public static void pay(){}}",
+            ),
+            (
+                "Use.java",
+                "package shop; import bank.Bank; class Use {void f(){Bank.pay();}}",
+            ),
+            ("Broken.java", "class Broken { void bad( }\n"),
+        ],
+        &[("Use.java", "Bank.java", "Bank::pay")],
+    );
+}
+
+#[test]
 fn python_uses_only_supplied_text_and_resolves_imported_aliases() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

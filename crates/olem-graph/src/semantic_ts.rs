@@ -14,7 +14,6 @@ use tree_sitter::Node;
 use crate::candidate_calls::{
     CallBindings, CandidateCall, CandidateForwarder, CandidateSources, ForwardRoutes, StaticBinding,
 };
-use crate::grammars::parse_tree;
 use crate::scip_wire::ScipOverlay;
 use crate::search::collect_walk_files_cached;
 use crate::semantic_common::{
@@ -118,6 +117,7 @@ fn bind(updates: &mut Bindings, scope: usize, name: String, position: usize, typ
 }
 
 struct ParsedTsFile {
+    parse_issue: Option<String>,
     grammar: GrammarId,
     exports: Vec<TsExport>,
     imports: Vec<ModuleClause>,
@@ -205,22 +205,24 @@ pub fn strip_jsonc(input: &str) -> String {
     out
 }
 
+/// Resolve the nearest TypeScript configuration or return the parse/read error.
+pub fn try_load_tsconfig_resolved(root: &Path) -> Result<TsConfigResolved> {
+    semantic_root(root).and_then(|root| try_load_tsconfig(&root, AliasScope::All))
+}
+
 /// Inspect all declared aliases, keeping the nearest definition for each key.
 /// When building an index, TypeScript uses only the nearest paths table.
 pub fn load_tsconfig_resolved(root: &Path) -> TsConfigResolved {
-    semantic_root(root)
-        .and_then(|root| try_load_tsconfig(&root, AliasScope::All))
-        .unwrap_or_else(|error| {
-            olem_proto::log_daemon_event("warn", "tsconfig_read_failed", &format!("{error:#}"));
-            TsConfigResolved::default()
-        })
+    try_load_tsconfig_resolved(root).unwrap_or_else(|error| {
+        olem_proto::log_daemon_event("warn", "tsconfig_read_failed", &format!("{error:#}"));
+        TsConfigResolved::default()
+    })
 }
 
 enum AliasScope {
     All,
     Effective,
     Candidates,
-    NoSources,
 }
 
 fn try_load_tsconfig(root: &Path, scope: AliasScope) -> Result<TsConfigResolved> {
@@ -266,21 +268,8 @@ fn try_load_tsconfig(root: &Path, scope: AliasScope) -> Result<TsConfigResolved>
         if json.trim().is_empty() {
             continue;
         }
-        let config: Config = match serde_json::from_str(&json)
-            .with_context(|| format!("stage=tsconfig_parse path={}", canon.display()))
-        {
-            Ok(config) => config,
-            Err(error) if matches!(scope, AliasScope::NoSources) => {
-                // A workspace without JS or TS sources has no aliases to resolve.
-                olem_proto::log_daemon_event(
-                    "warn",
-                    "tsconfig_parse_failed",
-                    &format!("{error:#}"),
-                );
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
+        let config: Config = serde_json::from_str(&json)
+            .with_context(|| format!("stage=tsconfig_parse path={}", canon.display()))?;
         let dir = canon.parent().unwrap();
         if let Some(mut options) = config.compiler_options {
             let base = rel.as_deref().unwrap_or(&canon).parent().unwrap();
@@ -351,7 +340,7 @@ pub(crate) fn is_ts_source_file(rel: &str) -> bool {
 }
 
 /// Bump whenever TypeScript/NodeNext/CommonJS resolution rules change so stale SQLite snapshots invalidate.
-pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v10";
+pub const TS_SEMANTIC_ANALYZER_VERSION: &str = "ts-sem-v11";
 
 /// Computes `(config_hash, tree_stamp)` for TypeScript/TSX sources and tsconfig/package.json.
 pub fn compute_ts_stamps(root: &Path) -> (String, String) {
@@ -363,27 +352,26 @@ pub fn compute_ts_stamps(root: &Path) -> (String, String) {
             &walked,
             &ScipOverlay::load(&canon_root, "typescript")?,
         )
+        .map(|(stamps, _)| stamps.into_stamps())
     })
-    .map(|(stamps, _)| stamps.into_stamps())
     .unwrap_or_else(report_invalid_stamp)
 }
 
-pub(crate) fn ts_stamps_from_walk(
+pub(crate) fn ts_stamps_from_walk<'src>(
     canon_root: &Path,
-    walked: &[crate::search::WalkedFileEntry],
+    walked: &'src [crate::search::WalkedFileEntry],
     scip: &ScipOverlay,
-) -> Result<(CompilerStamps, TsConfigResolved)> {
-    let src_files: Vec<(&str, &Path)> = walked
+) -> Result<(CompilerStamps<'src>, TsConfigResolved)> {
+    let src_files: Vec<_> = walked
         .iter()
-        .filter(|e| is_ts_source_file(&e.rel_path))
-        .map(|e| (e.rel_path.as_str(), e.abs_path.as_path()))
+        .enumerate()
+        .filter_map(|(i, e)| is_ts_source_file(&e.rel_path).then_some(i))
         .collect();
-    let scope = if src_files.is_empty() {
-        AliasScope::NoSources
+    let tsconfig = if src_files.is_empty() {
+        TsConfigResolved::default()
     } else {
-        AliasScope::Effective
+        try_load_tsconfig(canon_root, AliasScope::Effective)?
     };
-    let tsconfig = try_load_tsconfig(canon_root, scope)?;
     let mut cfg_hasher = analyzer_config(TS_SEMANTIC_ANALYZER_VERSION);
 
     cfg_hasher.update(format!("{:?}:{:?}", tsconfig.base_url, tsconfig.paths).as_bytes());
@@ -410,7 +398,9 @@ pub(crate) fn ts_stamps_from_walk(
         scip.digest("typescript"),
         cfg_hasher,
         cfg_paths.into_iter().map(|rel| (rel, canon_root.join(rel))),
+        walked,
         &src_files,
+        |_| None,
     )?;
     Ok((stamps, tsconfig))
 }
@@ -1728,10 +1718,17 @@ pub(crate) fn analyze_forwarder(
         .then_some((ForwardRoutes::TypeScript(file.reexports), needs_source))
 }
 
-fn parse_ts_file(grammar: GrammarId, source: &str, scope: ResolutionScope) -> ParsedTsFile {
+fn parse_ts_file(
+    rel: &str,
+    grammar: GrammarId,
+    source: &str,
+    scope: ResolutionScope,
+) -> ParsedTsFile {
     let mut file = ParsedTsFile::empty(grammar);
     let tree = match scope {
-        ResolutionScope::Worktree => parse_tree(grammar, source),
+        ResolutionScope::Worktree => {
+            crate::semantic_common::recover_tree(rel, grammar, source, &mut file.parse_issue)
+        }
         ResolutionScope::Candidates => crate::parse_candidate_tree(grammar, source),
     };
     let Some(tree) = tree else { return file };
@@ -1811,7 +1808,7 @@ pub(crate) fn test_imports(
     names: Option<&HashSet<&str>>,
     mut target: impl FnMut(&str) -> bool,
 ) -> (bool, bool) {
-    let Some(tree) = parse_tree(grammar, source) else {
+    let Some(tree) = crate::parse_candidate_tree(grammar, source) else {
         return (false, false);
     };
     let mut matched = false;
@@ -1907,6 +1904,7 @@ pub(crate) fn test_imports(
 impl ParsedTsFile {
     fn empty(grammar: GrammarId) -> Self {
         Self {
+            parse_issue: None,
             grammar,
             exports: Vec::new(),
             imports: Vec::new(),
@@ -3300,14 +3298,11 @@ fn index_typescript_worktree_inner(
         LazyLock::new(|| SemanticParsedFileCache::compiler(75));
     let root = semantic_root(root)?;
     let walked = collect_walk_files_cached(&root)?;
-    let scip = ScipOverlay::load(&root, "typescript")?;
+    let scip = ScipOverlay::load(&root, "typescript")
+        .with_context(|| format!("stage=scip_overlay root={}", root.display()))?;
     let (stamps, config) = ts_stamps_from_walk(&root, &walked, &scip)?;
-    let CompilerStamps {
-        config_hash,
-        tree_stamp,
-        hashes,
-        ..
-    } = stamps;
+    let hashes = stamps.file_hashes();
+    let (config_hash, tree_stamp) = stamps.into_stamps();
     let files = CACHE.parse(
         &root,
         &walked,
@@ -3315,7 +3310,7 @@ fn index_typescript_worktree_inner(
         Some(&hashes),
         |hit, e| hit.grammar == e.grammar,
         |e, source, _| {
-            let file = parse_ts_file(e.grammar, source, ResolutionScope::Worktree);
+            let file = parse_ts_file(&e.rel_path, e.grammar, source, ResolutionScope::Worktree);
             let names: usize = file
                 .imports
                 .iter()
@@ -3333,9 +3328,10 @@ fn index_typescript_worktree_inner(
             (file, bytes)
         },
     )?;
-    let seed = scip.into_edges(&root).unwrap_or_default();
+    let seed = scip.into_edges(&root)?.unwrap_or_default();
     let (edges, exports) = resolve_ts_files(&files, &config, seed, ResolutionScope::Worktree, &[]);
     Ok(SemanticIndexSnapshot {
+        parse_issue: files.iter().find_map(|(_, f)| f.parse_issue.clone()),
         worktree_id: worktree_id.into(),
         lang: "typescript".into(),
         config_hash,
@@ -3371,7 +3367,12 @@ pub(crate) fn candidate_calls(
             let grammar = GrammarId::from_path(Path::new(rel));
             (
                 rel.to_owned(),
-                Arc::new(parse_ts_file(grammar, text, ResolutionScope::Candidates)),
+                Arc::new(parse_ts_file(
+                    rel,
+                    grammar,
+                    text,
+                    ResolutionScope::Candidates,
+                )),
             )
         })
         .collect();
@@ -4179,6 +4180,7 @@ function stringToken() { container.get('PaymentService').pay(); }
     #[test]
     fn chained_union_returns_keep_each_type_without_enumerating_every_path() {
         let file = parse_ts_file(
+            "nodes.ts",
             GrammarId::from_path(Path::new("nodes.ts")),
             "class A { next(): A | B | C { return this; } }
              class B { next(): A | B | C { return this; } }

@@ -363,11 +363,26 @@ impl ExploreDocuments {
             context.redact_search_item(&self.root, item, |redactor, path| {
                 self.check_cancelled()?;
                 if self.snapshot.is_some() {
-                    redactor.seed_in_memory(path, &self.get(Path::new(path))?.text);
-                } else if let Some(doc) = self.get_cached(Path::new(path)) {
-                    redactor.seed_in_memory(path, &doc.text);
+                    match self.get(Path::new(path)) {
+                        Ok(doc) => {
+                            redactor.seed_in_memory(path, &doc.text);
+                            Ok(true)
+                        }
+                        Err(err) => {
+                            olem_proto::log_daemon_event(
+                                "warn",
+                                "redact_search_context",
+                                &format!("path={path}: {err}"),
+                            );
+                            Ok(false)
+                        }
+                    }
+                } else {
+                    if let Some(doc) = self.get_cached(Path::new(path)) {
+                        redactor.seed_in_memory(path, &doc.text);
+                    }
+                    Ok(true)
                 }
-                Ok(())
             })?;
         }
         Ok(results)

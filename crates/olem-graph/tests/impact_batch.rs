@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 fn snapshot() -> Arc<SemanticIndexSnapshot> {
     Arc::new(SemanticIndexSnapshot {
+        parse_issue: None,
         worktree_id: "wt".into(),
         lang: "rust".into(),
         config_hash: String::new(),
@@ -82,10 +83,17 @@ fn impact_selectors_keep_file_and_overload_identity_in_full_and_projected_graphs
     let entry = &result.analysis.as_ref().unwrap().targets[0];
     assert_eq!(entry.status, SymbolStatus::Ambiguous);
     let id = &entry.candidates.iter().find(|c| c.line == 22).unwrap().id;
+    let id_b = &entry.candidates.iter().find(|c| c.line == 142).unwrap().id;
     let graph = CsrSemanticGraph::from_snapshots([snap.as_ref()]);
     let (segmented, _) = SegmentedSemanticGraph::build_and_encode_snapshot(&snap);
     for (symbols, paths, expected, statuses) in [
         (vec![id.clone()], vec![], vec![1], vec![SymbolStatus::Found]),
+        (
+            vec![id.clone(), id_b.clone()],
+            vec![],
+            vec![1, 2],
+            vec![SymbolStatus::Found; 2],
+        ),
         (
             vec![".\\pkg\\b.py#Monitor.enabled".into()],
             vec![],
@@ -109,10 +117,10 @@ fn impact_selectors_keep_file_and_overload_identity_in_full_and_projected_graphs
             vec![SymbolStatus::Found; 3],
         ),
         (
-            vec![format!("{id}stale")],
+            vec![format!("{id}stale"), "other".into()],
             vec![],
-            vec![],
-            vec![SymbolStatus::NotFound],
+            vec![5],
+            vec![SymbolStatus::NotFound, SymbolStatus::Found],
         ),
         (
             vec![id.clone()],
@@ -521,6 +529,112 @@ fn lexical_audit_reports_an_unreadable_candidate_instead_of_claiming_coverage() 
             .iter()
             .any(|w| w.contains("hidden.rs") && w.contains("lexical"))
     );
+}
+
+#[test]
+fn test_discovery_and_lexical_audit_preserve_partial_evidence_and_hit_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("tests")).unwrap();
+    for (path, text) in [
+        ("service.rs", "pub fn charge() {}\n"),
+        (
+            "tests/examples.rs",
+            "// charge()\nconst S: &str = \"余额()\";\n",
+        ),
+        (
+            "tests/broken.rs",
+            "use crate::charge;\nfn check() { charge(); 余额(); }\nfn unfinished(",
+        ),
+        (
+            "tests/test_orders.py",
+            "from service import charge\n# charge()\n余额()\ncharge()\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+
+    let mut queries = vec!["charge".into(), "余额".into()];
+    for count in [2, 10] {
+        queries.extend((queries.len()..count).map(|i| format!("missing_target_{i}")));
+        let response =
+            analyze_impact_shared(root, &[], &[], &queries, &["service.rs".into()], None, None)
+                .unwrap();
+        assert_eq!(
+            response.affected_tests,
+            ["tests/broken.rs", "tests/test_orders.py"]
+        );
+        assert_eq!(response.test_search.unwrap().incomplete_files, 1);
+        assert!(response.lexical_audit_incomplete);
+        assert_eq!(
+            response.unresolved_lexical_hits,
+            [
+                "tests/broken.rs:L2: fn check() { charge(); 余额(); }",
+                "tests/test_orders.py:L3: 余额()",
+                "tests/test_orders.py:L4: charge()",
+            ]
+        );
+    }
+}
+
+#[test]
+fn lexical_audit_keeps_walk_order_and_the_first_error_across_metadata_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("service.rs"), "pub fn update_account() {}").unwrap();
+    for i in 0..300 {
+        let content = match i {
+            2 | 257 => "fn run() { update_account(); }",
+            1 | 256 => "\0binary",
+            _ => "fn unrelated() {}",
+        };
+        std::fs::write(root.join(format!("client{i:03}.rs")), content).unwrap();
+    }
+    let result = analyze_impact_shared(
+        root,
+        &[],
+        &[],
+        &["update_account".into()],
+        &["service.rs".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result.unresolved_lexical_hits,
+        [
+            "client002.rs:L1: fn run() { update_account(); }",
+            "client257.rs:L1: fn run() { update_account(); }",
+        ]
+    );
+    assert!(result.lexical_audit_incomplete);
+    let warnings: Vec<_> = result
+        .warnings
+        .iter()
+        .filter(|s| s.contains("lexical audit incomplete"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("client001.rs"), "{warnings:?}");
+}
+
+#[test]
+fn frequent_symbol_skips_lexical_audit_but_still_finds_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("service.py"), "def parse(): pass\n").unwrap();
+    std::fs::write(dir.path().join("test_service.py"), "parse()\n").unwrap();
+    let response = analyze_impact_shared(
+        dir.path(),
+        &[],
+        &[],
+        &["parse".into()],
+        &["service.py".into()],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(response.affected_tests, ["test_service.py"]);
+    assert!(response.lexical_audit_incomplete);
+    assert!(response.unresolved_lexical_hits.is_empty());
 }
 
 #[test]

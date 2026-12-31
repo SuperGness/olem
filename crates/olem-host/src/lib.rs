@@ -7,6 +7,20 @@ pub mod jsonrpc;
 pub mod mcp;
 pub mod session;
 
+// Operation and request IDs are caller input. Only include a single safe token in
+// diagnostics and shell examples. The underlying receipt key is unchanged.
+pub(crate) fn diagnostic_id(input: Option<&str>) -> Option<&str> {
+    input.filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && !id.starts_with('-')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && olem_firewall::redact_secrets(id).1 == 0
+    })
+}
+
 #[cfg(test)]
 #[path = "../../test-support/cache.rs"]
 mod test_cache;

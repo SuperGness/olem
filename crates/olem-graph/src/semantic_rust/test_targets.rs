@@ -279,7 +279,32 @@ impl Modules {
         let raw =
             read_regular_file(&root.join(entry)).with_context(|| format!("reading {entry}"))?;
         let source = std::str::from_utf8(&raw)?;
-        let tree = crate::parse_tree(GrammarId::Rust, source).context("parsing Rust modules")?;
+        // Most crate roots declare modules before a much larger implementation.
+        // No module can start past the last possible keyword. Only cut after a
+        // complete top-level declaration, never inside a string, comment or body.
+        let Some((at, _)) = source.rmatch_indices("mod").find(|&(i, _)| {
+            !source.as_bytes()[i + 3..]
+                .first()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        }) else {
+            return Ok(Self::default());
+        };
+        let tree = source[at..]
+            .find(';')
+            .map(|n| at + n + 1)
+            .filter(|&end| end < source.len() / 2)
+            .and_then(|end| crate::parse_tree(GrammarId::Rust, &source[..end]))
+            .filter(|tree| {
+                let root = tree.root_node();
+                !root.has_error()
+                    && root
+                        .named_descendant_for_byte_range(at, at + 3)
+                        .is_some_and(|item| {
+                            item.kind() == "mod_item" && item.parent() == Some(root)
+                        })
+            })
+            .or_else(|| crate::parse_tree(GrammarId::Rust, source))
+            .context("parsing Rust modules")?;
         let mut modules = Self::default();
         modules.collect(source, tree.root_node(), "");
         Ok(modules)
@@ -372,6 +397,32 @@ fn module_path(
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+
+    #[test]
+    fn module_declarations_match_whole_file_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for declarations in [
+            "mod first; #[path = \"custom.rs\"] pub mod second;",
+            "mod first; mod nested { pub mod r#type; }",
+            "mod first; mod /* comment ; */ last;",
+            "mod first; mod\nsecond; // mod ignored;",
+            "mod first; const TEXT: &str = r#\"mod skipped;\"#;",
+            "mod first; fn local() { mod private; }",
+            "mod first; macro_rules! def { () => {mod generated;}; }",
+            "mod first; mod broken { mod last;",
+            "pub fn model() {}",
+        ] {
+            let source = format!("{declarations}\n{}", "fn model() {}\n".repeat(32));
+            std::fs::write(root.join("lib.rs"), &source).unwrap();
+            let actual = Modules::load(root, "lib.rs").unwrap();
+            let tree = crate::parse_tree(GrammarId::Rust, &source).unwrap();
+            let mut reference = Modules::default();
+            reference.collect(&source, tree.root_node(), "");
+            assert_eq!(actual.names, reference.names, "{declarations}");
+            assert_eq!(actual.paths, reference.paths, "{declarations}");
+        }
+    }
 
     #[test]
     fn setup_applies_only_to_the_named_test_and_preserves_filters() {

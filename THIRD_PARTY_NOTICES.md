@@ -4,7 +4,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 
 ## Summary
 
-- **External runtime & build crates audited**: 419
+- **External runtime & build crates audited**: 420
 - **Cargo legacy `/` separator crates parsed as SPDX `OR`**: 16
 - **Multi-license crates with copyleft branch excluded via permissive `OR` selection**: 1
 - **`uluru` (MPL-2.0) present in dependency graph**: No (verified absent)
@@ -192,6 +192,7 @@ This document is generated directly from the locked Cargo dependency graph (`car
 | `harfrust` | `0.16.2` | `MIT` | `MIT` |
 | `hashbrown` | `0.14.5` | `MIT OR Apache-2.0` | `MIT` |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | `MIT` |
+| `hashlink` | `0.12.3` | `MIT OR Apache-2.0` | `MIT` |
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | `MIT` |
 | `hermit-abi` | `0.5.3` | `MIT OR Apache-2.0` | `MIT` |
 | `hex` | `0.4.3` | `MIT OR Apache-2.0` | `MIT` |

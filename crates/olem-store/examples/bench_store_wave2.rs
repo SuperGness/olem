@@ -148,6 +148,7 @@ async fn main() -> anyhow::Result<()> {
     }
     store
         .save_semantic_index(SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt-bench".into(),
             lang: "rust".into(),
             config_hash: "cfg1".into(),
@@ -165,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
                 .query_semantic_impact_subgraph(
                     "wt-bench",
                     "rust",
+                    ("cfg1", "tree_0"),
                     vec![format!("func_{}", i * 7)],
                     vec![],
                     vec![],

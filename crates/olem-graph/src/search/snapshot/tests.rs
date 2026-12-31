@@ -236,6 +236,136 @@ fn warm_snapshot_search_skips_unrelated_blobs_without_hiding_changed_files() {
 }
 
 #[test]
+fn mixed_worktree_and_snapshot_queries_rank_across_chunks_after_truncation() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let dir = root.join("group");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..513 {
+        let body = match i {
+            0 => "#[test]\nfn Qx() {}\nfn Fd() {}\n// Jx\n",
+            512 => "fn Qx() {}\nfn Fd() {}\n#[test]\nfn Jx() {}\n",
+            _ => "fn Fd() {}\n",
+        };
+        fs::write(dir.join(format!("{i:03}.rs")), body).unwrap();
+    }
+    git(root, &["add", "group"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Olem",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "ranking windows",
+        ],
+    );
+    // Two-byte terms keep all 513 candidates even with the trigram index enabled.
+    let req = serde_json::from_value(json!({"queries":[
+        {"kind":"lexical", "pattern":"Fd", "path":"group", "max_results":1},
+        {"kind":"regex", "pattern":"Qx", "path":"group", "max_results":1},
+        {"kind":"ast", "pattern":"fn Qx() { $$$BODY }", "lang":"rust", "path":"group", "max_results":1},
+        {"kind":"lexical", "pattern":"Qx", "path":"group", "max_results":2},
+        {"kind":"lexical", "pattern":"Fd", "path":"group", "output_mode":"count"},
+        {"kind":"lexical", "pattern":"Jx", "path":"group", "max_results":1}
+    ]}))
+    .unwrap();
+    let worktree = execute_explore(root, &req).unwrap();
+    let snapshot = SourceSnapshot::open(root, "HEAD").unwrap();
+    let historical = execute_explore_with_snapshot(root, &req, &snapshot, None, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&worktree.results).unwrap(),
+        serde_json::to_value(&historical.results).unwrap()
+    );
+    assert!(matches!(
+        &worktree.results[0],
+        ExploreResultItem::Matches {
+            total_matches: 256, count_truncated: true, matches, not_shown, ..
+        } if matches.len() == 1 && matches[0].path == "group/000.rs" && not_shown.len() == 3
+    ));
+    for result in &worktree.results[1..3] {
+        assert!(
+            matches!(
+                result,
+                ExploreResultItem::Matches {
+                    total_matches: 2, count_truncated: false, matches, not_shown, ..
+                } if matches.len() == 1 && matches[0].path == "group/512.rs"
+                    && not_shown == &[("group/000.rs".into(), 1)]
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(matches!(
+        &worktree.results[3],
+        ExploreResultItem::Matches { matches, not_shown, .. }
+            if matches.len() == 2 && matches[0].path == "group/000.rs"
+                && matches[1].path == "group/512.rs" && not_shown.is_empty()
+    ));
+    assert!(matches!(
+        worktree.results[4],
+        ExploreResultItem::Matches {
+            total_matches: 513,
+            count_truncated: false,
+            ..
+        }
+    ));
+    // The final batch alone fits the cap. Its test definition must still rank
+    // below a production comment carried over from the first batch.
+    assert!(matches!(
+        &worktree.results[5],
+        ExploreResultItem::Matches { total_matches: 2, matches, .. }
+            if matches.len() == 1 && matches[0].text == "// Jx"
+    ));
+}
+
+#[test]
+fn ranking_spans_multiple_blob_reads_within_one_file_chunk() {
+    let tmp = fixture();
+    let root = tmp.path();
+    // Two files fit one candidate chunk, but not one 8 MiB blob read.
+    let padding = " ".repeat(4 * 1024 * 1024);
+    for (name, attr) in [("a.rs", "#[test]\n"), ("b.rs", "")] {
+        fs::write(
+            root.join(name),
+            format!("{attr}fn RankMe() {{}}\n//{padding}\n"),
+        )
+        .unwrap();
+    }
+    git(root, &["add", "a.rs", "b.rs"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Olem",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "multiple blob reads",
+        ],
+    );
+    let req = serde_json::from_value(json!({"queries":[
+        {"kind":"lexical", "pattern":"RankMe", "max_results":1}
+    ]}))
+    .unwrap();
+    let worktree = execute_explore(root, &req).unwrap();
+    let snapshot = SourceSnapshot::open(root, "HEAD").unwrap();
+    let historical = execute_explore_with_snapshot(root, &req, &snapshot, None, None).unwrap();
+    assert_eq!(
+        serde_json::to_value(&worktree.results).unwrap(),
+        serde_json::to_value(&historical.results).unwrap()
+    );
+    assert!(matches!(
+        &historical.results[0],
+        ExploreResultItem::Matches { total_matches: 2, count_truncated: false, matches, not_shown, .. }
+            if matches.len() == 1 && matches[0].path == "b.rs" && matches[0].line == 1
+                && not_shown == &[("a.rs".into(), 1)]
+    ));
+}
+
+#[test]
 fn truncated_text_query_stops_loading_unrelated_blobs_for_remaining_ast_query() {
     let tmp = fixture();
     let root = tmp.path();

@@ -1,5 +1,7 @@
 use crate::semantic_ts::{TS_EXTENSIONS, is_ts_source_file};
 use anyhow::Result;
+use memchr::memmem::Finder;
+use olem_proto::aho_corasick::MultiPatternMatcher;
 use olem_proto::impact_query::{
     SymbolQueries, first_hop, matching_trait_edges, normalized_targets, path_in_scope,
     second_hop_edges,
@@ -97,7 +99,7 @@ fn is_schema_or_migration_path(rel: &str) -> bool {
 
 fn has_rust_inline_tests(abs_path: &Path) -> Result<bool> {
     let text = String::from_utf8(olem_proto::read_regular_file(abs_path)?)?;
-    Ok(!crate::search::rust_cfg_test_line_ranges(&text).is_empty())
+    Ok(crate::search::has_rust_test_item(&text))
 }
 
 fn discover_affected_tests(
@@ -105,6 +107,8 @@ fn discover_affected_tests(
     touched_files: &BTreeSet<String>,
     touched_symbols: &BTreeSet<&str>,
     paths_only: bool,
+    rust: Option<&crate::SourceVersions>,
+    typescript: Option<&crate::SourceVersions>,
     response: &mut ImpactResponse,
 ) -> Vec<String> {
     let search = response.test_search.insert(olem_proto::TestSearch {
@@ -158,8 +162,6 @@ fn discover_affected_tests(
         .map(|s| symbol_tail_name(s))
         .filter(|s| !s.is_empty() && !s.starts_with('<'))
         .collect();
-    let tsconfig =
-        std::sync::LazyLock::new(|| crate::semantic_ts::load_tsconfig_resolved(canon_root));
     let mut needles = names.clone();
     let mut modules = HashSet::new();
     for f in touched_files {
@@ -193,6 +195,14 @@ fn discover_affected_tests(
         }
     };
 
+    let tsconfig =
+        std::sync::LazyLock::new(|| {
+            match crate::semantic_ts::try_load_tsconfig_resolved(canon_root) {
+                Ok(config) => (config, None),
+                Err(error) => (crate::semantic_ts::TsConfigResolved::default(), Some(error)),
+            }
+        });
+    let has_ts_target = touched_files.iter().any(|rel| is_ts_source_file(rel));
     let known = std::sync::LazyLock::new(|| {
         walked
             .iter()
@@ -203,9 +213,10 @@ fn discover_affected_tests(
     if !modules.is_empty() {
         // Exact aliases are cheap to resolve once. Common wildcard mappings
         // such as @/* -> src/* already preserve the target module name.
+        let tsconfig = &tsconfig.0;
         for (alias, targets) in &tsconfig.paths {
             if !alias.contains('*') && !alias.is_empty() {
-                if crate::semantic_ts::resolve_ts_module_specifier("", alias, &tsconfig, &known)
+                if crate::semantic_ts::resolve_ts_module_specifier("", alias, tsconfig, &known)
                     .is_some_and(|(path, _)| touched_files.contains(&path))
                 {
                     modules.insert(alias);
@@ -229,9 +240,9 @@ fn discover_affected_tests(
         needles.union(&modules).copied(),
         None,
     );
-    let needles_ac = olem_proto::aho_corasick::MultiPatternMatcher::new(needles.iter().copied());
-    let modules_ac = (!modules.is_empty())
-        .then(|| olem_proto::aho_corasick::MultiPatternMatcher::new(modules.iter().copied()));
+    let needle_matcher = NameMatcher::new(&needles);
+    let symbol_matcher = (names.len() != needles.len()).then(|| NameMatcher::new(&names));
+    let module_matcher = (!modules.is_empty()).then(|| NameMatcher::new(&modules));
     let matching_test = |entry: &WalkedFileEntry| {
         let rel = norm_rel_path_cow(&entry.rel_path);
         if !is_test_target(&rel) || found.contains(rel.as_ref()) {
@@ -239,18 +250,41 @@ fn discover_affected_tests(
         }
         let module_import = is_ts_source_file(&rel) && !touched_files.is_empty();
         let matcher = if module_import {
-            modules_ac.as_ref().unwrap_or(&needles_ac)
+            module_matcher.as_ref().unwrap_or(&needle_matcher)
         } else {
-            &needles_ac
+            &needle_matcher
         };
         match try_load_search_text(&entry.abs_path) {
-            Ok(Some(text)) if matcher.is_match(text.as_bytes()) => {
+            Ok(Some(text)) if matcher.is_match(&text) => {
+                // A filename stem alone links a Rust test only through a use
+                // declaration. A fresh, syntax-checked file needs no other scan.
+                if entry.grammar == GrammarId::Rust
+                    && let Some(sources) = rust
+                    && let Some(symbols) = &symbol_matcher
+                    && !symbols.is_match(&text)
+                    && !matcher.possible_rust_import(&text)
+                    && sources.contains(&rel, &text)
+                {
+                    return None;
+                }
+                // With no JS/TS targets, no import can resolve to a touched
+                // module. The only remaining question is syntax completeness.
+                if module_import
+                    && !has_ts_target
+                    && typescript.is_some_and(|files| files.contains(&rel, &text))
+                {
+                    return None;
+                }
                 let (linked, complete) = if module_import {
                     let matched = |specifier: &str| {
-                        crate::semantic_ts::resolve_ts_module_specifier(
-                            &rel, specifier, &tsconfig, &known,
-                        )
-                        .is_some_and(|(path, _)| touched_files.contains(&path))
+                        has_ts_target
+                            && crate::semantic_ts::resolve_ts_module_specifier(
+                                &rel,
+                                specifier,
+                                &tsconfig.0,
+                                &known,
+                            )
+                            .is_some_and(|(path, _)| touched_files.contains(&path))
                     };
                     crate::semantic_ts::test_imports(
                         entry.grammar,
@@ -261,7 +295,7 @@ fn discover_affected_tests(
                 } else {
                     let mut linked = false;
                     let complete =
-                        code_references(entry.grammar, &text, &needles, |name, _, import| {
+                        code_references(entry.grammar, &text, matcher, |name, _, import| {
                             linked |= import || names.contains(name);
                         });
                     (linked, complete)
@@ -298,6 +332,13 @@ fn discover_affected_tests(
     } else {
         walked.par_iter().filter_map(matching_test).collect()
     };
+    if let Some((_, Some(error))) = std::sync::LazyLock::get(&tsconfig) {
+        search.incomplete_files += 1;
+        warnings.push(format!(
+            "affected test discovery incomplete: stage=tsconfig_read root={} error={error:#}",
+            canon_root.display()
+        ));
+    }
     let mut first_error = None;
     for result in matched {
         match result {
@@ -328,7 +369,7 @@ fn discover_affected_tests(
 /// candidates (trait/interface impls), Git historical co-change coupling, exported signature diffs,
 /// optional intra-procedural backward slice, affected tests, and structured `suggested_checks`.
 pub fn analyze_impact(input: ImpactInput<'_>) -> Result<ImpactResponse> {
-    analyze_impact_inner(input, None)
+    analyze_impact_inner(input, None, &[])
 }
 
 /// Zero-copy shared-snapshot variant of `analyze_impact` for daemon in-memory semantic caches.
@@ -352,6 +393,7 @@ pub fn analyze_impact_shared(
             var,
         },
         None,
+        &[],
     )
 }
 
@@ -359,14 +401,23 @@ pub fn analyze_impact_shared(
 pub fn analyze_impact_shared_with_csr(
     input: ImpactInput<'_, Arc<SemanticIndexSnapshot>>,
     csr: &CsrSemanticGraph,
+    versions: &[crate::SourceVersions],
 ) -> Result<ImpactResponse> {
-    analyze_impact_inner(input, Some(csr))
+    analyze_impact_inner(input, Some(csr), versions)
 }
 
 fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     input: ImpactInput<'_, S>,
     cached_csr: Option<&CsrSemanticGraph>,
+    versions: &[crate::SourceVersions],
 ) -> Result<ImpactResponse> {
+    let checked = |lang| {
+        versions.iter().find(|files| {
+            files.lang == lang && input.snapshots.iter().any(|s| files.matches(s.borrow()))
+        })
+    };
+    let rust = checked("rust");
+    let typescript = checked("typescript");
     let ImpactInput {
         worktree_root,
         snapshots,
@@ -546,6 +597,8 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
             &touched,
             &symbols,
             !first.queries.has_symbols(),
+            rust,
+            typescript,
             &mut response,
         );
     }
@@ -561,6 +614,7 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
         target_symbols,
         &touched,
         csr,
+        rust,
         &mut response,
     ) {
         response
@@ -605,6 +659,12 @@ fn analyze_impact_inner<S: Borrow<SemanticIndexSnapshot>>(
     response.warnings.rotate_left(secondary_warnings);
     response.call_paths = crate::calls::impact_paths(csr, &analysis, &response);
     response.analysis = Some(analysis);
+    for issue in snapshots
+        .iter()
+        .filter_map(|s| s.borrow().parse_issue.as_deref())
+    {
+        crate::calls::note_parse_issue(&mut response, issue);
+    }
     response.duration_ms = t0.elapsed().as_millis() as u64;
     Ok(response)
 }
@@ -685,22 +745,124 @@ fn is_code_grammar_for_lexical_audit(g: GrammarId) -> bool {
     )
 }
 
+// A few literal searches can skip most bytes in a file with no matches.
+// Keep the single-pass automaton for large sets of names.
+enum NameMatcher<'a> {
+    Few(Vec<Finder<'a>>),
+    Many(&'a HashSet<&'a str>, MultiPatternMatcher),
+}
+
+impl<'a> NameMatcher<'a> {
+    fn new(names: &'a HashSet<&'a str>) -> Self {
+        if names.len() <= 8 && !names.contains("") {
+            Self::Few(names.iter().map(Finder::new).collect())
+        } else {
+            Self::Many(names, MultiPatternMatcher::new(names.iter().copied()))
+        }
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Few(terms) => terms
+                .iter()
+                .any(|term| term.find(text.as_bytes()).is_some()),
+            Self::Many(_, matcher) => matcher.is_match(text.as_bytes()),
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Few(terms) => terms.iter().any(|term| term.needle() == name.as_bytes()),
+            Self::Many(names, _) => names.contains(name),
+        }
+    }
+
+    fn possible_rust_import(&self, text: &str) -> bool {
+        // Only a standalone use keyword can introduce an import. Comments may
+        // contain semicolons, and non-ASCII identifiers need the Rust lexer.
+        let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+        text.split(';').any(|part| {
+            let Some((at, _)) = part.match_indices("use").find(|&(at, _)| {
+                !part.as_bytes()[..at].last().is_some_and(word)
+                    && !part.as_bytes()[at + 3..].first().is_some_and(word)
+            }) else {
+                return false;
+            };
+            let rest = &part[at + 3..];
+            rest.contains('/')
+                || !rest.is_ascii()
+                || rest
+                    .split(|c: char| !word(&(c as u8)))
+                    .any(|name| self.contains(name))
+        })
+    }
+
+    fn all_covered(&self, text: &str, known: &HashSet<(usize, &str)>) -> bool {
+        let Self::Few(terms) = self else { return false };
+        terms.iter().all(|term| {
+            let name = std::str::from_utf8(term.needle()).expect("UTF-8 search term");
+            let mut line = 1;
+            let mut previous = 0;
+            term.find_iter(text.as_bytes()).all(|offset| {
+                line += memchr::memchr_iter(b'\n', &text.as_bytes()[previous..offset]).count();
+                previous = offset;
+                known.contains(&(line, name))
+            })
+        })
+    }
+
+    fn sparse_offsets(&self, text: &str) -> Option<Vec<usize>> {
+        let Self::Few(terms) = self else { return None };
+        let mut offsets = Vec::new();
+        for term in terms {
+            let mut start = 0;
+            while let Some(found) = term.find(&text.as_bytes()[start..]) {
+                // Bound both the scratch space and the cost of tree seeks.
+                if offsets.len() == 64 {
+                    return None;
+                }
+                let offset = start + found;
+                offsets.push(offset);
+                // An earlier substring can overlap a complete identifier.
+                start = offset + 1;
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        Some(offsets)
+    }
+
+    fn walk<'tree>(
+        &self,
+        root: tree_sitter::Node<'tree>,
+        text: &str,
+        mut visit: impl FnMut(tree_sitter::Node<'tree>, u32) -> bool,
+    ) {
+        let Some(offsets) = self.sparse_offsets(text) else {
+            return crate::outline::walk_preorder(root, visit);
+        };
+        if visit(root, 0) {
+            crate::outline::walk_at_offsets(root, offsets, visit);
+        }
+    }
+}
+
 // Graph edges take precedence. For unindexed files, inspect syntax instead of
 // counting a matching substring in an object key, comment or quoted example.
 fn code_references(
     grammar: GrammarId,
     source: &str,
-    names: &HashSet<&str>,
+    names: &NameMatcher<'_>,
     mut visit: impl FnMut(&str, usize, bool),
 ) -> bool {
     let mut complete = true;
     let mut scan = |grammar, text: &str, offset| {
-        let Some(tree) = crate::parse_tree(grammar, text) else {
+        let Some(tree) = crate::parse_candidate_tree(grammar, text) else {
             complete = false;
             return;
         };
         complete &= !tree.root_node().has_error();
-        crate::outline::walk_preorder(tree.root_node(), |node, _| {
+        names.walk(tree.root_node(), text, |node, _| {
             if !node.is_named() {
                 return false;
             }
@@ -779,25 +941,24 @@ fn code_references(
     let mut start = 0;
     let mut line = 0;
     let mut unknown = false;
-    let names_ac = olem_proto::aho_corasick::MultiPatternMatcher::new(names.iter().copied());
     let blocks = crate::outline::extract_sfc_script_blocks(source);
     for block in blocks.iter().map(Some).chain([None]) {
         let end = block.map_or(source.len(), |b| b.body_start_byte);
         let mut template = &source[start..end];
         while let Some((before, rest)) = template.split_once(open) {
             line += memchr::memchr_iter(b'\n', before.as_bytes()).count();
-            unknown |= names_ac.is_match(before.as_bytes());
+            unknown |= names.is_match(before);
             let Some((expr, after)) = rest.split_once(close) else {
                 unknown = true;
                 break;
             };
-            if names_ac.is_match(expr.as_bytes()) {
+            if names.is_match(expr) {
                 scan(GrammarId::TypeScript, expr, line);
             }
             line += memchr::memchr_iter(b'\n', expr.as_bytes()).count();
             template = after;
         }
-        unknown |= names_ac.is_match(template.as_bytes());
+        unknown |= names.is_match(template);
         if let Some(block) = block {
             let code = &source[block.body_start_byte..block.body_end_byte];
             scan(block.grammar, code, block.start_line_offset);
@@ -814,6 +975,7 @@ fn audit_unresolved_lexical_callsites(
     targets: &[&str],
     files: &BTreeSet<String>,
     csr: &CsrSemanticGraph,
+    rust: Option<&crate::SourceVersions>,
     response: &mut ImpactResponse,
 ) -> Result<()> {
     if targets.is_empty() || !files.iter().any(|file| root.join(file).is_file()) {
@@ -875,12 +1037,10 @@ fn audit_unresolved_lexical_callsites(
                 .insert((line as usize, tail));
         }
     };
-    for e in &csr.exports {
-        if tails.contains(symbol_tail_name(csr.arena.sym_str(e.sym))) {
+    for &tail in &tails {
+        for e in csr.exports_by_tail(tail) {
             cover(e.file, e.line, e.sym);
         }
-    }
-    for &tail in &tails {
         for &id in csr.rev_tail_edges_by_name(tail) {
             let e = csr.edges[id as usize];
             cover(e.from_file, e.from_line, e.to_sym);
@@ -888,17 +1048,31 @@ fn audit_unresolved_lexical_callsites(
         }
     }
 
-    let tails_ac = olem_proto::aho_corasick::MultiPatternMatcher::new(tails.iter().copied());
+    let matcher = NameMatcher::new(&tails);
     let mut matched_files = 0;
     let hits = &mut response.unresolved_lexical_hits;
-    for idx in 0..candidates.as_ref().map_or(walked.len(), Vec::len) {
+    // Collect only metadata in parallel. Reading and parsing in walk order
+    // bounds memory even when many files approach the maximum source size.
+    let len = candidates.as_ref().map_or(walked.len(), Vec::len);
+    let inspect = |idx: usize| {
         let entry = &walked[candidates.as_ref().map_or(idx, |ids| ids[idx].0)];
-        if !is_code_grammar_for_lexical_audit(entry.grammar) {
-            continue;
+        is_code_grammar_for_lexical_audit(entry.grammar)
+            .then(|| (entry, fs::metadata(&entry.abs_path)))
+    };
+    let entries = (0..len).step_by(256).flat_map(|start| {
+        let batch = start..(start + 256).min(len);
+        if batch.len() < 32 {
+            batch.filter_map(inspect).collect::<Vec<_>>()
+        } else {
+            batch.into_par_iter().filter_map(inspect).collect()
         }
+    });
+    for (entry, meta) in entries {
         let rel = norm_rel_path_cow(&entry.rel_path);
-        let text = match try_load_search_text(&entry.abs_path) {
-            Ok(Some(text)) => text,
+        let text = match meta
+            .and_then(|m| crate::search::load_search_entry_with_meta(&entry.abs_path, m))
+        {
+            Ok(Some((text, _, _))) => text,
             other => {
                 if !incomplete {
                     let reason = other
@@ -912,7 +1086,7 @@ fn audit_unresolved_lexical_callsites(
                 continue;
             }
         };
-        if !tails_ac.is_match(text.as_bytes()) {
+        if !matcher.is_match(&text) {
             continue;
         }
         matched_files += 1;
@@ -921,8 +1095,18 @@ fn audit_unresolved_lexical_callsites(
             return Ok(());
         }
         let covered = known.get(rel.as_ref());
+        // The audit only reports (line, name) pairs missing from the graph.
+        // Rule out every literal occurrence before avoiding a second parse.
+        if entry.grammar == GrammarId::Rust
+            && let Some(known) = covered
+            && let Some(sources) = rust
+            && matcher.all_covered(&text, known)
+            && sources.contains(&rel, &text)
+        {
+            continue;
+        }
         let mut lines = BTreeSet::new();
-        let complete = code_references(entry.grammar, &text, &tails, |tail, n, import| {
+        let complete = code_references(entry.grammar, &text, &matcher, |tail, n, import| {
             if !import && !covered.is_some_and(|set| set.contains(&(n, tail))) {
                 lines.insert(n);
             }
@@ -1533,6 +1717,277 @@ mod tests {
     }
 
     #[test]
+    fn covered_calls_require_the_same_name_line_and_valid_source() {
+        let names = HashSet::from(["alpha", "beta"]);
+        let matcher = NameMatcher::new(&names);
+        let text = "fn alpha() {}\r\nfn beta() { alpha(); }\n";
+        let mut known = HashSet::from([(1, "alpha"), (2, "beta")]);
+        assert!(!matcher.all_covered(text, &known));
+        known.insert((2, "alpha"));
+        assert!(matcher.all_covered(text, &known));
+        assert!(!matcher.all_covered(&format!("{text}alpha();"), &known));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = "lib.rs";
+        fs::write(root.join(file), text).unwrap();
+        let worktree = root.to_string_lossy();
+        let snapshot = crate::index_rust_worktree(&root, &worktree).unwrap();
+        let [sources, _] = crate::AllSemanticStamps::load(&root)
+            .unwrap()
+            .source_versions;
+        assert!(sources.matches(&snapshot));
+        assert!(sources.contains(file, text));
+        let mut stale = snapshot.clone();
+        stale.tree_stamp.push('x');
+        assert!(!sources.matches(&stale));
+        let broken = text.replace("alpha(); }", "alpha(); {");
+        assert!(matcher.all_covered(&broken, &known));
+        assert!(!sources.contains(file, &broken));
+        fs::write(root.join(file), broken).unwrap();
+        let mut result = ImpactResponse::default();
+        let csr = CsrSemanticGraph::from_snapshots([&snapshot]);
+        audit_unresolved_lexical_callsites(
+            &root,
+            &["alpha"],
+            &BTreeSet::from([file.into()]),
+            &csr,
+            Some(&sources),
+            &mut result,
+        )
+        .unwrap();
+        assert!(result.lexical_audit_incomplete);
+    }
+
+    #[test]
+    fn rust_stem_filter_keeps_nested_imports_comments_and_invalid_syntax() {
+        let terms = HashSet::from(["payment"]);
+        let matcher = NameMatcher::new(&terms);
+        for text in [
+            "use crate::tools; fn payment_test() {}",
+            "use crate::payment_fixture; fn call() { user.payment(); }",
+            "let user = format!(\"/payment/{id}\");",
+        ] {
+            assert!(!matcher.possible_rust_import(text), "{text}");
+        }
+        for text in [
+            "pub(crate)use::payment;",
+            "use crate::r#payment;",
+            "use crate::{payment, log};",
+            "use /* ; */ crate::payment;",
+            "use\ncrate::{log, payment};",
+            "use crate:: // ;\n payment;",
+        ] {
+            assert!(matcher.possible_rust_import(text), "{text}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(root.join("payment.rs"), "pub fn charge() {}").unwrap();
+        let file = root.join("tests/test.rs");
+        for text in [
+            "fn payment_test() {}",
+            "use crate::payment;",
+            "fn call() { charge(); }",
+            "use /* ; */ crate::payment;",
+        ] {
+            fs::write(&file, text).unwrap();
+            let stale = root.join("tests/stale.rs");
+            fs::write(&stale, "fn payment_test() {}").unwrap();
+            let snapshots = [Arc::new(crate::index_rust_worktree(root, "shop").unwrap())];
+            let sources = crate::AllSemanticStamps::load(root)
+                .unwrap()
+                .source_versions;
+            let csr = CsrSemanticGraph::from_snapshots(snapshots.iter().map(Arc::as_ref));
+            let symbols = ["charge".to_owned()];
+            let paths = ["payment.rs".to_owned()];
+            let run = |versions: &[crate::SourceVersions]| {
+                analyze_impact_shared_with_csr(
+                    ImpactInput {
+                        worktree_root: root,
+                        snapshots: &snapshots,
+                        prev_exports: &[],
+                        symbols: &symbols,
+                        paths: &paths,
+                        line: None,
+                        var: None,
+                    },
+                    &csr,
+                    versions,
+                )
+                .unwrap()
+            };
+            let compare = || {
+                let plain = run(&[]);
+                let fast = run(&sources);
+                assert_eq!(fast.affected_tests, plain.affected_tests);
+                assert_eq!(fast.warnings, plain.warnings);
+                assert_eq!(
+                    serde_json::to_value(&fast.test_search).unwrap(),
+                    serde_json::to_value(&plain.test_search).unwrap()
+                );
+                fast
+            };
+            let initial = compare();
+            assert_eq!(initial.test_search.unwrap().incomplete_files, 0, "{text}");
+            fs::write(&stale, "fn payment_test( {").unwrap();
+            let changed = compare();
+            assert_eq!(
+                changed.test_search.as_ref().unwrap().incomplete_files,
+                1,
+                "{text}: {changed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skipping_unrelated_js_imports_requires_an_unchanged_complete_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = "tests/插件.test.mjs";
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(root.join("payment.rs"), "pub fn charge() {}").unwrap();
+        fs::write(root.join("module.mjs"), "export function charge() {}").unwrap();
+        let source = "import { charge } from './other.mjs'; // payment 中文\n";
+        let path = root.join(rel);
+        fs::write(&path, source).unwrap();
+        let mut ts = crate::index_typescript_worktree(root, "shop").unwrap();
+        let [_, files] = crate::AllSemanticStamps::load(root)
+            .unwrap()
+            .source_versions;
+        assert!(files.matches(&ts) && files.contains(rel, source));
+        ts.parse_issue = Some("partial".to_string());
+        assert!(!files.matches(&ts));
+        let check = |target: &str, expected: usize| {
+            let touched = BTreeSet::from([target.to_string()]);
+            let names = BTreeSet::from(["charge"]);
+            let run = |versions| {
+                let mut out = ImpactResponse::default();
+                let tests = discover_affected_tests(
+                    root, &touched, &names, false, None, versions, &mut out,
+                );
+                assert_eq!(out.test_search.unwrap().incomplete_files, expected);
+                (tests, out.warnings, out.test_imports)
+            };
+            let fast = run(Some(&files));
+            assert_eq!(fast, run(None));
+            fast.0
+        };
+        assert!(check("payment.rs", 0).is_empty());
+        fs::write(&path, "import { charge } from '../module.mjs'; charge();").unwrap();
+        assert_eq!(check("module.mjs", 0), [rel]);
+        fs::write(&path, "function charge( // payment").unwrap();
+        assert!(check("payment.rs", 1).is_empty());
+    }
+
+    #[test]
+    fn sparse_reference_walk_skips_unrelated_declarations() {
+        let names = HashSet::from(["authorize_charge"]);
+        let matcher = NameMatcher::new(&names);
+        let absent = "fn unrelated() { let x = 1; consume(x); }\n".repeat(100);
+        assert!(!matcher.is_match(&absent));
+        let text = format!("{absent}fn end() {{ authorize_charge(); }}\n");
+        let tree = crate::parse_tree(GrammarId::Rust, &text).unwrap();
+        let mut leaves = Vec::new();
+        matcher.walk(tree.root_node(), &text, |node, _| {
+            if node.child_count() == 0 {
+                leaves.push(&text[node.byte_range()]);
+            }
+            node.is_named()
+        });
+        assert_eq!(leaves, ["authorize_charge"]);
+    }
+
+    #[test]
+    fn sparse_reference_visits_match_full_preorder() {
+        let names = HashSet::from(["charge", "charge_fee", "fee", "余额"]);
+        let sparse = NameMatcher::new(&names);
+        let full = NameMatcher::Many(&names, MultiPatternMatcher::new(names.iter().copied()));
+        for (grammar, source) in [
+            (
+                GrammarId::Rust,
+                "use billing::{charge, charge_fee};\r\nfn charge() { /* 余额() */ let _ = \"charge()\"; 余额(); charge_fee(); charge::<i32>(); }",
+            ),
+            (
+                GrammarId::Python,
+                "from billing import charge_fee\n# charge()\nprint('余额()'); charge_fee(); 余额()",
+            ),
+            (
+                GrammarId::TypeScript,
+                "import { charge } from 'billing';\nconst x = {charge: 'fee()'}; x.charge(); charge_fee();",
+            ),
+            (
+                GrammarId::Go,
+                "package billing\nfunc fee() { log(\"charge()\"); charge_fee(); charge() }\n",
+            ),
+            (
+                GrammarId::Java,
+                "class A { void fee() { charge(); fee(); } }",
+            ),
+            (
+                GrammarId::Cpp,
+                "void fee() { billing::charge(); charge_fee(); }",
+            ),
+            (
+                GrammarId::Php,
+                "<?php use Billing\\charge; charge(); $b->charge_fee();",
+            ),
+            (
+                GrammarId::Vue,
+                "<template>\n{{ charge() }}\n</template>\n<script lang=\"ts\">\ncharge_fee();\n</script>",
+            ),
+            (
+                GrammarId::Svelte,
+                "<script>charge()</script>\n<div>{余额()}</div>",
+            ),
+            (
+                GrammarId::Rust,
+                "fn test() { charge(); charge_fee(); }\nfn broken(",
+            ),
+            (
+                GrammarId::Vue,
+                "<div>{{charge()}}</div>\n<script>function bad(</script>",
+            ),
+        ] {
+            let scan = |matcher| {
+                let mut sites = Vec::new();
+                let complete = code_references(grammar, source, matcher, |name, line, import| {
+                    sites.push((name.to_owned(), line, import));
+                });
+                (sites, complete)
+            };
+            let expected = scan(&full);
+            assert!(!expected.0.is_empty(), "{grammar:?} {source}");
+            assert_eq!(scan(&sparse), expected, "{grammar:?} {source}");
+        }
+    }
+
+    #[test]
+    fn dense_references_keep_every_call_in_source_order() {
+        let names = HashSet::from(["charge", "charge_fee"]);
+        let matcher = NameMatcher::new(&names);
+        let source = format!("fn test() {{\n{}}}", "charge(); charge_fee();\n".repeat(80));
+        assert!(matcher.sparse_offsets(&source).is_none());
+        let mut sites = Vec::new();
+        assert!(code_references(
+            GrammarId::Rust,
+            &source,
+            &matcher,
+            |name, line, import| {
+                sites.push((name.to_owned(), line, import));
+            }
+        ));
+        let expected = (2..=81)
+            .flat_map(|line| {
+                [
+                    ("charge".to_owned(), line, false),
+                    ("charge_fee".to_owned(), line, false),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sites, expected);
+    }
+
+    #[test]
     fn test_discovery_checks_short_names_and_index_module_imports() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1589,6 +2044,40 @@ mod tests {
             assert_eq!(response.affected_tests, [test]);
             assert_eq!(response.test_search.unwrap().incomplete_files, 0);
         }
+    }
+
+    #[test]
+    fn rust_test_search_ignores_unrelated_bad_tsconfig() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("tsconfig.json"), "{\n");
+        write_file(root.join("payments.rs"), "pub fn charge() {}\n");
+        write_file(root.join("mod.rs"), "// no declarations\n");
+        write_file(root.join("payments.test.ts"), "import './payments';\n");
+        for target in ["payments.rs", "mod.rs"] {
+            let response = impact(root, &[], &[], &[target.into()]);
+            assert_eq!(response.test_search.unwrap().incomplete_files, 0);
+            assert!(!response.warnings.iter().any(|w| w.contains("tsconfig")));
+        }
+    }
+
+    #[test]
+    fn bad_tsconfig_marks_test_search_incomplete() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_file(root.join("tsconfig.json"), "{\"compilerOptions\": [\n");
+        write_file(root.join("src/index.ts"), "export const value = 1;\n");
+        write_file(root.join("alias.test.ts"), "import '@/index';\n");
+        let response = impact(root, &[], &[], &["src/index.ts".into()]);
+        let search = response.test_search.as_ref().unwrap();
+        assert!(search.incomplete_files >= 1);
+        assert!(
+            response
+                .warnings
+                .iter()
+                .any(|w| w.contains("stage=tsconfig_read"))
+        );
+        assert!(!search.complete(response.analysis.as_ref().unwrap()));
     }
 
     #[test]
@@ -2063,6 +2552,7 @@ version = "1.0.0"
             ));
         }
         let snap = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt".into(),
             lang: "rust".into(),
             config_hash: "cfg".into(),
@@ -2109,6 +2599,7 @@ version = "1.0.0"
     fn impact_method_seeds_find_implementors_in_snapshot_order() {
         let dir = tempdir().unwrap();
         let snap = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt".into(),
             lang: "rust".into(),
             config_hash: "cfg".into(),
@@ -2158,6 +2649,7 @@ version = "1.0.0"
         let dir = tempdir().unwrap();
         let root = dir.path();
         let snap = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt-iso".into(),
             lang: "rust".into(),
             config_hash: "cfg".into(),
@@ -2319,6 +2811,7 @@ version = "1.0.0"
         );
 
         let sub_snap = SemanticIndexSnapshot {
+            parse_issue: None,
             worktree_id: "wt-sub".into(),
             lang: "rust".into(),
             config_hash: "c".into(),

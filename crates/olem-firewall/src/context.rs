@@ -42,6 +42,7 @@ impl FileRedactions {
 #[derive(Default)]
 pub struct ContextRedactor {
     files: HashMap<String, FileRedactions>,
+    unavailable: std::collections::HashSet<String>,
 }
 
 fn context_cache_key(rel_path: &str) -> String {
@@ -115,11 +116,13 @@ fn is_base64_key_body_text(text: &str) -> bool {
 
 impl ContextRedactor {
     /// Redact search output and use the owning document to recognize partial private keys.
+    /// `prepare` returns `Ok(false)` when file context is unavailable (fail closed on that match);
+    /// returning `Err` aborts the search (deadline or cancellation).
     pub fn redact_search_item(
         &mut self,
         root: &Path,
         item: &mut ExploreResultItem,
-        mut prepare: impl FnMut(&mut Self, &str) -> anyhow::Result<()>,
+        mut prepare: impl FnMut(&mut Self, &str) -> anyhow::Result<bool>,
     ) -> anyhow::Result<()> {
         match item {
             ExploreResultItem::Matches { matches, .. } => {
@@ -129,10 +132,30 @@ impl ContextRedactor {
                         m.text = safe;
                     }
                     if changed == 0 && needs_context(&m.path, &m.text) {
-                        prepare(self, &m.path)?;
-                        let file = self.file(root, &m.path).map_err(|err| {
-                            anyhow::anyhow!("stage=redact_search path={}: {err}", m.path)
-                        })?;
+                        // One unreadable file can own many matches; read and report it once.
+                        let key = context_cache_key(&m.path);
+                        if self.unavailable.contains(&key) {
+                            m.text = crate::REDACTED_MARKER.to_owned();
+                            continue;
+                        }
+                        if !prepare(self, &m.path)? {
+                            self.unavailable.insert(key);
+                            m.text = crate::REDACTED_MARKER.to_owned();
+                            continue;
+                        }
+                        let file = match self.file(root, &m.path) {
+                            Ok(file) => file,
+                            Err(err) => {
+                                olem_proto::log_daemon_event(
+                                    "warn",
+                                    "redact_search_item",
+                                    &format!("path={}: {err}", m.path),
+                                );
+                                self.unavailable.insert(key);
+                                m.text = crate::REDACTED_MARKER.to_owned();
+                                continue;
+                            }
+                        };
                         if let Some(safe) = file.replacements.get(&m.line) {
                             m.text = if m.text.starts_with('…') {
                                 crate::REDACTED_MARKER.to_owned()
@@ -430,5 +453,113 @@ mod tests {
             Some(crate::REDACTED_MARKER)
         );
         assert!(redactor.inside_private_key_block(dir.path(), "missing.txt", 1));
+    }
+
+    #[test]
+    fn redact_search_item_fails_closed_per_match_without_aborting_clean_matches() {
+        use olem_proto::{ExploreResultItem, SearchMatch};
+        let dir = olem_proto::TempDirGuard::new("olem-fw-ctx-search").unwrap();
+        std::fs::write(
+            dir.path().join("cfg.yaml"),
+            "key: tok_live.1234567890abcdef\nother: safe_value\n",
+        )
+        .unwrap();
+        let mut item = ExploreResultItem::Matches {
+            query_index: 0,
+            pattern: "token".to_owned(),
+            total_matches: 4,
+            count_truncated: false,
+            matches: vec![
+                SearchMatch {
+                    path: "missing-dir/secret.yaml".to_owned(),
+                    line: 1,
+                    column: 1,
+                    text: "tok_live.1234567890abcdef".to_owned(),
+                    scope: None,
+                },
+                SearchMatch {
+                    path: "cfg.yaml".to_owned(),
+                    line: 2,
+                    column: 1,
+                    text: "other: safe_value".to_owned(),
+                    scope: None,
+                },
+                SearchMatch {
+                    path: "cfg.yaml".to_owned(),
+                    line: 1,
+                    column: 1,
+                    text: "tok_live.1234567890abcdef".to_owned(),
+                    scope: None,
+                },
+                SearchMatch {
+                    path: "missing-on-disk.yaml".to_owned(),
+                    line: 1,
+                    column: 1,
+                    text: "tok_live.1234567890abcdef".to_owned(),
+                    scope: None,
+                },
+            ],
+            files: Vec::new(),
+            not_shown: Vec::new(),
+        };
+        let mut redactor = ContextRedactor::default();
+        redactor
+            .redact_search_item(dir.path(), &mut item, |_r, path| {
+                if path.starts_with("missing-dir/") {
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .unwrap();
+        let ExploreResultItem::Matches { matches, .. } = &item else {
+            unreachable!()
+        };
+        assert_eq!(matches[0].text, crate::REDACTED_MARKER);
+        assert_eq!(matches[1].text, "other: safe_value");
+        assert_eq!(matches[2].text, "tok_live.1234567890abcdef");
+        assert_eq!(matches[3].text, crate::REDACTED_MARKER);
+
+        let err = redactor
+            .redact_search_item(dir.path(), &mut item, |_r, _path| {
+                anyhow::bail!("cancelled")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn redact_search_item_asks_for_an_unavailable_file_once() {
+        use olem_proto::{ExploreResultItem, SearchMatch};
+        let hit = |line| SearchMatch {
+            path: "gone.yaml".to_owned(),
+            line,
+            column: 1,
+            text: "tok_live.1234567890abcdef".to_owned(),
+            scope: None,
+        };
+        let dir = olem_proto::TempDirGuard::new("olem-fw-unavailable").unwrap();
+        for prepared in [false, true] {
+            let mut item = ExploreResultItem::Matches {
+                query_index: 0,
+                pattern: "tok".to_owned(),
+                total_matches: 3,
+                count_truncated: false,
+                matches: vec![hit(1), hit(2), hit(3)],
+                files: Vec::new(),
+                not_shown: Vec::new(),
+            };
+            let mut calls = 0;
+            ContextRedactor::default()
+                .redact_search_item(dir.path(), &mut item, |_r, _path| {
+                    calls += 1;
+                    Ok(prepared)
+                })
+                .unwrap();
+            let ExploreResultItem::Matches { matches, .. } = &item else {
+                unreachable!()
+            };
+            assert_eq!(calls, 1);
+            assert!(matches.iter().all(|m| m.text == crate::REDACTED_MARKER));
+        }
     }
 }

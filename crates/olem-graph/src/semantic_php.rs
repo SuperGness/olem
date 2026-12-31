@@ -6,15 +6,14 @@ use std::sync::{Arc, LazyLock};
 use tree_sitter::Node;
 
 use crate::candidate_calls::CandidateSources;
-use crate::grammars::parse_tree;
 use crate::search::WalkedFileEntry;
 use crate::semantic_common::{
     LocalBindings, ResolutionScope, SemanticParsedFileCache, SyntaxGraph, SyntaxLanguage,
-    cached_lookup, find_in_hierarchy, first_line_header, optional_file, read_config,
+    cached_lookup, find_in_hierarchy, first_line_header, optional_file, read_config, recover_tree,
     relative_source_path,
 };
 
-pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v5";
+pub const PHP_SEMANTIC_ANALYZER_VERSION: &str = "php-sem-v6";
 
 pub(crate) fn is_php_source(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
@@ -193,6 +192,7 @@ impl PhpBody {
 
 #[derive(Debug, Clone, Default)]
 struct ParsedPhpFile {
+    parse_issue: Option<String>,
     rel: String,
     scopes: Vec<PhpNamespaceScope>,
     imports: Vec<PhpImportLine>,
@@ -1333,7 +1333,7 @@ fn parse_php_file(rel: &str, source: &str) -> ParsedPhpFile {
             ..Default::default()
         },
     };
-    if let Some(tree) = parse_tree(GrammarId::Php, source) {
+    if let Some(tree) = recover_tree(rel, GrammarId::Php, source, &mut parser.file.parse_issue) {
         parser.parse(tree.root_node());
     }
     parser.file
@@ -1442,6 +1442,7 @@ fn resolve(
     resolution: ResolutionScope,
 ) -> Result<SyntaxGraph> {
     let mut graph = SyntaxGraph::new(resolution);
+    graph.parse_issue = parsed.iter().find_map(|f| f.parse_issue.clone());
     let complete = resolution == ResolutionScope::Worktree;
 
     let psr4 = ComposerPsr4Map::load(canon_root)?;

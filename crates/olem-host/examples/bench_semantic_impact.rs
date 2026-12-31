@@ -41,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
         engine
             .store
             .save_semantic_index(SemanticIndexSnapshot {
+                parse_issue: None,
                 worktree_id: engine.repo.worktree_id.clone(),
                 lang: lang.into(),
                 config_hash,

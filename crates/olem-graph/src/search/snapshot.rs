@@ -264,10 +264,10 @@ static GIT_FILTERS: LazyLock<FileCache<Arc<TrigramFilter>, String>> =
     LazyLock::new(|| FileCache::new(2048, 1536, 8 * 1024 * 1024 / FILE_CACHE_SHARDS));
 
 /// Split the normal ranking window into bounded I/O batches without changing its order.
-pub(super) fn scan_chunk(
+pub(super) fn scan_chunk<'a>(
     snapshot: &SourceSnapshot,
-    files: &[WalkedFileEntry],
-    chunk: &[(usize, u64)],
+    files: impl Iterator<Item = &'a WalkedFileEntry>,
+    last_chunk: bool,
     plan: &FileQueries<'_>,
     trigrams: &[Vec<u32>],
     results: &mut [QueryResults],
@@ -275,13 +275,12 @@ pub(super) fn scan_chunk(
 ) -> Result<()> {
     const BATCH_BYTES: u64 = 8 * 1024 * 1024;
     let queries = plan.queries;
-    let mut candidates = chunk.iter().peekable();
+    let mut candidates = files.peekable();
     while candidates.peek().is_some() {
         check_scan(cancel)?;
         let mut batch = Vec::new();
         let mut total = 0;
-        while let Some(&&(id, _)) = candidates.peek() {
-            let file = &files[id];
+        while let Some(&file) = candidates.peek() {
             // Apply the same query limits and language constraints before I/O
             // as during matching. Only an eligible query can require this blob.
             let mut eligible = plan.eligible(file.grammar, u64::MAX, results).peekable();
@@ -351,7 +350,8 @@ pub(super) fn scan_chunk(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        accumulate_scanned_files(scanned, queries, results);
+        let last_batch = last_chunk && candidates.peek().is_none();
+        accumulate_scanned_files(scanned, queries, results, last_batch, cancel)?;
     }
     Ok(())
 }
