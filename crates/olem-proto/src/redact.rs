@@ -1,7 +1,7 @@
 //! Shared credential filtering for history, source excerpts and process output.
 use regex::{Captures, Regex};
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 pub const REDACTED_MARKER: &str = "<REDACTED_SECRET>";
 
@@ -37,39 +37,16 @@ pub fn normalize_ansi_and_cr(raw_input: &str) -> Cow<'_, str> {
 
 const SECRET_WORDS: &str = r"api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|aws_secret_access_key|token|client[_-]?secret|password|passwd|pwd|salt|database_url|connection[_-]?string|conn[_-]?str|webhook[_-]?secret|signing[_-]?key|private[_-]?key|passphrase|encryption[_-]?key|session[_-]?(?:cookie|secret|key)|cookie[_-]?secret|credentials?";
 
-struct Patterns {
-    pem_block: Regex,
-    url_credentials: Regex,
-    direct_token_prefilter: Regex,
-    direct_tokens: Regex,
-    bearer: Regex,
-    auth_prefilter: Regex,
-    auth_header: Regex,
-    auth_digest: Regex,
-    xml_element: Regex,
-    xml_attr: Regex,
-    cli_flag: Regex,
-    cli_tools_prefilter: Regex,
-    cli_mysql: Regex,
-    cli_curl: Regex,
-    cli_sshpass: Regex,
-    kv_secret: Regex,
-    secret_word: Regex,
-    yaml_key_line: Regex,
-    rust_array_type: Regex,
-}
-
-fn prefilter() -> &'static Regex {
-    static PRE: OnceLock<Regex> = OnceLock::new();
-    PRE.get_or_init(|| {
-        Regex::new(
+// Initialize a rule only when its input category is present. Ordinary source
+// excerpts should not have to compile every provider, XML and CLI expression.
+static PREFILTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
             r"(?i-u)pass(?:word|wd|phrase|(?-u:\b))|pw|secret|token|key|salt|auth|cred|cookie|database_url|conn|bearer|sshpass|curl|mysql|://|-----BEGIN|AKIA|ASIA|eyJ|xox|gh[pousr]_|github_pat|npm_|SG\.|AIza|glpat|hooks\.slack|sk-|sk_|rk_",
         )
         .unwrap()
-    })
-}
+});
 
-fn pem_pattern() -> Regex {
+static PEM_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     // Only cross real or JSON-escaped line breaks followed by PEM content.
     // A diff can mix removed, added and unchanged lines within a single key.
     let newline = r"(?:\r?\n|(?:\\r)?\\n)";
@@ -87,88 +64,106 @@ fn pem_pattern() -> Regex {
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:{complete}|{truncated})?"
     ))
     .unwrap()
-}
+});
 
-fn patterns() -> &'static Patterns {
-    static PATS: OnceLock<Patterns> = OnceLock::new();
-    PATS.get_or_init(|| Patterns {
-        pem_block: pem_pattern(),
-        url_credentials: Regex::new(
-            r#"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@"'<>]*:)([^@\s/"'<>]{1,4096})(@)"#,
-        )
-        .unwrap(),
-        direct_token_prefilter: Regex::new(
+static URL_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@"'<>]*:)([^@\s/"'<>]+)(@)"#).unwrap()
+});
+static DIRECT_TOKEN_PREFILTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
             r"(?-u)AKIA|ASIA|sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ|[Bb][Ee][Aa][Rr][Ee][Rr]\s|[sr]k_(?:live|test)_|AIza|glpat-|npm_|SG\.|hooks\.slack\.com",
         )
-        .unwrap(),
-        direct_tokens: Regex::new(concat!(
-            r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)",
-            r"|(?-u:\b)sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}(?-u:\b)",
-            r"|(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?-u:\b)",
-            r"|(?-u:\b)xox[baprs]-[A-Za-z0-9-]{10,}(?-u:\b)",
-            r"|(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?-u:\b)",
-            r"|(?-u:\b)[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?-u:\b)",
-            r"|(?-u:\b)AIza[0-9A-Za-z_-]{35,}",
-            r"|(?-u:\b)glpat-[A-Za-z0-9_-]{20,}(?-u:\b)",
-            r"|(?-u:\b)npm_[A-Za-z0-9]{36}(?-u:\b)",
-            r"|(?-u:\b)SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
-            r"|https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+",
-        ))
-        .unwrap(),
-        bearer: Regex::new(r"(?i)(?-u:\b)Bearer\s+([A-Za-z0-9._~+/=-]{16,})").unwrap(),
-        auth_prefilter: Regex::new(r"(?i-u)authorization").unwrap(),
-        auth_header: Regex::new(
+        .unwrap()
+});
+static DIRECT_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)",
+        r"|(?-u:\b)sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}(?-u:\b)",
+        r"|(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?-u:\b)",
+        r"|(?-u:\b)xox[baprs]-[A-Za-z0-9-]{10,}(?-u:\b)",
+        r"|(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?-u:\b)",
+        r"|(?-u:\b)[sr]k_(?:live|test)_[A-Za-z0-9]{16,}(?-u:\b)",
+        r"|(?-u:\b)AIza[0-9A-Za-z_-]{35,}",
+        r"|(?-u:\b)glpat-[A-Za-z0-9_-]{20,}(?-u:\b)",
+        r"|(?-u:\b)npm_[A-Za-z0-9]{36}(?-u:\b)",
+        r"|(?-u:\b)SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+        r"|https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+",
+    ))
+    .unwrap()
+});
+static BEARER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)Bearer\s+([A-Za-z0-9._~+/=-]{16,})").unwrap());
+static AUTH_PREFILTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i-u)authorization").unwrap());
+static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
             r#"(?i)(authorization["']?[ \t]*[:=][ \t]*["']?(?:Basic|Token)[ \t]+)([A-Za-z0-9+/=._~-]{6,})"#,
         )
-        .unwrap(),
-        auth_digest: Regex::new(
-            r#"(?i)(authorization["']?[ \t]*[:=][ \t]*["']?Digest[ \t]+)([^"'\r\n]{6,})"#,
-        )
-        .unwrap(),
-        xml_element: Regex::new(
-            r"(<(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)(?:[ \t][^<>]*)?>)([^<>\r\n]+)(</[^<>]+>)",
-        )
-        .unwrap(),
-        xml_attr: Regex::new(&format!(
+        .unwrap()
+});
+static AUTH_DIGEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(authorization["']?[ \t]*[:=][ \t]*["']?Digest[ \t]+)([^"'\r\n]{6,})"#)
+        .unwrap()
+});
+static XML_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(<(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)(?:[ \t][^<>]*)?>)([^<>\r\n]+)(</[^<>]+>)",
+    )
+    .unwrap()
+});
+static XML_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
             r#"(?i)(<[A-Za-z_][\w:.-]*[ \t][^<>]*?(?-u:\b)(?:key|name)[ \t]*=[ \t]*")([^"\r\n]*(?:{SECRET_WORDS})[^"\r\n]*)("[^<>]*?(?-u:\b)value[ \t]*=[ \t]*")([^"\r\n]*)(")"#
         ))
-        .unwrap(),
-        cli_flag: Regex::new(
+        .unwrap()
+});
+static CLI_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
             r#"(?i)(--[A-Za-z0-9-]*?(?:password|passwd|passphrase|token|secret|api-key|apikey)[ \t]+)("[^"\r\n]{3,}"|'[^'\r\n]{3,}'|[^\s"']{4,})"#,
         )
-        .unwrap(),
-        cli_tools_prefilter: Regex::new(
-            r"(?i-u)\b(?:mysql|mysqldump|mysqladmin|curl|sshpass)\b",
-        )
-        .unwrap(),
-        cli_mysql: Regex::new(
-            r#"(?i)((?-u:\b)(?:mysql|mysqldump|mysqladmin)(?-u:\b)[^\n]*?[ \t]-p)([^\s"'<$-][^\s"']*)"#,
-        )
-        .unwrap(),
-        cli_curl: Regex::new(
+        .unwrap()
+});
+static CLI_TOOLS_PREFILTER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i-u)\b(?:mysql|mysqldump|mysqladmin|curl|sshpass)\b").unwrap());
+static CLI_MYSQL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)((?-u:\b)(?:mysql|mysqldump|mysqladmin)(?-u:\b)[^\n]*?[ \t]-p)([^\s"'<$-][^\s"']*)"#,
+    )
+    .unwrap()
+});
+static CLI_CURL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
             r#"(?i)((?-u:\b)curl(?-u:\b)[^\n]*?[ \t](?:-u|--user)[ \t=]+["']?[^\s:"'$<]+:)([^\s"'$<][^\s"']*)"#,
         )
-        .unwrap(),
-        cli_sshpass: Regex::new(
+        .unwrap()
+});
+static CLI_SSHPASS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
             r#"(?i)((?-u:\b)sshpass(?-u:\b)[^\n]*?[ \t]-p[ \t]*)("[^"\r\n]+"|'[^'\r\n]+'|[^\s"'$<-][^\s"']*)"#,
         )
-        .unwrap(),
-        kv_secret: Regex::new(&format!(
+        .unwrap()
+});
+static KV_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
             r#"(["']?)((?-u:\b)(?i-u:[A-Za-z0-9_.-]{{0,48}}?(?:{SECRET_WORDS})[A-Za-z0-9_.-]{{0,32}})|(?-u:\b)(?i-u:auth|_auth|pw|pass))(["']?\]?)([ \t]*(?::=|=>|=|:)[ \t]*)("[^"\r\n]{{3,}}"|'[^'\r\n]{{3,}}'|\[[^\]\r\n]*\]|([^\s"',;#()\[\]{{}}<>`]{{4,}})([^\s,;)}}\]"'`]*))"#
         ))
-        .unwrap(),
-        secret_word: Regex::new(&format!(r"(?i-u)^[A-Za-z0-9_.-]*(?:{SECRET_WORDS})[A-Za-z0-9_.-]*$"))
-            .unwrap(),
-        yaml_key_line: Regex::new(
-            r#"^([ \t]*)(?:-[ \t]+)?["']?([A-Za-z0-9_.-]+)["']?:[ \t]*([|>][+\-0-9]*)?[ \t]*(?:#.*)?$"#,
-        )
-        .unwrap(),
-        rust_array_type: Regex::new(
-            r"^\[\s*[A-Za-z_][A-Za-z0-9_:<>&' ]*;\s*[A-Za-z0-9_:]+\s*\]$",
-        )
-        .unwrap(),
-    })
-}
+        .unwrap()
+});
+static SECRET_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i-u)^[A-Za-z0-9_.-]*(?:{SECRET_WORDS})[A-Za-z0-9_.-]*$"
+    ))
+    .unwrap()
+});
+static YAML_KEY_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^([ \t]*)(?:-[ \t]+)?["']?([A-Za-z0-9_.-]+)["']?:[ \t]*([|>][+\-0-9]*)?[ \t]*(?:#.*)?$"#,
+    )
+    .unwrap()
+});
+static RUST_ARRAY_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[\s*[A-Za-z_][A-Za-z0-9_:<>&' ]*;\s*[A-Za-z0-9_:]+\s*\]$").unwrap()
+});
 
 fn key_words(key: &str) -> Vec<String> {
     let mut words = Vec::new();
@@ -471,7 +466,7 @@ fn is_camel_case_identifier(val: &str) -> bool {
         && val.chars().any(|c| c.is_ascii_lowercase())
 }
 
-fn kv_should_skip(pats: &Patterns, key: &str, sep: &str, val: &str, rest_after: &str) -> bool {
+fn kv_should_skip(key: &str, sep: &str, val: &str, rest_after: &str) -> bool {
     if val.contains(REDACTED_MARKER)
         || is_non_secret_key_name(key)
         || is_non_secret_code_token(key, sep, val)
@@ -489,7 +484,7 @@ fn kv_should_skip(pats: &Patterns, key: &str, sep: &str, val: &str, rest_after: 
     }
     if val.starts_with('[') {
         let inner = val[1..val.len() - 1].trim();
-        return inner.is_empty() || pats.rust_array_type.is_match(val);
+        return inner.is_empty() || RUST_ARRAY_TYPE.is_match(val);
     }
     if matches!(key_lower.as_str(), "credential" | "credentials") {
         let bare = val.trim_matches(&['"', '\''][..]).to_ascii_lowercase();
@@ -709,11 +704,11 @@ fn is_credential_prompt(text: &str) -> bool {
         let Some(last) = end.split_whitespace().next_back() else {
             return false;
         };
-        return (last.starts_with("--") && patterns().secret_word.is_match(last))
+        return (last.starts_with("--") && SECRET_WORD.is_match(last))
             || (["basic", "digest", "token"]
                 .iter()
                 .any(|s| last.eq_ignore_ascii_case(s))
-                && patterns().auth_prefilter.is_match(end));
+                && AUTH_PREFILTER.is_match(end));
     };
     let key = label
         .trim_end()
@@ -721,7 +716,7 @@ fn is_credential_prompt(text: &str) -> bool {
         .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
         .next()
         .unwrap();
-    patterns().secret_word.is_match(key) && !is_non_secret_key_name(key)
+    SECRET_WORD.is_match(key) && !is_non_secret_key_name(key)
 }
 
 
@@ -861,9 +856,8 @@ impl YamlBlock {
         if !body.contains(':') {
             return None;
         }
-        let pats = patterns();
-        if let Some(caps) = pats.yaml_key_line.captures(body)
-            && pats.secret_word.is_match(&caps[2])
+        if let Some(caps) = YAML_KEY_LINE.captures(body)
+            && SECRET_WORD.is_match(&caps[2])
             && !is_non_secret_key_name(&caps[2])
         {
             self.key = Some((caps[1].chars().count(), caps.get(3).is_some()));
@@ -915,16 +909,15 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 }
 
 fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
-    if !prefilter().is_match(input) {
+    if !PREFILTER.is_match(input) {
         return (Cow::Borrowed(input), 0);
     }
-    let pats = patterns();
     let mut count = 0usize;
     let mut cur: Cow<str> = Cow::Borrowed(input);
 
     if cur.contains("-----BEGIN") {
         let diff_mode = keep_lines && cur.lines().any(is_diff_header);
-        cur = replace_regex(&pats.pem_block, cur, |caps| {
+        cur = replace_regex(&PEM_BLOCK, cur, |caps| {
             count += 1;
             let delimiter = caps.get(1).map_or("", |m| m.as_str());
             let block = &caps[0][..caps[0].len() - delimiter.len()];
@@ -934,21 +927,17 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         });
     }
     if cur.contains("://") {
-        cur = replace_regex_lazy(&pats.url_credentials, cur, |caps| {
-            if caps[2].contains(REDACTED_MARKER) {
-                None
-            } else {
-                count += 1;
-                Some(format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[3]))
-            }
+        cur = replace_regex(&URL_CREDENTIALS, cur, |caps| {
+            count += 1;
+            format!("{}{}{}", &caps[1], REDACTED_MARKER, &caps[3])
         });
     }
-    if pats.direct_token_prefilter.is_match(&cur) {
-        cur = replace_regex(&pats.direct_tokens, cur, |caps| {
+    if DIRECT_TOKEN_PREFILTER.is_match(&cur) {
+        cur = replace_regex(&DIRECT_TOKENS, cur, |caps| {
             count += 1;
             marker_with_lines(&caps[0], keep_lines, false)
         });
-        cur = replace_regex_lazy(&pats.bearer, cur, |caps| {
+        cur = replace_regex_lazy(&BEARER, cur, |caps| {
             // Compare the entire credential, including any suffix or signature.
             if matches!(
                 &caps[1],
@@ -960,12 +949,12 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
             Some(marker_with_lines(&caps[0], keep_lines, false))
         });
     }
-    if pats.auth_prefilter.is_match(&cur) {
-        cur = replace_regex(&pats.auth_header, cur, |caps| {
+    if AUTH_PREFILTER.is_match(&cur) {
+        cur = replace_regex(&AUTH_HEADER, cur, |caps| {
             count += 1;
             format!("{}{}", &caps[1], REDACTED_MARKER)
         });
-        cur = replace_regex_lazy(&pats.auth_digest, cur, |caps| {
+        cur = replace_regex_lazy(&AUTH_DIGEST, cur, |caps| {
             if caps[2].contains(REDACTED_MARKER) {
                 None
             } else {
@@ -976,10 +965,10 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
     }
 
     if cur.contains("</") {
-        cur = replace_regex_lazy(&pats.xml_element, cur, |caps| {
+        cur = replace_regex_lazy(&XML_ELEMENT, cur, |caps| {
             let local = &caps[2];
             let value = caps[3].trim();
-            if !pats.secret_word.is_match(local)
+            if !SECRET_WORD.is_match(local)
                 || is_non_secret_key_name(local)
                 || value.is_empty()
                 || value.contains(REDACTED_MARKER)
@@ -993,7 +982,7 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         });
     }
     if cur.contains('<') && cur.contains('=') {
-        cur = replace_regex_lazy(&pats.xml_attr, cur, |caps| {
+        cur = replace_regex_lazy(&XML_ATTR, cur, |caps| {
             let value = caps[4].trim();
             if is_non_secret_key_name(&caps[2])
                 || value.is_empty()
@@ -1011,7 +1000,7 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
     }
 
     if cur.contains("--") {
-        cur = replace_regex_lazy(&pats.cli_flag, cur, |caps| {
+        cur = replace_regex_lazy(&CLI_FLAG, cur, |caps| {
             let val = &caps[2];
             let first = val.trim_start_matches(['"', '\'']);
             if first.starts_with(['-', '$', '<']) || val.contains(REDACTED_MARKER) {
@@ -1021,8 +1010,8 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
             Some(format!("{}{}", &caps[1], REDACTED_MARKER))
         });
     }
-    if cur.contains('-') && pats.cli_tools_prefilter.is_match(&cur) {
-        for rx in [&pats.cli_mysql, &pats.cli_curl, &pats.cli_sshpass] {
+    if cur.contains('-') && CLI_TOOLS_PREFILTER.is_match(&cur) {
+        for rx in [&CLI_MYSQL, &CLI_CURL, &CLI_SSHPASS] {
             cur = replace_regex_lazy(rx, cur, |caps| {
                 if caps[2].contains(REDACTED_MARKER) {
                     return None;
@@ -1038,11 +1027,11 @@ fn redact_core(input: &str, keep_lines: bool) -> (Cow<'_, str>, usize) {
         let mut kv_count = 0usize;
         let mut out: Option<String> = None;
         let mut last_end = 0usize;
-        for caps in pats.kv_secret.captures_iter(text) {
+        for caps in KV_SECRET.captures_iter(text) {
             let value = caps.get(6).unwrap_or_else(|| caps.get(5).unwrap());
             let rest_after = &text[value.end()..];
             let key = &caps[2];
-            if kv_should_skip(pats, key, &caps[4], value.as_str(), rest_after) {
+            if kv_should_skip(key, &caps[4], value.as_str(), rest_after) {
                 continue;
             }
             let m = caps.get(0).unwrap();
@@ -1320,6 +1309,20 @@ headers.Authorization = f"Bearer {token}";"#;
                      MIIEowIBAAKCAQEAv1234567890ABCDEF1234567890ABCDEF";
         let (out, _) = redact_secrets(input);
         assert!(!out.contains("MIIEowIBAAKCAQEA"), "{out}");
+    }
+
+    #[test]
+    fn long_url_credentials_are_redacted_without_hiding_next_lines() {
+        for value in ["a".repeat(4096), "b".repeat(4097), "密".repeat(16_384)] {
+            let input = format!("fetch https://reader:{value}@example.invalid/repo\nnext line");
+            let expected =
+                format!("fetch https://reader:{REDACTED_MARKER}@example.invalid/repo\nnext line");
+            for redact in [redact_secrets, redact_secrets_keep_lines] {
+                let (safe, count) = redact(&input);
+                assert_eq!(count, 1, "credential length {}", value.chars().count());
+                assert!(safe == expected, "only the credential should be replaced");
+            }
+        }
     }
 
     #[test]
