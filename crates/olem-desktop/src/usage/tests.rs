@@ -285,6 +285,84 @@ fn structured_calls_are_counted_per_host_tool_and_worktree() -> Result<()> {
 }
 
 #[test]
+fn pi_proxy_requests_refresh_cached_counts_and_keep_the_inner_workspace() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = repo(tmp.path(), "a")?;
+    let b = repo(tmp.path(), "b")?;
+    let dir = tmp.path().join("sessions");
+    fs::create_dir(&dir)?;
+    let today = Local::now().date_naive();
+    let before = today.pred_opt().unwrap();
+    let args = json!({"cwd":b.worktree_root, "symbols":["private-symbol"]});
+    let request = |id: &str, name: &str, arguments: Value| json!({"type":"toolCall","id":id,"name":name,"arguments":arguments});
+    let calls = [
+        request("a", "mcp", json!({"tool":"olem_impact","args":args})),
+        request("b", "mcp__olem", json!({"tool":"olem_impact","args":{}})),
+        request(
+            "c",
+            "mcp",
+            json!({"server":"olem","tool":"olem_impact","args":args.to_string()}),
+        ),
+        request("script", "mcp", json!({"tool":"olem_impact","args":{}})),
+        request("other", "mcp", json!({"tool":"olem_impact","args":{}})),
+    ];
+    let events = [
+        json!({"type":"session","cwd":a.worktree_root}),
+        json!({"type":"message","timestamp":noon(before),"message":{"role":"assistant","content":calls}}),
+        json!({"type":"message","timestamp":noon(today),"message":{"role":"toolResult",
+        "toolName":"mcp","toolCallId":"other","details":{"mode":"call","server":"other"}}}),
+        json!({"type":"message","timestamp":noon(today),"message":{"role":"toolResult",
+        "toolName":"mcp","toolCallId":"script","details":{"mode":"script_tool","tool":"olem_impact"}}}),
+        json!({"type":"message","timestamp":noon(today),"message":{"role":"toolResult",
+        "toolName":"mcp","toolCallId":"a","nestedCalls":{"calls":[
+            {"name":"mcp__olem__olem_impact","id":"a/1","arguments":args,"status":"ok"}
+        ]}}}),
+        json!({"type":"message","timestamp":noon(today),"message":{"role":"assistant","content":[
+            calls[0], request("d","mcp__olem__olem_explore",json!({})),
+            request("broken","mcp",json!({"tool":"olem_impact","args":"{"})),
+        ]}}),
+    ];
+    write_events(&dir.join("session.jsonl"), &events)?;
+    let path = tmp.path().join("history.db");
+    let mut history = History::open(&path)?;
+    let sync = |h: &mut History| {
+        h.sync(
+            projects(&[&a, &b]),
+            vec![(logs::Source::Jsonl(JsonlHost::Pi), dir.clone())],
+        )
+    };
+    sync(&mut history)?;
+    // 日志没有变动，旧版只缓存了原生调用。
+    Connection::open(&path)?.execute_batch(
+        "UPDATE log_files SET stamp='git-roots'||substr(stamp,instr(stamp, ':'));
+         UPDATE log_days SET calls='{}', usage='{}' WHERE day=(SELECT min(day) FROM log_days);",
+    )?;
+    for _ in 0..2 {
+        let snapshot = sync(&mut history)?;
+        let report = snapshot.report(single(before))?;
+        assert_eq!(report.totals.by_host["pi"], 3);
+        assert_eq!(report.projects[0].totals.calls, Some(1));
+        assert_eq!(report.projects[1].totals.calls, Some(2));
+        let impact = report
+            .tools
+            .iter()
+            .find(|t| t.name == "olem_impact")
+            .unwrap();
+        assert_eq!(impact.by_host["pi"], 3);
+        assert_eq!(report.hosts[0].malformed, 1);
+        assert_eq!(snapshot.report(single(today))?.totals.calls, Some(1));
+    }
+    history.clear(single(before))?;
+    assert_eq!(
+        sync(&mut history)?.report(DateRange::All)?.totals.calls,
+        Some(1)
+    );
+    drop(history);
+    assert!(!String::from_utf8_lossy(&fs::read(path)?).contains("private-symbol"));
+    Ok(())
+}
+
+#[test]
 fn codex_completed_requests_refresh_old_counts_and_keep_the_original_request_day() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let a = repo(tmp.path(), "a")?;
@@ -720,5 +798,44 @@ fn usage_clear_range_recomputes_file_status_to_complete() -> Result<()> {
             .iter()
             .any(|(start, end)| *start == day1 && *end == day1)
     );
+    Ok(())
+}
+
+#[test]
+fn olem_exec_workdir_keeps_request_in_session_worktree() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = repo(tmp.path(), "a")?;
+    let nested = a.worktree_root.join("nested");
+    fs::create_dir_all(nested.join(".git"))?;
+    let dir = tmp.path().join("claude");
+    fs::create_dir_all(&dir)?;
+    let today = Local::now().date_naive();
+    let time = noon(today).to_rfc3339();
+    write_events(
+        &dir.join("session.jsonl"),
+        &[json!({
+            "timestamp": time,
+            "type": "assistant",
+            "cwd": a.worktree_root,
+            "message": {
+                "content": [
+                    {"type":"tool_use","id":"e1","name":"mcp__olem__olem_exec","input":{"command":["cargo","test"],"workdir":"nested"}},
+                    {"type":"tool_use","id":"e2","name":"mcp__olem__olem_exec","input":{"command":["cargo","test"],"workdir":"../outside"}},
+                    {"type":"tool_use","id":"e3","name":"mcp__olem__olem_exec","input":{"command":["cargo","test"],"cwd":a.worktree_root,"workdir":"nested"}}
+                ]
+            }
+        })],
+    )?;
+    let mut history = History::open(&tmp.path().join("desktop.db"))?;
+    let snapshot = history.sync(
+        projects(&[&a]),
+        vec![(logs::Source::Jsonl(JsonlHost::Claude), dir)],
+    )?;
+    let report = snapshot.report(single(today))?;
+    assert_eq!(report.totals.calls, Some(3));
+    assert_eq!(report.projects[0].totals.calls, Some(3));
+    let exec = report.tools.iter().find(|v| v.name == "olem_exec").unwrap();
+    assert_eq!(exec.calls, Some(3));
+    assert_eq!(snapshot.hosts["claude"].status.missing_workspace, 0);
     Ok(())
 }

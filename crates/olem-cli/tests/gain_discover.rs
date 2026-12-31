@@ -128,4 +128,45 @@ async fn discovery_can_read_cached_sessions_without_changing_provider_totals_or_
         reused["discovery"]["hosts"]["pi"]["cached_session_files"],
         2
     );
+
+    // Pi 旧缓存已是 discovery_v4，但没有解析代理请求。保留另一份会话的缓存。
+    let proxy = json!({"type":"message","message":{"role":"assistant","timestamp":now,"content":[
+        {"type":"toolCall","id":"p1","name":"mcp","arguments":{"tool":"olem_impact","args":{"symbols":["not_for_metrics"]}}},
+        {"type":"toolCall","id":"p2","name":"mcp__olem","arguments":{"tool":"olem_verify","args":{"cwd":root}}},
+        {"type":"toolCall","id":"p3","name":"mcp","arguments":{"tool":"olem_apply","args":json!({"cwd":repo.worktree_root.parent()}).to_string()}},
+        {"type":"toolCall","id":"p4","name":"mcp","arguments":{"tool":"read","args":{}}},
+        {"type":"toolCall","id":"script","name":"mcp","arguments":{"tool":"olem_impact","args":{}}},
+        {"type":"toolCall","id":"other","name":"mcp","arguments":{"tool":"olem_impact","args":{}}}
+    ]}});
+    let result = |id: &str, details: Value| {
+        json!({"type":"message","message":{
+            "role":"toolResult","toolName":"mcp","toolCallId":id,"details":details
+        }})
+    };
+    let script = result("script", json!({"mode":"script_tool","tool":"olem_impact"}));
+    let other = result("other", json!({"mode":"call","server":"other"}));
+    fs::write(
+        &path,
+        format!("{header}\n{turn}\n{proxy}\n{script}\n{other}\n"),
+    )
+    .unwrap();
+    let fresh: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+    let store = olem_store::StoreHandle::open(repo.db_path()).unwrap();
+    let mut watermark = store.load_log_watermark(&key).await.unwrap().unwrap();
+    assert!(!watermark.state_json.contains("not_for_metrics"));
+    let mut old: Value = serde_json::from_str(&watermark.state_json).unwrap();
+    old["usage_version"] = json!(1);
+    old["discovery_v4"]["counts"]["direct_olem_calls"] = json!(1);
+    watermark.state_json = old.to_string();
+    store.save_log_watermark(watermark).await.unwrap();
+    store.shutdown().await;
+    for cached in [1, 2] {
+        let updated: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+        let found = &updated["discovery"]["hosts"]["pi"];
+        assert_eq!(found["cached_session_files"], cached);
+        assert_eq!(found["direct_olem_calls"], 3);
+        assert_eq!(found["native_candidates"]["read"], 2);
+        assert_eq!(found["direct_use_ratio"], 0.6);
+        assert_eq!(updated["measured"], fresh["measured"]);
+    }
 }

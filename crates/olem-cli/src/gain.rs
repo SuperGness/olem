@@ -658,9 +658,10 @@ async fn cached_jsonl_usage(
 ) -> Result<TokenUsage> {
     let path = olem_proto::try_normalize_canon_path(path)?;
     let source_key = format!("gain-jsonl-v2:{}:{}", host.name(), path.to_string_lossy());
-    // Claude 不再重复统计汇总事件，Claude 和 Pi 均排除缓存字段全为空的记录。
+    // 按宿主更新缓存。Pi 旧版的调用统计缺少 pi-mcp-adapter 转发的请求。
     let usage_version = match host {
-        JsonlHost::Claude | JsonlHost::Pi => 1,
+        JsonlHost::Claude => 1,
+        JsonlHost::Pi => 2,
         JsonlHost::Codex => 0,
     };
     let mut file = File::open(&path)?;
@@ -724,7 +725,7 @@ async fn cached_jsonl_usage(
                 guards,
                 committed,
                 terminal,
-                discovery: session.as_ref().and_then(discover::Session::cache),
+                discovery: session.as_mut().and_then(discover::Session::cache),
             };
             save_usage_state(store, source_key, &cache.stamp, offset, &cache).await;
         }
@@ -1305,7 +1306,7 @@ async fn parse_antigravity_dual_layer(
                     head_len,
                     head_hash,
                     state,
-                    discovery: session.as_ref().and_then(discover::Session::cache),
+                    discovery: session.as_mut().and_then(discover::Session::cache),
                 };
                 save_usage_state(store, wm_key, &mark.stamp, offset + consumed, &mark).await;
             }

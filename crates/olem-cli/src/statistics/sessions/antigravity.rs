@@ -1,4 +1,4 @@
-use crate::statistics::{decode_arguments, mcp_root, olem_call};
+use crate::statistics::{decode_arguments, mcp_root_for_tool, olem_call};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -78,7 +78,7 @@ fn visit_call(
         return Ok(());
     };
     let inner = decode_arguments(inner)?;
-    if let Some(root) = mcp_root(&inner).filter(|s| s.starts_with('"')) {
+    if let Some(root) = mcp_root_for_tool(tool, &inner).filter(|s| s.starts_with('"')) {
         let path = serde_json::from_str::<String>(root)?;
         visit(id, tool, &json!({"cwd": path}));
     } else {

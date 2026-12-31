@@ -1,7 +1,7 @@
 //! Per-file daily counters. No messages, arguments or session paths go into history.
 use super::*;
 use chrono::{DateTime, Local};
-use olem_cli::statistics::{decode_arguments, mcp_root, olem_call};
+use olem_cli::statistics::{decode_arguments, mcp_root_for_tool, olem_call};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Component, Path};
 
 pub(super) use olem_cli::statistics::sessions::Source;
-use olem_cli::statistics::sessions::{CallIds, dsh_frames};
+use olem_cli::statistics::sessions::{CallIds, PiEvent, dsh_frames};
 
 pub(super) type Roots = BTreeMap<PathBuf, String>;
 
@@ -207,11 +207,11 @@ fn sync_file(
     cleared: &[(NaiveDate, NaiveDate)],
 ) -> Result<()> {
     let meta = path.metadata()?;
-    // 旧版漏计了 Codex 的工具完成事件，仅重读受影响的会话。
-    let format = if host == Source::Jsonl(JsonlHost::Codex) {
-        "codex-items"
-    } else {
-        "git-roots"
+    // 按宿主更新缓存，补算旧版漏计的 Codex 完成事件和 Pi 代理调用。
+    let format = match host {
+        Source::Jsonl(JsonlHost::Codex) => "codex-items",
+        Source::Jsonl(JsonlHost::Pi) => "pi-mcp",
+        _ => "git-roots",
     };
     let stamp = format!(
         "{format}:{scope}:{}:{:?}:{:?}",
@@ -349,6 +349,7 @@ fn scan_file(
     let mut scan = FileScan::default();
     let mut cwd = PathBuf::new();
     let mut ids = CallIds::default();
+    let mut pi_turn = Record::default();
     let mut steps = Vec::<(u64, Record)>::new();
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
@@ -377,6 +378,11 @@ fn scan_file(
         {
             record.malformed += 1;
         }
+        match host.pi_event(&event) {
+            Some(PiEvent::Assistant) => std::mem::swap(&mut pi_turn, &mut record),
+            Some(PiEvent::OtherTool(id)) => pi_turn.calls.retain(|c| c.id.as_deref() != Some(id)),
+            None => {}
+        }
         if host == Source::Antigravity {
             // 对话回退会重复使用步骤号。先移除旧分支，再按本地日期汇总。
             let Some(index) = event["step_index"].as_u64() else {
@@ -391,6 +397,7 @@ fn scan_file(
         }
         scan.merge(record, resolver, cleared, &mut ids);
     }
+    scan.merge(pi_turn, resolver, cleared, &mut ids);
     for (_, record) in steps {
         scan.merge(record, resolver, cleared, &mut ids);
     }
@@ -482,7 +489,7 @@ fn request(cwd: &Path, name: &str, args: &Value) -> serde_json::Result<Option<(P
     let mut dir = cwd.to_owned();
     if let Some((tool, inner)) = olem_call(name, args) {
         let args = decode_arguments(inner)?;
-        if let Some(root) = mcp_root(&args) {
+        if let Some(root) = mcp_root_for_tool(tool, &args) {
             dir.push(root);
         }
         return Ok(Some((dir, tool.to_owned())));

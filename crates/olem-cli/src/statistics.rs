@@ -140,7 +140,16 @@ impl JsonlHost {
             if part["type"] == tag
                 && let Some(name) = part["name"].as_str()
             {
-                visit(&part["id"], name, &part[arguments]);
+                let args = &part[arguments];
+                let (name, args) = if self == Self::Pi {
+                    let Some(request) = pi_request(name, args) else {
+                        continue;
+                    };
+                    request
+                } else {
+                    (name, args)
+                };
+                visit(&part["id"], name, args);
             }
         }
         Ok(())
@@ -163,6 +172,29 @@ pub const MCP_TOOLS: [&str; 6] = [
     "olem_code_mode",
     "olem_exec",
 ];
+
+// pi-mcp-adapter 支持通用代理和单个服务的代理。两者都只统计外层请求一次。
+fn pi_request<'a>(name: &'a str, args: &'a Value) -> Option<(&'a str, &'a Value)> {
+    let proxy = matches!(name, "mcp" | "mcp__olem");
+    let (name, args) = if proxy {
+        if args.get("server").is_some_and(|server| server != "olem")
+            || args.get("action").is_some()
+            || args.get("cancelTask").is_some()
+        {
+            return None;
+        }
+        (args["tool"].as_str()?, &args["args"])
+    } else {
+        (name, args)
+    };
+    // 适配器可为工具加上服务名前缀。只还原已知 Olem 工具，避免把代理内的 read 等算作原生操作。
+    let tool = ["olem_", "mcp__olem_", "mcp__olem__"]
+        .into_iter()
+        .filter_map(|prefix| name.strip_prefix(prefix))
+        .find(|tool| MCP_TOOLS.contains(tool))
+        .unwrap_or(name);
+    (!proxy || MCP_TOOLS.contains(&tool)).then_some((tool, args))
+}
 
 pub fn olem_call<'a>(name: &str, args: &'a Value) -> Option<(&'static str, &'a Value)> {
     let (tool, args) = match name {
@@ -190,9 +222,10 @@ pub fn olem_call<'a>(name: &str, args: &'a Value) -> Option<(&'static str, &'a V
         .map(|name| (name, args))
 }
 
-pub fn mcp_root(args: &Value) -> Option<&str> {
+pub fn mcp_root_for_tool<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
     std::iter::once("worktree_root")
         .chain(olem_proto::query_args::ROOT_ALIASES)
+        .filter(|&key| !(tool == "olem_exec" && key == "workdir"))
         .filter_map(|key| args[key].as_str().map(str::trim))
         .find(|dir| !dir.is_empty())
 }
@@ -448,6 +481,49 @@ pub fn parse_olem_cli_call(command: &str) -> Option<(String, Option<String>)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pi_proxies_only_forward_explicit_olem_requests() {
+        let call = |name: &str, args: Value| json!({"type":"toolCall","id":"request","name":name,"arguments":args});
+        let event = json!({"type":"message","message":{"role":"assistant","content":[
+            call("mcp", json!({"search":"olem_impact"})),
+            call("mcp", json!({"server":"olem","describe":"olem_impact"})),
+            call("mcp", json!({"server":"other","tool":"olem_impact"})),
+            call("mcp__other", json!({"tool":"olem_impact"})),
+            call("mcp", json!({"action":"install","tool":"olem_apply"})),
+            call("mcp", json!({"cancelTask":"olem/1","tool":"olem_verify"})),
+            call("mcp", json!({"tool":"read","args":{"path":"file"}})),
+            call("mcp__olem", json!({"tool":"olem_unknown"})),
+            call("mcp", json!({"tool":"mcp__other__olem_exec"})),
+            call("mcp", json!({"tool":"olem_explore","args":{"cwd":"a"}})),
+            call("mcp__olem", json!({"tool":"olem_impact","args":"{}"})),
+        ]}});
+        let mut found = Vec::new();
+        JsonlHost::Pi
+            .requests(&event, |id, name, args| {
+                assert_ne!(name, "read");
+                if let Some((tool, input)) = olem_call(name, args) {
+                    found.push(json!([id, tool, input]));
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            found,
+            [
+                json!(["request", "olem_explore", {"cwd":"a"}]),
+                json!(["request", "olem_impact", "{}"]),
+            ]
+        );
+        for tool in MCP_TOOLS {
+            for prefix in ["", "olem_", "mcp__olem_", "mcp__olem__"] {
+                let name = format!("{prefix}{tool}");
+                let args = json!({"tool":name,"args":{}});
+                assert_eq!(pi_request("mcp", &args), Some((tool, &args["args"])));
+                assert_eq!(pi_request(&name, &args), Some((tool, &args)));
+            }
+        }
+        assert!(olem_call("mcp", &json!({"tool":"olem_impact"})).is_none());
+    }
 
     #[test]
     fn windows_cli_paths_preserve_backslashes_and_root_attribution() {

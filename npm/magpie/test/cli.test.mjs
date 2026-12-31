@@ -154,7 +154,9 @@ test('Codex thread identities reach Olem and a new reader receives the source', 
   try {
     await ask(1, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'codex', version: 'test' } });
     send('notifications/initialized', {});
-    assert.equal((await ask(2, 'tools/list', {})).tools.length, 5);
+    const { tools } = await ask(2, 'tools/list', {});
+    assert.equal(tools.length, 6);
+    assert.ok(tools.some(tool => tool.name === 'olem_exec'));
     for (const [id, threadId, hit] of [[3, 'a', false], [4, 'b', false], [5, 'b', true]]) {
       const result = await ask(id, 'tools/call', { name: 'olem_explore', arguments: { read_files: ['hello.py'] }, _meta: { threadId, windowId: 'w' } });
       assert.match(result.content[0].text, hit ? /\[Cache Hit\]/ : /return n \* 2/);
@@ -182,14 +184,18 @@ test('gain returns project coverage and measured totals without session paths or
       type: 'function_call', name: 'mcp__magpie__olem__olem_explore', call_id: 'private-id',
       arguments: JSON.stringify({ read_files: ['private-source'] }),
     } },
+    { type: 'response_item', timestamp: new Date().toISOString(), payload: {
+      type: 'function_call', name: 'mcp__magpie__olem__olem_exec', call_id: 'private-exec-id',
+      arguments: JSON.stringify({ command: ['cargo', 'check'], workdir: '../outside' }),
+    } },
     { type: 'token_count', usage: { input_tokens: 120, cached_input_tokens: 30, output_tokens: 40 } },
   ];
   await writeFile(join(logs, 'private-session.jsonl'), events.map(v => JSON.stringify(v)).join('\n'));
   const report = await run('usage', { root });
-  assert.equal(report.coverage.codex.direct_olem_calls, 1);
+  assert.equal(report.coverage.codex.direct_olem_calls, 2);
   assert.equal(report.coverage.codex.direct_use_ratio, 1);
   assert.equal(report.measured.find(item => item.host === 'codex').input_tokens, 90);
-  assert.doesNotMatch(JSON.stringify(report), /private-(id|source|session)/);
+  assert.doesNotMatch(JSON.stringify(report), /private-(id|exec-id|source|session)/);
   const gone = join(root, 'gone');
   const second = join(directory, 'resource');
   await mkdir(second);
@@ -202,11 +208,11 @@ test('gain returns project coverage and measured totals without session paths or
   assert.equal(all.root, '');
   assert.deepEqual(all.issues, status.doctor.overview.issues);
   assert.equal(all.projects.length, 2);
-  assert.equal(all.projects.find(p => p.root === root).coverage.codex.direct_olem_calls, 1);
+  assert.equal(all.projects.find(p => p.root === root).coverage.codex.direct_olem_calls, 2);
   assert.equal(all.projects.find(p => p.root === second).event_count, 0);
-  assert.equal(all.coverage.codex.direct_olem_calls, 1);
+  assert.equal(all.coverage.codex.direct_olem_calls, 2);
   assert.deepEqual(all.measured, report.measured);
-  assert.doesNotMatch(JSON.stringify(all), /private-(id|source|session)|db_path|sample_source_files|olem\.db|usage\.db/);
+  assert.doesNotMatch(JSON.stringify(all), /private-(id|exec-id|source|session)|db_path|sample_source_files|olem\.db|usage\.db/);
 });
 
 test('all five hosts distinguish repository reads and searches from shell-only setup', async t => {

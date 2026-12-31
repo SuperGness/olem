@@ -41,7 +41,33 @@ pub enum Source {
     Dsh,
 }
 
+// Pi 先记录一轮请求，再逐条记录结果。只看路由元数据排除同名脚本和其他服务，
+// 不从结果新增调用。旧日志缺少结果时仍按请求统计。
+pub enum PiEvent<'a> {
+    Assistant,
+    OtherTool(&'a str),
+}
+
 impl Source {
+    pub fn pi_event(self, event: &Value) -> Option<PiEvent<'_>> {
+        if self != Self::Jsonl(JsonlHost::Pi) || event["type"] != "message" {
+            return None;
+        }
+        let message = &event["message"];
+        match message["role"].as_str()? {
+            "assistant" => Some(PiEvent::Assistant),
+            "toolResult" if message["toolName"] == "mcp" => {
+                let details = &message["details"];
+                let id = message["toolCallId"].as_str()?;
+                let other = details["mode"] == "script_tool"
+                    || (details["mode"] == "call"
+                        && details["server"].as_str().is_some_and(|s| s != "olem"));
+                other.then_some(PiEvent::OtherTool(id))
+            }
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Jsonl(host) => host.name(),

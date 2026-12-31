@@ -1,7 +1,7 @@
 //! Inspect structured tool requests, never command output or free-form messages.
 use super::{JsonlHost, MetricProvenance, parse_iso8601_utc_secs};
-use olem_cli::statistics::sessions::{CallIds, Source};
-use olem_cli::statistics::{decode_arguments, mcp_root, olem_call};
+use olem_cli::statistics::sessions::{CallIds, PiEvent, Source};
+use olem_cli::statistics::{decode_arguments, mcp_root_for_tool, olem_call};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,7 +49,7 @@ impl Coverage {
     fn record(&mut self, call: &Call) {
         self.session_files = 1;
         match call {
-            Call::Mcp | Call::Cli(_) => self.direct_olem_calls += 1,
+            Call::Mcp(_) | Call::Cli(_) => self.direct_olem_calls += 1,
             Call::Native(label) => *self.native_candidates.entry((*label).into()).or_default() += 1,
             Call::PossibleHookRewrite(label) => {
                 *self
@@ -174,6 +174,7 @@ impl Discovery {
             cwd: None,
             last_dir: None,
             ids: CallIds::default(),
+            pi_turn: Vec::new(),
         })
     }
 
@@ -255,6 +256,7 @@ pub(super) struct Session<'a> {
     cwd: Option<PathBuf>,
     last_dir: Option<(PathBuf, Option<usize>)>,
     ids: CallIds<i64>,
+    pi_turn: Vec<Request>,
 }
 
 impl Session<'_> {
@@ -267,7 +269,8 @@ impl Session<'_> {
                 .count()
     }
 
-    pub(super) fn cache(&self) -> Option<CachedCoverage> {
+    pub(super) fn cache(&mut self) -> Option<CachedCoverage> {
+        self.finish_pi_turn();
         let now = *self.window.end();
         (now < self.expires_at).then(|| CachedCoverage {
             worktree_id: self.worktree_id.to_owned(),
@@ -297,6 +300,7 @@ impl Session<'_> {
 
     /// Publish this file only after the usage scanner has read it successfully.
     pub(super) fn commit(mut self) {
+        self.finish_pi_turn();
         self.coverage.missing_workspace = self.missing_workspace();
         self.totals.merge(self.coverage, self.cached);
         for (index, file) in self.projects {
@@ -308,7 +312,22 @@ impl Session<'_> {
     }
 
     pub(super) fn observe(&mut self, event: &Value) {
-        self.visit_requests(event, Self::record);
+        match self.host.pi_event(event) {
+            Some(PiEvent::Assistant) => {
+                self.finish_pi_turn();
+                self.visit_requests(event, |s, request| s.pi_turn.push(request));
+            }
+            Some(PiEvent::OtherTool(id)) => {
+                self.pi_turn.retain(|r| r.id.as_deref() != Some(id));
+            }
+            None => self.visit_requests(event, Self::record),
+        }
+    }
+
+    fn finish_pi_turn(&mut self) {
+        for request in std::mem::take(&mut self.pi_turn) {
+            self.record(request);
+        }
     }
 
     // 只有 Antigravity 需要保留单步请求，以便在回退时丢弃整个步骤。
@@ -345,15 +364,15 @@ impl Session<'_> {
 
     fn classify_request(&mut self, name: &str, args: &Value) -> Option<(Call, PathBuf)> {
         let decoded;
-        let (call, args) = if let Some((_, inner)) = olem_call(name, args) {
+        let (call, args) = if let Some((tool, inner)) = olem_call(name, args) {
             decoded = decode_arguments(inner).ok()?;
-            (Call::Mcp, decoded.as_ref())
+            (Call::Mcp(tool), decoded.as_ref())
         } else {
             (classify(self.host, name, args)?, args)
         };
         // Match the MCP router's priority before falling back to the session directory.
-        let explicit = if matches!(call, Call::Mcp) {
-            mcp_root(args)
+        let explicit = if let Call::Mcp(tool) = call {
+            mcp_root_for_tool(tool, args)
         } else {
             args["workdir"].as_str().or_else(|| args["cwd"].as_str())
         };
@@ -453,7 +472,7 @@ pub(super) struct Request {
 
 #[derive(Debug, Clone)]
 enum Call {
-    Mcp,
+    Mcp(&'static str),
     Cli(Option<PathBuf>),
     Native(&'static str),
     PossibleHookRewrite(&'static str),
@@ -917,5 +936,27 @@ mod tests {
         assert_eq!(claude.direct_use_ratio, Some(0.5));
         assert_eq!(report.hosts["pi"].possible_hook_rewrites["pytest"], 1);
         assert!(report.hosts["pi"].direct_use_ratio.is_none());
+    }
+
+    #[test]
+    fn olem_exec_workdir_is_not_treated_as_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = olem_proto::normalize_canon_path(tmp.path());
+        let nested = root.join("nested");
+        std::fs::create_dir_all(nested.join(".git")).unwrap();
+        let now = parse_iso8601_utc_secs(WHEN).unwrap();
+        let mut report = Discovery::new(&olem_proto::discover_repo(&root), now);
+        let mut claude = report.session(Source::Jsonl(JsonlHost::Claude), 0).unwrap();
+        claude.observe(&json!({"type":"assistant", "timestamp":WHEN, "cwd":root, "message":{"content":[
+            {"type":"tool_use", "id":"e1", "name":"mcp__olem__olem_exec", "input":{"command":["cargo","test"],"workdir":"nested"}},
+            {"type":"tool_use", "id":"e2", "name":"mcp__olem__olem_exec", "input":{"command":["cargo","test"],"workdir":"../outside"}},
+            {"type":"tool_use", "id":"e3", "name":"mcp__olem__olem_exec", "input":{"command":["cargo","test"],"cwd":root,"workdir":"nested"}}
+        ]}}));
+        claude.commit();
+        report.finish();
+        let claude = &report.hosts["claude"];
+        assert_eq!(claude.direct_olem_calls, 3);
+        assert_eq!(claude.unmatched_workspace, 0);
+        assert_eq!(claude.missing_workspace, 0);
     }
 }
