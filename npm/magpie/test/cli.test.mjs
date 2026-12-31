@@ -178,6 +178,8 @@ test('gain returns project coverage and measured totals without session paths or
   const { root, env, run, directory } = await isolated(t);
   const logs = join(env.CODEX_HOME, 'sessions');
   await mkdir(logs);
+  execFileSync(binary, ['exec', '--root', root, '--', process.execPath, '-e',
+    'console.log("repeated line\\n".repeat(2000))'], { cwd: root, env });
   const events = [
     { type: 'session_meta', payload: { cwd: root } },
     { type: 'response_item', timestamp: new Date().toISOString(), payload: {
@@ -188,12 +190,25 @@ test('gain returns project coverage and measured totals without session paths or
       type: 'function_call', name: 'mcp__magpie__olem__olem_exec', call_id: 'private-exec-id',
       arguments: JSON.stringify({ command: ['cargo', 'check'], workdir: '../outside' }),
     } },
+    { type: 'response_item', timestamp: new Date().toISOString(), payload: {
+      type: 'function_call', name: 'exec_command', call_id: 'shell-id',
+      arguments: JSON.stringify({ cmd: 'olem exec -- cargo check' }),
+    } },
     { type: 'token_count', usage: { input_tokens: 120, cached_input_tokens: 30, output_tokens: 40 } },
   ];
   await writeFile(join(logs, 'private-session.jsonl'), events.map(v => JSON.stringify(v)).join('\n'));
   const report = await run('usage', { root });
-  assert.equal(report.coverage.codex.direct_olem_calls, 2);
+  assert.equal(report.coverage.codex.direct_olem_calls, 3);
   assert.equal(report.coverage.codex.direct_use_ratio, 1);
+  assert.ok(report.net_saved_bytes > 0);
+  assert.deepEqual(report.tools[0], {
+    name: 'olem_exec', calls: 2, by_host: { codex: 2 },
+    net_saved_bytes: report.net_saved_bytes, net_saved_tokens: Math.ceil(report.net_saved_bytes / 4),
+  });
+  assert.equal(report.tools[1].name, 'olem_explore');
+  assert.equal(report.tools[1].calls, 1);
+  assert.equal(report.tools[1].net_saved_tokens, null);
+  assert.equal(report.tools.find(tool => tool.name === 'olem_apply').calls, 0);
   assert.equal(report.measured.find(item => item.host === 'codex').input_tokens, 90);
   assert.doesNotMatch(JSON.stringify(report), /private-(id|exec-id|source|session)/);
   const gone = join(root, 'gone');
@@ -208,9 +223,13 @@ test('gain returns project coverage and measured totals without session paths or
   assert.equal(all.root, '');
   assert.deepEqual(all.issues, status.doctor.overview.issues);
   assert.equal(all.projects.length, 2);
-  assert.equal(all.projects.find(p => p.root === root).coverage.codex.direct_olem_calls, 2);
+  assert.equal(all.projects.find(p => p.root === root).coverage.codex.direct_olem_calls, 3);
   assert.equal(all.projects.find(p => p.root === second).event_count, 0);
-  assert.equal(all.coverage.codex.direct_olem_calls, 2);
+  assert.equal(all.coverage.codex.direct_olem_calls, 3);
+  assert.deepEqual(all.tools, report.tools);
+  assert.deepEqual(all.projects.find(p => p.root === root).tools, report.tools);
+  assert.ok(all.projects.find(p => p.root === second).tools.every(tool => tool.calls === null && tool.net_saved_tokens === null));
+  assert.deepEqual((await run('usage', {})).tools, all.tools);
   assert.deepEqual(all.measured, report.measured);
   assert.doesNotMatch(JSON.stringify(all), /private-(id|exec-id|source|session)|db_path|sample_source_files|olem\.db|usage\.db/);
 });

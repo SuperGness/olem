@@ -27,6 +27,11 @@ const projectUsage = {
   coverage: { codex: { direct_olem_calls: 0, direct_use_ratio: null, native_candidates: {}, possible_hook_rewrites: {} } },
 };
 const positive = {
+  tools: [
+    { name: 'olem_exec', calls: 5, by_host: { codex: 4, agy: 1 }, net_saved_tokens: 1443, net_saved_bytes: 5772 },
+    { name: 'olem_explore', calls: 1, by_host: { dsh: 1 }, net_saved_tokens: -1, net_saved_bytes: -4 },
+    { name: 'olem_verify', calls: 0, by_host: {}, net_saved_tokens: null, net_saved_bytes: null },
+  ],
   ...projectUsage, root: second, net_saved_tokens: 1442, net_saved_bytes: 5768, event_count: 12, duplicate_read_saved_bytes: 5782,
   coverage: {
     codex: { direct_olem_calls: 4, direct_use_ratio: 0.8, native_candidates: { read: 1 }, possible_hook_rewrites: {} },
@@ -89,6 +94,8 @@ async function open(t, { occupied = false, web = false, initial = {}, mode = 'gl
         if (holdUsage) await holdUsage;
         return {
           ...positive, root: '', net_saved_tokens: 1441, net_saved_bytes: 5764, event_count: 19, duplicate_read_saved_bytes: 5792, spill_read_bytes: 28,
+          tools: mode === 'empty' ? [] : positive.tools.map(tool => tool.name === 'olem_explore'
+            ? { ...tool, net_saved_tokens: -2, net_saved_bytes: -8 } : tool),
           coverage: mode === 'empty' ? {} : positive.coverage,
           projects: mode === 'empty' ? [] : [projectUsage, positive],
           issues: mode === 'empty' ? [{ kind: 'directory', root: '/work/moved <test>' }] : [],
@@ -315,6 +322,11 @@ test('global overview opens without a folder and filters the current snapshot wi
   assert.deepEqual(await frame.locator('.project-title b').allTextContents(), ['storefront', 'project <test>']);
   assert.equal(await frame.locator('.project-row test').count(), 0);
   assert.match(await frame.locator('#view').innerText(), /未缓存输入 90/);
+  const tools = frame.locator('.tool-usage tbody tr');
+  assert.match(await tools.first().innerText(), /命令执行[\s\S]*olem_exec[\s\S]*Codex 4 次 · Antigravity 1 次[\s\S]*1,443/);
+  assert.equal(await tools.first().locator('progress').getAttribute('value'), '5');
+  assert.equal(await tools.nth(1).locator('.loss').innerText(), '-2');
+  assert.equal(await tools.last().locator('td b').last().innerText(), '—');
   const coverage = frame.locator('section').filter({ hasText: '近 7 天直接调用占比' });
   assert.match(await coverage.locator('.two').filter({ hasText: 'Antigravity' }).innerText(), /50%[\s\S]*搜索 1 次/);
   assert.match(await coverage.locator('.two').filter({ hasText: 'DeepSeek Harness' }).innerText(), /33\.3%[\s\S]*读取文件 2 次/);
@@ -326,6 +338,7 @@ test('global overview opens without a folder and filters the current snapshot wi
   await frame.getByText('项目净节省').waitFor();
   assert.equal(await frame.locator('#project-name').innerText(), 'storefront');
   assert.equal(await frame.locator('.metric b').first().innerText(), '1,442');
+  assert.equal(await tools.nth(1).locator('.loss').innerText(), '-1');
   assert.doesNotMatch(await frame.locator('#view').innerText(), /未缓存输入/);
   await frame.locator('#all-projects').click();
   await frame.getByText('全局净节省').waitFor();
@@ -376,6 +389,7 @@ test('old binaries offer project statistics without inventing a global total', a
   await frame.locator('[name=path]').press('Enter');
   await frame.getByText('项目净节省').waitFor();
   assert.deepEqual(calls.at(-1), { route: 'usage', input: { root: first } });
+  assert.match(await frame.locator('#view').innerText(), /当前 CLI 未提供工具明细/);
   await frame.locator('#all-projects').click();
   await frame.getByText(/尚不支持全局统计/).waitFor();
   assert.deepEqual(errors, []);

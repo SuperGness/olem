@@ -122,6 +122,14 @@ function metrics(local) {
     spill_read_bytes, net_saved_bytes, redaction_count };
 }
 
+function toolUsage(tools) {
+  if (tools === undefined) return undefined;
+  return array(tools, '工具使用情况').map(row => {
+    const { name, calls, net_saved_tokens, net_saved_bytes, by_host } = object(row, '工具统计');
+    return { name, calls, net_saved_tokens, net_saved_bytes, by_host: object(by_host, '工具调用来源') };
+  });
+}
+
 function projectIssues(overview) {
   const data = object(overview, '全局概览');
   if (!Array.isArray(data.projects) || !Array.isArray(data.issues)) {
@@ -238,7 +246,7 @@ export function createCli(directory, options, env = process.env) {
       const { bytes_per_token, net_saved_tokens } = estimated;
       const result = {
         root: data.worktree_root || '', ...metrics(data.local_olem), bytes_per_token, net_saved_tokens,
-        coverage: data.discovery?.hosts, supportsOverview: global,
+        tools: toolUsage(data.tools), coverage: data.discovery?.hosts, supportsOverview: global,
         measured: measured.map(item => {
           const value = object(item, '实测结果');
           return (({ host, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, entries_measured }) =>
@@ -262,7 +270,7 @@ export function createCli(directory, options, env = process.env) {
             ...(local ? metrics(local) : {}),
             net_saved_tokens: project.net_saved_tokens,
             bytes_per_token,
-            coverage: project.coverage,
+            tools: toolUsage(project.tools), coverage: project.coverage,
             missing: local ? [] : ['olem'],
           };
         });

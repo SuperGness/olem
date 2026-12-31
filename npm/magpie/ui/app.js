@@ -181,6 +181,31 @@ function meter(label, amount, max, negative = false) {
   return `<div class="metric-label"><span>${esc(label)}</span><b>${bytes(amount)}</b></div>
     <progress class="${negative ? 'cost' : ''}" aria-label="${esc(label)}" max="${max}" value="${Number(amount)}"></progress>`;
 }
+const toolLabels = {
+  olem_explore: '代码检索', olem_apply: '应用修改', olem_verify: '运行验证',
+  olem_code_mode: '代码模式', olem_impact: '影响分析', olem_exec: '命令执行',
+  olem_exec_slice: '分段执行', unknown: '历史记录',
+};
+
+function toolUsage(tools) {
+  if (!tools) return '<section class="card"><h2>工具使用情况</h2><p>当前 CLI 未提供工具明细，请升级 Olem。</p></section>';
+  const total = tools.reduce((sum, tool) => sum + (tool.calls ?? 0), 0);
+  const rows = tools.map(({ name, calls, net_saved_tokens: tokens, net_saved_bytes: saved, by_host }) => {
+    const sources = Object.entries(by_host).map(([id, n]) => `${hosts[id] || id} ${number(n)} 次`).join(' · ');
+    const bar = total && calls != null
+      ? `<progress aria-label="${esc(name)} 调用占比" max="${Number(total)}" value="${Number(calls)}"></progress>` : '';
+    return `<tr>
+      <th scope="row">${esc(toolLabels[name] || '其他工具')}<small>${esc(name)}</small></th>
+      <td><div class="tool-count">${bar}<b>${number(calls)}</b></div>${sources ? `<small>${esc(sources)}</small>` : ''}</td>
+      <td><b class="${tokens < 0 ? 'loss' : tokens > 0 ? 'saving' : ''}">${number(tokens)}</b><small>${bytes(saved)}</small></td>
+    </tr>`;
+  }).join('');
+  return `<section class="card"><h2>工具使用情况</h2>
+    <p>调用次数来自近 7 天的宿主会话。净节省按每个工作树最近最多 50,000 条本地事件估算，补读开销计入代码检索。横线表示缺少数据。</p>
+    <table class="tool-usage"><thead><tr><th>工具</th><th>调用次数</th><th>净节省 Token</th></tr></thead>
+    <tbody>${rows}</tbody></table></section>`;
+}
+
 function drawUsage(d) {
   const global = !current.root;
   const stats = [
@@ -216,6 +241,7 @@ function drawUsage(d) {
       <div class="card metric">本地事件<b>${unavailable ? '—' : number(d.event_count)}</b><small>脱敏 ${unavailable ? '—' : number(d.redaction_count)} 次</small></div>
     </div>
     ${global ? projectList(current.doctor.overview, d) : ''}
+    ${toolUsage(d.tools)}
     ${unavailable ? '' : `<section class="card"><h3>节省与开销</h3>${stats.map(([label, n, cost]) => meter(label, n, max, cost)).join('')}</section>`}
     <section class="card"><h2>近 7 天直接调用占比</h2><p>${global ? '按已知项目的总调用次数计算。' : '仅统计当前项目。'}可能由钩子改写的调用不计入占比。</p>
       <dl>${coverage}</dl>${coverage ? '' : `<p>${d.coverage ? '未找到可统计的宿主会话。' : '此版本不支持调用分析，请升级 Olem。'}</p>`}</section>
