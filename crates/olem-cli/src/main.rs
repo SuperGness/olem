@@ -1523,25 +1523,31 @@ struct ExecCommandSink<'a> {
 }
 
 impl olem_proto::CommandOutputSink for ExecCommandSink<'_> {
-    fn on_chunk(&mut self, stream: olem_proto::CommandOutputStream, bytes: &[u8]) -> Result<()> {
-        use std::io::Write as _;
-        let index = match stream {
-            olem_proto::CommandOutputStream::Stdout => 0,
-            olem_proto::CommandOutputStream::Stderr => 1,
-        };
-        self.sink.push(index, bytes);
-        if self.stream_live {
-            if index == 0 {
-                let mut writer = std::io::stdout().lock();
-                writer.write_all(bytes)?;
-                writer.flush()?;
-            } else {
-                let mut writer = std::io::stderr().lock();
-                writer.write_all(bytes)?;
-                writer.flush()?;
+    fn on_chunk<'a>(
+        &'a mut self,
+        stream: olem_proto::CommandOutputStream,
+        bytes: &'a [u8],
+    ) -> olem_proto::CommandOutputFuture<'a> {
+        Box::pin(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let index = match stream {
+                olem_proto::CommandOutputStream::Stdout => 0,
+                olem_proto::CommandOutputStream::Stderr => 1,
+            };
+            self.sink.push(index, bytes);
+            if self.stream_live {
+                if index == 0 {
+                    let mut writer = tokio::io::stdout();
+                    writer.write_all(bytes).await?;
+                    writer.flush().await?;
+                } else {
+                    let mut writer = tokio::io::stderr();
+                    writer.write_all(bytes).await?;
+                    writer.flush().await?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn on_stream_end(&mut self, stream: olem_proto::CommandOutputStream) -> Result<()> {

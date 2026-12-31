@@ -469,9 +469,10 @@ async fn run_dap_subprocess(
     cmd.current_dir(snap_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // `VerifyProcessGuard` owns kill/reap on drop; enabling `kill_on_drop` would signal a
-    // PID already reaped by `VerifyProcessGuard::drop` (PID reuse hazard).
+        .stderr(Stdio::null())
+        // Cancellation mid-session drops `child` before cleanup runs below; Tokio skips
+        // `start_kill` once `child.wait()` has reaped the leader.
+        .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
@@ -1700,9 +1701,8 @@ mod tests {
         let success: Result<Result<(), std::io::Error>, tokio::time::error::Elapsed> = Ok(Ok(()));
         assert!(child_wait_succeeded(&success));
 
-        let failed: Result<Result<(), std::io::Error>, tokio::time::error::Elapsed> = Ok(Err(
-            std::io::Error::new(std::io::ErrorKind::Other, "wait failed"),
-        ));
+        let failed: Result<Result<(), std::io::Error>, tokio::time::error::Elapsed> =
+            Ok(Err(std::io::Error::other("wait failed")));
         assert!(!child_wait_succeeded(&failed));
 
         let timed_out = tokio::time::timeout(

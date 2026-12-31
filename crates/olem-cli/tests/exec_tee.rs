@@ -265,13 +265,41 @@ fn unavailable_tee_warnings_are_counted_and_closed_stderr_preserves_the_failure(
 }
 
 #[test]
-fn inherited_pipe_cannot_outlive_the_exec_deadline_and_report_success() {
+fn leader_exit_sweeps_pipe_holding_descendant_without_false_timeout() {
     let dir = tempdir().unwrap();
+    let started = Instant::now();
     let out = shell(dir.path(), "echo before-timeout; sleep 4 & exit 0")
+        .env("OLEM_EXEC_TIMEOUT_SECS", "3")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "must not wait for the background descendant: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(out.stdout, b"before-timeout\n");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("timed out"),
+        "{out:?}"
+    );
+    assert!(!tee_path(dir.path()).exists());
+}
+
+#[test]
+fn foreground_command_past_deadline_reports_124_and_preserves_timeout_log() {
+    let dir = tempdir().unwrap();
+    let started = Instant::now();
+    let out = shell(dir.path(), "echo before-timeout; sleep 5")
         .env("OLEM_EXEC_TIMEOUT_SECS", "1")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "deadline timeout must return promptly: {:?}",
+        started.elapsed()
+    );
     let log = fs::read_to_string(tee_path(dir.path())).unwrap();
     assert!(
         log.contains("before-timeout") && log.contains("timed out"),

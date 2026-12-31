@@ -6,6 +6,20 @@ use std::process::{Command as StdCommand, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+/// Check the file selected by a native tool lookup, including symlink targets.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    meta.is_file()
+}
+
 #[derive(Clone, Copy)]
 pub enum JavaRunner {
     Maven(&'static str),
@@ -747,10 +761,13 @@ pub enum CommandOutputStream {
     Stderr,
 }
 
-/// Synchronous callback used by [`run_command_bounded_async`] while draining child pipes.
-/// Implementations must return promptly because the callback runs on the command task.
+pub type CommandOutputFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
+/// Callback used by [`run_command_bounded_async`] while draining child pipes.
+/// [`CommandOutputSink::on_chunk`] is awaited so slow output consumers can be preempted by deadlines.
 pub trait CommandOutputSink: Send {
-    fn on_chunk(&mut self, stream: CommandOutputStream, bytes: &[u8]) -> Result<()>;
+    fn on_chunk<'a>(&'a mut self, stream: CommandOutputStream, bytes: &'a [u8]) -> CommandOutputFuture<'a>;
 
     fn on_stream_end(&mut self, _stream: CommandOutputStream) -> Result<()> {
         Ok(())
@@ -766,11 +783,48 @@ pub trait CommandOutputSink: Send {
 pub struct NullCommandOutputSink;
 
 impl CommandOutputSink for NullCommandOutputSink {
-    fn on_chunk(&mut self, _stream: CommandOutputStream, _bytes: &[u8]) -> Result<()> {
-        Ok(())
+    fn on_chunk<'a>(
+        &'a mut self,
+        _stream: CommandOutputStream,
+        _bytes: &'a [u8],
+    ) -> CommandOutputFuture<'a> {
+        Box::pin(async { Ok(()) })
     }
 }
 
+async fn record_async_chunk(
+    index: usize,
+    bytes: &[u8],
+    open: &mut [bool; 2],
+    capture: &mut [Vec<u8>; 2],
+    omitted: &mut [usize; 2],
+    max_stream_bytes: Option<usize>,
+    sink: &mut (dyn CommandOutputSink + '_),
+) -> Result<()> {
+    let stream = if index == 0 {
+        CommandOutputStream::Stdout
+    } else {
+        CommandOutputStream::Stderr
+    };
+    if bytes.is_empty() {
+        open[index] = false;
+        sink.on_stream_end(stream)?;
+        return Ok(());
+    }
+    sink.on_chunk(stream, bytes).await?;
+    let keep = max_stream_bytes
+        .map(|limit| bytes.len().min(limit.saturating_sub(capture[index].len())))
+        .unwrap_or(0);
+    if keep > 0 {
+        capture[index].extend_from_slice(&bytes[..keep]);
+    }
+    if max_stream_bytes.is_some() {
+        omitted[index] = omitted[index].saturating_add(bytes.len() - keep);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drain_async_pipes(
     stdout: &mut tokio::process::ChildStdout,
     stderr: &mut tokio::process::ChildStderr,
@@ -778,7 +832,7 @@ async fn drain_async_pipes(
     capture: &mut [Vec<u8>; 2],
     omitted: &mut [usize; 2],
     max_stream_bytes: Option<usize>,
-    sink: &mut dyn CommandOutputSink,
+    sink: &mut (dyn CommandOutputSink + '_),
 ) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
@@ -786,44 +840,109 @@ async fn drain_async_pipes(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     while open[0] || open[1] {
-        let (stream, result, buffer) = tokio::select! {
-            result = stdout.read(&mut out_buf), if open[0] => {
-                (CommandOutputStream::Stdout, result, &out_buf)
+        let (index, result) = tokio::select! {
+            result = stdout.read(&mut out_buf), if open[0] => (0, result),
+            result = stderr.read(&mut err_buf), if open[1] => (1, result),
+            _ = tick.tick() => {
+                sink.on_tick()?;
+                continue;
             }
-            result = stderr.read(&mut err_buf), if open[1] => {
-                (CommandOutputStream::Stderr, result, &err_buf)
+        };
+        let buffer = if index == 0 { &out_buf } else { &err_buf };
+        let n = result.with_context(|| match index {
+            0 => "read command stdout",
+            _ => "read command stderr",
+        })?;
+        record_async_chunk(
+            index,
+            &buffer[..n],
+            open,
+            capture,
+            omitted,
+            max_stream_bytes,
+            sink,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_async_child(
+    stdout: &mut tokio::process::ChildStdout,
+    stderr: &mut tokio::process::ChildStderr,
+    child: &mut tokio::process::Child,
+    open: &mut [bool; 2],
+    capture: &mut [Vec<u8>; 2],
+    omitted: &mut [usize; 2],
+    max_stream_bytes: Option<usize>,
+    sink: &mut (dyn CommandOutputSink + '_),
+) -> Result<std::process::ExitStatus> {
+    use tokio::io::AsyncReadExt;
+
+    // Pipe write ends are inherited by background descendants. Wait for the leader
+    // concurrently with pipe reads so a lingering descendant cannot turn a clean exit
+    // into a deadline timeout, and bound post-exit draining to a short grace window.
+    let mut child_status: Option<std::process::ExitStatus> = None;
+    let mut grace_until: Option<tokio::time::Instant> = None;
+    let (mut out_buf, mut err_buf) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if !open[0] && !open[1] {
+            return match child_status {
+                Some(status) => Ok(status),
+                None => child.wait().await.context("wait for async command"),
+            };
+        }
+        let grace = async move {
+            match grace_until {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(grace);
+        let (index, result) = tokio::select! {
+            result = stdout.read(&mut out_buf), if open[0] => (0, result),
+            result = stderr.read(&mut err_buf), if open[1] => (1, result),
+            status = child.wait(), if child_status.is_none() => {
+                child_status = Some(status.context("wait for async command")?);
+                grace_until = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+                continue;
+            }
+            _ = &mut grace => {
+                return match child_status {
+                    Some(status) => Ok(status),
+                    None => child.wait().await.context("wait for async command"),
+                };
             }
             _ = tick.tick() => {
                 sink.on_tick()?;
                 continue;
             }
         };
-        let n = result.with_context(|| match stream {
-            CommandOutputStream::Stdout => "read command stdout",
-            CommandOutputStream::Stderr => "read command stderr",
+        let buffer = if index == 0 { &out_buf } else { &err_buf };
+        let n = result.with_context(|| match index {
+            0 => "read command stdout",
+            _ => "read command stderr",
         })?;
-        let index = match stream {
-            CommandOutputStream::Stdout => 0,
-            CommandOutputStream::Stderr => 1,
-        };
-        if n == 0 {
-            open[index] = false;
-            sink.on_stream_end(stream)?;
-            continue;
-        }
-        let bytes = &buffer[..n];
-        sink.on_chunk(stream, bytes)?;
-        let keep = max_stream_bytes
-            .map(|limit| n.min(limit.saturating_sub(capture[index].len())))
-            .unwrap_or(0);
-        if keep > 0 {
-            capture[index].extend_from_slice(&bytes[..keep]);
-        }
-        if max_stream_bytes.is_some() {
-            omitted[index] = omitted[index].saturating_add(n - keep);
+        let delivery = tokio::time::Instant::now();
+        record_async_chunk(
+            index,
+            &buffer[..n],
+            open,
+            capture,
+            omitted,
+            max_stream_bytes,
+            sink,
+        )
+        .await?;
+        // Sink backpressure must not consume the post-exit pipe-draining allowance.
+        if let Some(at) = &mut grace_until {
+            *at += delivery.elapsed();
         }
     }
-    Ok(())
 }
 
 async fn reap_async_child_after_kill(
@@ -831,8 +950,9 @@ async fn reap_async_child_after_kill(
     tree_guard: &ProcessTreeGuard,
 ) {
     tree_guard.kill_tree();
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+    #[cfg(windows)]
     tree_guard.wait_terminated(Duration::from_millis(100));
 }
 
@@ -854,16 +974,12 @@ impl std::error::Error for CommandSpawnError {
 
 struct AsyncChildGuard {
     tree_guard: ProcessTreeGuard,
-    #[cfg(unix)]
-    pid: Option<u32>,
     disarmed: bool,
 }
 
 impl AsyncChildGuard {
     fn new(child: &tokio::process::Child, quotas: JobQuotaLimits) -> Self {
         Self {
-            #[cfg(unix)]
-            pid: child.id(),
             tree_guard: ProcessTreeGuard::attach_tokio_child(child, quotas),
             disarmed: false,
         }
@@ -880,18 +996,6 @@ impl Drop for AsyncChildGuard {
             return;
         }
         self.tree_guard.kill_tree();
-        #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            let (mut status, deadline) = (
-                0 as libc::c_int,
-                Instant::now() + Duration::from_millis(200),
-            );
-            while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
         #[cfg(windows)]
         self.tree_guard.wait_terminated(Duration::from_millis(200));
     }
@@ -901,8 +1005,8 @@ impl Drop for AsyncChildGuard {
 ///
 /// The command is placed in a process group or Windows Job Object, all standard streams are
 /// piped, and the child process tree is reaped on success, I/O failure, timeout, or drop. The sink
-/// receives every drained byte, while the returned per-stream captures remain bounded by
-/// `max_stream_bytes`.
+/// receives every drained byte, while the returned per-stream captures hold at most
+/// `max_stream_bytes` of child output per stream plus a short truncation marker.
 pub async fn run_command_bounded_async(
     cmd: &mut tokio::process::Command,
     deadline: tokio::time::Instant,
@@ -913,7 +1017,7 @@ pub async fn run_command_bounded_async(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(false);
+        .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     configure_no_window_tokio(cmd, true);
@@ -926,25 +1030,43 @@ pub async fn run_command_bounded_async(
     let mut capture = [Vec::new(), Vec::new()];
     let mut omitted = [0usize, 0usize];
 
-    let drive = async {
-        drain_async_pipes(
-            &mut stdout,
-            &mut stderr,
-            &mut open,
-            &mut capture,
-            &mut omitted,
-            max_stream_bytes,
-            sink,
-        )
-        .await?;
-        child.wait().await.context("wait for async command")
-    };
+    let drive = drive_async_child(
+        &mut stdout,
+        &mut stderr,
+        &mut child,
+        &mut open,
+        &mut capture,
+        &mut omitted,
+        max_stream_bytes,
+        sink,
+    );
 
     let (status, timed_out) = match tokio::time::timeout_at(deadline, drive).await {
         Ok(Ok(status)) => {
-            #[cfg(windows)]
+            // EOF does not imply the group is empty. Background children may
+            // have redirected both pipes. Target the group, never the reaped PID.
             guard.tree_guard.kill_tree();
+            #[cfg(windows)]
+            guard.tree_guard.wait_terminated(Duration::from_millis(100));
             guard.disarm();
+            if open[0] || open[1] {
+                let drained = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    drain_async_pipes(
+                        &mut stdout,
+                        &mut stderr,
+                        &mut open,
+                        &mut capture,
+                        &mut omitted,
+                        max_stream_bytes,
+                        sink,
+                    ),
+                )
+                .await;
+                if let Ok(result) = drained {
+                    result?;
+                }
+            }
             (Some(status), false)
         }
         Ok(Err(err)) => {
@@ -1023,6 +1145,37 @@ pub(crate) fn capture_pipe(
         let _ = done.send(result);
     });
     sink
+}
+
+// An escaped descendant or concurrent fork can retain a write end after group cleanup.
+#[cfg(unix)]
+struct ReleasablePipe<R> {
+    inner: R,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::fd::AsRawFd> Read for ReleasablePipe<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let mut fds = libc::pollfd {
+                fd: self.inner.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            match unsafe { libc::poll(&mut fds, 1, 20) } {
+                0 if self.released.load(std::sync::atomic::Ordering::Relaxed) => return Ok(0),
+                0 => {}
+                -1 => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+                _ => return self.inner.read(buf),
+            }
+        }
+    }
 }
 
 /// Runs a synchronous external command (`git`, `rust-analyzer scip`, etc.) in an isolated
@@ -1106,18 +1259,22 @@ pub fn run_bounded(
     let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::channel();
     let mut pending = 2;
-    let out = capture_pipe(
-        child.stdout.take().unwrap(),
-        "stdout",
-        max_stream_bytes,
-        tx.clone(),
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    #[cfg(unix)]
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(unix)]
+    let (stdout, stderr) = (
+        ReleasablePipe {
+            inner: stdout,
+            released: Arc::clone(&released),
+        },
+        ReleasablePipe {
+            inner: stderr,
+            released: Arc::clone(&released),
+        },
     );
-    let err = capture_pipe(
-        child.stderr.take().unwrap(),
-        "stderr",
-        max_stream_bytes,
-        tx.clone(),
-    );
+    let out = capture_pipe(stdout, "stdout", max_stream_bytes, tx.clone());
+    let err = capture_pipe(stderr, "stderr", max_stream_bytes, tx.clone());
     let stdin_broken_pipe = stdin_bytes
         .as_ref()
         .map(|_| std::sync::Arc::new(std::sync::Mutex::new(None::<anyhow::Error>)));
@@ -1183,11 +1340,9 @@ pub fn run_bounded(
         }
     };
     let timed_out = status.is_none();
-    // On Unix, skip kill(-pgid, SIGKILL) after the leader has already been reaped and all pipes
-    // drained cleanly, avoiding a PID/PGID reuse kill during the up-to-80ms drain window.
-    if cfg!(windows) || timed_out || !drained {
-        tree_guard.kill_tree();
-    }
+    // POSIX keeps a process group ID reserved while any member survives and returns ESRCH
+    // for an empty group; skipping this lets redirected background daemons leak forever.
+    tree_guard.kill_tree();
     if timed_out {
         let _ = child.kill();
         child
@@ -1195,15 +1350,12 @@ pub fn run_bounded(
             .with_context(|| format!("failed to reap {program} after timeout"))?;
     }
     if !drained {
+        // Drain buffered bytes, but do not wait indefinitely for holders outside the group.
+        #[cfg(unix)]
+        released.store(true, std::sync::atomic::Ordering::Relaxed);
         // Give a normal Windows process tree enough time for the job to signal and close inherited
         // pipe handles under concurrent CI load. Timeout cleanup remains shorter and bounded.
-        let grace = Duration::from_millis(if timed_out {
-            100
-        } else if cfg!(windows) {
-            250
-        } else {
-            50
-        });
+        let grace = Duration::from_millis(if timed_out { 100 } else { 250 });
         // TerminateJobObject is asynchronous. Wait for the whole job before the final pipe drain,
         // otherwise an exited leader can leave descendants holding stdout/stderr open.
         tree_guard.wait_terminated(grace);
@@ -1478,6 +1630,38 @@ mod tests {
     }
 
     #[test]
+    fn exit0_with_redirected_descendant_sweeps_process_group() {
+        let start = Instant::now();
+        let args = vec![
+            "-c".to_string(),
+            "sleep 30 >/dev/null 2>&1 & echo $!; exit 0".to_string(),
+        ];
+        let out = run_command_bounded_sync(
+            "sh",
+            &args,
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(3),
+            1024,
+        )
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(1500), "took {:?}", start.elapsed());
+        assert!(out.success && !out.timed_out && out.exit_code == 0);
+        let pid: libc::pid_t = std::str::from_utf8(&out.stdout).unwrap().trim().parse().unwrap();
+        let gone_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < gone_deadline && !pid_gone_or_zombie(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = !pid_gone_or_zombie(pid);
+        if alive {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(!alive, "redirected descendant {pid} leaked");
+    }
+
+    #[test]
     fn timeout_returns_promptly_when_setsid_descendant_keeps_stdout_open() {
         // Use python3 if present to create a real setsid grandchild that escapes the process group
         // while keeping stdout FD open; verify run_command_bounded_sync returns near the 200ms
@@ -1526,6 +1710,78 @@ time.sleep(5)
             "bounded runner hung waiting on escaped pipe holder: {elapsed:?}"
         );
     }
+
+    #[test]
+    fn exit0_keeps_leader_output_when_a_process_outside_the_group_holds_the_pipes() {
+        let probe = StdCommand::new("python3").arg("--version").output();
+        if !probe.is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let script = r#"
+import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    time.sleep(5)
+    os._exit(0)
+sys.stderr.write(str(pid))
+sys.stdout.write("leader")
+"#;
+        let start = Instant::now();
+        let result = run_command_bounded_sync(
+            "python3",
+            &["-c".to_string(), script.to_string()],
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(4),
+            1024,
+        );
+        let elapsed = start.elapsed();
+        if let Ok(out) = &result
+            && let Ok(pid) = String::from_utf8_lossy(&out.stderr).parse::<i32>()
+        {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let out = result.unwrap();
+        assert!(out.success && !out.timed_out, "{out:?}");
+        assert_eq!(out.stdout, b"leader");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+fn pid_gone_or_zombie(pid: libc::pid_t) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(end) = stat.rfind(')')
+        && let Some(state) = stat[end + 1..].trim_start().chars().next()
+        && matches!(state, 'Z' | 'X')
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // kill(pid, 0) still succeeds for zombies until launchd reaps them.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+                std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int,
+            )
+        };
+        if ret > 0 {
+            return info.pbi_status == libc::SZOMB;
+        }
+    }
+    false
 }
 
 #[cfg(all(test, unix))]
@@ -1535,11 +1791,21 @@ mod async_runner_tests {
     #[derive(Default)]
     struct TestSink {
         bytes: Vec<u8>,
+        ended: usize,
     }
 
     impl CommandOutputSink for TestSink {
-        fn on_chunk(&mut self, _stream: CommandOutputStream, bytes: &[u8]) -> Result<()> {
+        fn on_chunk<'a>(
+            &'a mut self,
+            _stream: CommandOutputStream,
+            bytes: &'a [u8],
+        ) -> CommandOutputFuture<'a> {
             self.bytes.extend_from_slice(bytes);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn on_stream_end(&mut self, _stream: CommandOutputStream) -> Result<()> {
+            self.ended += 1;
             Ok(())
         }
     }
@@ -1617,7 +1883,11 @@ mod async_runner_tests {
         }
 
         impl CommandOutputSink for PidSink {
-            fn on_chunk(&mut self, stream: CommandOutputStream, bytes: &[u8]) -> Result<()> {
+            fn on_chunk<'a>(
+                &'a mut self,
+                stream: CommandOutputStream,
+                bytes: &'a [u8],
+            ) -> CommandOutputFuture<'a> {
                 if stream == CommandOutputStream::Stdout {
                     self.buf.extend_from_slice(bytes);
                     if let Some(pos) = self.buf.iter().position(|&b| b == b'\n')
@@ -1628,7 +1898,7 @@ mod async_runner_tests {
                         let _ = tx.send(pid);
                     }
                 }
-                Ok(())
+                Box::pin(async { Ok(()) })
             }
         }
 
@@ -1651,17 +1921,128 @@ mod async_runner_tests {
             pid = rx => pid.expect("descendant pid channel"),
         };
         drop(fut);
+        assert_descendant_exited(pid).await;
+    }
+
+    #[tokio::test]
+    async fn async_runner_cleans_up_redirected_descendants_after_leader_exit() {
+        for code in [0, 17] {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!("sleep 30 >/dev/null 2>&1 & echo $!; exit {code}"),
+            ]);
+            let out = run_command_bounded_async(
+                &mut cmd,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                JobQuotaLimits::default(),
+                Some(1024),
+                &mut NullCommandOutputSink,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.exit_code, code);
+            let pid = std::str::from_utf8(&out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_descendant_exited(pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn async_runner_nonredirected_background_descendant_does_not_cause_false_timeout() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!"]);
+        let started = Instant::now();
+        let mut sink = TestSink::default();
+        let out = run_command_bounded_async(
+            &mut cmd,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            JobQuotaLimits::default(),
+            Some(1024),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sink.ended, 2);
+        assert!(
+            started.elapsed() < Duration::from_millis(2000),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !out.timed_out && out.success && out.exit_code == 0,
+            "exit_code={} timed_out={}",
+            out.exit_code,
+            out.timed_out
+        );
+        let pid: libc::pid_t = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_descendant_exited(pid).await;
+    }
+
+    #[tokio::test]
+    async fn async_runner_keeps_buffered_output_when_the_sink_is_slower_than_the_exit_grace() {
+        #[derive(Default)]
+        struct SlowSink {
+            ended: usize,
+        }
+
+        impl CommandOutputSink for SlowSink {
+            fn on_chunk<'a>(
+                &'a mut self,
+                _stream: CommandOutputStream,
+                _bytes: &'a [u8],
+            ) -> CommandOutputFuture<'a> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(())
+                })
+            }
+
+            fn on_stream_end(&mut self, _stream: CommandOutputStream) -> Result<()> {
+                self.ended += 1;
+                Ok(())
+            }
+        }
+
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "head -c 60000 /dev/zero; head -c 60000 /dev/zero >&2"]);
+        let mut sink = SlowSink::default();
+        let out = run_command_bounded_async(
+            &mut cmd,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            JobQuotaLimits::default(),
+            Some(100_000),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        assert!(out.success, "exit_code={}", out.exit_code);
+        assert_eq!((out.stdout.len(), out.stderr.len()), (60000, 60000));
+        assert_eq!(sink.ended, 2);
+    }
+
+    async fn assert_descendant_exited(pid: libc::pid_t) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if unsafe { libc::kill(pid, 0) } != 0 {
+            if pid_gone_or_zombie(pid) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        if pid_gone_or_zombie(pid) {
+            return;
+        }
         unsafe {
             let _ = libc::kill(pid, libc::SIGKILL);
         }
-        panic!("descendant process {pid} survived drop of run_command_bounded_async");
+        panic!("descendant process {pid} survived run_command_bounded_async");
     }
 
     #[tokio::test]

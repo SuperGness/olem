@@ -217,21 +217,39 @@ impl VerifyRun<'_> {
                 let workdir = self
                     .direct_argv_workdir
                     .as_deref()
-                    .map(|workdir| resolve_direct_argv_workdir(self.snapshot, workdir))
-                    .transpose()?;
-                let current_dir = workdir.as_deref().unwrap_or(&dir);
-                execute_argv_with_deadline(
-                    self.sandbox,
-                    &program,
-                    &argv[1..],
-                    self.target_dir,
-                    current_dir,
-                    self.deadline,
-                )
-                .await?
+                    .map(|workdir| resolve_direct_argv_workdir(self.snapshot, workdir));
+                match workdir {
+                    Some(Err(err)) => {
+                        let exit_code = match &err {
+                            DirectWorkdirError::Rejected(_) => 126,
+                            DirectWorkdirError::Missing(_) => 127,
+                        };
+                        CommandRunResult {
+                            passed: false,
+                            exit_code,
+                            stdout: Vec::new(),
+                            stderr: format!("\n[olem_exec] {err}\n").into_bytes(),
+                            timed_out: false,
+                        }
+                    }
+                    resolved => {
+                        let workdir = resolved.transpose()?;
+                        let current_dir = workdir.as_deref().unwrap_or(&dir);
+                        execute_argv_with_deadline(
+                            self.sandbox,
+                            &program,
+                            &argv[1..],
+                            self.target_dir,
+                            current_dir,
+                            self.deadline,
+                        )
+                        .await?
+                    }
+                }
             } else {
-                execute_command_with_deadline(
+                execute_with_deadline(
                     self.sandbox,
+                    ProcessInvocation::shell(&cmd)?,
                     &cmd,
                     &dir,
                     self.target_dir,
@@ -549,7 +567,7 @@ async fn run_verify_with_hook_inner(
             worktree_root: request.worktree_root.clone(),
             command: argv.clone(),
             workdir: request.argv_workdir.clone(),
-            client_env: BTreeMap::new(),
+            ..Default::default()
         }
         .validate()
         .map_err(anyhow::Error::msg)?;
@@ -1313,7 +1331,12 @@ async fn run_verify_with_hook_inner(
         olem_proto::VerifiedCoverage::Uncovered
     } else if explicit_cmds || is_direct_argv {
         olem_proto::VerifiedCoverage::ExplicitCommands
-    } else if uncovered_scope.is_empty() && all_counted {
+    } else if uncovered_scope.is_empty()
+        && all_counted
+        // An affected run can select just one nested project without enumerating
+        // its siblings. Its full test suite only covers that project.
+        && (request.scope == VerifyScope::Full || plan.work_subdir.is_none())
+    {
         olem_proto::VerifiedCoverage::FullSuite
     } else {
         olem_proto::VerifiedCoverage::AffectedTargets
@@ -2000,10 +2023,13 @@ fn resolve_verify_plan_with_hashes(
     // An affected run prioritizes the project with the most changed files,
     // with project path breaking ties. A full run always visits every project.
     let mut counts = BTreeMap::new();
+    let mut outside_projects = 0usize;
     if request.scope == VerifyScope::Affected {
         for file in &request.changed_files {
             if let Some(sub) = enclosing_manifest_subdir(work_root, file) {
                 *counts.entry(sub).or_insert(0usize) += 1;
+            } else {
+                outside_projects += 1;
             }
         }
     }
@@ -2049,6 +2075,11 @@ fn resolve_verify_plan_with_hashes(
         plan.subplans[0]
             .selection_rationale
             .insert_str(0, &format!("[subproject: {chosen}/] "));
+        if outside_projects > 0 {
+            plan.extra_uncovered.push(format!(
+                "{outside_projects} changed file(s) outside any detected subproject were not tested in '{chosen}/'"
+            ));
+        }
         for other in &nested[1..] {
             plan.extra_uncovered.push(format!(
                 "changed files in sibling subproject '{other}/' were not covered by single-toolchain run in '{chosen}/'"
@@ -2585,16 +2616,12 @@ pub(crate) struct CommandRunResult {
 // runner handles command verification pipes, while this guard retains DAP's explicit cleanup.
 pub(crate) struct VerifyProcessGuard {
     pub(crate) inner: olem_proto::ProcessTreeGuard,
-    #[cfg(unix)]
-    pid: Option<u32>,
     reaped: bool,
 }
 
 impl VerifyProcessGuard {
     pub(crate) fn new(child: &tokio::process::Child, limits: olem_proto::JobQuotaLimits) -> Self {
         Self {
-            #[cfg(unix)]
-            pid: child.id(),
             inner: olem_proto::ProcessTreeGuard::attach_tokio_child(child, limits),
             reaped: false,
         }
@@ -2611,18 +2638,6 @@ impl Drop for VerifyProcessGuard {
             return;
         }
         self.inner.kill_tree();
-        #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            let (mut status, deadline) = (
-                0 as libc::c_int,
-                Instant::now() + Duration::from_millis(200),
-            );
-            while unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) } == 0
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
         #[cfg(windows)]
         self.inner.wait_terminated(Duration::from_millis(200));
     }
@@ -3276,45 +3291,6 @@ pub(crate) async fn execute_command_with_limits(
     execute_command_unqueued(spec, cmd_str, snap_path, canon_target_dir, timeout_dur).await
 }
 
-pub(crate) async fn execute_command_with_deadline(
-    spec: &SandboxSpec,
-    cmd_str: &str,
-    snap_path: &Path,
-    canon_target_dir: &Path,
-    overall_deadline: Instant,
-) -> Result<CommandRunResult> {
-    let tokio_deadline = tokio::time::Instant::from_std(overall_deadline);
-    let Ok(permit_res) =
-        tokio::time::timeout_at(tokio_deadline, execution_semaphore().acquire()).await
-    else {
-        return Ok(CommandRunResult {
-            passed: false,
-            exit_code: 124,
-            stdout: Vec::new(),
-            stderr: format!(
-                "\n[olem_verify timeout] Command deadline exceeded while waiting for execution slot: {cmd_str}\n"
-            )
-            .into_bytes(),
-            timed_out: true,
-        });
-    };
-    let _permit = permit_res.context("verification execution semaphore closed")?;
-    let Some(rem) = overall_deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-    else {
-        return Ok(CommandRunResult {
-            passed: false,
-            exit_code: 124,
-            stdout: Vec::new(),
-            stderr: format!("\n[olem_verify timeout] Command deadline exceeded: {cmd_str}\n")
-                .into_bytes(),
-            timed_out: true,
-        });
-    };
-    execute_command_unqueued(spec, cmd_str, snap_path, canon_target_dir, rem).await
-}
-
 pub(crate) async fn execute_command_unqueued(
     spec: &SandboxSpec,
     cmd_str: &str,
@@ -3322,17 +3298,9 @@ pub(crate) async fn execute_command_unqueued(
     canon_target_dir: &Path,
     timeout_dur: Duration,
 ) -> Result<CommandRunResult> {
-    anyhow::ensure!(
-        !cmd_str.contains('\0'),
-        "verification command contains NUL byte"
-    );
-    #[cfg(windows)]
-    anyhow::ensure!(
-        !cmd_str.contains(['\r', '\n']),
-        "multiline verification commands are not supported on Windows cmd.exe"
-    );
     execute_process_without_queue(
         spec,
+        ProcessInvocation::shell(cmd_str)?,
         cmd_str,
         snap_path,
         canon_target_dir,
@@ -3347,6 +3315,21 @@ enum ProcessInvocation<'a> {
         program: &'a OsStr,
         args: &'a [String],
     },
+}
+
+impl<'a> ProcessInvocation<'a> {
+    fn shell(cmd_str: &'a str) -> Result<Self> {
+        anyhow::ensure!(
+            !cmd_str.contains('\0'),
+            "verification command contains NUL byte"
+        );
+        #[cfg(windows)]
+        anyhow::ensure!(
+            !cmd_str.contains(['\r', '\n']),
+            "multiline verification commands are not supported on Windows cmd.exe"
+        );
+        Ok(Self::Shell(cmd_str))
+    }
 }
 
 fn build_process_invocation_command(
@@ -3373,52 +3356,79 @@ fn direct_argv_report(program: &OsStr, args: &[String]) -> String {
     report
 }
 
-fn resolve_direct_argv_workdir(snapshot: &Path, workdir: &str) -> Result<PathBuf> {
-    let workdir = workdir.trim();
-    let path = Path::new(workdir);
-    anyhow::ensure!(
-        !workdir.is_empty() && !path.is_absolute(),
-        "direct argv workdir must be a non-empty relative path"
-    );
-    anyhow::ensure!(
-        !path
-            .components()
-            .any(|component| matches!(component, std::path::Component::Prefix(_))),
-        "direct argv workdir must be relative to the workspace root"
-    );
-    let resolved = olem_proto::try_normalize_canon_path(&snapshot.join(path))
-        .with_context(|| format!("direct argv workdir '{workdir}' cannot be resolved"))?;
+#[derive(Debug)]
+enum DirectWorkdirError {
+    Rejected(String),
+    Missing(String),
+}
+
+impl std::fmt::Display for DirectWorkdirError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(msg) | Self::Missing(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for DirectWorkdirError {}
+
+fn resolve_direct_argv_workdir(
+    snapshot: &Path,
+    workdir: &str,
+) -> std::result::Result<PathBuf, DirectWorkdirError> {
+    let trimmed = workdir.trim();
+    let path = Path::new(trimmed);
+    if trimmed.is_empty() || path.is_absolute() {
+        return Err(DirectWorkdirError::Rejected(
+            "direct argv workdir must be a non-empty relative path".to_owned(),
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::Prefix(_)))
+    {
+        return Err(DirectWorkdirError::Rejected(
+            "direct argv workdir must be relative to the workspace root".to_owned(),
+        ));
+    }
+    let mut depth = 0usize;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return Err(DirectWorkdirError::Rejected(format!(
+                        "direct argv workdir '{trimmed}' escapes the workspace root"
+                    )));
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let resolved = match olem_proto::try_normalize_canon_path(&snapshot.join(path)) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return Err(DirectWorkdirError::Missing(format!(
+                "direct argv workdir '{trimmed}' is unavailable in the isolated snapshot (gitignored or pruned paths are not copied): {err}"
+            )));
+        }
+    };
     let canon_snapshot = olem_proto::normalize_canon_path(snapshot);
-    anyhow::ensure!(
-        resolved.starts_with(&canon_snapshot),
-        "direct argv workdir '{workdir}' escapes the workspace root"
-    );
-    anyhow::ensure!(
-        resolved.is_dir(),
-        "direct argv workdir '{workdir}' is not a directory"
-    );
+    if !resolved.starts_with(&canon_snapshot) {
+        return Err(DirectWorkdirError::Rejected(format!(
+            "direct argv workdir '{trimmed}' escapes the workspace root"
+        )));
+    }
+    if !resolved.is_dir() {
+        return Err(DirectWorkdirError::Missing(format!(
+            "direct argv workdir '{trimmed}' is not a directory in the isolated snapshot"
+        )));
+    }
     Ok(resolved)
 }
 
-async fn execute_process_without_queue(
-    spec: &SandboxSpec,
-    label: &str,
-    snap_path: &Path,
-    canon_target_dir: &Path,
-    deadline: tokio::time::Instant,
-) -> Result<CommandRunResult> {
-    execute_process_without_queue_inner(
-        spec,
-        ProcessInvocation::Shell(label),
-        label,
-        snap_path,
-        canon_target_dir,
-        deadline,
-    )
-    .await
-}
-
-pub(crate) async fn execute_argv_with_deadline(
+async fn execute_argv_with_deadline(
     spec: &SandboxSpec,
     program: &OsStr,
     args: &[String],
@@ -3435,6 +3445,25 @@ pub(crate) async fn execute_argv_with_deadline(
         .as_deref()
         .map(Path::as_os_str)
         .unwrap_or(program);
+    execute_with_deadline(
+        spec,
+        ProcessInvocation::Argv { program, args },
+        &label,
+        current_dir,
+        canon_target_dir,
+        overall_deadline,
+    )
+    .await
+}
+
+async fn execute_with_deadline(
+    spec: &SandboxSpec,
+    invocation: ProcessInvocation<'_>,
+    label: &str,
+    current_dir: &Path,
+    canon_target_dir: &Path,
+    overall_deadline: Instant,
+) -> Result<CommandRunResult> {
     let tokio_deadline = tokio::time::Instant::from_std(overall_deadline);
     let Ok(permit_res) =
         tokio::time::timeout_at(tokio_deadline, execution_semaphore().acquire()).await
@@ -3451,31 +3480,18 @@ pub(crate) async fn execute_argv_with_deadline(
         });
     };
     let _permit = permit_res.context("verification execution semaphore closed")?;
-    let Some(rem) = overall_deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-    else {
-        return Ok(CommandRunResult {
-            passed: false,
-            exit_code: 124,
-            stdout: Vec::new(),
-            stderr: format!("\n[olem_verify timeout] Command deadline exceeded: {label}\n")
-                .into_bytes(),
-            timed_out: true,
-        });
-    };
-    execute_process_without_queue_inner(
+    execute_process_without_queue(
         spec,
-        ProcessInvocation::Argv { program, args },
-        &label,
+        invocation,
+        label,
         current_dir,
         canon_target_dir,
-        tokio::time::Instant::now() + rem,
+        tokio_deadline,
     )
     .await
 }
 
-async fn execute_process_without_queue_inner(
+async fn execute_process_without_queue(
     spec: &SandboxSpec,
     invocation: ProcessInvocation<'_>,
     label: &str,
@@ -3508,7 +3524,7 @@ async fn execute_process_without_queue_inner(
         .env("NO_COLOR", "1")
         .env("CI", "true");
     let mut sink = olem_proto::NullCommandOutputSink;
-    let output = olem_proto::run_command_bounded_async(
+    let output = match olem_proto::run_command_bounded_async(
         &mut command,
         deadline,
         olem_proto::JobQuotaLimits {
@@ -3521,12 +3537,39 @@ async fn execute_process_without_queue_inner(
         &mut sink,
     )
     .await
-    .with_context(|| {
-        format!(
-            "failed to execute verification command: {}",
-            command_for_report(label)
-        )
-    })?;
+    {
+        Ok(output) => output,
+        Err(err) => {
+            // A shell spawn failure belongs to infrastructure, not the verification command.
+            if matches!(invocation, ProcessInvocation::Argv { .. })
+                && let Some(spawn_err) = err.downcast_ref::<olem_proto::CommandSpawnError>()
+            {
+                let exit_code = match spawn_err.0.kind() {
+                    std::io::ErrorKind::NotFound => 127,
+                    std::io::ErrorKind::PermissionDenied => 126,
+                    _ => 1,
+                };
+                return Ok(CommandRunResult {
+                    passed: false,
+                    exit_code,
+                    stdout: Vec::new(),
+                    stderr: format!(
+                        "[olem_exec] failed to spawn command `{}`: {}\n",
+                        command_for_report(label),
+                        spawn_err.0
+                    )
+                    .into_bytes(),
+                    timed_out: false,
+                });
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to execute verification command: {}",
+                    command_for_report(label)
+                )
+            });
+        }
+    };
     let mut stderr = output.stderr;
     if output.timed_out {
         stderr.extend_from_slice(
@@ -7952,15 +7995,9 @@ mod tests {
             label: "test".into(),
             ..Default::default()
         };
-        execute_process_without_queue(
-            &spec,
-            command,
-            root,
-            root,
-            tokio::time::Instant::now() + timeout,
-        )
-        .await
-        .unwrap()
+        execute_command_unqueued(&spec, command, root, root, timeout)
+            .await
+            .unwrap()
     }
 
     #[cfg(unix)]
@@ -7987,8 +8024,9 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn command_deadline_and_cancellation_reap_descendants() {
+    async fn command_leader_exit_and_cancellation_reap_descendants() {
         let dir = tempdir().unwrap();
+        let started = Instant::now();
         let out = test_run(
             dir.path(),
             "sleep 30 & printf '%s' \"$!\" > pid1; printf leader-finished; exit 0",
@@ -7996,9 +8034,15 @@ mod tests {
         )
         .await;
         assert!(
-            out.timed_out
-                && out.exit_code == 124
-                && String::from_utf8_lossy(&out.stdout).contains("leader-finished")
+            started.elapsed() < Duration::from_secs(2)
+                && !out.timed_out
+                && out.passed
+                && out.exit_code == 0
+                && String::from_utf8_lossy(&out.stdout).contains("leader-finished"),
+            "leader exit 0 must not be reported as timeout: exit={} timed_out={} stdout={:?}",
+            out.exit_code,
+            out.timed_out,
+            String::from_utf8_lossy(&out.stdout)
         );
         assert_process_stopped(
             fs::read_to_string(dir.path().join("pid1"))
@@ -10832,6 +10876,15 @@ mod tests {
         }
         let spec = build_sandbox_spec(&repo, &git, &snap, &target, "test").unwrap();
         if !spec.write_fenced {
+            if std::env::var("OLEM_REQUIRE_SYSTEM_SANDBOX")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                panic!(
+                    "OLEM_REQUIRE_SYSTEM_SANDBOX is set, but Landlock write fence is unavailable on this host"
+                );
+            }
+            eprintln!("skipping Landlock regression: write fence is unavailable on this host");
             return;
         }
         let run = async |cmd: &str| {
@@ -10977,6 +11030,52 @@ mod tests {
         .unwrap();
         assert!(result.passed, "{}", String::from_utf8_lossy(&result.stderr));
         assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), argument);
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_preserves_shell_infrastructure_errors_and_redacts_argv_labels() {
+        let workspace = tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let spec = SandboxSpec::default();
+        let label = "echo password=spawn-test-secret";
+        let shell_error = execute_process_without_queue(
+            &spec,
+            ProcessInvocation::Shell(label),
+            label,
+            &root.join("missing"),
+            &root,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("shell startup failure must remain an infrastructure error");
+        assert!(
+            shell_error
+                .downcast_ref::<olem_proto::CommandSpawnError>()
+                .is_some()
+        );
+        let shell_report = shell_error.to_string();
+        assert!(shell_report.contains("failed to execute verification command"));
+        assert!(!shell_report.contains("spawn-test-secret"));
+
+        let result = execute_process_without_queue(
+            &spec,
+            ProcessInvocation::Argv {
+                program: OsStr::new("/nonexistent-olem-spawn-test"),
+                args: &[],
+            },
+            label,
+            &root,
+            &root,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(!result.passed && !result.timed_out);
+        assert_eq!(result.exit_code, 127);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.starts_with("[olem_exec] failed to spawn command"));
+        assert!(!stderr.contains("spawn-test-secret"), "{stderr}");
     }
 
     #[test]
@@ -11268,6 +11367,15 @@ mod tests {
                 .contains("[subproject: backend/]")
         );
         assert!(plan.uncovered_scope().is_empty());
+
+        let with_loose_file = VerifyRequest {
+            changed_files: vec!["backend/src/lib.rs".into(), "misc/test_helper.py".into()],
+            ..req_backend.clone()
+        };
+        let mixed = resolve_verify_plan(root, root, &with_loose_file).unwrap();
+        assert!(mixed.uncovered_scope().iter().any(|reason| {
+            reason.contains("outside any detected subproject") && reason.contains("backend/")
+        }));
 
         // 2. Multi-subproject changed_files plans primary subproject and discloses sibling in uncovered_scope
         let req_multi = VerifyRequest {
@@ -12893,5 +13001,31 @@ mod tests {
         assert!(resp.output.contains("test result: ok. 0 passed; 0 failed;"));
         assert!(!resp.output.contains("[Verified PASS |"));
         assert!(resp.uncovered_scope.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_argv_unavailable_workdir_is_a_structured_failure() {
+        let ws = tempdir().unwrap();
+        let root = fs::canonicalize(ws.path()).unwrap();
+        let resp = run_local_verify(
+            &root,
+            &VerifyRequest {
+                argv: Some(vec!["echo".into(), "hi".into()]),
+                argv_workdir: Some("gitignored-or-missing-subdir".into()),
+                mutate: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!resp.passed, "{resp:?}");
+        assert_eq!(resp.exit_code, 127, "{resp:?}");
+        assert_eq!(resp.toolchain, "direct-argv");
+        assert!(
+            resp.output.contains("unavailable in the isolated snapshot"),
+            "{}",
+            resp.output
+        );
     }
 }
