@@ -11085,7 +11085,7 @@ mod tests {
         fs::create_dir(snapshot.join("pkg")).unwrap();
         assert_eq!(
             resolve_direct_argv_workdir(&snapshot, "pkg").unwrap(),
-            snapshot.join("pkg")
+            olem_proto::normalize_canon_path(&snapshot).join("pkg")
         );
         let err = resolve_direct_argv_workdir(&snapshot, "../outside")
             .unwrap_err()

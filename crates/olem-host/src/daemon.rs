@@ -3851,7 +3851,12 @@ mod tests {
             request.client_env.get("CUSTOM_TOOL").map(String::as_str),
             Some("1")
         );
-        assert_eq!(request.commands, ["printf 'literal;$(echo nope)'".to_owned()]);
+        let expected = if cfg!(windows) {
+            r#"printf "literal;$(echo nope)""#
+        } else {
+            "printf 'literal;$(echo nope)'"
+        };
+        assert_eq!(request.commands, [expected]);
         assert!(!request.commands[0].contains("cd "));
     }
 

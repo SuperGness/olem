@@ -2277,10 +2277,12 @@ mod file_edit_inference_tests {
             workdir: None,
             ..Default::default()
         };
-        assert_eq!(
-            metacharacters.quoted_command(),
+        let expected = if cfg!(windows) {
+            r#"printf "$(touch escaped)" "a;b""#
+        } else {
             "printf '$(touch escaped)' 'a;b'"
-        );
+        };
+        assert_eq!(metacharacters.quoted_command(), expected);
     }
 
     #[test]
