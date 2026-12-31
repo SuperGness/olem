@@ -555,11 +555,15 @@ impl OutlinePinHints {
     /// Automatic source slicing is allowed only when the query produced an
     /// actual hit in this file. Symbol-name hints alone remain outline hints.
     fn slice_confidence(&self, path: &str) -> u8 {
-        self.matched_lines_by_path
+        if self
+            .matched_lines_by_path
             .get(path)
             .is_some_and(|lines| !lines.is_empty())
-            .then_some(100)
-            .unwrap_or(0)
+        {
+            100
+        } else {
+            0
+        }
     }
 }
 

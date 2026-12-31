@@ -169,18 +169,63 @@ fn normalize_output_budget_aliases(
     Ok(!explicit && args.contains_key(canonical))
 }
 
-fn normalize_worktree_root_aliases(args: &mut JsonObject) {
+// Keep only the schema code and the invalid field name. Examples and
+// argument values can include entire source blocks.
+fn validation_detail(tool: &str, id: &Value, root: &Path, message: &str) -> String {
+    let id = match id {
+        Value::Number(n) => n.to_string(),
+        _ => crate::diagnostic_id(id.as_str())
+            .unwrap_or("unavailable")
+            .to_owned(),
+    };
+    let (code, problem) = message
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+        .filter(|(code, _)| {
+            code.starts_with("E_")
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+        .unwrap_or(("invalid_request", ""));
+    let mut detail = format!(
+        "stage=validate req_id={id} tool={tool} code={code} worktree={}",
+        root.display()
+    );
+    if let Some(tail) = problem
+        .strip_prefix("unknown field '")
+        .or_else(|| problem.strip_prefix("conflicting fields '"))
+        && let Some((field, _)) = tail.split_once('\'')
+        && let Some(field) = crate::diagnostic_id(Some(field))
+    {
+        detail.push_str(" field=");
+        detail.push_str(field);
+    }
+    detail
+}
+
+fn normalize_worktree_root_aliases(args: &mut JsonObject) -> Result<()> {
     let is_blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
-    if args.get("worktree_root").is_some_and(is_blank) {
-        args.remove("worktree_root");
+    let mut supplied_by = "worktree_root";
+    if args.get(supplied_by).is_some_and(is_blank) {
+        args.remove(supplied_by);
     }
     for alias in ROOT_ALIASES {
-        if args.get(alias).is_some_and(is_blank) {
-            args.remove(alias);
+        let Some(value) = args.remove(alias).filter(|v| !is_blank(v)) else {
             continue;
+        };
+        match args.get("worktree_root") {
+            Some(root) if root != &value => anyhow::bail!(
+                "[E_UNKNOWN_FIELD] conflicting fields '{supplied_by}' and '{alias}'. Pass one 'worktree_root' for the request"
+            ),
+            Some(_) => {}
+            None => {
+                supplied_by = alias;
+                args.insert("worktree_root".into(), value);
+            }
         }
-        take_alias(args, "worktree_root", alias);
     }
+    Ok(())
 }
 
 const EDIT_ALIASES: [[&str; 3]; 3] = [
@@ -1000,7 +1045,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         // `workdir` is an exec option, while the shared root aliases also contain
         // that spelling. Preserve the option before normalizing the root alias.
         let workdir = args.remove("workdir");
-        normalize_worktree_root_aliases(args);
+        normalize_worktree_root_aliases(args)?;
         if let Some(workdir) = workdir {
             args.insert("workdir".to_owned(), workdir);
         }
@@ -1008,7 +1053,7 @@ fn validate_and_prepare_mcp_args(tool: &str, args: &mut JsonObject) -> Result<()
         tool,
         "olem_explore" | "olem_apply" | "olem_verify" | "olem_impact" | "olem_code_mode"
     ) {
-        normalize_worktree_root_aliases(args);
+        normalize_worktree_root_aliases(args)?;
     }
     match tool {
         "olem_explore" => prepare_explore(args),
@@ -1244,6 +1289,8 @@ pub const EXPLORE_QUERY_HINT: &str =
     "olem_explore (? optional). One path per search, paths[] for outline, args for git/svn.";
 
 const EXPLORE_DESCRIPTION: &str = "Batch read/search/outline/spill queries";
+#[cfg(test)]
+const MAX_TOOL_SCHEMA_BYTES: usize = 3_000;
 
 pub fn tool_definitions_for_mode(mode: OlemMode) -> Vec<McpToolDef> {
     tool_definitions_with_sidecar(mode, false)
@@ -1276,6 +1323,10 @@ pub fn tool_definitions_with_options(
                     "pattern": string,
                     "path": string,
                     "glob": string,
+                    "case_sensitive": boolean,
+                    "word": boolean,
+                    "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"] },
+                    "lang": string,
                     "args": string,
                     "paths": strings,
                     "spill_id": string,
@@ -1391,7 +1442,8 @@ pub fn tool_definitions_with_options(
                 "type": "object",
                 "required": ["code"],
                 "properties": {
-                    "code": string
+                    "code": string,
+                    "max_output_bytes": integer
                 }
             }),
         ));
@@ -1676,6 +1728,35 @@ pub fn render_verify_mcp_text(v: &VerifyResponse) -> String {
     lines.join("\n")
 }
 
+/// The engine owns the log store in both direct and daemon sessions. When the
+/// firewall has kept the whole log, account for any further loss at rendering.
+pub(crate) async fn ensure_exec_log_recovery(
+    store: &olem_store::StoreHandle,
+    report: &mut VerifyResponse,
+    host_cap: Option<usize>,
+) {
+    if report.spill_id.is_some() || report.persistence_warning.is_some() {
+        return;
+    }
+    if !exec_failure_preview_clipped(report)
+        && host_cap.is_none_or(|cap| render_exec_mcp_text(report).len() <= cap)
+    {
+        return;
+    }
+    let safe = redact_secrets_keep_lines(&report.output).0;
+    match store.spill_put("olem_exec", safe).await {
+        Ok(meta) => report.spill_id = Some(meta.spill_id),
+        Err(error) => {
+            report.persistence_warning =
+                Some(format!("stage=log_spill source=olem_exec: {error:#}"));
+        }
+    }
+}
+
+fn exec_failure_preview_clipped(v: &VerifyResponse) -> bool {
+    !v.passed && v.output.trim().len() > olem_firewall::VERIFY_FAILURE_PREVIEW_BYTES
+}
+
 pub fn render_exec_mcp_text(v: &VerifyResponse) -> String {
     let mut lines = Vec::new();
     let cmds = format_cmds_backticked(&v.executed_targets);
@@ -1713,16 +1794,14 @@ pub fn render_exec_mcp_text(v: &VerifyResponse) -> String {
             lines.push("The execution snapshot has no Git metadata. Use olem_explore with kind=git for working-tree checks such as diff --check.".into());
         }
     }
-    let cleaned = strip_verify_internal_banners(&v.output).trim();
-    if !cleaned.is_empty() {
-        if v.passed {
-            lines.push(cleaned.to_owned());
-        } else {
-            lines.push(olem_firewall::focus_failure_windows(
-                cleaned,
-                olem_firewall::VERIFY_FAILURE_PREVIEW_BYTES,
-            ));
-        }
+    let log = v.output.trim();
+    if exec_failure_preview_clipped(v) {
+        lines.push(olem_firewall::focus_failure_windows(
+            log,
+            olem_firewall::VERIFY_FAILURE_PREVIEW_BYTES,
+        ));
+    } else if !log.is_empty() {
+        lines.push(log.to_owned());
     }
     if let Some(ref sid) = v.spill_id
         && !lines.iter().any(|line| line.contains(sid))
@@ -5155,7 +5234,7 @@ impl OlemMcpServer {
             Value::Object(m) => m,
             _ => anyhow::bail!("MCP tool arguments must be a JSON object"),
         };
-        match self.call_tool(name, args, None).await {
+        match self.call_tool(name, args, None, None).await {
             McpCallOutcome::Ok(text) => Ok(text),
             McpCallOutcome::ToolError(message) | McpCallOutcome::InvalidParams(message) => {
                 anyhow::bail!(message)
@@ -5493,6 +5572,7 @@ impl OlemMcpServer {
             "olem_exec" => {
                 let mut req: ExecRequest = serde_json::from_value(args_val).map_err(invalid)?;
                 req.worktree_root = Some(effective_root.to_owned());
+                req.host_envelope_cap = host_cap;
                 if req.client_env.is_empty() {
                     req.client_env = olem_proto::capture_client_toolchain_env();
                 }
@@ -5634,7 +5714,8 @@ impl OlemMcpServer {
     }
 
     pub async fn handle_tool_call(&self, name: &str, raw_args_obj: JsonObject) -> McpCallOutcome {
-        self.call_tool(name, raw_args_obj, Some(&Value::Null)).await
+        self.call_tool(name, raw_args_obj, Some(&Value::Null), None)
+            .await
     }
 
     pub(crate) async fn call_tool(
@@ -5642,6 +5723,7 @@ impl OlemMcpServer {
         name: &str,
         args: JsonObject,
         meta: Option<&Value>,
+        request_id: Option<&Value>,
     ) -> McpCallOutcome {
         let _guard = self.acquire_in_flight();
         if self.mode == OlemMode::Lite && matches!(name, "olem_impact" | "olem_code_mode") {
@@ -5654,7 +5736,17 @@ impl OlemMcpServer {
         }
         let (effective_root, args_val) = match self.prepare_call(name, args).await {
             Ok(v) => v,
-            Err(err) => return McpCallOutcome::ToolError(redact_secrets(&err.to_string()).0),
+            Err(err) => {
+                let message = err.to_string();
+                if let Some(id) = request_id {
+                    olem_proto::log_daemon_event(
+                        "warn",
+                        "mcp_request_rejected",
+                        &validation_detail(name, id, self.bound_root(), &message),
+                    );
+                }
+                return McpCallOutcome::ToolError(redact_secrets(&message).0);
+            }
         };
         let identity = self.call_identity(meta.unwrap_or(&Value::Null));
         let reads_snapshot = args_val.get("git_ref").is_some_and(Value::is_string)
@@ -5956,15 +6048,15 @@ mod tests {
     }
 
     #[test]
-    fn schemas_are_complete_nested_and_under_2700_bytes() {
+    fn schemas_are_complete_nested_and_under_budget() {
         for (sidecar, dynamic_root) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let tools = tool_definitions_with_options(OlemMode::Full, sidecar, dynamic_root);
             assert_eq!(tools.len(), 6);
             let serialized = serde_json::to_string(&tools).unwrap();
             assert!(
-                serialized.len() <= 2700,
-                "6-tool schema (sidecar={sidecar}, dynamic={dynamic_root}) must be <= 2700 bytes, got {}",
+                serialized.len() <= MAX_TOOL_SCHEMA_BYTES,
+                "6-tool schema (sidecar={sidecar}, dynamic={dynamic_root}) must be <= {MAX_TOOL_SCHEMA_BYTES} bytes, got {}",
                 serialized.len()
             );
             assert!(!serialized.contains("read_slices"));
@@ -6001,8 +6093,16 @@ mod tests {
             let verify = tools.iter().find(|t| t.name == "olem_verify").unwrap();
             assert!(apply.description.contains("rev"));
             assert!(verify.description.contains("mutation tests"));
+            assert_eq!(fields["case_sensitive"]["type"], "boolean");
+            assert_eq!(fields["word"]["type"], "boolean");
+            assert_eq!(fields["lang"]["type"], "string");
+            assert_eq!(
+                fields["output_mode"]["enum"],
+                json!(["content", "files_with_matches", "count"])
+            );
             let cm = tools.iter().find(|t| t.name == "olem_code_mode").unwrap();
             assert_eq!(cm.description, "TS SDK");
+            assert_eq!(cm.input_schema["properties"]["max_output_bytes"]["type"], "integer");
         }
     }
 
@@ -6026,7 +6126,8 @@ mod tests {
         for mode in [OlemMode::Lite, OlemMode::Full] {
             for (sidecar, global) in [(false, false), (true, false), (false, true), (true, true)] {
                 let mut tools = tool_definitions_with_options(mode, sidecar, global);
-                assert!(serde_json::to_vec(&tools).unwrap().len() <= 2700);
+                let bytes = serde_json::to_vec(&tools).unwrap().len();
+                assert!(bytes <= MAX_TOOL_SCHEMA_BYTES, "schema bytes {bytes}");
                 let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
                 assert_eq!(explore.description, EXPLORE_DESCRIPTION);
                 let apply = tools.iter_mut().find(|t| t.name == "olem_apply").unwrap();
@@ -6067,6 +6168,62 @@ mod tests {
         let explore = tools.iter().find(|t| t.name == "olem_explore").unwrap();
         assert_eq!(explore.description, EXPLORE_DESCRIPTION);
         let fields = &explore.input_schema["properties"]["queries"]["items"]["properties"];
+        for (key, mut sample) in [
+            ("kind", json!({"kind": "lexical", "pattern": "x"})),
+            ("pattern", json!({"kind": "lexical", "pattern": "x"})),
+            (
+                "path",
+                json!({"kind": "lexical", "pattern": "x", "path": "src"}),
+            ),
+            (
+                "glob",
+                json!({"kind": "lexical", "pattern": "x", "glob": "*.rs"}),
+            ),
+            (
+                "case_sensitive",
+                json!({"kind": "lexical", "pattern": "x", "case_sensitive": true}),
+            ),
+            (
+                "word",
+                json!({"kind": "regex", "pattern": "x", "word": true}),
+            ),
+            (
+                "output_mode",
+                json!({"kind": "lexical", "pattern": "x", "output_mode": "count"}),
+            ),
+            ("lang", json!({"kind": "ast", "pattern": "fn $A()", "lang": "rust"})),
+            ("args", json!({"kind": "git", "args": "status --short"})),
+            (
+                "paths",
+                json!({"kind": "outline", "paths": ["src/lib.rs"]}),
+            ),
+            ("spill_id", json!({"kind": "spill", "spill_id": "spill-1"})),
+            (
+                "query",
+                json!({"kind": "spill", "spill_id": "spill-1", "query": "x"}),
+            ),
+            (
+                "offset",
+                json!({"kind": "spill", "spill_id": "spill-1", "offset": 0}),
+            ),
+            (
+                "limit",
+                json!({"kind": "spill", "spill_id": "spill-1", "limit": 5}),
+            ),
+            (
+                "max_results",
+                json!({"kind": "lexical", "pattern": "x", "max_results": 10}),
+            ),
+        ] {
+            assert!(fields.get(key).is_some(), "schema missing {key}");
+            prep_explore(std::mem::take(&mut sample))
+                .unwrap_or_else(|err| panic!("declared query field {key} rejected: {err}"));
+        }
+        let declared = fields.as_object().unwrap().len();
+        assert_eq!(
+            declared, 15,
+            "unexpected extra undeclared-kind fields: {fields}"
+        );
         let kinds = fields["kind"]["enum"].as_array().unwrap();
         for kind in kinds.iter().filter_map(Value::as_str) {
             let query = match kind {
@@ -6110,8 +6267,7 @@ mod tests {
             ("max_results", "integer"),
         ] {
             assert_eq!(
-                explore_fields["queries"]["items"]["properties"][field]["type"],
-                ty,
+                explore_fields["queries"]["items"]["properties"][field]["type"], ty,
                 "missing or mistyped olem_explore query field {field}"
             );
         }
@@ -8225,8 +8381,8 @@ export function outer(c:any){dynamic(c);}"#,
             .unwrap()
             .len();
         assert!(
-            schema_bytes <= 2700,
-            "6-tool schema must stay <= 2700 bytes, got {schema_bytes}"
+            schema_bytes <= MAX_TOOL_SCHEMA_BYTES,
+            "6-tool schema must stay <= {MAX_TOOL_SCHEMA_BYTES} bytes, got {schema_bytes}"
         );
 
         let mut missing_blk_target = call_args(json!({
@@ -10871,12 +11027,12 @@ export function outer(c:any){dynamic(c);}"#,
             .to_string();
         assert!(err.contains("E_UNKNOWN_FIELD"), "{err}");
 
-        // 4. tools/list schema stays within the 2,700-byte hard budget.
+        // 4. tools/list schema stays within the byte budget.
         let defs = tool_definitions_with_options(OlemMode::Full, false, false);
         let schema_bytes = serde_json::to_vec(&defs).unwrap().len();
         assert!(
-            schema_bytes <= 2700,
-            "tools/list schema bytes {schema_bytes} exceeded 2700"
+            schema_bytes <= MAX_TOOL_SCHEMA_BYTES,
+            "tools/list schema bytes {schema_bytes} exceeded {MAX_TOOL_SCHEMA_BYTES}"
         );
     }
 }

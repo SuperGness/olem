@@ -249,3 +249,106 @@ fn worker_does_not_run_code_if_the_os_rejects_its_sandbox() {
             .contains("stage=worker_sandbox")
     );
 }
+
+#[test]
+fn rejected_mcp_edits_log_the_field_and_request_without_logging_source() {
+    use std::{io::Write, process::Stdio};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("note.txt");
+    fs::write(&path, "ping original-source-marker\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_olem"))
+        .args([
+            "mcp", "--mode", "full", "--direct", "--host", "claude", "--root",
+        ])
+        .arg(&root)
+        .env("OLEM_CACHE_DIR", temp.path().join("cache"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for (id, name, arguments) in [
+        (
+            21,
+            "olem_apply",
+            json!({"edits":[{
+            "path":"note.txt", "target":"original-source-marker", "replacement":"private-source-marker",
+            "replacemnt":"private-field-value"}]}),
+        ),
+        (
+            22,
+            "olem_explore",
+            json!({"queries":[{"pattern":"first-secret-term","query":"second-secret-term"}]}),
+        ),
+        (
+            23,
+            "olem_apply",
+            json!({"cwd":"/private/project-a","root":"/private/project-b","edits":[
+            {"path":"note.txt", "target":"ping","replacement":"pong"}]}),
+        ),
+        (24, "olem_explore", json!({"queries":[{"query":"ping"}]})),
+    ] {
+        writeln!(
+            input,
+            "{}",
+            json!({"id":id,"jsonrpc":"2.0","method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+        )
+        .unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "ping original-source-marker\n"
+    );
+    let mut responses: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    responses.sort_by_key(|r| r["id"].as_u64().unwrap());
+    assert_eq!(responses.len(), 4);
+    let text = |i: usize| {
+        responses[i]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(text(0).contains("replacemnt") && text(0).contains("replacement"));
+    assert!(
+        text(1).contains("conflicting fields 'pattern' and 'query'")
+            && text(1).contains("queries[0]")
+    );
+    assert!(
+        text(2).contains("conflicting fields 'cwd' and 'root'")
+            && text(2).contains("worktree_root")
+    );
+    for response in &responses[..3] {
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+    assert_eq!(responses[3]["result"]["isError"], false);
+    assert!(text(3).contains("total=1"), "{}", text(3));
+    let log = String::from_utf8(output.stderr).unwrap();
+    for (id, field) in [(21, "replacemnt"), (22, "pattern"), (23, "cwd")] {
+        assert!(
+            log.lines()
+                .any(|entry| entry.contains("mcp_request_rejected")
+                    && entry.contains(&format!("stage=validate req_id={id} "))
+                    && entry.contains(&format!("field={field}"))
+                    && entry.contains("worktree=")),
+            "{log}"
+        );
+    }
+    for marker in [
+        "source-marker",
+        "secret-term",
+        "private-field-value",
+        "/private/project-",
+    ] {
+        assert!(!log.contains(marker), "leaked {marker}");
+    }
+}

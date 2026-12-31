@@ -1410,16 +1410,12 @@ mod tests {
             edge_slice_confidence(&edge(olem_proto::EdgeSource::Scip)),
             100
         );
-        assert_eq!(
-            edge_slice_confidence(&edge(olem_proto::EdgeSource::SyntaxInferred)),
-            75
-        );
-        assert_eq!(
-            edge_slice_confidence(&edge(olem_proto::EdgeSource::DynamicCandidate)),
-            0
-        );
-        assert!(75 >= AUTO_SLICE_CONFIDENCE_THRESHOLD);
-        assert!(0 < AUTO_SLICE_CONFIDENCE_THRESHOLD);
+        let inferred = edge_slice_confidence(&edge(olem_proto::EdgeSource::SyntaxInferred));
+        let dynamic = edge_slice_confidence(&edge(olem_proto::EdgeSource::DynamicCandidate));
+        assert_eq!(inferred, 75);
+        assert_eq!(dynamic, 0);
+        assert!(inferred >= AUTO_SLICE_CONFIDENCE_THRESHOLD);
+        assert!(dynamic < AUTO_SLICE_CONFIDENCE_THRESHOLD);
     }
 
     #[test]

@@ -1776,6 +1776,9 @@ pub struct ExecRequest {
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
+    /// Total response budget supplied by the MCP host, including the command header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_envelope_cap: Option<usize>,
     /// Client-captured toolchain environment variables forwarded so a detached daemon resolves
     /// the caller's active toolchain.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2302,6 +2305,7 @@ mod file_edit_inference_tests {
             worktree_root: Some(PathBuf::from("/tmp/worktree")),
             command: vec!["printf".into(), "%s %s".into(), "hello world".into()],
             workdir: Some("sub dir".into()),
+            host_envelope_cap: Some(DSH_TOTAL_INLINE_CAP_BYTES),
             client_env: BTreeMap::from([("PATH".into(), "/usr/bin".into())]),
         });
         let value = serde_json::to_value(&request).unwrap();
@@ -2311,6 +2315,7 @@ mod file_edit_inference_tests {
             DaemonRequest::Exec(request) => {
                 assert_eq!(request.command[0], "printf");
                 assert_eq!(request.workdir.as_deref(), Some("sub dir"));
+                assert_eq!(request.host_envelope_cap, Some(DSH_TOTAL_INLINE_CAP_BYTES));
             }
             other => panic!("unexpected request: {other:?}"),
         }

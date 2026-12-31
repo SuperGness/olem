@@ -2069,7 +2069,7 @@ async fn stopped_daemon_orphaned_verification_transitions_to_interrupted_on_stat
         assert!(
             verify_error
                 .to_string()
-                .contains("daemon request timed out"),
+                .contains("daemon request 'olem_verify' timed out"),
             "unexpected verification error: {verify_error:#}"
         );
 

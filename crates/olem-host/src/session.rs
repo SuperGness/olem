@@ -4,7 +4,7 @@ use olem_proto::{ApplyResponse, HostKind, ReadContext, RepoIdentity, TxLock, Ver
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{ErrorKind, Read, Seek, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -85,8 +85,27 @@ impl State {
     }
 }
 
-fn lock_reset_file(file: &fs::File) -> std::io::Result<()> {
+// Keep the lock across both reading and initialization. A concurrent reset
+// must never expose an empty or concatenated token.
+fn open_reset(path: &Path) -> Result<fs::File> {
+    let open = || {
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    };
+    let file = match open() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(path.parent().unwrap()).and_then(|()| open())
+        }
+        result => result,
+    }
+    .with_context(|| format!("open context reset {}", path.display()))?;
     file.lock()
+        .with_context(|| format!("lock context reset {}", path.display()))?;
+    Ok(file)
 }
 
 // A context reset affects the entire conversation, including reads from
@@ -97,24 +116,8 @@ fn publish_reset(path: &Path, retired: bool) -> Result<()> {
     } else {
         olem_proto::next_unique_id("")
     };
-    let open = || {
-        fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-    };
-    let mut file = match open() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(path.parent().unwrap()).and_then(|()| open())
-        }
-        result => result,
-    }
-    .with_context(|| ResetFailed(path.to_owned()))?;
-    lock_reset_file(&file).with_context(|| ResetFailed(path.to_owned()))?;
+    let mut file = open_reset(path).with_context(|| ResetFailed(path.to_owned()))?;
     file.set_len(0)
-        .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
         .and_then(|()| file.write_all(token.as_bytes()))
         .and_then(|()| file.flush())
         .with_context(|| ResetFailed(path.to_owned()))
@@ -135,33 +138,13 @@ fn read_branch(path: &Path) -> Result<Option<String>> {
 }
 
 fn read_reset(path: &Path) -> Result<String> {
-    // Reserve a writable marker before omitting source. Hold an exclusive file lock
-    // across read and lazy initialization so concurrent publish_reset cannot cause
-    // empty reads or concatenated tokens.
-    let open = || {
-        fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-    };
-    let mut file = match open() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(path.parent().unwrap()).and_then(|()| open())
-        }
-        result => result,
-    }
-    .with_context(|| format!("open context reset {}", path.display()))?;
-    lock_reset_file(&file).with_context(|| format!("lock context reset {}", path.display()))?;
+    let mut file = open_reset(path)?;
     let mut token = String::new();
     file.read_to_string(&mut token)
         .with_context(|| format!("read {}", path.display()))?;
     if token.is_empty() {
         token = olem_proto::next_unique_id("");
-        file.set_len(0)
-            .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
-            .and_then(|()| file.write_all(token.as_bytes()))
+        file.write_all(token.as_bytes())
             .and_then(|()| file.flush())
             .with_context(|| format!("initialize {}", path.display()))?;
     }

@@ -230,9 +230,36 @@ impl McpProbe {
 }
 
 fn nested_sandbox_denied(text: &str) -> bool {
-    text.contains("sandbox_apply")
-        || text.contains("sandbox_init")
-        || text.contains("Operation not permitted")
+    text.contains("sandbox_init: Operation not permitted")
+        || text.contains("sandbox_apply: Operation not permitted")
+        || (text.starts_with("exec FAILED")
+            && text.contains("[olem_exec] failed to spawn command")
+            && (text.contains("Operation not permitted") || text.contains("Permission denied")))
+}
+
+async fn stop_daemon(mut cmd: Command) {
+    cmd.arg("stop");
+    let mut async_cmd = AsyncCommand::from(cmd);
+    async_cmd.kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(15), async_cmd.output()).await {
+        Ok(Ok(out)) => assert!(
+            out.status.success(),
+            "olem stop failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Ok(Err(err)) => panic!("failed to spawn olem stop: {err}"),
+        Err(_) => panic!("olem stop timed out after 15s"),
+    }
+}
+
+async fn wait_for_mcp_exit(child: &mut tokio::process::Child) {
+    if tokio::time::timeout(std::time::Duration::from_secs(15), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+    }
 }
 
 fn exec_text(response: &Value) -> Option<&str> {
@@ -245,13 +272,10 @@ fn require_system_sandbox() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-async fn call_exec_or_skip(
-    probe: &mut McpProbe,
-    args: Value,
-) -> Option<String> {
+async fn call_exec_or_skip(probe: &mut McpProbe, args: Value) -> Option<String> {
     let response = probe.call_value("olem_exec", args, &Value::Null).await;
     let text = exec_text(&response).unwrap_or_default();
-    if nested_sandbox_denied(text) {
+    if response["result"]["isError"] != true && nested_sandbox_denied(text) {
         if require_system_sandbox() {
             panic!("OLEM_REQUIRE_SYSTEM_SANDBOX is set, but system sandbox failed: {text}");
         }
@@ -363,7 +387,10 @@ fn codex_maps_native_operations_to_enabled_tools_at_session_start() {
                     let full_name = format!("tools.mcp__olem__{tool}");
                     assert!(text.contains(&full_name), "missing {full_name}: {text}");
                 }
-                assert!(!text.contains("Use olem_exec."), "short exec hint leaked: {text}");
+                assert!(
+                    !text.contains("Use olem_exec."),
+                    "short exec hint leaked: {text}"
+                );
             }
             for (native, tool, arg) in [
                 ("exec_command", "olem_explore", "queries"),
@@ -556,14 +583,7 @@ async fn anonymous_daemon_clients_share_resets_but_not_source_or_progress() {
         client.read(None, &Value::Null, "21-40", true).await;
         client.close().await;
     }
-    assert!(
-        isolated_command(root)
-            .arg("stop")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    stop_daemon(isolated_command(root)).await;
 }
 
 #[tokio::test]
@@ -691,14 +711,7 @@ async fn codex_call_metadata_owns_map_progress_and_read_window() {
         }
         mcp.close().await;
         if !direct {
-            assert!(
-                isolated_command(root)
-                    .arg("stop")
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
+            stop_daemon(isolated_command(root)).await;
         }
     }
 }
@@ -757,14 +770,7 @@ async fn linked_worktrees_follow_the_same_session_reset_in_global_stdio() {
         mcp.read(Some(&root), &Value::Null, "41-60", true).await;
         mcp.close().await;
         if !direct {
-            assert!(
-                isolated_command(&root)
-                    .arg("stop")
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
-            );
+            stop_daemon(isolated_command(&root)).await;
         }
     }
 }
@@ -1128,7 +1134,7 @@ async fn verify_host_mcp_six_tools(
     .await;
     let tools = listed["result"]["tools"].as_array().unwrap();
     let bytes = serde_json::to_vec(tools).unwrap().len();
-    assert!(bytes <= 2700, "{host_label} returned {bytes} bytes");
+    assert!(bytes <= 3000, "{host_label} returned {bytes} bytes");
     let description = tools[0]["description"].as_str().unwrap();
     assert_eq!(description, "Batch read/search/outline/spill queries");
     assert!(!instructions.contains(description), "{host_label}");
@@ -1218,10 +1224,13 @@ async fn verify_host_mcp_six_tools(
     .await;
     let cm_text = cm["result"]["content"][0]["text"].as_str().unwrap();
     let cm_val: Value = serde_json::from_str(cm_text).unwrap();
-    if cm_val["status"] == "runtime_error" && nested_sandbox_denied(cm_text) {
+    if cm_val["status"] == "runtime_error"
+        && nested_sandbox_denied(cm_text)
+        && !require_system_sandbox()
+    {
         eprintln!("{host_label}: skipping remaining sandbox-backed calls because nested sandbox is unavailable");
         drop(stdin);
-        let _ = child.wait().await;
+        wait_for_mcp_exit(&mut child).await;
         return;
     }
     assert_eq!(
@@ -1280,8 +1289,75 @@ async fn verify_host_mcp_six_tools(
         "{host_label} olem_verify failed: {vf_text}"
     );
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // 8. Call olem_exec
+        let ex = send_rpc(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "olem_exec",
+                    "arguments": { "command": ["printf", "six-tools-ok"] }
+                }
+            }),
+        )
+        .await;
+        let ex_text = exec_text(&ex).unwrap_or_default();
+        if nested_sandbox_denied(ex_text) {
+            if require_system_sandbox() {
+                panic!("{host_label} olem_exec system sandbox failed: {ex_text}");
+            }
+        } else {
+            assert_eq!(ex["result"]["isError"], false, "{ex}");
+            assert!(
+                ex_text.starts_with("exec PASSED") && ex_text.contains("six-tools-ok"),
+                "{host_label} olem_exec failed: {ex_text}"
+            );
+        }
+    }
+
     drop(stdin);
-    let _ = child.wait().await;
+    wait_for_mcp_exit(&mut child).await;
+}
+
+#[tokio::test]
+async fn managed_apply_lost_reply_replays_implicit_receipt_across_clients() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    create_demo_repo(root);
+    let path = root.join("note.txt");
+    fs::write(&path, "x\n").unwrap();
+    let args = json!({"edits":[{"path":"note.txt","target":"x","replacement":"x ok"}]});
+    let mut first = McpProbe::start(root, "codex", &[], false, false).await;
+    assert!(root.join(".git/olem/daemon.json").is_file());
+    let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"olem_apply","arguments":args}});
+    first.stdin.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    // Disconnect after the rename, without reading the generated operation ID.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while fs::read_to_string(&path).unwrap() != "x ok\n" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    first.child.kill().await.unwrap();
+    let mut second = McpProbe::start(root, "codex", &[], false, false).await;
+    let receipt = second.call("olem_apply", args.clone(), &Value::Null).await;
+    let mut blank = args.clone();
+    blank["op_id"] = json!("  ");
+    let replay = second.call("olem_apply", blank, &Value::Null).await;
+    let after_retry = fs::read_to_string(&path).unwrap();
+    let mut explicit = args;
+    explicit["op_id"] = json!("intentional-repeat");
+    second.call("olem_apply", explicit, &Value::Null).await;
+    second.close().await;
+    stop_daemon(isolated_command(root)).await;
+    assert_eq!(after_retry, "x ok\n");
+    assert_eq!(receipt, replay);
+    assert_eq!(fs::read_to_string(path).unwrap(), "x ok ok\n");
 }
 
 #[tokio::test]
@@ -1323,12 +1399,12 @@ async fn mcp_apply_replaying_same_op_id_returns_same_receipt_without_second_writ
 }
 
 #[tokio::test]
-async fn all_hosts_invoke_all_six_mcp_tools_within_2700_byte_schema() {
+async fn all_hosts_invoke_all_six_mcp_tools_within_3000_byte_schema() {
     let tools = tool_definitions_for_mode(OlemMode::Full);
     let schema_bytes = serde_json::to_string(&tools).unwrap().len();
     assert!(
-        schema_bytes <= 2700,
-        "6-tool schema must be <= 2700 bytes, got {schema_bytes}"
+        schema_bytes <= 3000,
+        "6-tool schema must be <= 3000 bytes, got {schema_bytes}"
     );
 
     let olem_bin = resolve_olem_bin();
@@ -1733,21 +1809,41 @@ async fn mcp_exec_full_mode_runs_argv_workdir_and_keeps_snapshot_writes_off_work
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"olem_exec"), "Full MCP tools/list: {listed}");
+    assert!(
+        names.contains(&"olem_exec"),
+        "Full MCP tools/list: {listed}"
+    );
 
     let Some(argv_failure) = call_exec_or_skip(
         &mut mcp,
         json!({"command": ["./argv-probe", "left", "right"], "workdir": "src"}),
     )
-    .await else {
+    .await
+    else {
         eprintln!("nested system sandbox unavailable, skipping exec isolation assertions");
         mcp.close().await;
         return;
     };
     assert!(argv_failure.starts_with("exec FAILED"), "{argv_failure}");
-    assert!(argv_failure.contains("arg1=left") && argv_failure.contains("arg2=right"), "{argv_failure}");
-    assert!(argv_failure.contains("cwd=") && argv_failure.contains("/src"), "workdir was not applied: {argv_failure}");
+    assert!(
+        argv_failure.contains("arg1=left") && argv_failure.contains("arg2=right"),
+        "{argv_failure}"
+    );
+    assert!(
+        argv_failure.contains("cwd=") && argv_failure.contains("/src"),
+        "workdir was not applied: {argv_failure}"
+    );
     assert!(argv_failure.contains("exit=7"), "{argv_failure}");
+
+    let missing_program = call_exec_or_skip(
+        &mut mcp,
+        json!({"command": ["./no-such-exec-program-xyz"], "workdir": "src"}),
+    )
+    .await;
+    if let Some(text) = missing_program {
+        assert!(text.starts_with("exec FAILED"), "{text}");
+        assert!(!text.contains("exec PASSED"), "{text}");
+    }
 
     let marker = root.join("src/mcp-exec-snapshot-marker");
     let Some(snapshot_write) = call_exec_or_skip(
@@ -1761,8 +1857,8 @@ async fn mcp_exec_full_mode_runs_argv_workdir_and_keeps_snapshot_writes_off_work
     assert!(snapshot_write.starts_with("exec PASSED"), "{snapshot_write}");
     assert!(!marker.exists(), "olem_exec wrote into the active workspace");
     assert!(snapshot_write.contains("isolated snapshot"), "{snapshot_write}");
-    if system_sandbox_available() {
-        assert!(snapshot_write.contains("write-fenced"), "system sandbox probe passed but report was not fenced: {snapshot_write}");
+    if system_sandbox_available() || require_system_sandbox() {
+        assert!(snapshot_write.contains("write-fenced"), "system sandbox required or available but report was not fenced: {snapshot_write}");
     } else {
         eprintln!("system sandbox unavailable; asserting snapshot isolation only");
     }
@@ -1795,6 +1891,149 @@ async fn mcp_exec_redacts_and_spills_large_output_with_a_bounded_result() {
     assert!(text.contains("spill_id="), "large output did not expose a spill id: {text}");
     assert!(text.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES, "MCP result exceeded host cap: {}", text.len());
     mcp.close().await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn check_exec_preview_recovery(
+    host: &str,
+    direct: bool,
+    exit: i32,
+    rows: usize,
+    marker: &str,
+) {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let cache = dir.path().join("cache");
+    create_demo_repo(&root);
+    // Unique 96-byte lines avoid both folding and long-line clipping.
+    let prefix = "data ".repeat(17);
+    let mut log = String::new();
+    for row in 0..rows {
+        log.push_str(&format!("{prefix} record{row:03}\n"));
+    }
+    assert!(log.len() < olem_proto::FIREWALL_SPILL_THRESHOLD_BYTES);
+    fs::write(root.join("output.txt"), log).unwrap();
+    write_executable(
+        &root.join("log-probe"),
+        &format!("#!/bin/sh\ncat output.txt\nexit {exit}\n"),
+    );
+    let cache_env = [("OLEM_CACHE_DIR", cache.to_str().unwrap())];
+    let mut mcp = McpProbe::start_mode(&root, host, &cache_env, false, direct, "full").await;
+    let close = async |mcp: McpProbe| {
+        mcp.close().await;
+        if !direct {
+            let mut stop = isolated_command(&root);
+            stop.envs(cache_env);
+            stop_daemon(stop).await;
+        }
+    };
+    let Some(text) = call_exec_or_skip(&mut mcp, json!({"command": ["./log-probe"]})).await else {
+        close(mcp).await;
+        return;
+    };
+    let header = text.lines().next().unwrap();
+    let status = if exit == 0 { "PASSED" } else { "FAILED" };
+    assert!(header.starts_with(&format!("exec {status}")), "{header}");
+    assert!(header.contains(&format!("exit={exit}")), "{header}");
+    if host == "dsh" {
+        assert!(text.len() <= olem_proto::DSH_TOTAL_INLINE_CAP_BYTES);
+    }
+    assert!(!text.contains(marker), "expected {marker} to be omitted");
+    let id = text
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("spill_id="))
+        .unwrap_or_else(|| panic!("missing spill_id for {header} ({} bytes)", text.len()));
+    let page = mcp
+        .call(
+            "olem_explore",
+            json!({"queries": [{"kind": "spill", "spill_id": id, "query": marker}]}),
+            &Value::Null,
+        )
+        .await;
+    close(mcp).await;
+    let expected = format!("{prefix} {marker}");
+    assert!(page.lines().any(|line| line == expected), "{page}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn mcp_exec_recovers_details_omitted_by_failure_preview() {
+    check_exec_preview_recovery("codex", true, 7, 50, "record025").await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn mcp_exec_recovers_success_log_when_header_pushes_result_over_host_cap() {
+    check_exec_preview_recovery("dsh", false, 0, 80, "record079").await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn mcp_exec_does_not_create_or_resolve_test_failure_history() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let cache = dir.path().join("cache");
+    create_demo_repo(&root);
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(
+        root.join("tests/run.rs"),
+        "#[test]\nfn run() { assert_eq!(host_e2e::svc::run(5), 30); }\n",
+    )
+    .unwrap();
+    write_executable(
+        &root.join("check"),
+        "#!/bin/sh\nprintf 'test %s ... FAILED\\n' \"$1\"\nexit 7\n",
+    );
+    let cache_env = [("OLEM_CACHE_DIR", cache.to_str().unwrap())];
+    let mut mcp = McpProbe::start_mode(&root, "codex", &cache_env, false, true, "full").await;
+    let Some(failed) = call_exec_or_skip(&mut mcp, json!({"command": ["./check", "calc"]})).await
+    else {
+        mcp.close().await;
+        return;
+    };
+    assert!(failed.contains("test calc ... FAILED"), "{failed}");
+    let verification = mcp
+        .call_value(
+            "olem_verify",
+            json!({"commands": ["./check run"], "mutate": false}),
+            &Value::Null,
+        )
+        .await;
+    assert_eq!(verification["result"]["isError"], true, "{verification}");
+    assert!(
+        exec_text(&verification)
+            .unwrap()
+            .contains("test run ... FAILED"),
+        "{verification}"
+    );
+    let unrelated = mcp
+        .call("olem_exec", json!({"command": ["pwd"]}), &Value::Null)
+        .await;
+    assert!(unrelated.starts_with("exec PASSED"), "{unrelated}");
+    let query = json!({"symbols": ["calc", "run"]});
+    let before = mcp.call("olem_impact", query.clone(), &Value::Null).await;
+    assert!(!before.contains("Historical Fix Hints"), "{before}");
+    mcp.call(
+        "olem_verify",
+        json!({"commands": ["printf verified"], "mutate": false}),
+        &Value::Null,
+    )
+    .await;
+    let unchecked = mcp.call("olem_impact", query.clone(), &Value::Null).await;
+    assert!(!unchecked.contains("Historical Fix Hints"), "{unchecked}");
+    let verified = mcp
+        .call(
+            "olem_verify",
+            json!({"scope": "full", "mutate": false}),
+            &Value::Null,
+        )
+        .await;
+    assert!(verified.starts_with("verify PASSED:"), "{verified}");
+    let after = mcp.call("olem_impact", query, &Value::Null).await;
+    mcp.close().await;
+    assert!(after.contains("[run] run failed"), "{after}");
+    assert!(after.contains("passing cargo test"), "{after}");
+    assert!(!after.contains("[calc] calc failed"), "{after}");
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1873,7 +2112,7 @@ async fn mcp_exec_timeout_is_structured_and_does_not_retry_the_command() {
         return;
     };
     assert!(text.starts_with("exec FAILED"), "{text}");
-    assert!(text.contains("exit=124") || text.to_ascii_lowercase().contains("timeout"), "{text}");
-    assert!(text.matches("attempt").count() <= 1, "command appears to have been retried: {text}");
+    assert!(text.lines().next().unwrap().contains("exit=124"), "{text}");
+    assert_eq!(text.matches("attempt").count(), 1, "{text}");
     mcp.close().await;
 }

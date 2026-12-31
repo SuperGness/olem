@@ -486,8 +486,15 @@ where
                     let srv = Arc::clone(&server);
                     let guard = server.acquire_in_flight();
                     let call_tool_name = tool_name.clone();
-                    let task = jobs
-                        .spawn(async move { srv.call_tool(&tool_name, args, Some(&meta)).await });
+                    let request_id = if id.as_str().is_some_and(|s| s.len() > 128) {
+                        Value::Null
+                    } else {
+                        id.clone()
+                    };
+                    let task = jobs.spawn(async move {
+                        srv.call_tool(&tool_name, args, Some(&meta), Some(&request_id))
+                            .await
+                    });
                     calls.push(ActiveCall {
                         id,
                         tool_name: call_tool_name,

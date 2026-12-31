@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use olem_host::{
     ConflictSeverity, DaemonClient, DetectedConflict, GlobalHostPaths, detect_host_statuses,
     extract_managed_block_version, find_olem_in_path, installer, scan_host_conflicts,
-    tool_definitions_for_mode, tool_definitions_with_options, tool_definitions_with_sidecar,
+    tool_definitions_with_options,
 };
 use olem_proto::RepoIdentity;
 use olem_proto::{DAEMON_PROTOCOL_VERSION, DaemonRequest, DaemonResponse, OlemMode, discover_repo};
@@ -119,29 +119,31 @@ fn check_arrays_have_items(v: &Value) -> bool {
 }
 
 fn inspect_schema_health() -> SchemaHealth {
-    let lite = tool_definitions_for_mode(OlemMode::Lite);
-    let full = tool_definitions_for_mode(OlemMode::Full);
-    let full_sc = tool_definitions_with_sidecar(OlemMode::Full, true);
-    let global_full_sc = tool_definitions_with_options(OlemMode::Full, true, true);
-
-    let bytes = |tools| {
-        olem_proto::json_frame::encoded_len(tools).expect("tool schemas contain only JSON values")
-    };
-    let lite_bytes = bytes(&lite);
-    let full_bytes = bytes(&full);
-    let full_sidecar_bytes = bytes(&full_sc);
-    let global_full_sidecar_bytes = bytes(&global_full_sc);
-    let array_items_valid = full
-        .iter()
-        .chain(full_sc.iter())
-        .chain(global_full_sc.iter())
-        .all(|t| check_arrays_have_items(&t.schema_as_json_value()));
-    let max_budget_bytes = 2700;
-    let passed = full_bytes > 0
-        && full_bytes <= max_budget_bytes
-        && full_sidecar_bytes <= max_budget_bytes
-        && global_full_sidecar_bytes <= max_budget_bytes
-        && array_items_valid;
+    let max_budget_bytes = 3_000;
+    let mut lite_bytes = 0;
+    let mut full_bytes = 0;
+    let mut full_sidecar_bytes = 0;
+    let mut all_within_budget = true;
+    let mut array_items_valid = true;
+    for mode in [OlemMode::Lite, OlemMode::Full] {
+        let is_lite = matches!(mode, OlemMode::Lite);
+        for (sidecar, global) in [(false, false), (true, false), (false, true), (true, true)] {
+            let defs = tool_definitions_with_options(mode, sidecar, global);
+            let size = olem_proto::json_frame::encoded_len(&defs)
+                .expect("tool schemas contain only JSON values");
+            all_within_budget &= size <= max_budget_bytes;
+            array_items_valid &= defs
+                .iter()
+                .all(|t| check_arrays_have_items(&t.schema_as_json_value()));
+            match (is_lite, sidecar, global) {
+                (true, false, false) => lite_bytes = size,
+                (false, false, false) => full_bytes = size,
+                (false, true, false) => full_sidecar_bytes = size,
+                _ => {}
+            }
+        }
+    }
+    let passed = full_bytes > 0 && all_within_budget && array_items_valid;
 
     SchemaHealth {
         full_bytes,
@@ -828,6 +830,20 @@ mod tests {
     use olem_host::{InstallOptions, install_claude, install_codex, install_pi_global};
     use olem_proto::OlemMode;
     use tempfile::tempdir;
+
+    #[test]
+    fn schema_health_checks_every_mode_variant_within_budget() {
+        let health = inspect_schema_health();
+        assert!(health.passed, "{health:?}");
+        assert!(health.array_items_valid);
+        assert_eq!(health.max_budget_bytes, 3_000);
+        assert!(health.lite_bytes > 0 && health.lite_bytes <= health.max_budget_bytes);
+        assert!(health.full_bytes > health.lite_bytes && health.full_bytes <= health.max_budget_bytes);
+        assert!(
+            health.full_sidecar_bytes >= health.full_bytes
+                && health.full_sidecar_bytes <= health.max_budget_bytes
+        );
+    }
 
     #[tokio::test]
     async fn doctor_flags_missing_claude_clear_hook_and_reports_preferences_errors_separately() {

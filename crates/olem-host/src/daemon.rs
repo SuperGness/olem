@@ -568,16 +568,6 @@ fn now_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn next_client_op_id() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    format!(
-        "mcp-op-{}-{}-{}",
-        std::process::id(),
-        now_epoch_secs(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SessionRecord {
     last_seen: u64,
@@ -644,6 +634,43 @@ async fn termination_signal() {
 const MAX_DAEMON_SESSIONS: usize = 512;
 const SHUTDOWN_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+struct CommitActivity {
+    active: AtomicUsize,
+    done: tokio::sync::Notify,
+}
+
+impl CommitActivity {
+    fn enter(self: &Arc<Self>) -> CommitActivityGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        CommitActivityGuard(Arc::clone(self))
+    }
+
+    async fn drain(&self, deadline: tokio::time::Instant) -> bool {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.active.load(Ordering::Acquire) == 0;
+            }
+        }
+    }
+}
+
+struct CommitActivityGuard(Arc<CommitActivity>);
+
+impl Drop for CommitActivityGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.done.notify_waiters();
+        }
+    }
+}
+
 pub struct DaemonServer {
     engine: OlemEngine,
     socket_path: PathBuf,
@@ -652,6 +679,7 @@ pub struct DaemonServer {
     shutdown: watch::Sender<bool>,
     last_active: AtomicU64,
     sessions: Lock<HashMap<String, SessionRecord>>,
+    commits: Arc<CommitActivity>,
 }
 
 impl DaemonServer {
@@ -664,6 +692,7 @@ impl DaemonServer {
             shutdown: watch::Sender::new(false),
             last_active: AtomicU64::new(0),
             sessions: Lock::new(HashMap::new()),
+            commits: Arc::new(CommitActivity::default()),
         }
     }
 
@@ -688,7 +717,7 @@ impl DaemonServer {
                 &format!("{}: {err}", log_path.display()),
             );
         }
-    let started_at = Instant::now();
+        let started_at = Instant::now();
         log_daemon_event(
             "info",
             "daemon_started",
@@ -819,7 +848,14 @@ impl DaemonServer {
                             handle_connection(stream, &server, callback_only).await
                         });
                     }
-                    Err(err) => log_daemon_event("warn", "daemon_accept_err", &err.to_string()),
+                    Err(err) => {
+                        log_daemon_event("warn", "daemon_accept_err", &err.to_string());
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            _ = shutdown.changed() => break,
+                            _ = &mut signal => break,
+                        }
+                    }
                 }
             }
         }
@@ -846,13 +882,44 @@ impl DaemonServer {
                         &format!("aborting {} remaining connection(s)", connections.len()),
                     );
                     connections.abort_all();
-                    while connections.join_next().await.is_some() {}
+                    let aborted = async { while connections.join_next().await.is_some() {} };
+                    if tokio::time::timeout(Duration::from_secs(2), aborted).await.is_err() {
+                        log_daemon_event(
+                            "warn",
+                            "daemon_shutdown_abort_timeout",
+                            "connection tasks did not exit after abort",
+                        );
+                    }
                     break;
                 }
             }
         }
-        if let Some(Err(err)) = maintenance.join_next().await {
-            log_daemon_event("warn", "daemon_maintenance_failed", &err.to_string());
+        // Aborted connection tasks may still have detached commits that already passed the
+        // cancel boundary; give their receipts a bounded window before closing the store.
+        let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        if !server.commits.drain(commit_deadline).await {
+            log_daemon_event(
+                "warn",
+                "daemon_shutdown_commit_drain_timeout",
+                &format!(
+                    "{} apply task(s) still active after drain grace",
+                    server.commits.active.load(Ordering::Acquire)
+                ),
+            );
+        }
+        match tokio::time::timeout(Duration::from_secs(2), maintenance.join_next()).await {
+            Ok(Some(Err(err))) => {
+                log_daemon_event("warn", "daemon_maintenance_failed", &err.to_string());
+            }
+            Ok(_) => {}
+            Err(_) => {
+                log_daemon_event(
+                    "warn",
+                    "daemon_maintenance_drain_timeout",
+                    "aborting unfinished maintenance task",
+                );
+                maintenance.abort_all();
+            }
         }
         engine.shutdown().await;
         log_daemon_event(
@@ -1074,21 +1141,74 @@ struct Connection<'a> {
     pending: Option<(String, u64, PendingExploreCommit)>,
 }
 
+enum WatchCancel {
+    Explore(Arc<AtomicBool>),
+    Apply(Arc<AtomicU8>),
+    Standalone,
+}
+
+struct WatchTask<T> {
+    handle: Option<tokio::task::JoinHandle<Result<T>>>,
+    cancel: Option<WatchCancel>,
+}
+
+impl<T> Drop for WatchTask<T> {
+    fn drop(&mut self) {
+        let (Some(handle), Some(cancel)) = (self.handle.as_ref(), self.cancel.as_ref()) else {
+            return;
+        };
+        match cancel {
+            WatchCancel::Explore(flag) => {
+                flag.store(true, Ordering::Release);
+                handle.abort();
+            }
+            WatchCancel::Apply(state) => {
+                // Aborting is only safe before commit phase starts; after the commit CAS
+                // fails, leaving handle running lets the detached commit and receipt finish.
+                if state
+                    .compare_exchange(
+                        crate::engine::APPLY_CANCEL_ARMED,
+                        crate::engine::APPLY_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    handle.abort();
+                }
+            }
+            WatchCancel::Standalone => handle.abort(),
+        }
+    }
+}
+
 impl Connection<'_> {
     async fn watch<T: Send + 'static, F: Future<Output = ()>>(
         &mut self,
         tag: &'static str,
+        cancel: WatchCancel,
         work: impl Future<Output = Result<T>> + Send + 'static,
         on_disconnect: impl FnOnce(tokio::task::JoinHandle<Result<T>>) -> F,
     ) -> Result<Option<T>> {
-        let mut task = spawn_with_disk_io(work);
-        let joined = tokio::select! {
-            result = &mut task => result,
-            _ = disconnected(&mut self.reader) => {
-                on_disconnect(task).await;
-                return Ok(None);
+        // Outer abort (e.g. shutdown drain timeout) drops `watch` without running on_disconnect.
+        let mut guard = WatchTask {
+            handle: Some(spawn_with_disk_io(work)),
+            cancel: Some(cancel),
+        };
+        let joined = {
+            let handle = guard.handle.as_mut().expect("watch task handle");
+            tokio::select! {
+                result = handle => Some(result),
+                _ = disconnected(&mut self.reader) => None,
             }
         };
+        let Some(joined) = joined else {
+            let task = guard.handle.take().expect("watch task handle");
+            guard.cancel = None;
+            on_disconnect(task).await;
+            return Ok(None);
+        };
+        guard.cancel = None;
         joined
             .map_err(|err| anyhow::anyhow!(format_join_error(tag, err)))?
             .map(Some)
@@ -1116,9 +1236,14 @@ impl Connection<'_> {
             Ok((response, session.zip(pending)))
         };
         let Some((mut response, pending)) = self
-            .watch(tag, work, |_| async move {
-                cancel.store(true, Ordering::Release);
-            })
+            .watch(
+                tag,
+                WatchCancel::Explore(Arc::clone(&cancel)),
+                work,
+                |_| async move {
+                    cancel.store(true, Ordering::Release);
+                },
+            )
             .await?
         else {
             return Ok(None);
@@ -1134,6 +1259,7 @@ impl Connection<'_> {
         &mut self,
         request: ApplyRequest,
         commit_only: bool,
+        req_id: u64,
     ) -> Result<Option<DaemonResponse>> {
         use crate::engine::{APPLY_CANCEL_ARMED, APPLY_CANCELLED};
 
@@ -1145,7 +1271,9 @@ impl Connection<'_> {
         let engine = self.server.engine.clone();
         let cancel = Arc::new(AtomicU8::new(APPLY_CANCEL_ARMED));
         let flag = Arc::clone(&cancel);
+        let activity = self.server.commits.enter();
         let work = async move {
+            let _activity = activity;
             if commit_only {
                 let (op_id, response, post_apply_hashes, _) = engine
                     .apply_commit_only_cancellable(request, Some(flag))
@@ -1162,20 +1290,36 @@ impl Connection<'_> {
                     .map(DaemonResponse::Apply)
             }
         };
-        self.watch(tag, work, |task| async move {
-            // After the commit starts the disk write and its receipt must finish together.
-            if cancel
-                .compare_exchange(
-                    APPLY_CANCEL_ARMED,
-                    APPLY_CANCELLED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                let _ = task.await;
-            }
-        })
+        self.watch(
+            tag,
+            WatchCancel::Apply(Arc::clone(&cancel)),
+            work,
+            |task| async move {
+                // After the commit starts the disk write and its receipt must finish together.
+                if cancel
+                    .compare_exchange(
+                        APPLY_CANCEL_ARMED,
+                        APPLY_CANCELLED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    match task.await {
+                        Ok(Ok(DaemonResponse::Apply(response) | DaemonResponse::ApplyCommitted { response, .. })) => {
+                            log_daemon_event("warn", "apply_client_disconnected", &format!(
+                                "req_id={req_id} stage=apply_commit op_id={} edit={:?} verify={:?}",
+                                crate::diagnostic_id(response.op_id.as_deref()).unwrap_or("unavailable"),
+                                response.edit_status, response.verify_status,
+                            ));
+                        }
+                        _ => log_daemon_event("error", "apply_client_disconnected", &format!(
+                            "req_id={req_id} stage=apply_commit outcome=unknown check_receipt_and_files=true"
+                        )),
+                    }
+                }
+            },
+        )
         .await
     }
 
@@ -1187,8 +1331,10 @@ impl Connection<'_> {
         let engine = self.server.engine.clone();
         let socket = self.server.socket_path.clone();
         let work = async move { engine.run_worktree_request(request, Some(&socket)).await };
-        self.watch(tag, work, |task| async move { task.abort() })
-            .await
+        self.watch(tag, WatchCancel::Standalone, work, |task| async move {
+            task.abort()
+        })
+        .await
     }
 
     async fn dispatch(
@@ -1340,8 +1486,8 @@ impl Connection<'_> {
                 }
                 return self.explore(request, Some(session_id), req_id).await;
             }
-            DaemonRequest::Apply(edit) => return self.apply(edit, false).await,
-            DaemonRequest::ApplyCommit(edit) => return self.apply(edit, true).await,
+            DaemonRequest::Apply(edit) => return self.apply(edit, false, req_id).await,
+            DaemonRequest::ApplyCommit(edit) => return self.apply(edit, true, req_id).await,
             DaemonRequest::RecordOpVerify {
                 op_id,
                 verify_attempt,
@@ -1451,6 +1597,8 @@ async fn handle_connection(
             break;
         };
         drop(_frame_permit);
+        // Frame budget bounds payload materialization only; holding it across dispatch or
+        // response writes lets slow requests starve every other client's frame admission.
         first_request = false;
         let now = now_epoch_secs();
         server.last_active.store(now, Ordering::Relaxed);
@@ -1465,7 +1613,10 @@ async fn handle_connection(
         let req_io = Arc::new(DiskIoBucket::default());
         let (mut flight_tool, mut flight_op_id) = ("invalid_json", None);
         let mut flight_shape = None;
-        let response = match serde_json::from_slice::<DaemonRequest>(&frame) {
+        let parsed_request = serde_json::from_slice::<DaemonRequest>(&frame);
+        drop(frame);
+        drop(_frame_budget);
+        let response = match parsed_request {
             Ok(req) => {
                 (flight_tool, flight_op_id) = request_flight_label(&req);
                 flight_shape = request_flight_shape(&req);
@@ -1551,7 +1702,12 @@ async fn handle_connection(
             Err(error) => {
                 connection.pending = None;
                 DaemonResponse::Error {
-                    message: format!("invalid daemon request JSON: {error}"),
+                    message: format!(
+                        "invalid daemon request JSON at line {} column {} ({:?})",
+                        error.line(),
+                        error.column(),
+                        error.classify()
+                    ),
                 }
             }
         };
@@ -1584,7 +1740,7 @@ async fn handle_connection(
                 ts_ms: now_epoch_ms(),
                 req_id,
                 tool: flight_tool.to_string(),
-                op_id: flight_op_id,
+                op_id: crate::diagnostic_id(flight_op_id.as_deref()).map(str::to_owned),
                 worktree: server
                     .engine
                     .repo
@@ -1598,12 +1754,11 @@ async fn handle_connection(
                 io,
                 pid: Some(std::process::id()),
                 session_id: connection.session_id.clone(),
-                stage: None,
+                stage: flight_stage(flight_tool, &response, error_code.as_deref()),
                 queue_wait_ms,
                 error_detail: match &response {
-                    DaemonResponse::Error { message } => {
-                        Some(olem_firewall::redact_secrets(message).0)
-                    }
+                    DaemonResponse::Error { .. } if flight_tool == "invalid_json" => None,
+                    DaemonResponse::Error { message } => Some(summarize_flight_error(message)),
                     _ => None,
                 },
             });
@@ -1627,6 +1782,23 @@ async fn handle_connection(
         }
     }
     Ok(())
+}
+
+fn flight_stage(tool: &str, response: &DaemonResponse, code: Option<&str>) -> Option<String> {
+    let stage = match response {
+        DaemonResponse::ApplyCommitted { .. } => "apply_commit",
+        DaemonResponse::Apply(_) => "apply",
+        DaemonResponse::Verify(report) if report.persistence_warning.is_some() => "verify_receipt",
+        DaemonResponse::Verify(_) => "verify",
+        DaemonResponse::Exec(_) => "exec",
+        DaemonResponse::Error { .. } if tool == "invalid_json" => "ipc_decode",
+        _ => code?
+            .split_whitespace()
+            .next()?
+            .strip_prefix("stage=")
+            .unwrap_or("dispatch"),
+    };
+    Some(stage.to_string())
 }
 
 fn summarize_flight_error(raw: &str) -> String {
@@ -1684,6 +1856,18 @@ fn classify_flight_outcome(
             };
             (status, failure, None)
         }
+        DaemonResponse::Impact(result)
+            if result
+                .analysis
+                .as_ref()
+                .is_some_and(|a| a.unresolved_reasons.iter().any(|s| s == "semantic_parse"))
+                || result
+                    .revision
+                    .as_ref()
+                    .is_some_and(|r| r.parse_issue.is_some()) =>
+        {
+            ("warn", Some("stage=semantic_parse".into()), None)
+        }
         DaemonResponse::Error { message } => (
             "error",
             Some(summarize_flight_error(strip_req_id_prefix(message))),
@@ -1719,6 +1903,13 @@ fn classify_flight_outcome(
             ("warn", Some("exec_receipt_warning".into()), None)
         }
         DaemonResponse::CodeMode { result } if result.status != CodeModeStatus::Ok => {
+            // Parser and runtime exceptions may include the user's code.
+            if matches!(
+                result.status,
+                CodeModeStatus::RuntimeError | CodeModeStatus::TranspileError
+            ) {
+                return ("error", Some(format!("{:?}", result.status)), None);
+            }
             let detail = result
                 .error
                 .as_deref()
@@ -1849,11 +2040,100 @@ impl LegacyEndpoint {
 }
 
 #[derive(Debug)]
-struct UnconfirmedVerify(String);
+struct UnconfirmedExecution(String);
 
-impl std::fmt::Display for UnconfirmedVerify {
+impl std::fmt::Display for UnconfirmedExecution {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnconfirmedExecution {}
+
+// Only a complete length-prefixed frame can be executed. Keep that boundary
+// visible to the outer timeout, including while reconnecting a stale stream.
+struct Exchange<'a> {
+    request: &'a DaemonRequest,
+    dispatched: bool,
+}
+
+impl<'a> Exchange<'a> {
+    fn new(request: &'a DaemonRequest) -> Self {
+        Self {
+            request,
+            dispatched: false,
+        }
+    }
+
+    async fn send(
+        &mut self,
+        stream: &mut (impl tokio::io::AsyncRead + AsyncWrite + Unpin),
+    ) -> Result<DaemonResponse> {
+        self.dispatched = false;
+        let frame = olem_proto::ipc::encode_framed_ipc_request(self.request)?;
+        stream.write_all(&frame).await?;
+        self.dispatched = true;
+        drop(frame);
+        stream
+            .flush()
+            .await
+            .map_err(|err| self.failure(err.into()))?;
+        read_ipc_frame_async(stream, MAX_IPC_RESPONSE_BYTES)
+            .await
+            .context("failed to read daemon response")
+            .and_then(|frame| frame.context("daemon closed connection without replying"))
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes).context("failed to parse daemon response JSON")
+            })
+            .map_err(|err| self.failure(err))
+    }
+
+    fn timeout(&self, endpoint: &Path, timeout: Duration) -> anyhow::Error {
+        let (label, _) = request_flight_label(self.request);
+        self.failure(anyhow::anyhow!(
+            "daemon request '{label}' timed out after {}s on {}",
+            timeout.as_secs(),
+            endpoint.display()
+        ))
+    }
+
+    fn failure(&self, err: anyhow::Error) -> anyhow::Error {
+        if !self.dispatched {
+            return err;
+        }
+        // A fingerprint is only a match while the original post-edit
+        // hashes are still on disk. A concurrent edit can invalidate it.
+        let check_command = "check the running command before retrying";
+        let (event, unknown) = match self.request {
+            DaemonRequest::Apply(_) | DaemonRequest::ApplyCommit(_) => (
+                "apply_response_lost",
+                "inspect the files and `olem status --diagnose` before retrying. Do not reapply an unconfirmed edit",
+            ),
+            DaemonRequest::Verify(_) => ("verify_response_lost", check_command),
+            DaemonRequest::Exec(_) => ("exec_response_lost", check_command),
+            DaemonRequest::Impact(req) if req.run_checks => {
+                ("impact_checks_response_lost", check_command)
+            }
+            _ => return err,
+        };
+        let (label, op_id) = request_flight_label(self.request);
+        let id = crate::diagnostic_id(op_id.as_deref());
+        let action = match id {
+            Some(id) => format!(
+                "check `olem status --op {id}` before retrying. If no receipt is found, {unknown}"
+            ),
+            None => unknown.to_owned(),
+        };
+        let message = format!("{label} outcome unknown after dispatch: {err:#}. {action}");
+        log_daemon_event(
+            "warn",
+            event,
+            &format!(
+                "tool={label} stage=ipc_response outcome=unknown op_id={}",
+                id.unwrap_or("unavailable")
+            ),
+        );
+        anyhow::Error::new(UnconfirmedExecution(message))
     }
 }
 
@@ -1905,9 +2185,14 @@ impl OlemEngine {
             ),
             DaemonRequest::Apply(req) => DaemonResponse::Apply(Box::pin(self.apply(req)).await?),
             DaemonRequest::Verify(req) => DaemonResponse::Verify(self.verify(req).await?),
-            DaemonRequest::Exec(req) => DaemonResponse::Exec(ExecResponse {
-                report: self.verify(self.exec_verify_request(req)?).await?,
-            }),
+            DaemonRequest::Exec(req) => {
+                let cap = req.host_envelope_cap;
+                // An arbitrary command cannot establish that a test failed or was fixed.
+                let request = self.exec_verify_request(req)?;
+                let (_, mut report) = self.verify_before_fix_clues(&request).await?;
+                crate::mcp::ensure_exec_log_recovery(&self.store, &mut report, cap).await;
+                DaemonResponse::Exec(ExecResponse { report })
+            }
             DaemonRequest::Impact(req) => DaemonResponse::Impact(Box::new(self.impact(req).await?)),
             DaemonRequest::CodeMode(req) => DaemonResponse::CodeMode {
                 result: self.code_mode(req, callback_socket).await?,
@@ -1956,56 +2241,18 @@ impl DaemonClient {
     pub async fn send(socket_path: &Path, request: &DaemonRequest) -> Result<DaemonResponse> {
         let timeout_dur = timeout_for_request(request);
         let deadline = tokio::time::Instant::now() + timeout_dur;
+        let mut exchange = Exchange::new(request);
         let (mut response, mut stream) = tokio::time::timeout_at(deadline, async {
             let mut stream = IpcStream::connect(socket_path).await?;
-            let response = Self::send_on_stream(&mut stream, request).await?;
+            let response = exchange.send(&mut stream).await?;
             Ok::<_, anyhow::Error>((response, stream))
         })
         .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "daemon request timed out after {}s on {}",
-                timeout_dur.as_secs(),
-                socket_path.display()
-            )
-        })??;
+        .map_err(|_| exchange.timeout(socket_path, timeout_dur))??;
         if let Some(ack) = response.take_explore_ack(request) {
             Self::acknowledge_explore(&mut stream, &ack, deadline).await;
         }
         Ok(response)
-    }
-
-    async fn send_on_stream(
-        stream: &mut IpcStream,
-        request: &DaemonRequest,
-    ) -> Result<DaemonResponse> {
-        let encoded = serde_json::to_vec(request)?;
-        write_ipc_frame_async(stream, &encoded, MAX_IPC_REQUEST_BYTES).await?;
-        let response = read_ipc_frame_async(stream, MAX_IPC_RESPONSE_BYTES)
-            .await
-            .context("failed to read daemon response")
-            .and_then(|frame| frame.context("daemon closed connection without replying"))
-            .and_then(|bytes| {
-                serde_json::from_slice(&bytes).context("failed to parse daemon response JSON")
-            });
-        response.map_err(|err| {
-            let action = match request {
-                DaemonRequest::Verify(verify) => verify.op_id.as_deref().map_or_else(
-                    || "check the running command before retrying".to_owned(),
-                    |id| format!("check `olem status --op {id}` before retrying"),
-                ),
-                DaemonRequest::Exec(_) => "check the running command before retrying".to_owned(),
-                _ => return err,
-            };
-            let label = if matches!(request, DaemonRequest::Exec(_)) {
-                "olem_exec"
-            } else {
-                "olem_verify"
-            };
-            let message = format!("{label} outcome unknown after dispatch: {err:#}. {action}");
-            log_daemon_event("warn", "verify_response_lost", &message);
-            err.context(UnconfirmedVerify(message))
-        })
     }
 
     // Once the response is decoded, neither a timeout nor a lost receipt
@@ -2017,7 +2264,7 @@ impl DaemonClient {
         deadline: tokio::time::Instant,
     ) -> bool {
         let deadline = deadline.min(tokio::time::Instant::now() + timeout_for_request(ack));
-        let error = match tokio::time::timeout_at(deadline, Self::send_on_stream(stream, ack)).await
+        let error = match tokio::time::timeout_at(deadline, Exchange::new(ack).send(stream)).await
         {
             Ok(Ok(DaemonResponse::SessionAck { .. })) => return true,
             Ok(Ok(DaemonResponse::Error { message })) => message,
@@ -2039,7 +2286,7 @@ impl DaemonClient {
         tokio::time::timeout(LEGACY_PROBE_TIMEOUT, async {
             let mut stream = IpcStream::connect(socket_path).await?;
             if protocol >= 3 {
-                return Self::send_on_stream(&mut stream, request).await;
+                return Exchange::new(request).send(&mut stream).await;
             }
             let mut encoded = serde_json::to_string(request)?;
             encoded.push('\n');
@@ -2278,7 +2525,7 @@ impl DaemonClient {
                 }
                 // A custom socket can also point directly at an older framed daemon.
                 if retire_mismatch {
-                    if protocol_version >= 3 && protocol_version < DAEMON_PROTOCOL_VERSION {
+                    if protocol_version < DAEMON_PROTOCOL_VERSION {
                         Self::check_framed_legacy_idle(repo, endpoint, protocol_version, pid)
                             .await?;
                     }
@@ -2400,7 +2647,7 @@ impl DaemonClient {
     }
 
     pub fn is_recoverable_transport_error(err: &anyhow::Error) -> bool {
-        if err.is::<UnconfirmedVerify>() {
+        if err.is::<UnconfirmedExecution>() {
             return false;
         }
         err.chain().any(|c| {
@@ -2496,16 +2743,6 @@ impl PendingExploreAck {
             self.client.return_if_current(self.pooled);
         }
     }
-}
-
-fn replayable_request(request: &DaemonRequest) -> std::borrow::Cow<'_, DaemonRequest> {
-    let mut request = std::borrow::Cow::Borrowed(request);
-    if matches!(request.as_ref(), DaemonRequest::Apply(r) | DaemonRequest::ApplyCommit(r) if r.op_id.as_deref().is_none_or(|s| s.trim().is_empty()))
-        && let DaemonRequest::Apply(r) | DaemonRequest::ApplyCommit(r) = request.to_mut()
-    {
-        r.op_id = Some(next_client_op_id());
-    }
-    request
 }
 
 #[derive(Clone)]
@@ -2625,7 +2862,7 @@ impl DaemonSessionClient {
         &self,
         endpoint: &Path,
         generation: u64,
-        request: &DaemonRequest,
+        exchange: &mut Exchange<'_>,
     ) -> Result<(DaemonResponse, PooledIpcStream)> {
         let pooled = |stream| PooledIpcStream {
             endpoint: endpoint.to_path_buf(),
@@ -2634,14 +2871,14 @@ impl DaemonSessionClient {
             idle_since: Instant::now(),
         };
         if let Some(mut stream) = self.take_pooled_stream(endpoint, generation) {
-            match DaemonClient::send_on_stream(&mut stream, request).await {
+            match exchange.send(&mut stream).await {
                 Ok(resp) => return Ok((resp, pooled(stream))),
                 Err(err) if DaemonClient::is_recoverable_transport_error(&err) => {}
                 Err(err) => return Err(err),
             }
         }
         let mut stream = IpcStream::connect(endpoint).await?;
-        let resp = DaemonClient::send_on_stream(&mut stream, request).await?;
+        let resp = exchange.send(&mut stream).await?;
         Ok((resp, pooled(stream)))
     }
 
@@ -2658,33 +2895,15 @@ impl DaemonSessionClient {
         request: &DaemonRequest,
     ) -> Result<(DaemonResponse, Option<PendingExploreAck>)> {
         let timeout = timeout_for_request(request);
-        let request = replayable_request(request);
+        let mut exchange = Exchange::new(request);
         let deadline = tokio::time::Instant::now() + timeout;
         let (mut resp, pooled) =
-            tokio::time::timeout_at(deadline, self.send_with_recovery(&request))
+            tokio::time::timeout_at(deadline, self.send_with_recovery(&mut exchange))
                 .await
-                .map_err(|_| {
-                    let (label, op_id) = request_flight_label(&request);
-                    let base = format!(
-                        "daemon request '{label}' timed out after {}s on {}",
-                        timeout.as_secs(),
-                        self.socket_path.display()
-                    );
-                    if let DaemonRequest::Verify(_) | DaemonRequest::ApplyCommit { .. } = &*request {
-                        let action = op_id.as_deref().map_or_else(
-                            || "check the running command before retrying".to_owned(),
-                            |id| format!("check `olem status --op {id}` before retrying"),
-                        );
-                        let message = format!("{label} outcome unknown after timeout: {base}. {action}");
-                        log_daemon_event("warn", "verify_response_lost", &message);
-                        anyhow::anyhow!(base).context(UnconfirmedVerify(message))
-                    } else {
-                        anyhow::anyhow!(base)
-                    }
-                })??;
+                .map_err(|_| exchange.timeout(&self.socket_path, timeout))??;
         if let Some(DaemonRequest::ExploreSessionAck {
             session_id, token, ..
-        }) = resp.take_explore_ack(&request)
+        }) = resp.take_explore_ack(request)
         {
             Ok((
                 resp,
@@ -2697,18 +2916,18 @@ impl DaemonSessionClient {
                 }),
             ))
         } else {
-            self.maybe_return_pooled_stream(&request, &resp, pooled);
+            self.maybe_return_pooled_stream(request, &resp, pooled);
             Ok((resp, None))
         }
     }
 
     async fn send_with_recovery(
         &self,
-        request: &DaemonRequest,
+        exchange: &mut Exchange<'_>,
     ) -> Result<(DaemonResponse, PooledIpcStream)> {
         let observed = self.recovery.generation.load(Ordering::Acquire);
         let (uncached_repo, initial_ep) = self.resolve_endpoint();
-        match self.send_once(&initial_ep, observed, request).await {
+        match self.send_once(&initial_ep, observed, exchange).await {
             Ok(resp) => {
                 if let Some(repo) = uncached_repo {
                     self.seed_verified_endpoint(repo, initial_ep);
@@ -2725,7 +2944,7 @@ impl DaemonSessionClient {
                     if uncached_repo.is_none() {
                         let (fresh_repo, fresh_ep) = self.resolve_endpoint_uncached();
                         if fresh_ep != initial_ep {
-                            let resp = self.send_once(&fresh_ep, observed, request).await?;
+                            let resp = self.send_once(&fresh_ep, observed, exchange).await?;
                             self.seed_verified_endpoint(fresh_repo, fresh_ep);
                             return Ok(resp);
                         }
@@ -2777,7 +2996,7 @@ impl DaemonSessionClient {
                 let new_gen = self.recovery.generation.load(Ordering::Acquire);
                 self.clear_pooled_if(|g| g != new_gen);
                 let (replay_repo, replay_ep) = self.resolve_endpoint();
-                match self.send_once(&replay_ep, new_gen, request).await {
+                match self.send_once(&replay_ep, new_gen, exchange).await {
                     Ok(resp) => {
                         if let Some(repo) = replay_repo {
                             self.seed_verified_endpoint(repo, replay_ep);
@@ -2800,9 +3019,6 @@ impl DaemonSessionClient {
         mode: OlemMode,
     ) -> Result<ApplyResponse> {
         req.worktree_root = Some(self.root.clone());
-        if req.op_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
-            req.op_id = Some(next_client_op_id());
-        }
         let client = self.clone();
         execute_apply_two_phase(self.root.clone(), req, mode, move |r| {
             let client = client.clone();
@@ -2824,6 +3040,65 @@ mod tests {
     use crate::mcp::OlemMcpServer;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn exchange_failure_marks_unconfirmed_without_duplicating_inner_error() {
+        let verify = DaemonRequest::Verify(VerifyRequest {
+            op_id: Some("op-x".into()),
+            ..Default::default()
+        });
+        let mut exchange = Exchange::new(&verify);
+        let undispatched = exchange.failure(anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "broken pipe before write",
+        )));
+        assert!(DaemonClient::is_recoverable_transport_error(&undispatched));
+
+        exchange.dispatched = true;
+        let timeout = exchange.timeout(Path::new("/tmp/x.sock"), Duration::from_secs(1));
+        let needle = "daemon request 'olem_verify' timed out after 1s";
+        for text in [timeout.to_string(), format!("{timeout:#}")] {
+            assert_eq!(text.matches(needle).count(), 1, "{text}");
+            assert!(text.contains("check `olem status --op op-x`"), "{text}");
+        }
+        assert!(!DaemonClient::is_recoverable_transport_error(&timeout));
+
+        let exec = DaemonRequest::Exec(ExecRequest::default());
+        let mut exec_exchange = Exchange::new(&exec);
+        exec_exchange.dispatched = true;
+        let exec_err = exec_exchange.failure(anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof after dispatch",
+        )));
+        assert!(!DaemonClient::is_recoverable_transport_error(&exec_err));
+
+        let apply = DaemonRequest::Apply(ApplyRequest::default());
+        let mut apply_exchange = Exchange::new(&apply);
+        apply_exchange.dispatched = true;
+        let apply_err = apply_exchange.failure(anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset after apply",
+        )));
+        assert!(!DaemonClient::is_recoverable_transport_error(&apply_err));
+        assert!(
+            apply_err.to_string().contains("inspect the files"),
+            "{apply_err}"
+        );
+        for checks in [false, true] {
+            let impact = DaemonRequest::Impact(olem_proto::ImpactRequest {
+                run_checks: checks,
+                ..Default::default()
+            });
+            let mut query = Exchange::new(&impact);
+            query.dispatched = true;
+            let lost = query.failure(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+            assert_eq!(DaemonClient::is_recoverable_transport_error(&lost), !checks);
+        }
+        assert_eq!(crate::diagnostic_id(Some("id.1-_.X")), Some("id.1-_.X"));
+        for invalid in ["", "--help", " x ", "a;echo", "a\nb", "a$(x)"] {
+            assert!(crate::diagnostic_id(Some(invalid)).is_none());
+        }
+    }
 
     #[test]
     fn daemon_limit_environment_parsers_cover_defaults_and_bounds() {
@@ -3055,52 +3330,139 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lost_verify_response_on_pooled_stream_does_not_run_the_command_twice() {
+    async fn lost_pooled_response_retries_reads_but_never_redispatches_side_effects() {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let endpoint = olem_proto::discover_repo(&root).default_ipc_endpoint();
         let mut listener = IpcListener::bind(&endpoint).unwrap();
         let client = DaemonSessionClient::new(root, endpoint, None, "test".into(), None);
+        let requests = [
+            DaemonRequest::Verify(VerifyRequest {
+                op_id: Some("lost-ack".into()),
+                ..Default::default()
+            }),
+            DaemonRequest::Exec(ExecRequest::default()),
+            DaemonRequest::ApplyCommit(ApplyRequest::default()),
+            DaemonRequest::Apply(ApplyRequest {
+                op_id: Some("lost-ack".into()),
+                ..Default::default()
+            }),
+            DaemonRequest::Impact(olem_proto::ImpactRequest {
+                run_checks: true,
+                ..Default::default()
+            }),
+            DaemonRequest::KvGet {
+                key: "safe-read".into(),
+            },
+        ];
+        let expected = requests.clone();
         let server = tokio::spawn(async move {
-            let mut socket = listener.accept().await.unwrap();
-            read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES)
-                .await
-                .unwrap()
-                .unwrap();
             let ack = serde_json::to_vec(&DaemonResponse::KvOk).unwrap();
-            write_ipc_frame_async(&mut socket, &ack, MAX_IPC_RESPONSE_BYTES)
-                .await
-                .unwrap();
-            let frame = read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(matches!(
-                serde_json::from_slice(&frame).unwrap(),
-                DaemonRequest::Verify(_)
-            ));
-            socket.write_all(&64u32.to_le_bytes()).await.unwrap();
-            tokio::task::yield_now().await;
-            socket.write_all(b"{\"status\":").await.unwrap();
-            drop(socket);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            let mut socket = listener.accept().await.unwrap();
+            for req in expected {
+                // A manual ping after each loss must arrive before any further work.
+                let first = read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES)
                     .await
-                    .is_err()
-            );
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    serde_json::from_slice(&first).unwrap(),
+                    DaemonRequest::Ping
+                ));
+                write_ipc_frame_async(&mut socket, &ack, MAX_IPC_RESPONSE_BYTES)
+                    .await
+                    .unwrap();
+                let input = read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(input, serde_json::to_vec(&req).unwrap());
+                socket.write_all(&64u32.to_le_bytes()).await.unwrap();
+                tokio::task::yield_now().await;
+                socket.write_all(b"{\"status\":").await.unwrap();
+                drop(socket);
+                socket = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(req, DaemonRequest::KvGet { .. }) {
+                    let replay = read_ipc_frame_async(&mut socket, MAX_IPC_REQUEST_BYTES)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(replay, input);
+                    write_ipc_frame_async(&mut socket, &ack, MAX_IPC_RESPONSE_BYTES)
+                        .await
+                        .unwrap();
+                }
+            }
         });
-        client.send(&DaemonRequest::Ping).await.unwrap();
-        let request = DaemonRequest::Verify(VerifyRequest {
-            op_id: Some("lost-ack".into()),
-            ..Default::default()
-        });
-        let err = client.send(&request).await.unwrap_err();
-        assert!(
-            err.to_string().contains("olem status --op lost-ack"),
-            "{err:#}"
-        );
-        assert!(!DaemonClient::is_recoverable_transport_error(&err));
+        for request in &requests {
+            client.send(&DaemonRequest::Ping).await.unwrap();
+            let result = client.send(request).await;
+            if matches!(request, DaemonRequest::KvGet { .. }) {
+                assert!(matches!(result.unwrap(), DaemonResponse::KvOk));
+            } else {
+                let err = result.unwrap_err();
+                assert!(!DaemonClient::is_recoverable_transport_error(&err));
+                assert!(
+                    err.to_string().contains("outcome unknown after dispatch"),
+                    "{err:#}"
+                );
+                if request_flight_label(request).1.is_some() {
+                    assert!(
+                        err.to_string().contains("olem status --op lost-ack"),
+                        "{err:#}"
+                    );
+                }
+            }
+        }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_task_drop_cancels_uncommitted_work_but_preserves_started_commit() {
+        let armed = Arc::new(AtomicU8::new(crate::engine::APPLY_CANCEL_ARMED));
+        let finished = Arc::new(AtomicBool::new(false));
+        let task_finished = Arc::clone(&finished);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            task_finished.store(true, Ordering::Release);
+            Ok(())
+        });
+        drop(WatchTask {
+            handle: Some(handle),
+            cancel: Some(WatchCancel::Apply(Arc::clone(&armed))),
+        });
+        assert_eq!(armed.load(Ordering::Acquire), crate::engine::APPLY_CANCELLED);
+
+        let committing = Arc::new(AtomicU8::new(crate::engine::APPLY_COMMIT_STARTED));
+        let commit_finished = Arc::new(AtomicBool::new(false));
+        let task_commit_finished = Arc::clone(&commit_finished);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            task_commit_finished.store(true, Ordering::Release);
+            Ok(())
+        });
+        drop(WatchTask {
+            handle: Some(handle),
+            cancel: Some(WatchCancel::Apply(Arc::clone(&committing))),
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!finished.load(Ordering::Acquire));
+        assert!(commit_finished.load(Ordering::Acquire));
+        assert_eq!(
+            committing.load(Ordering::Acquire),
+            crate::engine::APPLY_COMMIT_STARTED
+        );
+
+        let explore_cancel = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(async { Ok(()) });
+        drop(WatchTask {
+            handle: Some(handle),
+            cancel: Some(WatchCancel::Explore(Arc::clone(&explore_cancel))),
+        });
+        assert!(explore_cancel.load(Ordering::Acquire));
     }
 
     #[tokio::test]
@@ -3473,6 +3835,7 @@ mod tests {
                 worktree_root: Some(root.clone()),
                 command: vec!["printf".into(), "literal;$(echo nope)".into()],
                 workdir: Some("src".into()),
+                host_envelope_cap: None,
                 client_env: std::collections::BTreeMap::from([(
                     "CUSTOM_TOOL".into(),
                     "1".into(),

@@ -189,7 +189,7 @@ jobs:
           OLEM_REQUIRE_SYSTEM_SANDBOX: "1"
         run: |
           cargo test --locked -p olem-verify --lib ${{ matrix.test }} -- --exact --nocapture
-          cargo test --locked -p olem-host --test hosts_e2e mcp_exec_full_mode_runs_argv_workdir_and_keeps_snapshot_writes_off_workspace -- --exact --nocapture
+          cargo test --locked -p olem-host --test hosts_e2e mcp_exec_ -- --nocapture
 
   evaluate:
     name: Offline functionality and performance evaluation

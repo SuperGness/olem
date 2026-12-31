@@ -410,6 +410,18 @@ pub fn prepare_queries(
         let mut kept = 0;
         for i in 0..count {
             let q = &mut queries[i];
+            if let Some(obj) = q.as_object()
+                && let (Some(pattern), Some(query)) = (obj.get("pattern"), obj.get("query"))
+                && pattern != query
+            {
+                return Err(fail_fast_err(
+                    "E_UNKNOWN_FIELD",
+                    &format!(
+                        "conflicting fields 'pattern' and 'query' in queries[{i}]. Use one spelling or give both the same value"
+                    ),
+                    EXPLORE_EXAMPLE,
+                ));
+            }
             if source == QuerySource::Mcp
                 && let Some(file) = q
                     .as_object_mut()

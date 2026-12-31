@@ -29,6 +29,9 @@ fn default_socket_name() -> String {
 
 #[cfg(unix)]
 fn private_socket_dir_candidate(base: &Path, uid: u32, socket_name: &str) -> Option<PathBuf> {
+    if !base.is_absolute() {
+        return None;
+    }
     let dir = base.join(format!("olem-ipc-{uid}"));
     let create = std::fs::DirBuilder::new()
         .recursive(true)
@@ -75,7 +78,7 @@ fn short_socket_dir() -> &'static Path {
                 return dir;
             }
         }
-        std::env::temp_dir().join(format!("olem-ipc-{uid}"))
+        PathBuf::from("/tmp").join(format!("olem-ipc-{uid}"))
     });
     &DIR
 }
@@ -542,15 +545,16 @@ impl IpcListener {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ServerOptions;
+            // Keep the standby owned by the listener across cancellation of connect().
+            if self.standby.is_none() {
+                self.standby = Some(
+                    ServerOptions::new()
+                        .reject_remote_clients(true)
+                        .create(&self.pipe_name)?,
+                );
+            }
             self.current.connect().await?;
-            // Swap standby into current before creating the replacement so a transient
-            // CreateNamedPipe error never leaves an already-connected pipe in `self.current`.
-            let next_current = match self.standby.take() {
-                Some(pipe) => pipe,
-                None => ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.pipe_name)?,
-            };
+            let next_current = self.standby.take().expect("standby pipe was just ensured");
             let connected = std::mem::replace(&mut self.current, next_current);
             if let Ok(fresh_standby) = ServerOptions::new()
                 .reject_remote_clients(true)
@@ -653,7 +657,9 @@ pub fn sweep_stale_ipc_endpoints() -> usize {
     }
 }
 
-fn encode_framed_ipc_request(req: &DaemonRequest) -> Result<Vec<u8>> {
+/// Encode the length and JSON in one allocation. Clients track dispatch
+/// immediately after writing these bytes, before flushing the stream.
+pub fn encode_framed_ipc_request(req: &DaemonRequest) -> Result<Vec<u8>> {
     let mut framed = Vec::with_capacity(256);
     framed.extend_from_slice(&[0u8; 4]);
     serde_json::to_writer(&mut framed, req)?;
@@ -988,6 +994,26 @@ fn connect_sync<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelled_accept_keeps_the_standby_pipe_instance() {
+        use std::os::windows::io::AsRawHandle;
+        let dir = crate::TempDirGuard::new("ipc-cancel-accept").unwrap();
+        let endpoint = dir.path().join("daemon.sock");
+        let mut listener = IpcListener::bind(&endpoint).unwrap();
+        let standby = listener.standby.as_ref().unwrap().as_raw_handle();
+        for _ in 0..8 {
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("accepted without a client"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(listener.standby.as_ref().unwrap().as_raw_handle(), standby);
+        }
+        let _client = IpcStream::connect(&endpoint).await.unwrap();
+        listener.accept().await.unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
