@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Olem · 少读一半代码，照样改对</title>
-  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 与 Pi Coding Agent，提供批量检索、调用链分析、带语法检查的多文件编辑和隔离测试。也可通过 Olem Desktop 或 Magpie 插件管理接入、查看用量和检查配置。">
+  <meta name="description" content="Olem 是用 Rust 编写的单文件程序，以 MCP 服务内置接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness、Pi、CodeBuddy、Kimi Code 与 Qoder，并支持自定义 stdio MCP 宿主，提供批量检索、调用链分析、带语法检查的多文件编辑、隔离测试与隔离命令执行。也可通过 Olem Desktop 或 Magpie 插件管理接入、查看用量和检查配置。">
   <meta property="og:title" content="Olem · AI 编程工具的本地代码引擎">
   <meta property="og:description" content="4 个宿主、9 个场景、360 次运行的 A/B 实测：288 个指标格中 172 格显著更好、0 格更差，包括不利结果。">
   <meta name="theme-color" content="#06090e">
@@ -82,7 +82,7 @@
       <div class="wrap hero-inner">
         <p class="tag"><i></i><span data-scramble>LOCAL CODE ENGINE FOR AI AGENTS</span><em id="hero-meta">开源 · Rust</em></p>
         <h1 class="hero-title" aria-label="少读一半代码，照样改对。"><span class="ln" aria-hidden="true"><span class="ch" style="--c:0">少</span><span class="ch" style="--c:1">读</span><span class="ch" style="--c:2">一</span><span class="ch" style="--c:3">半</span><span class="ch" style="--c:4">代</span><span class="ch" style="--c:5">码</span><span class="ch" style="--c:6">，</span></span><span class="ln" aria-hidden="true"><span class="ch" style="--c:7">照</span><span class="ch" style="--c:8">样</span><mark><span class="ch" style="--c:9">改</span><span class="ch" style="--c:10">对</span></mark><span class="ch" style="--c:11">。</span></span></h1>
-        <p class="lede">Olem 是一个 Rust 写的单文件程序，以 MCP 服务接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness 和 Pi Coding Agent。批量检索、调用链分析、带语法检查的多文件编辑、隔离测试，都在本地完成。</p>
+        <p class="lede">Olem 是一个 Rust 写的单文件程序，内置接入 Claude Code、Codex CLI、Antigravity、DeepSeek Harness、Pi、CodeBuddy、Kimi Code 与 Qoder，并支持自定义 stdio MCP 宿主。批量检索、调用链分析、带语法检查的多文件编辑、隔离测试与命令执行，都在本地完成。</p>
         <div class="hero-cta">
           <button class="cmd-btn" type="button" data-magnetic data-copy="npx -y @olemer/cli setup" aria-label="复制安装命令">
             <span class="prompt">$</span><code>npx -y @olemer/cli setup</code>
@@ -128,7 +128,7 @@
         <header class="head">
           <p class="tag" data-reveal="blur"><i></i><span data-scramble>DOWNLOAD</span><em id="desktop-version" role="status">请启用 JavaScript 获取下载链接</em><button type="button" id="desktop-retry" hidden>重试</button></p>
           <h2 id="desktop-title" data-reveal="split">Olem Desktop</h2>
-          <p class="lead" data-reveal="blur">在桌面端管理编程助手的接入、检查配置，查看节省了多少 Token。首次使用时，可以直接在应用内安装 Olem CLI。</p>
+          <p class="lead" data-reveal="blur">在桌面端管理内置与自定义编程助手的接入、检查配置与更新，查看节省了多少 Token。首次使用时，可以直接在应用内安装 Olem CLI。</p>
           <div class="desktop-actions" data-reveal>
             <a class="text-link" href="https://github.com/SuperGness/olem/tree/main/crates/olem-desktop" target="_blank" rel="noopener">使用指南 <span aria-hidden="true">↗</span></a>
             <a class="text-link" href="#install">命令行安装 <span aria-hidden="true">→</span></a>
@@ -299,14 +299,14 @@
       <div class="wrap">
         <header class="head">
           <p class="tag" data-reveal="blur"><i></i><span data-scramble>TOOLS</span></p>
-          <h2 data-reveal="split">五个 MCP 工具</h2>
-          <p class="lead" data-reveal="blur">查、析、改、验四步，外加一个把它们串起来的编排工具。工具集按运行模式裁剪，5 个工具的 Schema 合计不超过 2.7 KB，兼容 Gemini 的 <code>FunctionDeclaration</code>。</p>
+          <h2 data-reveal="split">六个 MCP 工具</h2>
+          <p class="lead" data-reveal="blur">查、析、改、验四步，外加代码编排和隔离命令执行。工具集按运行模式裁剪，6 个工具的 Schema 不超过 3 KB 预算，兼容 Gemini 的 <code>FunctionDeclaration</code>。</p>
         </header>
         <div class="pipeline" id="pipeline">
           <article class="tool" data-reveal data-step="0">
             <div class="tool-head"><span class="tool-verb">查</span><span class="tool-idx">01</span></div>
             <h3>olem_explore</h3>
-            <p>一次调用执行多条文本、正则和 AST 查询，同时返回大纲和代码片段。读过且没变的内容不再重复返回。</p>
+            <p>一次调用执行多条文本、正则、AST、Git 和 SVN 查询，返回大纲与代码片段。高置信度命中按预算自动附带带 <code>rev</code> 的源码切片，读过且没变的内容不重复返回。</p>
             <pre class="mini"><span class="k">olem_explore</span>({ queries: <span class="s">2</span> })
 <span class="m">── 2 queries · 7 hits</span>
 handlers.rs:88  settle_batch(…)
@@ -317,7 +317,7 @@ batch.rs:118    pub fn settle_batch
           <article class="tool" data-reveal data-step="1">
             <div class="tool-head"><span class="tool-verb">析</span><span class="tool-idx">02</span></div>
             <h3>olem_impact</h3>
-            <p>改之前先看清波及面：调用方、动态分发的可能目标、受影响的测试，以及 Git 历史里常一起改的文件。</p>
+            <p>改之前先看清波及面：调用方、动态分发的可能目标、受影响的测试及 Git / SVN 共变文件，并按预算附带关键源码切片。</p>
             <pre class="mini"><span class="k">olem_impact</span>([<span class="s">"settle_batch"</span>])
 <span class="m">── callers · 2 hops</span>
 handlers.rs:88  route  <span class="g">exact</span>
@@ -356,7 +356,7 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
             <p>上面四步不一定要分四次调用。模型可以写一段 TypeScript，在只读的 QuickJS 沙箱里把查询、分析串起来，一次往返拿到结果。</p>
             <ul class="tool-specs">
               <li><b>64 MB</b><span>堆内存上限</span></li>
-              <li><b>500 ms</b><span>软中断</span></li>
+              <li><b>5 s</b><span>协作式中断</span></li>
               <li><b>只读</b><span>SDK 权限</span></li>
             </ul>
           </div>
@@ -370,6 +370,27 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
 <span class="m">── QuickJS worker · 1 round trip</span>
 <span class="g">[{ fn: "settle_batch", callers: 3 },</span>
 <span class="g"> { fn: "parse_row", callers: 2 }, …]</span></pre>
+        </article>
+
+        <article class="tool tool-wide" id="tool-exec" data-reveal>
+          <div class="tool-wide-copy">
+            <div class="tool-head"><span class="tool-verb">执行</span><span class="tool-idx">06</span></div>
+            <h3>olem_exec</h3>
+            <p>按参数数组直接启动命令，在写时复制快照与系统写围栏中完成检查，结果不写回原工作区；拒绝 <code>sh</code>/<code>bash</code> 等 Shell 解释器，输出经防火墙脱敏折叠，超长日志可按 <code>spill_id</code> 分页补读。</p>
+            <ul class="tool-specs">
+              <li><b>参数数组</b><span>拒绝 Shell 解释器</span></li>
+              <li><b>隔离快照</b><span>默认禁网 · 不回写</span></li>
+              <li><b>结构化返回</b><span>脱敏折叠 · spill_id</span></li>
+            </ul>
+          </div>
+          <pre class="mini mini-lg"><span class="k">olem_exec</span>({
+  command: [<span class="s">"cargo"</span>, <span class="s">"clippy"</span>, <span class="s">"--all-targets"</span>],
+  workdir: <span class="s">"crates/olem-host"</span>
+})
+
+<span class="m">── isolated snapshot · write-fenced · no write-back</span>
+<span class="g">exec PASSED: `cargo clippy --all-targets` exit=0 (2.1s)</span>
+<span class="m">spill_id=spill-…  (超长或裁剪日志可用 explore 分页补读)</span></pre>
         </article>
 
         <div class="details-grid">
@@ -393,7 +414,7 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
                 <div class="b"><span>DSH</span><i style="--w:17%"></i><em>7.7 KB</em></div>
                 <div class="b"><span>Antigravity</span><i style="--w:21%"></i><em>9.5 KB</em></div>
                 <div class="b"><span>Codex CLI</span><i style="--w:65%"></i><em>30 KB</em></div>
-                <div class="b"><span>Claude Code</span><i style="--w:100%"></i><em>46 KB</em></div>
+                <div class="b"><span>Claude / Pi</span><i style="--w:100%"></i><em>46 KB</em></div>
               </div>
             </div>
             <h3>按宿主控制返回大小</h3>
@@ -468,7 +489,7 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
         <header class="head">
           <p class="tag" data-reveal="blur"><i></i><span data-scramble>HOSTS</span></p>
           <h2 data-reveal="split">支持的宿主</h2>
-          <p class="lead" data-reveal="blur">安装和卸载都可以重复执行，只会改动 Olem 自己写入的条目，你原有的配置保持不变。</p>
+          <p class="lead" data-reveal="blur">内置 8 款宿主并支持自定义 stdio MCP 宿主。安装和卸载都可以重复执行，只会改动 Olem 自己写入的条目，你原有的配置保持不变。</p>
         </header>
         <div class="host-grid" id="host-grid">
           <article class="host" data-reveal data-host="claude">
@@ -487,7 +508,7 @@ api/mod.rs:19   dyn    <span class="s">inferred</span>
           <article class="host" data-reveal data-host="codex">
             <h3>Codex CLI</h3>
             <p class="host-files"><code>.codex/config.toml</code> · <code>hooks.json</code></p>
-            <p><code>SessionStart</code> 提供项目地图和工作流指引。默认的 <code>prefer</code> 提示 Codex 优先用 Olem 查找、读取、编辑和验证代码。</p>
+            <p><code>SessionStart</code> 和 <code>PreCompact</code> 分别注入项目地图并在压缩前重置已读记录。默认的 <code>prefer</code> 提示 Codex 优先用 Olem 查找、读取、编辑和验证代码。</p>
             <pre class="host-file">[mcp_servers.olem]
 command = "olem"
 args = ["mcp",
@@ -499,7 +520,7 @@ args = ["mcp",
           <article class="host" data-reveal data-host="agy">
             <h3>Antigravity</h3>
             <p class="host-files"><code>mcp_config.json</code> · Hook · 规则文件</p>
-            <p>插件将检索、编辑和验证工具设为直接可用。Full 模式再加上影响分析。脚本查询通过 <code>call_mcp_tool</code> 按需调用。</p>
+            <p>插件将检索、编辑和验证工具设为直接可用。Full 模式再加上影响分析和隔离命令执行，脚本查询通过 <code>call_mcp_tool</code> 按需调用。</p>
             <pre class="host-file">"olem_code_mode": {
   <b>"eager": false</b>
 }</pre>
@@ -524,22 +545,54 @@ args = ["mcp",
     <b>exposure: direct</b></pre>
             <p class="host-stat"><span>已支持安装与卸载 · 暂未纳入 A/B 实测</span></p>
           </article>
+          <article class="host" data-reveal data-host="codebuddy">
+            <h3>CodeBuddy</h3>
+            <p class="host-files"><code>~/.codebuddy/mcp.json</code> · <code>settings.json</code> · Skill</p>
+            <p>写入通用 MCP、<code>SessionStart</code> 钩子与工作流规则，供读取同一份配置的客户端共用。</p>
+            <pre class="host-file">$ olem setup \
+  <b>--host codebuddy</b></pre>
+            <p class="host-stat"><span>已支持全局安装、桌面端管理与卸载</span></p>
+          </article>
+          <article class="host" data-reveal data-host="kimi">
+            <h3>Kimi Code</h3>
+            <p class="host-files"><code>~/.kimi-code/mcp.json</code> · <code>config.toml</code> · Skill</p>
+            <p>支持通过 <code>KIMI_CODE_HOME</code> 指定共用目录，并可按需切换工具模式、规则、钩子与技能。</p>
+            <pre class="host-file">$ olem setup \
+  <b>--host kimi</b></pre>
+            <p class="host-stat"><span>已支持全局安装、桌面端管理与卸载</span></p>
+          </article>
+          <article class="host" data-reveal data-host="qoder">
+            <h3>Qoder</h3>
+            <p class="host-files"><code>~/.qoder/settings.json</code> · Hook · Skill</p>
+            <p>在同一配置文件中写入受管 MCP 与 <code>SessionStart</code> 钩子，不改动 JetBrains 专属配置。</p>
+            <pre class="host-file">$ olem setup \
+  <b>--host qoder</b></pre>
+            <p class="host-stat"><span>已支持全局安装、桌面端管理与卸载</span></p>
+          </article>
+        </div>
+
+        <div class="host-custom panel" data-reveal>
+          <div>
+            <b>其他 stdio MCP 宿主</b>
+            <p>支持 JSON、JSONC 和 TOML 的任意宿主可通过 <code>olem setup --custom &lt;id&gt;</code>（或 Olem Desktop「添加自定义宿主」）托管全局配置，也可运行 <code>olem setup --print mcp|rules|skill</code> 生成配置片段手动粘贴。</p>
+          </div>
+          <code>olem setup --print mcp --format jsonc</code>
         </div>
 
         <div class="block" id="arch">
           <div class="block-head" data-reveal>
             <h3>代码结构</h3>
-            <p>九个 crate，静态链接 SQLite（WAL + FTS5）、QuickJS 和 10 种 Tree-sitter 语法，最终编译成一个 <code>olem</code> 可执行文件。</p>
+            <p>九个核心 crate，静态链接 SQLite（WAL + FTS5）、QuickJS 和 11 种语言 Tree-sitter 语法，最终编译成一个 <code>olem</code> 可执行文件（工作区另含独立的 <code>olem-desktop</code> 桌面客户端）。</p>
           </div>
           <div class="crate-grid">
-            <div class="crate" data-reveal><code>olem-proto</code><span>MCP / IPC 数据模型、编码识别、Git 工作树发现</span></div>
+            <div class="crate" data-reveal><code>olem-proto</code><span>MCP / IPC 数据模型、编码识别、Git 工作树与 SVN 工作副本发现</span></div>
             <div class="crate" data-reveal><code>olem-store</code><span>SQLite WAL 单写队列、双分词 FTS5、AST 缓存</span></div>
-            <div class="crate" data-reveal><code>olem-graph</code><span>Tree-sitter 与 ast-grep、调用图、逆向切片、Git 共变</span></div>
+            <div class="crate" data-reveal><code>olem-graph</code><span>Tree-sitter 与 ast-grep、调用图、逆向切片、Git / SVN 共变</span></div>
             <div class="crate" data-reveal><code>olem-firewall</code><span>敏感路径拦截、凭据脱敏、日志折叠、溢出摘要</span></div>
             <div class="crate" data-reveal><code>olem-edit</code><span>符号与块替换、语法检查、fsync 事务日志与恢复</span></div>
-            <div class="crate" data-reveal><code>olem-verify</code><span>写时复制快照、Seatbelt / Landlock 写保护、变异测试</span></div>
+            <div class="crate" data-reveal><code>olem-verify</code><span>写时复制快照、Seatbelt / Landlock 写保护、隔离命令执行、变异测试</span></div>
             <div class="crate" data-reveal><code>olem-sandbox</code><span>TS 类型擦除转译、独立 QuickJS Worker、内存配额与超时</span></div>
-            <div class="crate" data-reveal><code>olem-host</code><span>多工作树守护进程、MCP 服务、五个宿主的安装器</span></div>
+            <div class="crate" data-reveal><code>olem-host</code><span>多工作树守护进程、MCP 服务、8 款内置与自定义宿主安装器</span></div>
             <div class="crate" data-reveal><code>olem-cli</code><span>守护进程、MCP、Hook 与命令行入口，<code>olem gain</code> 统计面板</span></div>
           </div>
         </div>
@@ -638,7 +691,7 @@ args = ["mcp",
           </div>
           <div class="modes" id="install-modes" role="radiogroup" aria-labelledby="modes-label">
             <button type="button" role="radio" class="mode" data-mode="lite"><b>Lite</b><span>3 个工具 · 检索、编辑和验证</span><em>按核心目录配置运行变异测试</em></button>
-            <button type="button" role="radio" class="mode" data-mode="full"><b>Full <i>默认</i></b><span>5 个工具 · 另含影响分析和代码编排</span><em>还会按函数调用范围自动运行变异测试</em></button>
+            <button type="button" role="radio" class="mode" data-mode="full"><b>Full <i>默认</i></b><span>6 个工具 · 含影响分析、编排与执行</span><em>还会按函数调用范围自动运行变异测试</em></button>
           </div>
         </div>
 

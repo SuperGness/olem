@@ -1,6 +1,6 @@
 # Olem for Magpie
 
-Olem 帮助编程助手在本地检索代码、查找调用方、修改文件并运行相关测试。通过 Magpie 侧栏，你可以查看所有已知项目的节省量和运行状态，按项目筛选，或管理 Claude Code、Codex、Antigravity、DeepSeek Harness 和 Pi 的直连配置。模型请求仍按 Magpie 原有设置路由。
+Olem 帮助编程助手在本地检索代码、查找调用方、修改文件，并在隔离快照中运行测试或命令。通过 Magpie 侧栏，你可以查看所有已知项目的节省量和运行状态，按项目筛选，或管理 Claude Code、Codex、Antigravity、DeepSeek Harness 和 Pi 的直连配置。模型请求仍按 Magpie 原有设置路由。
 
 - [Olem 官网 · olemer.com](https://olemer.com/) 提供安装指南、工具演示和交互式 A/B 实测结果，可以按宿主与任务场景查看数据。
 - [GitHub 源码仓库 · SuperGness/olem](https://github.com/SuperGness/olem) 包含 Rust 引擎、Magpie 插件源码和测试。这里可以[查看版本更新](https://github.com/SuperGness/olem/releases)或[反馈问题](https://github.com/SuperGness/olem/issues)。

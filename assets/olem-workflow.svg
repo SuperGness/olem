@@ -56,7 +56,7 @@
   <text x="60" y="182" fill="#B3B7B0" font-size="12">• 注入 1~2 KB <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">L0</tspan> 项目地图（目录与核心入口符号）</text>
   <text x="60" y="203" fill="#B3B7B0" font-size="12">• 按 Git <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">common-dir</tspan> 选主连接单写 WAL 守护进程</text>
   <text x="60" y="224" fill="#B3B7B0" font-size="12">• 多工作树共享同一份 FTS5 倒排索引与 AST 缓存</text>
-  <text x="60" y="245" fill="#B3B7B0" font-size="12">• 按运行模式暴露精简工具集（Schema ≤ 2.5 KB）</text>
+  <text x="60" y="245" fill="#B3B7B0" font-size="12">• 按运行模式暴露精简工具集（Schema ≤ 3 KB）</text>
 
   <rect x="60" y="258" width="302" height="19" rx="4" fill="#0B0E12"/>
   <text x="68" y="271.5" fill="#3CCF7F" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">L0 构建 ~12 ms · 免除盲目枚举目录树</text>
@@ -72,8 +72,8 @@
   <text x="762" y="132" fill="#787F78" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">explore · impact · code_mode</text>
 
   <text x="446" y="158" fill="#F1F2ED" font-size="15" font-weight="700">并发检索、波及分析与沙箱编排</text>
-  <text x="446" y="182" fill="#B3B7B0" font-size="12">• 单次并发 ≤20 条词法/正则/AST 查询与 ≤40 份大纲</text>
-  <text x="446" y="203" fill="#B3B7B0" font-size="12">• 二跳精确/推断调用边、受影响测试、逆向切片、共变</text>
+  <text x="446" y="182" fill="#B3B7B0" font-size="12">• 单次并发 ≤20 条词法/正则/AST/Git/SVN 与 ≤40 份大纲</text>
+  <text x="446" y="203" fill="#B3B7B0" font-size="12">• 二跳调用边/共变，高置信命中按预算自动附带源码切片</text>
   <text x="446" y="224" fill="#B3B7B0" font-size="12">• QuickJS 只读沙箱支持单次往返执行多步 TS 编排</text>
   <text x="446" y="245" fill="#B3B7B0" font-size="12">• 交付确认后登记会话已读账本，未变行仅回缓存提示</text>
 
@@ -92,7 +92,7 @@
 
   <text x="846" y="158" fill="#F1F2ED" font-size="15" font-weight="700">上下文防火墙净化与预算收敛</text>
   <text x="846" y="182" fill="#B3B7B0" font-size="12">• 阻断 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">.env*</tspan> 与私钥读取，实时脱敏 API Key / Token</text>
-  <text x="846" y="203" fill="#B3B7B0" font-size="12">• 按宿主窗口裁剪（DSH 7.7 KB ~ Claude 46 KB）</text>
+  <text x="846" y="203" fill="#B3B7B0" font-size="12">• 按宿主窗口裁剪（DSH 7.7 KB ~ Claude/Pi 46 KB）</text>
   <text x="846" y="224" fill="#B3B7B0" font-size="12">• 超预算切片生成可复用 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">read_files</tspan> 续读请求</text>
   <text x="846" y="245" fill="#B3B7B0" font-size="12">• &gt;8 KB 长输出转存 FTS5，返回摘要与 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">spill_id</tspan></text>
 
@@ -149,13 +149,13 @@
   <rect x="804" y="368" width="352" height="190" rx="12" fill="#0C1612" stroke="#1E563B" stroke-width="1.5"/>
   <rect x="820" y="384" width="66" height="20" rx="5" fill="#0D291B" stroke="#3CCF7F" stroke-width="1"/>
   <text x="853" y="398" fill="#3CCF7F" font-size="10.5" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">STEP 06</text>
-  <text x="1140" y="398" fill="#3CCF7F" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_verify</text>
+  <text x="1140" y="398" fill="#3CCF7F" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_verify · olem_exec</text>
 
-  <text x="820" y="424" fill="#F1F2ED" font-size="15" font-weight="700">写时复制快照与系统写围栏验证</text>
-  <text x="820" y="448" fill="#B3B7B0" font-size="12">• 构建 APFS <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">clonefile</tspan> / Linux <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">reflink</tspan> 隔离副本</text>
-  <text x="820" y="469" fill="#B3B7B0" font-size="12">• 启用 Seatbelt / Landlock 写围栏与默认禁网策略</text>
-  <text x="820" y="490" fill="#B3B7B0" font-size="12">• 折叠构建与通过噪音（−96.9%），附加 DAP 栈帧</text>
-  <text x="820" y="511" fill="#B3B7B0" font-size="12">• <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">Full</tspan> 自动对核心目录或影响范围广的源码改动做变异测试</text>
+  <text x="820" y="424" fill="#F1F2ED" font-size="15" font-weight="700">快照隔离验证与命令执行</text>
+  <text x="820" y="448" fill="#B3B7B0" font-size="12">• APFS <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">clonefile</tspan> / Linux <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">reflink</tspan> 写时复制副本</text>
+  <text x="820" y="469" fill="#B3B7B0" font-size="12">• Seatbelt / Landlock 写围栏、默认禁网、不回写</text>
+  <text x="820" y="490" fill="#B3B7B0" font-size="12">• <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">olem_verify</tspan> 跑测试/变异/DAP，折叠日志 −96.9%</text>
+  <text x="820" y="511" fill="#B3B7B0" font-size="12">• <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">Full</tspan> 的 <tspan fill="#E2E8F0" font-family="'SF Mono', 'JetBrains Mono', monospace">olem_exec</tspan> 按参数数组执行检查，拒绝 Shell</text>
 
   <rect x="820" y="525" width="320" height="19" rx="4" fill="#08100C"/>
   <text x="828" y="538.5" fill="#3CCF7F" font-size="10.5" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">原工作区零构建污染 · 并发改动自动标记 tainted</text>

@@ -230,7 +230,7 @@ test('sandboxed management, explicit preview, retry, project selection and compa
   await click('[data-host=codex]');
   assert.deepEqual(await frame.locator('label:has([name=mode]) span').allTextContents(), ['Lite', 'Full']);
   assert.equal(await frame.locator('[name=mode]:checked').inputValue(), 'full');
-  assert.match(await frame.locator('#mode-help').innerText(), /五个工具.*变异测试/);
+  assert.match(await frame.locator('#mode-help').innerText(), /六个工具.*变异测试/);
   await click('label:has([value=lite])');
   assert.match(await frame.locator('#mode-help').innerText(), /三个工具/);
   await frame.locator('[name=rule]').selectOption('strict');

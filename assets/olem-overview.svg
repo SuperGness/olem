@@ -42,14 +42,14 @@
     </g>
 
     <text x="60" y="20" fill="#F3F4F6" font-size="23" font-weight="800" letter-spacing="1.2">OLEM</text>
-    <rect x="142" y="3" width="224" height="21" rx="5" fill="#0E1E16" stroke="#235E40" stroke-width="1"/>
-    <text x="254" y="17.5" fill="#3CCF7F" font-size="11" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Rust 单二进制 · MCP ≤ 2.5 KB</text>
+    <rect x="142" y="3" width="256" height="21" rx="5" fill="#0E1E16" stroke="#235E40" stroke-width="1"/>
+    <text x="270" y="17.5" fill="#3CCF7F" font-size="11" font-weight="600" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">Rust 单二进制 · 6 工具 ≤ 3 KB</text>
 
     <text x="60" y="42" fill="#9CA3AF" font-size="13" font-weight="500">本地代码索引、语法门禁与快照隔离验证引擎</text>
   </g>
 
   <g text-anchor="end">
-    <text x="1160" y="40" fill="#D1D5DB" font-size="12" font-weight="600">Claude Code  ·  Codex CLI  ·  Antigravity  ·  DeepSeek Harness</text>
+    <text x="1160" y="40" fill="#D1D5DB" font-size="11.5" font-weight="600">Claude · Codex · Antigravity · DSH · Pi · CodeBuddy · Kimi · Qoder + Custom</text>
     <text x="1160" y="61" fill="#6B7280" font-size="11" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">SQLite WAL + FTS5  |  Tree-sitter + ast-grep  |  CoW Snapshot</text>
   </g>
 
@@ -86,7 +86,7 @@
   <text x="344" y="182" fill="#F3F4F6" font-size="15.5" font-weight="700">改前影响面摸排</text>
   <text x="344" y="208" fill="#B0B7C3" font-size="12.5">• 追踪二跳调用链与接口实现</text>
   <text x="344" y="231" fill="#B0B7C3" font-size="12.5">• 自动圈定关联受影响测试集</text>
-  <text x="344" y="254" fill="#B0B7C3" font-size="12.5">• 挖掘 Git 历史共变抓隐式耦合</text>
+  <text x="344" y="254" fill="#B0B7C3" font-size="12.5">• 挖掘 Git / SVN 共变抓隐式耦合</text>
 
   <rect x="344" y="274" width="224" height="26" rx="6" fill="#0D1A2B" stroke="#1E436E" stroke-width="1"/>
   <text x="456" y="291" fill="#58A6FF" font-size="11.5" font-weight="700" text-anchor="middle">落笔前暴露跨文件依赖</text>
@@ -115,12 +115,12 @@
   <rect x="904" y="124" width="256" height="192" rx="12" fill="#10151C" stroke="#23303E" stroke-width="1.3"/>
   <rect x="920" y="140" width="34" height="20" rx="5" fill="#0D2419" stroke="#236442" stroke-width="1"/>
   <text x="937" y="154" fill="#3CCF7F" font-size="11" font-weight="700" text-anchor="middle" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">04</text>
-  <text x="1144" y="154" fill="#6B7280" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_verify</text>
+  <text x="1144" y="154" fill="#6B7280" font-size="11" text-anchor="end" font-family="'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace">olem_verify · exec</text>
 
-  <text x="920" y="182" fill="#F3F4F6" font-size="15.5" font-weight="700">CoW 快照隔离跑测试</text>
+  <text x="920" y="182" fill="#F3F4F6" font-size="15.5" font-weight="700">CoW 快照隔离验证与执行</text>
   <text x="920" y="208" fill="#B0B7C3" font-size="12.5">• 写时复制副本 + 系统写围栏</text>
-  <text x="920" y="231" fill="#B0B7C3" font-size="12.5">• 默认断网运行受影响测试集</text>
-  <text x="920" y="254" fill="#B0B7C3" font-size="12.5">• 折叠编译噪音仅回失败断言</text>
+  <text x="920" y="231" fill="#B0B7C3" font-size="12.5">• 默认断网跑测试或直传命令数组</text>
+  <text x="920" y="254" fill="#B0B7C3" font-size="12.5">• 折叠编译噪音 · 超长日志可补读</text>
 
   <rect x="920" y="274" width="224" height="26" rx="6" fill="#0B1913" stroke="#1C4B33" stroke-width="1"/>
   <text x="1032" y="291" fill="#3CCF7F" font-size="11.5" font-weight="700" text-anchor="middle">源目录 0 污染 · 日志 -96.9%</text>

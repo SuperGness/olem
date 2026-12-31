@@ -10,7 +10,7 @@
 
 [![Version](https://img.shields.io/github/v/release/SuperGness/olem?filter=v*&label=Version&color=3CCF7F)](https://github.com/SuperGness/olem/releases/latest)
 [![Rust 2024](https://img.shields.io/badge/Rust-2024_Edition_(1.96%2B)-F74C00?logo=rust)](Cargo.toml)
-[![Hosts](https://img.shields.io/badge/Hosts-Claude_Code_%7C_Codex_CLI_%7C_Antigravity_%7C_DSH_%7C_Pi-3B82F6)](crates/olem-host/src/installer.rs)
+[![Hosts](https://img.shields.io/badge/Hosts-8_Built--in_%2B_Custom_MCP-3B82F6)](crates/olem-host/src/installer.rs)
 [![Benchmark](https://img.shields.io/badge/A%2FB-360_runs_%C2%B7_172%2F288_better_%C2%B7_0_worse-10B981)](#ab-实测结果)
 [![License](https://img.shields.io/badge/License-AGPL--3.0--only-64748B)](LICENSE)
 
@@ -49,18 +49,18 @@ verify FAILED: `cargo test --lib` exit=101 (0.5s)
 
 ## 设计定位
 
-Olem 使用 Rust 2024 开发，通过一个原生可执行文件提供 5 个 MCP 工具。内置支持 Claude Code、Codex CLI、Google Antigravity、DeepSeek Harness (`dsh`)、Pi Coding Agent、CodeBuddy、Kimi Code 和 Qoder。其他支持 stdio MCP 的宿主也可[手动接入](#其他宿主)。各个宿主共用本地索引，项目代码和验证日志都在本机处理。
+Olem 使用 Rust 2024 开发，通过一个原生可执行文件提供 6 个 MCP 工具。内置支持 Claude Code、Codex CLI、Google Antigravity、DeepSeek Harness (`dsh`)、Pi Coding Agent、CodeBuddy、Kimi Code 和 Qoder。其他支持 stdio MCP 的宿主也可[手动接入](#其他宿主)。各个宿主共用本地索引，项目代码和验证日志都在本机处理。
 
 | 核心环节 | 工程机制 | 确定性收益 |
 | :--- | :--- | :--- |
 | **批量代码检索** | 单次调用并发执行词法、正则、`ast-grep` 查询与符号大纲提取；基于 IPC 交付确认维护会话级读去重账本 | 收敛多轮碎片化探索，同版本重复读取字节缩减 **98.9%** |
 | **变更波及分析** | 融合多语言二跳调用图（区分精确边与推断边）、接口动态分发、函数内逆向切片与 Git、SVN 历史共变分析 | 修改前显式暴露调用方、受影响测试及隐式耦合文件（如 Rust DTO ↔ SQL 迁移） |
 | **原子事务编辑** | 基于行范围与内容版本锁 `rev` 在内存合并多文件补丁，经 Tree-sitter 语法门禁校验后写 WAL 日志并原子 `rename` | 语法损坏或版本过期约 **10 ms** 拒写，磁盘零字节改动；崩溃重启支持精准回滚 |
-| **快照隔离验证** | 在 APFS `clonefile` / Linux `reflink` 写时复制副本中运行受影响测试，挂载 Seatbelt / Landlock 写围栏并默认禁网 | 源工作区零构建污染；编译与通过用例日志折叠 **96.9%**，失败时提取断言与 DAP 栈帧 |
+| **快照隔离验证与执行** | 在 APFS `clonefile` / Linux `reflink` 写时复制副本中运行受影响测试（`olem_verify`）或直传参数数组命令（`olem_exec`），挂载 Seatbelt / Landlock 写围栏并默认禁网 | 源工作区零构建污染且不回写；编译与通过用例日志折叠 **96.9%**，失败时提取断言、DAP 栈帧或 `spill_id` |
 
 ### 核心设计原则
 
-- **严控上下文与协议开销**：5 个工具的 Schema 严格控制在 `2.7 KB` 预算内（兼容 Gemini `FunctionDeclaration`）；检索合并往返、噪音自动折叠、响应按宿主窗口上限无损收敛。
+- **严控上下文与协议开销**：6 个工具的 Schema 严格控制在 `3 KB`（`3,000 B`）预算内；检索合并往返、噪音自动折叠、响应按宿主窗口上限无损收敛。
 - **前置暴露跨文件依赖**：结合静态语法语义分析与 Git、SVN 提交共变统计，在落笔修改前给出确定性影响半径与关联测试集。
 - **工作区强一致性与隔离保护**：乐观锁 `rev` 阻止并发覆盖，AST 门禁阻断非法语法落盘，系统级写围栏与快照机制将测试副作用完全隔离在源仓库之外。
 - **无侵入事务化接入**：宿主配置写入前自动备份并在异常时逆序回滚，仅维护受管条目，卸载后无损还原用户原有环境。
@@ -74,11 +74,11 @@ Olem 使用 Rust 2024 开发，通过一个原生可执行文件提供 5 个 MCP
 一次完整的编码任务在宿主会话、MCP 协议层、仓库级守护进程与写时复制快照之间按六个确定性阶段闭环流转：
 
 1. **会话引导与共享索引就绪**：会话启动时通过 Hook 或 MCP `initialize` 注入 `1~2 KB` 的 `L0` 项目拓扑地图（核心目录与入口符号），免除模型盲目枚举目录；进程按 Git `common-dir` 文件锁选主连接守护进程，同一仓库的多个 Git 工作树共享单份 SQLite WAL 索引与 AST 缓存。
-2. 使用 `olem_explore` 和 `olem_impact` **检索代码并分析影响范围**，可以在一次请求中查询多处代码、符号和调用关系。客户端确认收到代码后，重复读取未变更的行可能返回 `[Cache Hit]`。在 `olem_code_mode` 的只读 QuickJS 沙箱中，`olem.read` 和 `olem.explore` 返回源码供脚本处理，重复读取也能拿到正文。
+2. 使用 `olem_explore` 和 `olem_impact` **检索代码并分析影响范围**，可以在一次请求中查询多处代码、符号和调用关系。高置信度检索命中（`≥70%`）和影响分析会按响应预算自动附带带 `rev` 的源码切片，超预算的整文件自动降级为符号大纲与续读请求。客户端确认收到代码后，重复读取未变更的行可能返回 `[Cache Hit]`。在 `olem_code_mode` 的只读 QuickJS 沙箱中，`olem.read` 和 `olem.explore` 返回源码供脚本处理，重复读取也能拿到正文。
 3. **控制输出长度并保护敏感信息**。`olem-firewall` 在日志写入检索库之前完成脱敏。长日志先返回摘要，失败详情被裁剪时会附上 `spill_id`。代码切片过长时会给出下一次读取所需的请求。
 4. `olem_apply` 会在写入前**检查版本和语法**。按行号替换代码时，每一项都要带上读取时返回的 `rev`。同一批次修改同一个文件的多处代码时，每项使用相同的原始 `rev`。Olem 在内存中合并修改，再用 Tree-sitter 检查语法。默认情况下，版本冲突或新增语法错误会中止整批修改。
 5. **可恢复事务日志与原子替换**：门禁通过后按 `prepare → fsync → check → rename` 四步提交落盘，无损保留原有字符编码、换行符与可执行权限位；即使中途断电或进程异常终止，重启后亦仅按内容哈希回滚未完成事务，绝不覆盖用户的并发修改。
-6. **写时复制快照与写围栏验证**：`olem_verify`（或 `olem_apply` 内联的 `verify` 阶段）基于文件系统写时复制原语构建隔离快照，在系统级写围栏与默认禁网约束下运行受影响测试，将冗长日志蒸馏为失败断言、栈帧快照与关联代码切片回传模型，直至验证通过。
+6. **写时复制快照与写围栏验证/执行**：`olem_verify`（或 `olem_apply` 内联的 `verify` 阶段）基于文件系统写时复制原语构建隔离快照，在系统级写围栏与默认禁网约束下运行受影响测试，将冗长日志蒸馏为失败断言、栈帧快照与关联代码切片回传模型，直至验证通过。`full` 模式下的 `olem_exec` 也复用同一套隔离快照、写围栏与默认禁网，按参数数组执行检查命令且不回写源工作区，超长或裁剪日志通过 `spill_id` 补读。
 
 ---
 
@@ -129,17 +129,18 @@ Olem 使用 Rust 2024 开发，通过一个原生可执行文件提供 5 个 MCP
 
 | 工具名称 | 启用模式 | 核心职责 | 工程实现要点 |
 | :--- | :---: | :--- | :--- |
-| `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 和 SVN 只读查询）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；已交付且未变更行自动去重 |
-| `olem_impact` | `full` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 和 SVN 历史共变文件及提交示例、函数内逆向切片 |
+| `olem_explore` | 全部模式 | 批量检索与源码切片 | 单次支持最多 20 条查询（词法 / 正则 / `ast-grep` / Git 和 SVN 只读查询）与 40 份文件大纲；支持 `path#Symbol` 与 `path:start-end` 精确切片；高置信度命中按预算自动附带带 `rev` 源码切片，超预算整文件降级为大纲与续读请求；已交付且未变更行自动去重 |
+| `olem_impact` | `full` | 变更波及面分析 | 输出二跳调用图（标注 `exact` 与 `inferred`）、Trait / Interface 实现候选、受影响测试集、Git 和 SVN 历史共变文件及提交示例、函数内逆向切片，并按响应预算自动附带关键源码切片与 `rev` |
 | `olem_apply` | 全部模式 | 语法门禁与事务编辑 | 内存合并 → Tree-sitter 语法门禁 → `Prepared` 日志 + `fsync` + 原子 `rename`；强制校验行范围与版本锁 `rev`；支持内联触发 `verify` |
 | `olem_verify` | 全部模式 | 快照隔离测试验证 | 基于 APFS `clonefile` / Linux `reflink` 快照与 Seatbelt / Landlock 写围栏运行测试；失败时附加 `≤ 1.5 KB` DAP 栈帧快照；`full` 根据源码改动和函数的调用范围决定是否追加变异测试 |
-| `olem_code_mode` | `full` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`500 ms` 协作式中断） |
+| `olem_code_mode` | `full` | TypeScript 只读编排 | 基于 Tree-sitter 擦除类型后在独立 QuickJS Worker 进程中调用只读 `olem.*` SDK，单次往返完成多步复杂查询（`64 MB` JS 堆上限、`5 s` 协作式中断 / `5.5 s` 进程硬回收） |
+| `olem_exec` | `full` | 隔离快照命令执行 | 按 `command` 参数数组与可选相对路径 `workdir` 直接启动可执行文件（拒绝 `sh`/`bash` 等 Shell 解释器）；复用 CoW 快照、写围栏与默认禁网且不回写原工作区；非零退出返回结构化文本，输出经防火墙脱敏折叠并支持 `spill_id` 补读 |
 
 ### 按查询类型传参
 
-八种 `kind` 的完整参数表只放在 `tools/list` 返回的 `olem_explore` 工具说明中。字段名后的 `?` 表示可选，`[]` 表示数组。MCP 初始化和会话启动钩子各保留一条简短的路径提示。
+八种 `kind` 枚举和全部 15 个查询字段的类型在 `tools/list` 返回的 `olem_explore` JSON Schema 的 `queries.items` 中声明；因各 `kind` 的必填与适用字段不同（且支持省略 `kind` 推断），`items` 不设统一的 `required`，具体规则如下。MCP 初始化和会话启动钩子各保留一条简短的路径提示。
 
-`lexical`、`regex`、`ast` 和 `files` 共享三个可选字段 `path`、`glob` 和 `max_results`。每条查询最多指定一个 `path`。搜索多个目录时，在同一次请求里写多条查询。`outline` 用 `paths` 数组，Git 和 SVN 的相对路径写进 `args`。
+`lexical` 和 `regex` 必须提供非空 `pattern`，可选 `path`、`glob`、`max_results`、`case_sensitive`、`word` 与 `output_mode`（`"content"`、`"files_with_matches"`、`"count"`）。`ast` 必须提供非空 `pattern`，可选 `lang`、`path`、`glob`、`max_results`。`files` 的 `pattern` 可选，另支持 `path`、`glob`、`max_results`。每条查询最多指定一个 `path`；搜索多个目录时，在同一次请求里写多条查询。`outline` 用非空 `paths` 数组；`git` 和 `svn` 用非空字符串 `args`（以只读子命令开头，相对路径写在 `--` 后，不接受 `path` 字段）；`spill` 用非空 `spill_id`（可选 `query`、`offset`、`limit`）。MCP 下省略 `kind` 时，仅当提供字符串 `pattern`（或 `query`）且不含 `args`、`spill_id`、`paths`、`lang` 时默认按 `lexical` 处理，其余情况须显式指定 `kind`。
 
 ```json
 {"queries":[
@@ -425,6 +426,20 @@ runtime_calls = ["coverage/calls.json", "coverage/node.cpuprofile"]
 
 **默认在隔离快照中运行，缺少前置条件时不会自动切换到本地执行。** 仅在信任项目和命令时使用 CLI 的 `olem verify --local --rules --changed apps/api/src/orders.py`。命令直接在工作区运行，**即使验证失败，写入也会保留**。此模式跳过自动变异测试和失败后的调试重放，结果中的 `workspace_cloned` 和 `snapshot_isolated` 为 `false`。网络策略和超时限制仍然适用。项目配置、MCP 和编辑后的自动验证无法启用本地模式。
 
+### 隔离命令执行（olem_exec）
+
+`olem_exec` 仅在 `full` 模式提供，用于在隔离快照中直接执行单条检查或构建命令：
+
+```json
+{"command":["cargo","clippy","--all-targets"],"workdir":"crates/olem-host"}
+```
+
+- `command` 为必填的非空字符串数组（`argv`），直接启动目标可执行文件，拒绝 `sh`、`bash`、`zsh`、`cmd`、`powershell`、`pwsh` 等 Shell 解释器及 NUL 字节。
+- `workdir` 可选，须为工作区内的相对目录（拒绝绝对路径、`..` 越界与非目录）；全局模式下另由 `cwd` 指定工作区根目录。
+- 复用 `olem_verify` 的写时复制快照、系统写围栏与默认禁网策略，命令产生的写入不会回写源工作区；快照不含 `.git` 元数据（工作树检查请使用 `olem_explore` 的 `kind: "git"`）；不执行 `olem.verify.json` 规则、变异测试或 DAP 调试重放。
+- 非零退出码仍返回结构化文本（`exec PASSED:` / `exec FAILED: ... exit=...`），执行期间源工作区发生并发修改时标记 `exec FAILED: TAINTED`；输出经上下文防火墙脱敏与折叠，超长或裁剪内容附带 `spill_id` 供 `olem_explore`（`kind: "spill"`）分页补读。
+- 终端中的命令行 `olem exec -- <cmd>` 则在当前工作目录直接运行命令，并经上下文防火墙折叠和脱敏输出。
+
 ### 跨进程关联
 
 ```ts
@@ -455,7 +470,7 @@ return olem.callPath({from: "checkout", to: "load_order", includeContracts: true
 
 - 默认阻止敏感文件进入代码上下文。日志先清理终端控制字符并脱敏，再生成预览。存入 SQLite 的是裁剪前的脱敏内容。验证报告中的命令、语法检查结果和项目规则执行记录也会脱敏。
 - 重复行、编译进度和通过用例只有在折叠后更短时才会合并。长日志会识别 TypeScript 错误码、ESLint 的 stylish 格式、pytest 的失败用例和 Clippy 规则，并优先展示有代表性的报错、位置和上下文。验证结果仍由命令退出状态和测试执行情况决定。
-- 折叠后仍超过 `8 KiB` 的日志会转存。即使日志较短，验证失败时因长行、重复内容或 MCP 预览限制而省略的详情也可通过 `spill_id` 找回。非交互式 `olem exec` 同样支持补读，包括成功命令输出的长 JSON。直接展示脱敏内容更短且能放下时，Olem 会直接显示。
+- 折叠后仍超过 `8 KiB` 的日志会转存。即使日志较短，验证失败时因长行、重复内容或 MCP 预览限制而省略的详情也可通过 `spill_id` 找回。MCP 的 `olem_exec` 与非交互式命令行 `olem exec` 同样支持补读，包括成功命令输出的长 JSON。直接展示脱敏内容更短且能放下时，Olem 会直接显示。
 - 补读范围限于已采集的日志。`olem verify` 对每条命令的标准输出和标准错误各采集最多 `2 MiB`。`olem exec` 每个输出流保留开头 `128 KiB` 和末尾 `896 KiB`，失败时另存最多 `16 MiB` 的脱敏日志。实时终端输出直接转发，不计入折叠节省。
 - 转存失败时，Olem 会报告原因，保留命令执行结果，不会返回无效的 `spill_id`。非交互式 `olem exec` 会直接输出采集到的脱敏内容。
 
@@ -489,7 +504,7 @@ olem doctor --root ~/code/cart             # 检查这个项目的配置和运�
 
 Magpie 还会通过 `--global --projects-stdin` 传入资源库中的项目目录。其他客户端也可以从标准输入传入一个由绝对路径组成的 JSON 数组。这些额外目录只参与本次查询。`gain --root <路径> --discover` 也可以带上 `--projects-stdin`，用于区分父子目录中各自独立的非 Git 项目。`--root` 与 `--global` 不能同时使用。全局 JSON 的 `overview.projects` 提供项目明细，`overview.issues` 列出无法读取的目录和数据。没有统计库的项目显示零条事件，读取失败时该项目的节省量为 `null`，其余项目仍参与汇总。
 
-同一 Git 工作树的多个子目录只计一次。不同工作树独立统计，共享的守护进程只计一次。`local_olem` 对每个工作树取最近最多 50,000 条本地事件，涵盖独立验证、`apply` 后的自动验证和 `verify --local`。`total_saved_bytes` 保留原有的正向节省量，包含重复读取和日志折叠。`expanded_log_bytes` 记录变长的字节数，`spill_read_bytes` 统计通过 `olem explore` 或 `olem_explore` 补读的分块正文。重复读取会重复计数，空结果计一次、零字节。Code Mode 仅在脚本内部读取的分块不计入这项统计。
+同一 Git 工作树的多个子目录只计一次。不同工作树独立统计，共享的守护进程只计一次。`local_olem` 对每个工作树取最近最多 50,000 条本地事件，涵盖独立验证、`olem_exec`、`apply` 后的自动验证和 `verify --local`。`total_saved_bytes` 保留原有的正向节省量，包含重复读取和日志折叠。`expanded_log_bytes` 记录变长的字节数，`spill_read_bytes` 统计通过 `olem explore` 或 `olem_explore` 补读的分块正文。重复读取会重复计数，空结果计一次、零字节。Code Mode 仅在脚本内部读取的分块不计入这项统计。
 
 `net_saved_bytes = total_saved_bytes - expanded_log_bytes - spill_read_bytes`，结果可以为负。`estimated.net_saved_tokens` 按每 4 字节约 1 个 Token 估算，金额也属于估算。全局先汇总字节再换算，结果和各项目分别取整后相加可能略有差异。宿主报告的 Token 用量单独列在 `measured`，范围是所扫描的宿主日志，不受项目筛选或 7 天窗口限制。
 
@@ -502,6 +517,8 @@ Antigravity 只统计对话回退后保留的模型请求，排除检查点。De
 `direct_use_ratio` 是明确调用 Olem 的次数占明确调用和原生候选操作总数的比例，每个批量请求算一次。单独执行的 `rg --files src` 和 `rg.exe Upload src` 计入 `native_candidates.search`，`Get-Content src/Upload.tsx` 计入 `native_candidates.read`。安装依赖、管道和组合命令不计入这些候选操作。
 
 当前源码也识别 Magpie 以 `olem` 为服务名转发的调用，包括 `olem__olem_explore` 和 `call_tool` 的内层参数。无法判断是否由 Hook 自动改写的测试命令列入 `possible_hook_rewrites`，不参与比例计算。没有可计算的样本时返回 `null`。
+
+Pi 通过 `mcp` 或 `mcp__olem` 调用 Olem 时，每个请求只计一次，项目路径取自内层 `args`。搜索工具、查看说明和嵌套返回记录不计入。省略服务名时，若返回记录明确指向同名脚本或其他服务，也会排除。升级后，Desktop 刷新时会重读仍在本地的 Pi 会话，已清理的日期不会恢复。CLI 的 `--discover` 仍按最近 7 天统计。
 
 `session_files` 只统计包含以上请求的会话文件，`cached_session_files` 是其中复用了统计结果的文件数。全局统计缓存放在当前用户的 Olem 缓存目录 `overview/usage.db`，单项目仍使用已有的本地数据库。调用统计缓存只保存各类别计数，不保存工具参数或调用 ID。日志、统计时间范围或项目集合变化时会重新计算。此命令不会修改宿主配置。
 
@@ -520,7 +537,7 @@ Cargo 工作区包含以下 9 个核心 crate 和独立的 `olem-desktop` 桌面
 | `olem-graph` | 语法检索与影响面 | Tree-sitter + `ast-grep` 检索引擎、`L0`/`L1` 代码地图、多语言调用图与逆向切片、SCIP 索引叠加、Git 和 SVN 共同变更分析 |
 | `olem-firewall` | 上下文防火墙 | 敏感路径策略拦截、多模式凭据脱敏、构建与测试日志折叠、大输出 FTS5 溢出摘要、U 型注意力排序 |
 | `olem-edit` | 原子事务编辑 | 符号级 / 行范围 / 容错块替换、落盘前 Tree-sitter 语法门禁、`fsync` 预写事务日志与崩溃三态恢复 |
-| `olem-verify` | 快照隔离验证 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、DAP 栈帧采集、变异测试 |
+| `olem-verify` | 快照隔离验证与执行 | CoW 快照生命周期管理、Seatbelt / Landlock 写围栏、受影响测试筛选、隔离命令执行（`olem_exec`）、DAP 栈帧采集、变异测试 |
 | `olem-sandbox` | TS 编排沙箱 | 基于 Tree-sitter 的 TS 类型擦除转译、独立进程 QuickJS 运行时、双层内存配额（`64 MB` / `128 MB`）与两级超时回收 |
 | `olem-host` | 守护进程与宿主适配 | 多工作树共享守护进程、跨仓库动态路由 MCP 服务、全局和仓库级接入、配置备份与冲突扫描 |
 | `olem-cli` | 统一命令行入口 | Daemon / MCP / Hook / CLI 直调调度、交互式 `setup` 向导、`doctor` 健康诊断与 `gain` 双层遥测面板 |
@@ -601,8 +618,10 @@ olem install --host codex --rules strict --dry-run
 - 内置宿主的 `prefer` 和 `strict` 指引都会提醒模型，在终端执行 `npm install` 等操作后，回到仓库搜索或读文件时继续使用 `olem_explore`。用 `lexical` 或 `regex` 搜文本，用 `files` 列文件，用 `read_files` 读源码，分别对应 `rg`、`rg --files` 和 `Get-Content` 等命令。
 - Codex 和 Claude Code 通过 `SessionStart` 接收指引。Olem 不会拦截或改写 Codex 的终端命令。
 - Claude Code 的安装器通过 `alwaysLoad` 请求预加载。如果 Claude Code 只列出了工具名，会话指引会提示它先用 `ToolSearch` 加载所需工具的参数定义。已加载的工具可以直接调用。
-- Pi 扩展默认以 `direct` 方式注册工具。若自定义配置启用了延迟加载，按需使用 `tool_search`。选用 `codemode` 时通过 Pi 的 `codemode` 调用。
-- Antigravity 插件将检索、编辑和验证工具设为直接可用。Full 模式还提供影响分析，并通过 `call_mcp_tool` 按需调用 `olem_code_mode`。
+- Pi 扩展按会话注册 MCP 服务，默认使用 `direct`。自定义延迟加载时可用 `tool_search`，选用 `codemode` 时通过 Pi 的 `codemode` 调用。
+- 使用 `pi-mcp-adapter` 时，适配器可能只提供 `mcp` 或 `mcp__olem` 代理。Olem 会按当前入口给出调用方式。用 `olem doctor` 检查配置。手动更新同版本的扩展时，全局安装运行 `olem setup --host pi`，项目安装运行 `olem install --host pi`。
+- 如需让模型直接看到各个工具，先核对其他服务是否依赖适配器，再用 `pi config --local` 在当前项目停用适配器并启用内置 MCP，随后新建会话。全局切换用 `pi config`。可保留 Hashline 和 `--rules prefer`。
+- Antigravity 插件将检索、编辑和验证工具设为直接可用。Full 模式还提供影响分析和隔离执行 `olem_exec`，并通过 `call_mcp_tool` 按需调用 `olem_code_mode`。
 - DeepSeek Harness 从仓库子目录启动时，Olem 优先读取仓库根目录的 `.dsh/olem-install.json`。工作流通过 MCP 初始化响应的 `instructions` 传递，客户端需要支持这个字段。`@deepseek-ai/dsh-mcp-client` 的 `0.0.1-rc.1` 会忽略它，`0.3.0-rc.4` 支持读取它。仅当客户端列出 `mcp__olem__load_tools` 且目标工具尚未加载时，才用 `{"tools":["olem_explore"]}` 这样的原始工具名加载。
 - `prefer` 和 `strict` 都要求 AI 报告缺失的文件或环境变量。只有用户明确授权可信命令后，AI 才能使用 `olem verify --local`。不得自动改用终端重试。
 - Pi 和 Claude 新安装默认关闭命令改写。启用 `--rewrite` 后，独立测试和检查命令仍在原 Shell 目录执行，管道、重定向和组合命令保留原样。未改写的原生命令输出不经过 Olem 自动脱敏，读取 `.env` 时需自行保护敏感信息。
@@ -669,10 +688,10 @@ olem migrate --dry-run                        # 预览需要迁移的全局配�
 
 | 运行模式 | 可用工具 | 项目模式 | 项目模式 + 侧车 | 全局模式 | 全局模式 + 侧车 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `lite` | `explore` · `apply` · `verify` | 2,126 B | 2,183 B | 2,198 B | 2,255 B |
-| `full`（默认） | 全部 5 个 MCP 工具，按改动决定是否运行[变异测试](#变异测试) | 2,669 B | 2,699 B | 2,700 B | 2,692 B |
+| `lite` | `explore` · `apply` · `verify` | 2,118 B | 2,175 B | 2,190 B | 2,247 B |
+| `full`（默认） | 全部 6 个 MCP 工具（另含 `impact` · `code_mode` · `exec`），按改动决定是否运行[变异测试](#变异测试) | 2,843 B | 2,873 B | 2,898 B | 2,897 B |
 
-表中统计 `tools/list` 返回的工具数组按紧凑 JSON 编码后的大小，包含七种查询的参数说明。`lite` 和所有项目模式都声明了 `olem_apply` 编辑块的五个子字段类型。全局安装的 `full` 声明 `target`、`replacement` 和 `replace_all` 的类型，行号字段见工具说明。同时启用侧车时，五个子字段都列在工具说明里，Schema 保留对象数组类型。
+表中统计 `tools/list` 返回的工具数组按紧凑 JSON 编码后的大小，其中 `queries.items` 声明了八种 `kind` 枚举与全部 15 个查询字段类型，各工具核心入参均声明类型（均不超过 `3,000 B` 预算）。`lite` 和所有项目模式都声明了 `olem_apply` 编辑块的五个子字段类型。全局安装的 `full` 声明 `target`、`replacement` 和 `replace_all` 的类型，行号字段见工具说明。同时启用侧车时，五个子字段都列在工具说明里，Schema 保留对象数组类型。
 
 已有安装中的 `ultra` 会按 `full` 启动，重新配置时写回 `full`。无需手动修改宿主配置。
 

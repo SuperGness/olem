@@ -1,6 +1,6 @@
 # `@olemer/cli`
 
-Cross-host AI coding acceleration & deterministic verification engine for **Claude Code**, **Google Antigravity**, **Codex CLI**, and **DeepSeek Harness (`dsh`)**.
+Cross-host AI coding acceleration & deterministic verification engine providing 6 MCP tools (`full` mode) for **Claude Code**, **Codex CLI**, **Google Antigravity**, **DeepSeek Harness (`dsh`)**, **Pi Coding Agent**, **CodeBuddy**, **Kimi Code**, and **Qoder**, plus custom stdio MCP hosts (`--custom` / `--print`).
 
 ## Quick Start
 

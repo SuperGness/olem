@@ -45,10 +45,10 @@ Claude、Codex 和 Antigravity 没有可靠 ID 时，读记录仅在各自的 MC
 | `session_start` | 注册会话独立的 MCP 服务。启动和新建会话准备地图，恢复时读取同一会话进度，重载时检查现有消息 |
 | `session_compact` | 成功后切换序号，准备地图及本会话进度。在压缩前不写通知，也不修改第三方摘要 |
 | `session_compact_failed` 或取消 | 保留已读记录和原有上下文 |
-| `before_agent_start` | 按安装策略提供工作流并发送待处理消息 |
+| `before_agent_start` | 按安装策略提供工作流并发送待处理消息。使用 pi-mcp-adapter 时，优先使用可用的直连工具名，其次使用 `mcp__olem` 或 `mcp` 代理 |
 | `context` | 溢出重试直接续跑时补充消息，过滤重复或其他会话遗留的 Olem 消息 |
 | `session_tree` | 清空旧分支的待发消息、进度及已读记录。下一次请求只发送新分支地图，不带旧摘要。如果失效通知写入失败，扩展会重新注册 MCP，在下次恢复进度前重试清理 |
-| `session_shutdown` | 注销服务，丢弃内存中的待发消息 |
+| `session_shutdown` | 原生 MCP 注销服务，pi-mcp-adapter 自行关闭会话连接，避免重复关闭。丢弃内存中的待发消息 |
 
 Antigravity 的 `/compact` 仅在本会话保留 10 分钟的一次性通知，空输入不会消费通知。Claude 和 Codex 的压缩前通知只使已读记录失效，普通启动不会因此恢复其他进度。
 
