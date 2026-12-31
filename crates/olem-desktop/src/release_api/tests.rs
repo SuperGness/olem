@@ -34,12 +34,20 @@ fn public_queries_share_the_origin_without_github_credentials() -> Result<()> {
                 "https://updates.example.org",
             ),
         ] {
-            let cmd = request.command(origin)?;
+            let cmd = request.command_with(Path::new("curl"), origin)?;
             let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
             assert_eq!(args[0], "--disable");
             assert!(args.windows(2).any(|p| p == ["--proto", "=https"]));
-            assert!(args.windows(2).any(|p| p == ["--retry", "2"]));
-            assert!(args.contains(&"--max-time"));
+            assert!(
+                !args.contains(&"--retry"),
+                "retries must use separate stdout pipes"
+            );
+            assert!(args.windows(2).any(|p| p == ["--max-time", "7"]));
+            assert!(
+                args.windows(2)
+                    .any(|p| p == ["--write-out", r"\n%{http_code}"])
+            );
+            assert!(args.windows(2).any(|p| p == ["--connect-timeout", "5"]));
             assert_eq!(
                 *args.last().unwrap(),
                 format!("{base}/api/public/projects/{path}")
@@ -48,14 +56,34 @@ fn public_queries_share_the_origin_without_github_credentials() -> Result<()> {
                 assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
             }
         }
-        assert!(request.command(Some("http://updates.example.org")).is_err());
         assert!(
             request
-                .command(Some("https://user@updates.example.org"))
+                .command_with(Path::new("curl"), Some("http://updates.example.org"))
+                .is_err()
+        );
+        assert!(
+            request
+                .command_with(Path::new("curl"), Some("https://user@updates.example.org"))
                 .is_err()
         );
     }
     let rc = SemVer::parse("0.1.17-rc.1")?;
-    assert!(Request::CliVersion(&rc).command(None).is_err());
+    assert!(
+        Request::CliVersion(&rc)
+            .command_with(Path::new("curl"), None)
+            .is_err()
+    );
     Ok(())
+}
+
+#[test]
+#[ignore = "run via scripts/test-release-https.py"]
+fn release_https_recovers() {
+    release_https::exercise(|origin, offset| {
+        Request::CliVersions {
+            target: MAC,
+            offset,
+        }
+        .get_from(Some(origin))
+    });
 }

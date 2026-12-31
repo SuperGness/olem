@@ -507,6 +507,64 @@ fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
     Some(after.to_string())
 }
 
+fn find_tool_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(&file))
+        .find(|p| olem_proto::proc_exec::is_executable_file(p))
+}
+
+/// Curl cannot rewind a pipe between attempts. Start each GET with fresh
+/// pipes so a 503 body or a partial response never prefixes the next one.
+/// The command appends a newline and the three-digit HTTP status with -w.
+pub fn run_release_curl(
+    cmd: &mut Command,
+    wall_secs: u64,
+    limit: usize,
+    stdin: Option<Vec<u8>>,
+    mut retries: u8,
+) -> Result<(u16, olem_proto::proc_exec::BoundedOutput)> {
+    use std::time::{Duration, Instant};
+    let budget = Duration::from_secs(wall_secs);
+    let start = Instant::now();
+    cmd.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
+    loop {
+        let mut out = olem_proto::proc_exec::run_bounded(
+            cmd,
+            budget.saturating_sub(start.elapsed()),
+            limit.saturating_add(4),
+            stdin.clone(),
+        )?;
+        let mut status = 0;
+        if !out.timed_out
+            && out.truncated_bytes == 0
+            && let Some((body, trailer)) = out.stdout.split_last_chunk::<4>()
+            && trailer[0] == b'\n'
+            && trailer[1..].iter().all(u8::is_ascii_digit)
+        {
+            status = trailer[1..]
+                .iter()
+                .fold(0, |n, b| n * 10 + u16::from(b - b'0'));
+            out.stdout.truncate(body.len());
+        }
+        let transient = out.exit_code == 28
+            || ((out.success || out.exit_code == 22)
+                && matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 522 | 524));
+        let delay = Duration::from_secs(1);
+        if !transient
+            || out.timed_out
+            || out.truncated_bytes != 0
+            || retries == 0
+            || budget.saturating_sub(start.elapsed()) <= delay
+        {
+            return Ok((status, out));
+        }
+        retries -= 1;
+        std::thread::sleep(delay);
+    }
+}
+
 fn github_auth_token() -> Option<String> {
     std::env::var("GITHUB_TOKEN")
         .ok()
@@ -520,7 +578,7 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
     let mut redirect_err: Option<String> = None;
 
     // 1. Prefer redirect URL resolution — avoids GitHub REST API 60 req/hr unauthenticated rate limit.
-    if let Some(curl) = find_executable_in_path("curl") {
+    if let Some(curl) = find_tool_executable_in_path("curl") {
         let mut cmd = Command::new(&curl);
         cmd.args([
             "-q",
@@ -530,25 +588,17 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
             "--proto-redir",
             "=https",
             "--connect-timeout",
-            "15",
+            "8",
             "--max-time",
-            "30",
-            "--retry",
-            "2",
+            "12",
             "-o",
             dev_null_path(),
             "-w",
-            "%{url_effective}",
+            r"%{url_effective}\n%{http_code}",
             &latest_url,
         ]);
-        let out = olem_proto::proc_exec::run_bounded(
-            &mut cmd,
-            std::time::Duration::from_secs(40),
-            64 * 1024,
-            None,
-        );
-        match out {
-            Ok(o) if !o.timed_out && o.success => {
+        match run_release_curl(&mut cmd, 40, 64 * 1024, None, 2) {
+            Ok((200, o)) if !o.timed_out && o.success && o.truncated_bytes == 0 => {
                 let effective = String::from_utf8_lossy(&o.stdout);
                 if let Some(tag) = extract_tag_from_redirect_url(&effective) {
                     return SemVer::parse(&tag).with_context(|| {
@@ -560,20 +610,25 @@ fn resolve_latest_release_tag(repo: &str) -> Result<SemVer> {
                     effective.trim()
                 ));
             }
-            Ok(o) => {
-                redirect_err = Some(String::from_utf8_lossy(&o.stderr).trim().to_string());
+            Ok((code, o)) => {
+                redirect_err = Some(format!(
+                    "HTTP {code}, exit {}: {}",
+                    o.exit_code,
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
             }
             Err(e) => {
                 redirect_err = Some(e.to_string());
             }
         }
-    } else if let Some(wget) = find_executable_in_path("wget") {
+    } else if let Some(wget) = find_tool_executable_in_path("wget") {
         let mut cmd = Command::new(&wget);
         cmd.args([
             "--server-response",
             "--https-only",
             "--max-redirect=5",
             "--timeout=15",
+            "--tries=2",
             "-O",
             dev_null_path(),
             &latest_url,
@@ -635,98 +690,20 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
         Fetch::Latest => None,
     };
     let accept = "application/vnd.github+json";
-    let timeout = if dest.is_some() { "180" } else { "30" };
-    let mut cmd;
-    let mut token = None;
-    if let Some(curl) = find_executable_in_path("curl") {
-        cmd = Command::new(curl);
-        cmd.args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            timeout,
-            "--retry",
-        ]);
-        if let Some(path) = dest {
-            cmd.args(["3", "--retry-delay", "1", "-o"]).arg(path);
-        } else {
-            cmd.args(["2", "-H", &format!("Accept: {accept}")]);
-        }
-        cmd.args([
-            "-H",
-            concat!("User-Agent: olem/", env!("CARGO_PKG_VERSION")),
-        ]);
-        token = github_auth_token();
-        if token.is_some() {
-            cmd.args(["-K", "-"]);
-        }
-        cmd.arg(url);
+    let is_asset = dest.is_some();
+    let wall_secs: u64 = if is_asset { 210 } else { 45 };
+    let max_bytes = if is_asset {
+        64 * 1024
     } else {
-        #[cfg(not(windows))]
-        {
-            let wget = find_executable_in_path("wget")
-                .context("neither 'curl' nor 'wget' was found in PATH")?;
-            cmd = Command::new(wget);
-            cmd.args(["-q", "--https-only", "--timeout=30"]);
-            cmd.arg(format!("--header=User-Agent: olem/{}", env!("CARGO_PKG_VERSION")));
-            if let Some(path) = dest {
-                cmd.args(["--tries=3", "-O"]).arg(path);
-            } else {
-                cmd.args(["-O", "-", &format!("--header=Accept: {accept}")]);
-            }
-            cmd.arg(url);
-        }
-        #[cfg(windows)]
-        {
-            let mut script = format!(
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-                 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
-                 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
-                 $h = @{{ 'User-Agent' = 'olem/{}' }}; ",
-                env!("CARGO_PKG_VERSION")
-            );
-            // Never send GitHub credentials on asset downloads (dest.is_some()), because
-            // PowerShell 5.1 forwards Authorization headers across cross-origin redirects
-            // to signed storage URLs.
-            if dest.is_none() {
-                script.push_str(
-                    "if ($env:GITHUB_TOKEN) { $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN } \
-                     elseif ($env:GH_TOKEN) { $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }; ",
-                );
-            }
-            let request = format!(
-                "Invoke-WebRequest -Uri '{}' -Headers $h -UseBasicParsing -TimeoutSec {timeout}",
-                url.replace('\'', "''")
-            );
-            let inner = if let Some(path) = dest {
-                format!(
-                    "$r = {request} -OutFile '{}' -PassThru; \
-                     if ($r.BaseResponse.ResponseUri.Scheme -ne 'https') {{ throw 'non-HTTPS redirect blocked' }}",
-                    path.to_string_lossy().replace('\'', "''")
-                )
-            } else {
-                format!(
-                    "$h['Accept'] = '{accept}'; \
-                     $r = {request}; \
-                     if ($r.BaseResponse.ResponseUri.Scheme -ne 'https') {{ throw 'non-HTTPS redirect blocked' }}; \
-                     $r.Content"
-                )
-            };
-            script.push_str(&format!(
-                "for ($try = 1; $try -le 3; $try++) {{ try {{ {inner}; exit 0 }} catch {{ if ($try -eq 3) {{ throw }}; Start-Sleep -Seconds 1 }} }}"
-            ));
-            cmd = Command::new("powershell");
-            cmd.args(["-NoProfile", "-Command", &script]);
-        }
-    }
-    let agent = cmd.get_program().to_string_lossy().into_owned();
-    let stdin_bytes = match token {
+        4 * 1024 * 1024
+    };
+    let timeout = if is_asset { "180" } else { "12" };
+    let connect_timeout = if is_asset { "15" } else { "10" };
+    // 3 attempts + two 1s sleeps must finish before the outer wall timeout.
+    #[cfg(windows)]
+    let ps_timeout = (wall_secs - 12) / 3;
+    let token = github_auth_token();
+    let stdin_token = match token {
         Some(secret) => {
             anyhow::ensure!(
                 !secret.contains(['\r', '\n']),
@@ -737,23 +714,155 @@ fn fetch_release(url: &str, request: Fetch<'_>) -> Result<Vec<u8>> {
         }
         None => None,
     };
-    let wall_secs = if dest.is_some() { 210 } else { 45 };
-    let max_bytes = if dest.is_some() {
-        64 * 1024
+
+    let curl_error = if let Some(curl) = find_tool_executable_in_path("curl") {
+        let mut cmd = Command::new(curl);
+        cmd.args([
+            "-q",
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            connect_timeout,
+            "--max-time",
+            timeout,
+            "--write-out",
+            r"\n%{http_code}",
+            "-H",
+            concat!("User-Agent: olem/", env!("CARGO_PKG_VERSION")),
+        ]);
+        if let Some(path) = dest {
+            cmd.arg("-o").arg(path);
+        } else {
+            cmd.args(["-H", &format!("Accept: {accept}")]);
+        }
+        if stdin_token.is_some() {
+            cmd.args(["-K", "-"]);
+        }
+        cmd.arg(url);
+        match run_release_curl(
+            &mut cmd,
+            wall_secs,
+            max_bytes,
+            stdin_token,
+            if is_asset { 3 } else { 2 },
+        ) {
+            Ok((status, out)) => {
+                let body = checked_download(out, "curl", url, wall_secs, max_bytes)?;
+                anyhow::ensure!(
+                    status == 200,
+                    "stage=release_http HTTP {status} fetching {url}"
+                );
+                return Ok(body);
+            }
+            Err(err) => Some(err),
+        }
     } else {
-        4 * 1024 * 1024
+        None
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let Some(wget) = find_tool_executable_in_path("wget") else {
+            return Err(curl_error.unwrap_or_else(|| {
+                anyhow::anyhow!("neither 'curl' nor 'wget' was found in PATH")
+            }))
+            .with_context(|| format!("failed to run a downloader for {url}"));
+        };
+        let mut cmd = Command::new(wget);
+        cmd.args([
+            "-q",
+            "--https-only",
+            if is_asset { "--timeout=30" } else { "--timeout=15" },
+        ]);
+        cmd.arg(format!("--header=User-Agent: olem/{}", env!("CARGO_PKG_VERSION")));
+        if let Some(path) = dest {
+            cmd.args(["--tries=3", "-O"]).arg(path);
+        } else {
+            cmd.args([
+                "--tries=2",
+                "-O",
+                "-",
+                &format!("--header=Accept: {accept}"),
+            ]);
+        }
+        cmd.arg(url);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; \
+             $h = @{{ 'User-Agent' = 'olem/{}' }}; ",
+            env!("CARGO_PKG_VERSION")
+        );
+        // Never send GitHub credentials on asset downloads (dest.is_some()), because
+        // PowerShell 5.1 forwards Authorization headers across cross-origin redirects
+        // to signed storage URLs.
+        if dest.is_none() {
+            script.push_str(
+                "if ($env:GITHUB_TOKEN) { $h['Authorization'] = 'Bearer ' + $env:GITHUB_TOKEN } \
+                 elseif ($env:GH_TOKEN) { $h['Authorization'] = 'Bearer ' + $env:GH_TOKEN }; ",
+            );
+        }
+        let request = format!(
+            "Invoke-WebRequest -Uri '{}' -Headers $h -UseBasicParsing -TimeoutSec {ps_timeout}",
+            url.replace('\'', "''")
+        );
+        let inner = if let Some(path) = dest {
+            format!(
+                "$r = {request} -OutFile '{}' -PassThru; \
+                 if ($r.BaseResponse.ResponseUri.Scheme -ne 'https') {{ throw 'non-HTTPS redirect blocked' }}",
+                path.to_string_lossy().replace('\'', "''")
+            )
+        } else {
+            format!(
+                "$h['Accept'] = '{accept}'; \
+                 $r = {request}; \
+                 if ($r.BaseResponse.ResponseUri.Scheme -ne 'https') {{ throw 'non-HTTPS redirect blocked' }}; \
+                 $r.Content"
+            )
+        };
+        script.push_str(&format!(
+            "for ($try = 1; $try -le 3; $try++) {{ try {{ {inner}; exit 0 }} catch {{ if ($try -eq 3) {{ throw }}; Start-Sleep -Seconds 1 }} }}"
+        ));
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &script]);
+        cmd
     };
     let output = olem_proto::proc_exec::run_bounded(
         &mut cmd,
         std::time::Duration::from_secs(wall_secs),
         max_bytes,
-        stdin_bytes,
+        None,
     )
-    .with_context(|| format!("failed to run {agent} for {url}"))?;
+    .with_context(|| match curl_error {
+        Some(error) => format!("failed to run a downloader for {url} after curl failed: {error}"),
+        None => format!("failed to run a downloader for {url}"),
+    })?;
+    checked_download(
+        output,
+        &cmd.get_program().to_string_lossy(),
+        url,
+        wall_secs,
+        max_bytes,
+    )
+}
+
+fn checked_download(
+    output: olem_proto::proc_exec::BoundedOutput,
+    agent: &str,
+    url: &str,
+    wall_secs: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     if output.timed_out {
         bail!("{agent} timed out after {wall_secs}s fetching {url}");
     }
-    if output.truncated_bytes > 0 && dest.is_none() {
+    if output.truncated_bytes > 0 {
         bail!(
             "{agent} response for {url} exceeded {max_bytes} bytes (truncated {} bytes)",
             output.truncated_bytes
@@ -1373,8 +1482,20 @@ pub fn render_update_terminal(r: &UpdateReport) -> String {
 }
 
 #[cfg(test)]
+#[path = "../../test-support/release_https.rs"]
+mod release_https;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "run via scripts/test-release-https.py"]
+    fn release_https_recovers() {
+        super::release_https::exercise(|origin, offset| {
+            fetch_release(&format!("{origin}/cli?offset={offset}"), Fetch::Latest)
+        });
+    }
 
     #[test]
     fn semver_ordering_and_validation_cover_edge_cases() {
