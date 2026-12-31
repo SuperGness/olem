@@ -1,6 +1,6 @@
 {
   "name": "@olemer/magpie",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Olem for Magpie · 管理编程助手的 MCP 接入、健康检查和项目用量。Manage coding agents and track token savings.",
   "homepage": "https://olemer.com",
   "bugs": "https://github.com/SuperGness/olem/issues",
