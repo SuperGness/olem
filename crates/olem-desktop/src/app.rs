@@ -54,6 +54,14 @@ impl Preferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Metric {
+    #[default]
+    Savings,
+    Calls,
+    Events,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Period {
     Today,
@@ -234,6 +242,7 @@ struct Query {
 }
 struct Data {
     overview: Arc<Report>,
+    online_roots: Vec<PathBuf>,
     report: Arc<Report>,
     today: Option<i128>,
     time: String,
@@ -247,11 +256,11 @@ struct Answer {
 }
 
 fn report_data(snapshot: &Snapshot, query: &Query, path: &Path) -> Result<Data> {
-    let overview = Arc::new(snapshot.report(Period::Week.range(None)?)?);
+    let overview = Arc::new(snapshot.machine_report(Period::Week.range(None)?)?);
     let report = if query.period == Period::Week {
         Arc::clone(&overview)
     } else {
-        Arc::new(snapshot.report(query.period.range(query.custom)?)?)
+        Arc::new(snapshot.machine_report(query.period.range(query.custom)?)?)
     };
     let today = overview
         .daily
@@ -264,6 +273,7 @@ fn report_data(snapshot: &Snapshot, query: &Query, path: &Path) -> Result<Data> 
         .unwrap_or_default();
     Ok(Data {
         overview,
+        online_roots: snapshot.online_roots(),
         report,
         today,
         time,
@@ -364,6 +374,8 @@ pub struct Desktop {
     pub job: Option<Action>,
     pub progress: Progress,
     pub period: Period,
+    pub trend_metric: Metric,
+    online_roots: Vec<PathBuf>,
     pub custom: Option<(Date, Date)>,
     pub overview: Option<Arc<Report>>,
     pub report: Option<Arc<Report>>,
@@ -411,6 +423,8 @@ impl Desktop {
             job: None,
             progress: Progress::Idle,
             period: Period::default(),
+            trend_metric: Metric::Savings,
+            online_roots: Vec::new(),
             custom: None,
             overview: None,
             report: None,
@@ -473,6 +487,7 @@ impl Desktop {
         self.query += 1;
         if clear_through.is_some() {
             self.overview = None;
+            self.online_roots.clear();
         }
         if !refresh || clear_through.is_some() {
             self.report = None
@@ -530,15 +545,7 @@ impl Desktop {
         let projects = diagnose.then(|| {
             let mut paths = self.prefs.projects.clone();
             // 旧版 CLI 未登记的工作树也可能已从本机统计中识别出来。
-            if let Some(report) = &self.overview {
-                paths.extend(
-                    report
-                        .projects
-                        .iter()
-                        .filter(|p| p.online)
-                        .map(|p| p.worktree_root.clone()),
-                );
-            }
+            paths.extend_from_slice(&self.online_roots);
             paths
         });
         self.management = Some(thread::spawn(move || {
@@ -590,6 +597,7 @@ impl Desktop {
                             self.today = data.today;
                             self.refreshed = data.time;
                             self.overview = Some(data.overview);
+                            self.online_roots = data.online_roots;
                             self.report = Some(data.report);
                             self.history_bytes = Some(data.history_bytes);
                             if a.cleared {

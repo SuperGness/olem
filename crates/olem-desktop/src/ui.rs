@@ -8,16 +8,16 @@ mod reports;
 mod tests;
 mod versions;
 
-use crate::app::{Action, Confirmation, Desktop, HostDraft, Page, Period, Progress};
+use crate::app::{Action, Confirmation, Desktop, HostDraft, Metric, Page, Period, Progress};
 use cpui::{
     Align, Button, Color, CursorIcon, Element, FileDialog, FileDialogOutcome, FontWeight,
     IconName as Icon, Key, Shortcut, Sizing, Theme, Ui,
 };
-use olem_desktop::usage::{Coverage, Day, Report, Totals};
+use olem_desktop::usage::{Coverage, Day, Report};
 use std::{fmt::Display, path::PathBuf, sync::LazyLock, time::Duration};
 
 const CONTENT_MAX: f32 = 780.;
-const HEADER_H: f32 = 60.;
+const HEADER_H: f32 = 64.;
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -31,9 +31,8 @@ pub(super) struct Palette {
     pub accent: Color,
     pub green: Color,
     pub purple: Color,
-    pub gold: Color,
     pub blue: Color,
-    pub coral: Color,
+    pub plot: Color,
     pub danger: Color,
     pub warning: Color,
     pub shadow: Color,
@@ -42,25 +41,24 @@ impl Palette {
     fn new(dark: bool) -> Self {
         let c = |a, b| Color::hex(if dark { b } else { a });
         Self {
-            page: c(0xf5f7f8, 0x101417),
-            nav: c(0xeef2f4, 0x232b31),
-            card: c(0xffffff, 0x1a2025),
-            line: c(0xe5e9ec, 0x2a3238),
-            ink: c(0x111b22, 0xf0f5f7),
-            body: c(0x41505a, 0xb9c5cb),
-            dim: c(0x6b7b86, 0x93a3ad),
-            accent: c(0x00856d, 0x4fd8b8),
-            green: c(0x10b38f, 0x35d4b0),
-            purple: c(0x8b6cf0, 0xa48bfa),
-            gold: c(0xf2a93b, 0xffbd63),
-            blue: c(0x4c8fe0, 0x73aff3),
-            coral: c(0xe5735a, 0xf08a6f),
-            danger: c(0xd23c3c, 0xfa8a80),
-            warning: c(0xd98a10, 0xf5b74a),
+            page: c(0xf7f6f1, 0x191916),
+            nav: c(0xebeae3, 0x34342e),
+            card: c(0xfaf9f5, 0x22221f),
+            line: c(0xdad9d0, 0x3e3e37),
+            ink: c(0x1a1a18, 0xf4f2e8),
+            body: c(0x41413c, 0xd3d1c6),
+            dim: c(0x686861, 0xaba99f),
+            accent: c(0x2f4fb8, 0xa4b8ff),
+            green: c(0x406e32, 0xadd190),
+            purple: c(0x6b55a3, 0xc6b4f1),
+            blue: c(0x405995, 0xb1bef2),
+            plot: c(0xcf3f2c, 0xff8e74),
+            danger: c(0x992a25, 0xff9d96),
+            warning: c(0x885216, 0xeecd7c),
             shadow: if dark {
                 Color::hex(0x000000).alpha(0.35)
             } else {
-                Color::hex(0x0b1a24).alpha(0.06)
+                Color::hex(0x272418).alpha(0.06)
             },
         }
     }
@@ -73,7 +71,6 @@ pub(super) fn card(ui: &mut Ui<'_>, t: Palette, content: impl FnOnce(&mut Ui<'_>
         .bg(t.card)
         .border(1, t.line)
         .rounded(12)
-        .shadow(12, 2, t.shadow)
         .children(content);
 }
 pub(super) fn card_flush(ui: &mut Ui<'_>, t: Palette, content: impl FnOnce(&mut Ui<'_>)) {
@@ -84,7 +81,6 @@ pub(super) fn card_flush(ui: &mut Ui<'_>, t: Palette, content: impl FnOnce(&mut 
         .bg(t.card)
         .border(1, t.line)
         .rounded(12)
-        .shadow(12, 2, t.shadow)
         .children(content);
 }
 pub(super) fn card_header(
@@ -105,17 +101,17 @@ pub(super) fn card_header(
     });
 }
 pub(super) fn heading(ui: &mut Ui<'_>, label: impl Display) {
-    ui.text(label).text_size(15.).font_semibold();
+    ui.text(label).text_size(18.).font_weight(FontWeight(550));
 }
 pub(super) fn note(ui: &mut Ui<'_>, text: impl Display) {
     ui.text(text).w_fill().text_size(13.).muted();
 }
 pub(super) fn tag(ui: &mut Ui<'_>, text: &str, color: Color) {
     ui.row()
-        .bg(color.alpha(0.12))
-        .rounded(10)
-        .px(8)
-        .py(3)
+        .bg(color.alpha(0.08))
+        .rounded(4)
+        .px(6)
+        .py(2)
         .items_center()
         .children(|ui| {
             ui.text(text).text_color(color).text_size(12.).font_medium();
@@ -200,14 +196,13 @@ pub(super) fn tile(ui: &mut Ui<'_>, t: Palette, content: impl FnOnce(&mut Ui<'_>
     let (_, r) = ui
         .row()
         .w_fill()
-        .p(16)
-        .gap(12)
+        .px(12)
+        .py(10)
+        .gap(10)
         .items_center()
-        .bg(t.card)
-        .border(1, t.line)
-        .rounded(12)
-        .shadow(12, 2, t.shadow)
-        .hover(|s| s.border(1, t.accent.alpha(0.55)))
+        .rounded(9)
+        .hover(|s| s.bg(t.nav))
+        .active(|s| s.bg(t.line))
         .children_with_response(|ui| {
             content(ui);
             ui.icon(Icon::ChevronRight).size(16.).text_color(t.dim);
@@ -304,10 +299,7 @@ fn theme(dark: bool) -> Theme {
         shadow: t.shadow,
         control_height: 34.,
         row_height: 38.,
-        ..base
-            .with_accent(t.accent)
-            .with_font_size(14.)
-            .with_radius(8.)
+        ..base.with_accent(t.ink).with_font_size(14.).with_radius(12.)
     }
 }
 
@@ -539,9 +531,9 @@ impl Desktop {
             .drag_window()
             .children(|ui| {
                 if self.page == Page::Home {
-                    charts::logo(ui, 26.);
-                    ui.text("Olem").text_size(17.).font_weight(FontWeight(700));
-                    ui.text("Desktop").text_size(12.).muted();
+                    charts::logo(ui, 25.);
+                    ui.text("Olem").text_size(23.).font_semibold();
+                    ui.text("Desktop").text_size(16.).text_color(t.dim);
                     ui.spacer();
                     ui.text(&sync).text_size(12.).muted();
                 } else {
@@ -558,8 +550,8 @@ impl Desktop {
                     ui.column().w_fill().gap(1).children(|ui| {
                         ui.text(title)
                             .w_fill()
-                            .text_size(17.)
-                            .font_weight(FontWeight(650))
+                            .text_size(19.)
+                            .font_weight(FontWeight(550))
                             .truncate();
                         ui.text(subtitle).w_fill().text_size(12.).muted().truncate();
                     });

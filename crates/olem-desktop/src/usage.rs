@@ -65,6 +65,30 @@ pub struct Totals {
 pub struct Day {
     pub date: NaiveDate,
     pub totals: Totals,
+    /// Machine-wide days only; never attributed to a worktree.
+    pub unassigned_calls: usize,
+}
+
+impl Totals {
+    fn with_unassigned(&self, extra: usize) -> Option<usize> {
+        match (self.calls, extra) {
+            (None, 0) => None,
+            (calls, extra) => Some(calls.unwrap_or_default() + extra),
+        }
+    }
+}
+
+impl Day {
+    pub fn observed_calls(&self) -> Option<usize> {
+        self.totals.with_unassigned(self.unassigned_calls)
+    }
+}
+
+impl Report {
+    pub fn observed_calls(&self) -> Option<usize> {
+        self.totals
+            .with_unassigned(self.hosts.iter().map(|h| h.unassigned).sum())
+    }
 }
 
 #[derive(Debug, Clone)]

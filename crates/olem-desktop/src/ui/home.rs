@@ -1,13 +1,11 @@
 use super::*;
 use olem_cli::update::SemVer;
 
-const CHART_H: f32 = 150.;
-
 fn status_text(ui: &mut Ui<'_>, label: &str, color: Color) {
     ui.row().gap(6).items_center().children(|ui| {
-        ui.row().w(7).h(7).rounded(4).bg(color).children(|_| {});
+        ui.row().w(6).h(6).rounded(3).bg(color).children(|_| {});
         ui.text(label)
-            .text_size(12.5)
+            .text_size(12.)
             .font_medium()
             .text_color(color);
     });
@@ -28,9 +26,10 @@ fn tile_body(ui: &mut Ui<'_>, label: &str, detail: &str, value: impl FnOnce(&mut
 impl Desktop {
     pub(super) fn home(&mut self, ui: &mut Ui<'_>, t: Palette) {
         self.desktop_update_banner(ui, t);
-        self.status(ui, t);
-        self.host_board(ui, t);
         self.gains(ui, t);
+        self.status(ui, t);
+        ui.separator();
+        self.host_board(ui, t);
     }
 
     fn desktop_update_banner(&mut self, ui: &mut Ui<'_>, t: Palette) {
@@ -150,7 +149,12 @@ impl Desktop {
                 }
                 note(ui, "下载后请手动安装更新，客户端不会自动运行安装包。");
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                    if ui.button("复制 SHA-256").icon(Icon::Copy).outline().clicked() {
+                    if ui
+                        .button("复制 SHA-256")
+                        .icon(Icon::Copy)
+                        .outline()
+                        .clicked()
+                    {
                         ui.copy_text(&asset.sha256);
                         ui.toast("已复制 SHA-256").success();
                     }
@@ -191,35 +195,36 @@ impl Desktop {
         };
         let (icon, color, health, detail) = self.health_status(t);
         let mut go = None;
-        ui.grid_cols(2).w_fill().gap(14).children(|ui| {
+        ui.row().w_fill().gap(10).items_center().children(|ui| {
             let cli = tile(ui, t, |ui| {
                 let color = if state.active.is_some() {
-                    t.green
+                    t.body
                 } else {
                     t.warning
                 };
-                icon_box(ui, Icon::Terminal, color, 40.);
+                ui.icon(Icon::Terminal).size(19).text_color(color);
                 tile_body(ui, "Olem CLI", &location, |ui| {
                     ui.text(&version)
-                        .text_size(19.)
-                        .font_weight(FontWeight(680))
+                        .text_size(16.)
+                        .font_weight(FontWeight(520))
                         .tabular_nums(true);
                     if let Some(v) = &upgrade {
                         tag(ui, &format!("可升级 v{v}"), t.accent);
                     } else if state.active.is_some() {
-                        tag(ui, source_label(&state.source), t.dim);
+                        ui.text(source_label(&state.source)).text_size(12.).muted();
                     }
                 });
             });
             if cli {
                 go = Some(Page::Versions);
             }
+            ui.column().w(1).h(46).bg(t.line).children(|_| {});
             let checked = tile(ui, t, |ui| {
-                icon_box(ui, icon, color, 40.);
+                ui.icon(icon).size(19).text_color(color);
                 tile_body(ui, "健康状态", &detail, |ui| {
                     ui.text(&health)
-                        .text_size(19.)
-                        .font_weight(FontWeight(680))
+                        .text_size(16.)
+                        .font_weight(FontWeight(520))
                         .tabular_nums(true);
                 });
             });
@@ -250,114 +255,34 @@ impl Desktop {
         let mut action = None;
         let mut edit = None;
         let mut go = false;
-        card_flush(ui, t, |ui| {
+        ui.column().w_fill().gap(4).children(|ui| {
             ui.row()
                 .w_fill()
-                .h(52)
-                .pl(20)
-                .pr(12)
+                .h(36)
+                .pl(8)
                 .gap(8)
                 .items_center()
                 .children(|ui| {
-                    heading(ui, "宿主接入");
+                    ui.text("宿主接入").text_size(18.).font_semibold();
                     if !hosts.is_empty() || direct > 0 {
-                        tag(ui, &format!("已配置 {direct} 个"), t.accent);
+                        ui.text(format!("已配置 {direct} 个"))
+                            .text_size(12.)
+                            .muted();
                     }
                     if managed > 0 {
-                        tag(ui, &format!("Magpie {managed} 个"), t.dim);
+                        ui.text(format!("·  Magpie {managed} 个"))
+                            .text_size(12.)
+                            .muted();
                     }
                     ui.spacer();
-                    go = more(ui, "管理");
-                });
-            if hosts.is_empty() && direct == 0 {
-                ui.row().w_fill().px(20).pb(18).children(|ui| {
-                    note(
-                        ui,
-                        if busy {
-                            "正在识别本机宿主…"
-                        } else {
-                            "尚未检测到内置宿主，可添加自定义宿主。"
-                        },
-                    );
-                });
-            }
-            ui.grid_cols(2)
-                .w_fill()
-                .px(12)
-                .pb(12)
-                .gap(8)
-                .children(|ui| {
-                    let original = connected.map(|h| {
-                        (
-                            h.id,
-                            reports::host(h.id),
-                            management::status(h),
-                            h.read_only,
-                            h.issues.is_empty(),
-                        )
-                    });
-                    let registered = self.state.managed().map(|s| {
-                        (
-                            s.id.as_str(),
-                            s.name.as_str(),
-                            if s.issues.is_empty() {
-                                "已配置"
-                            } else {
-                                "待检查"
-                            },
-                            false,
-                            s.issues.is_empty(),
-                        )
-                    });
-                    for (id, name, status, read_only, healthy) in original.chain(registered) {
-                        ui.key(id, |ui| {
-                            let (_, r) = ui
-                                .row()
-                                .w_fill()
-                                .h(48)
-                                .px(10)
-                                .gap(10)
-                                .items_center()
-                                .rounded(10)
-                                .bg(t.nav.alpha(0.5))
-                                .hover(|s| s.bg(t.nav))
-                                .children_with_response(|ui| {
-                                    host_logo(ui, id, 30.);
-                                    ui.text(name).font_medium().w_fill().truncate();
-                                    let color = if read_only {
-                                        t.dim
-                                    } else if healthy {
-                                        t.accent
-                                    } else {
-                                        t.danger
-                                    };
-                                    status_text(ui, status, color);
-                                });
-                            if r.hovered() {
-                                ui.set_cursor(CursorIcon::Pointer);
-                            }
-                            if r.clicked() {
-                                go = true;
-                            }
-                        });
+                    let add = ui.button("接入宿主").icon(Icon::Plus).outline().small();
+                    let add = match &fb.job {
+                        Some(job @ (Action::Host(_, Some(_)) | Action::Client(_))) => {
+                            add.act(&fb, job)
+                        }
+                        _ => add.disabled(busy),
                     }
-                    let theme = Theme {
-                        control_height: 48.,
-                        radius: 10.,
-                        secondary: t.accent.alpha(0.08),
-                        secondary_foreground: t.accent,
-                        ..ui.theme()
-                    };
-                    let add = ui.with_theme(theme, |ui| {
-                        let button = ui.button("接入宿主").icon(Icon::Plus).w_fill();
-                        let button = match &fb.job {
-                            Some(job @ (Action::Host(_, Some(_)) | Action::Client(_))) => {
-                                button.act(&fb, job)
-                            }
-                            _ => button.disabled(busy),
-                        };
-                        button.response()
-                    });
+                    .response();
                     // 菜单本身不支持滚动，较长的列表在接入页完整显示。
                     if active && (1..=5).contains(&count) {
                         ui.dropdown_menu(&add).align(Align::Center).children(|ui| {
@@ -384,7 +309,77 @@ impl Desktop {
                     } else if add.clicked() {
                         go = true;
                     }
+                    go |= more(ui, "管理");
                 });
+            if direct == 0 && connected.clone().next().is_none() {
+                ui.row().w_fill().px(20).pb(18).children(|ui| {
+                    note(
+                        ui,
+                        if busy {
+                            "正在识别本机宿主…"
+                        } else {
+                            "还没有已接入的宿主。选择接入宿主或在管理页添加自定义宿主。"
+                        },
+                    );
+                });
+                return;
+            }
+            ui.grid_cols(2).w_fill().gap(6).children(|ui| {
+                let original = connected.map(|h| {
+                    (
+                        h.id,
+                        reports::host(h.id),
+                        management::status(h),
+                        h.read_only,
+                        h.issues.is_empty(),
+                    )
+                });
+                let registered = self.state.managed().map(|s| {
+                    (
+                        s.id.as_str(),
+                        s.name.as_str(),
+                        if s.issues.is_empty() {
+                            "已配置"
+                        } else {
+                            "待检查"
+                        },
+                        false,
+                        s.issues.is_empty(),
+                    )
+                });
+                for (id, name, status, read_only, healthy) in original.chain(registered) {
+                    ui.key(id, |ui| {
+                        let (_, r) = ui
+                            .row()
+                            .w_fill()
+                            .h(48)
+                            .px(10)
+                            .gap(10)
+                            .items_center()
+                            .rounded(9)
+                            .hover(|s| s.bg(t.nav))
+                            .active(|s| s.bg(t.line))
+                            .children_with_response(|ui| {
+                                host_logo(ui, id, 26.);
+                                ui.text(name).font_medium().w_fill().truncate();
+                                let color = if read_only {
+                                    t.dim
+                                } else if healthy {
+                                    t.green
+                                } else {
+                                    t.danger
+                                };
+                                status_text(ui, status, color);
+                            });
+                        if r.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if r.clicked() {
+                            go = true;
+                        }
+                    });
+                }
+            });
         });
         if let Some(action) = action {
             self.run(action);
@@ -398,25 +393,48 @@ impl Desktop {
     fn gains(&mut self, ui: &mut Ui<'_>, t: Palette) {
         let r = self.overview.as_deref();
         let mut go = false;
-        card(ui, t, |ui| {
-            ui.row()
-                .w_fill()
-                .h(30)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    heading(ui, "收益概览");
-                    reports::estimate_tip(ui);
-                    ui.spacer();
-                    go = more(ui, "明细");
+        let mut setup = false;
+        ui.column().w_fill().gap(12).children(|ui| {
+            if self.state.active.is_none()
+                && self.busy.is_none()
+                && !self.loading
+                && r.is_none_or(|r| r.totals.local.is_none() && r.observed_calls().is_none())
+            {
+                ui.column().w_fill().p(28).rounded(18).bg(t.card).border(1, t.line).gap(12).children(|ui| {
+                    ui.text("先选择 Olem CLI").text_size(24.).font_semibold();
+                    note(ui, "安装官方版本或选择本机程序，再接入常用宿主。首次调用后，这里会显示用量趋势。");
+                    ui.row().items_center().gap(10).children(|ui| {
+                        setup = ui.button("选择版本").icon_end(Icon::ChevronRight).primary().clicked();
+                        go = more(ui, "历史明细");
+                    });
                 });
-            reports::summary(ui, t, r, self.today);
+                return;
+            }
+            ui.row().w_fill().h(42).gap(10).items_center().children(|ui| {
+                ui.text("近 7 天").text_size(22.).font_semibold();
+                if let Some(r) = r {
+                    ui.text(format!(
+                        "{} — {}",
+                        r.start.format("%m/%d"),
+                        r.end.format("%m/%d")
+                    ))
+                    .tabular_nums(true)
+                    .text_size(12.)
+                    .muted();
+                }
+                reports::estimate_tip(ui);
+                ui.spacer();
+                if let Some(r) = r {
+                    reports::comparison(ui, t, r);
+                }
+                go = ui.button("明细").icon_end(Icon::ChevronRight).primary().clicked();
+            });
             match r {
-                Some(r) => charts::trend(ui, t, r, &r.daily, t.green, CHART_H),
+                Some(r) => reports::summary(ui, t, r, &mut self.trend_metric),
                 None => {
                     ui.row()
                         .w_fill()
-                        .h(CHART_H)
+                        .h(320)
                         .gap(8)
                         .items_center()
                         .justify_center()
@@ -435,7 +453,9 @@ impl Desktop {
                 }
             }
         });
-        if go {
+        if setup {
+            self.navigate(Page::Versions);
+        } else if go {
             self.navigate(Page::Usage);
         }
     }

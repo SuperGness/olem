@@ -3,7 +3,7 @@ use chrono::Datelike;
 use olem_desktop::usage::LocalOlemGain;
 use std::fmt::Write;
 
-const ESTIMATE_TIP: &str = "按 4 字节约 1 Token 估算，扣除展开与补读。曲线空白表示无记录。";
+const ESTIMATE_TIP: &str = "按 4 字节约 1 Token 估算，扣除展开与补读。空白表示无记录。调用来自宿主会话，事件来自本地统计，两者不一一对应。";
 
 pub(super) fn host(id: &str) -> &str {
     match id {
@@ -63,108 +63,241 @@ pub(super) fn csv(r: &Report) -> String {
     }
     s
 }
-fn tool_icon(name: &str, t: Palette) -> (Icon, Color, &'static str) {
+fn tool_help(name: &str) -> &'static str {
     match name {
-        "olem_explore" => (Icon::Search, t.green, "代码检索"),
-        "olem_apply" => (Icon::Code, t.purple, "应用修改"),
-        "olem_verify" => (Icon::ShieldCheck, t.blue, "运行验证"),
-        "olem_code_mode" => (Icon::Braces, t.gold, "代码模式"),
-        "olem_impact" => (Icon::Layers, t.coral, "影响分析"),
-        "olem_exec" => (Icon::Terminal, t.accent, "命令执行"),
-        "olem_exec_slice" => (Icon::Terminal, t.accent, "分段执行"),
-        _ => (Icon::History, t.dim, "历史记录"),
+        "olem_explore" => "代码检索",
+        "olem_apply" => "应用修改",
+        "olem_verify" => "运行验证",
+        "olem_code_mode" => "代码模式",
+        "olem_impact" => "影响分析",
+        "olem_exec" => "命令执行",
+        "olem_exec_slice" => "分段执行",
+        _ => "历史记录",
     }
 }
-pub(super) fn observed(r: &Report) -> Totals {
-    let mut all = Totals {
-        calls: r.totals.calls,
-        by_host: r.totals.by_host.clone(),
-        calls_coverage: r.totals.calls_coverage,
-        ..Totals::default()
-    };
-    for h in &r.hosts {
-        if h.unassigned > 0 {
-            *all.calls.get_or_insert(0) += h.unassigned;
-            *all.by_host.entry(h.host.clone()).or_default() += h.unassigned;
+
+fn percentage(share: f64) -> String {
+    if share > 0. && share < 0.01 {
+        "<1%".into()
+    } else if share > 0.99 && share < 1. {
+        ">99%".into()
+    } else {
+        format!("{:.0}%", share * 100.)
+    }
+}
+impl Metric {
+    pub(super) fn ink(self, t: Palette) -> Color {
+        match self {
+            Self::Savings => t.plot,
+            Self::Calls => t.accent,
+            Self::Events => t.green,
         }
     }
-    all
-}
-fn change(ui: &mut Ui<'_>, t: Palette, r: &Report) {
-    let delta = r.totals.net_saved_tokens.and_then(|value| {
-        let base = r.previous.as_ref()?.net_saved_tokens?;
-        (base != 0).then(|| (value - base) as f64 / base.unsigned_abs() as f64 * 100.)
-    });
-    if let Some(pct) = delta {
-        let color = if pct < 0. { t.danger } else { t.accent };
-        ui.row()
-            .bg(color.alpha(0.12))
-            .rounded(10)
-            .px(7)
-            .py(2)
-            .items_center()
-            .children(|ui| {
-                ui.text(format!("{pct:+.1}%"))
-                    .text_color(color)
-                    .text_size(11.5)
-                    .font_medium()
-                    .tabular_nums(true)
-                    .tooltip(format!("较上期 {pct:+.1}%"));
-            });
-    } else if r.totals.savings_coverage == Coverage::Partial {
-        tag(ui, "部分记录", t.dim);
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Savings => "净节省",
+            Self::Calls => "调用",
+            Self::Events => "事件",
+        }
+    }
+
+    pub(super) fn daily(self, day: &Day) -> Option<i128> {
+        match self {
+            Self::Savings => day.totals.net_saved_tokens,
+            Self::Calls => day.observed_calls().map(|v| v as i128),
+            Self::Events => day.totals.local.as_ref().map(|l| l.event_count as i128),
+        }
     }
 }
-fn divider(ui: &mut Ui<'_>, t: Palette) {
-    ui.column().w(1).h(38).bg(t.line).children(|_| {});
+
+pub(super) fn comparison(ui: &mut Ui<'_>, t: Palette, r: &Report) {
+    if let (Some(value), Some(base)) = (
+        r.totals.net_saved_tokens,
+        r.previous.as_ref().and_then(|p| p.net_saved_tokens),
+    ) && base != 0
+    {
+        let pct = (value as f64 - base as f64) / base.unsigned_abs() as f64 * 100.;
+        ui.text(format!("净节省较上期  {pct:+.1}%"))
+            .text_size(12.)
+            .tabular_nums(true)
+            .text_color(if pct < 0. { t.dim } else { t.green });
+    } else if r.totals.savings_coverage == Coverage::Partial {
+        ui.text("部分节省记录").text_size(12.).muted();
+    }
 }
-fn stat(ui: &mut Ui<'_>, t: Palette, label: &str, value: Option<impl ToString>, unit: &str) {
-    let color = if value.is_some() { t.ink } else { t.dim };
-    ui.column().gap(5).children(|ui| {
-        ui.text(label).text_size(12.).muted();
-        ui.row().items_end().gap(4).children(|ui| {
-            ui.text(number(value))
-                .text_size(19.)
-                .font_weight(FontWeight(650))
-                .text_color(color)
-                .tabular_nums(true);
-            ui.column().pb(2).children(|ui| {
-                ui.text(unit).text_size(12.).muted();
-            });
-        });
-    });
-}
-pub(super) fn summary(ui: &mut Ui<'_>, t: Palette, r: Option<&Report>, today: Option<i128>) {
-    let saved = r.and_then(|r| r.totals.net_saved_tokens);
-    ui.row().w_fill().gap(20).items_end().children(|ui| {
-        ui.column().w_fill().gap(2).children(|ui| {
-            ui.row().h(20).gap(8).items_center().children(|ui| {
-                ui.text("预估净节省").text_size(12.).muted();
-                if let Some(r) = r {
-                    change(ui, t, r);
+
+fn figure(ui: &mut Ui<'_>, t: Palette, r: &Report, metric: Metric, compact: bool) -> bool {
+    let (index, title, value, unit, detail) = match metric {
+        Metric::Savings => {
+            let last = r
+                .daily
+                .last()
+                .filter(|day| day.date == r.end)
+                .and_then(|day| day.totals.net_saved_tokens);
+            let label = if r.end == chrono::Local::now().date_naive() {
+                "今日".into()
+            } else {
+                r.end.format("%m/%d").to_string()
+            };
+            (
+                "01",
+                "预估净节省",
+                r.totals.net_saved_tokens,
+                "Token",
+                if r.start == r.end {
+                    "按 4 字节估算 1 Token".into()
+                } else {
+                    format!("{label} {} Token", number(last))
+                },
+            )
+        }
+        Metric::Calls => {
+            let calls = r.observed_calls();
+            let active = r
+                .daily
+                .iter()
+                .filter(|d| d.observed_calls().is_some_and(|n| n > 0))
+                .count();
+            (
+                "02",
+                "Olem 调用次数",
+                calls.map(|v| v as i128),
+                "次",
+                format!("活跃 {} 天", number(calls.map(|_| active))),
+            )
+        }
+        Metric::Events => {
+            let local = r.totals.local.as_ref();
+            (
+                "03",
+                "本地事件",
+                local.map(|l| l.event_count as i128),
+                "条",
+                format!("脱敏 {} 次", number(local.map(|l| l.redaction_count))),
+            )
+        }
+    };
+    let amount = number(value);
+    let ink = metric.ink(t);
+    let mut row = ui
+        .row()
+        .w_fill()
+        .gap(8)
+        .items_center()
+        .px(if compact { 16 } else { 20 })
+        .h(if compact { 132 } else { 188 })
+        .bg(t.card)
+        .rounded(17)
+        .border(1, t.line);
+    if compact {
+        row = row
+            .hover(|s| s.bg(ink.alpha(0.055)))
+            .active(|s| s.bg(ink.alpha(0.1)));
+    }
+    let (pressed, response) = row.children_with_response(|ui| {
+        let width = if !compact {
+            203.
+        } else if metric == Metric::Savings && (amount.len() > 9 || detail.chars().count() > 18) {
+            177.
+        } else {
+            143.
+        };
+        let pressed = ui.column().w(width).gap(6).children(|ui| {
+            let pressed = ui.row().items_center().gap(0).h(24).children(|ui| {
+                ui.text(format!("{index}  ·  "))
+                    .text_size(13.)
+                    .text_color(t.dim);
+                if compact {
+                    ui.button(title)
+                        .small()
+                        .link()
+                        .tooltip(format!("展开每日{}", metric.label()))
+                        .clicked()
+                } else {
+                    ui.text(title).text_size(15.).text_color(t.body);
+                    false
                 }
             });
-            ui.row().items_end().gap(6).children(|ui| {
-                ui.text(number(saved))
-                    .text_size(32.)
-                    .font_weight(FontWeight(700))
-                    .text_color(if saved.is_some() { t.ink } else { t.dim })
-                    .tabular_nums(true);
-                ui.column().pb(7).children(|ui| {
-                    ui.text("Token").text_size(13.).muted();
+            let size = if compact { 32.0_f32 } else { 42.0_f32 };
+            let unit_w = if unit == "Token" { 46. } else { 18. };
+            let digits = amount.chars().count() as f32;
+            let size = size.min((width - unit_w - 8.) / (digits * 0.58)).max(17.);
+            ui.row()
+                .w_fill()
+                .items_center()
+                .h(if compact { 44 } else { 58 })
+                .children(|ui| {
+                    ui.row()
+                        .max_w(width)
+                        .gap(6)
+                        .items_baseline()
+                        .children(|ui| {
+                            ui.column().max_w(width - unit_w - 8.).children(|ui| {
+                                ui.text(&amount)
+                                    .text_size(size)
+                                    .font_weight(FontWeight(500))
+                                    .tabular_nums(true)
+                                    .text_color(if value.is_some() { ink } else { t.dim })
+                                    .truncate()
+                                    .tooltip(&amount);
+                            });
+                            if value.is_some() {
+                                ui.text(unit).text_size(15.).text_color(t.dim);
+                            }
+                        });
                 });
-            });
+            ui.text(if value.is_none() {
+                "暂无记录"
+            } else {
+                &detail
+            })
+            .w_fill()
+            .text_size(12.5)
+            .muted()
+            .truncate()
+            .tooltip(&detail);
+            pressed
         });
-        divider(ui, t);
-        stat(ui, t, "今日净节省", r.and(today), "Token");
-        divider(ui, t);
-        stat(
-            ui,
-            t,
-            "Olem 调用次数",
-            r.and_then(|r| observed(r).calls),
-            "次",
-        );
+        charts::trend(ui, t, r, metric, compact);
+        pressed
+    });
+    if compact && response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    compact && (pressed || response.clicked())
+}
+
+pub(super) fn summary(ui: &mut Ui<'_>, t: Palette, r: &Report, selected: &mut Metric) {
+    if r.totals.local.is_none()
+        && r.totals.net_saved_tokens.is_none()
+        && r.observed_calls().is_none()
+    {
+        ui.column()
+            .w_fill()
+            .p(26)
+            .gap(8)
+            .rounded(17)
+            .bg(t.card)
+            .border(1, t.line)
+            .children(|ui| {
+                ui.text("这段时间还没有用量记录")
+                    .text_size(19.)
+                    .font_semibold();
+                note(ui, "在已接入的宿主中调用 Olem 后，点击刷新即可查看用量。");
+            });
+        return;
+    }
+    let current = *selected;
+    ui.key(current.label(), |ui| {
+        figure(ui, t, r, current, false);
+        ui.row().w_fill().gap(12).children(|ui| {
+            for metric in [Metric::Savings, Metric::Calls, Metric::Events] {
+                if current != metric && figure(ui, t, r, metric, true) {
+                    *selected = metric;
+                }
+            }
+        });
     });
 }
 pub(super) fn estimate_tip(ui: &mut Ui<'_>) {
@@ -175,19 +308,80 @@ pub(super) fn estimate_tip(ui: &mut Ui<'_>) {
         .ghost()
         .tooltip(ESTIMATE_TIP);
 }
-fn half(ui: &mut Ui<'_>, t: Palette, width: Option<f32>, content: impl FnOnce(&mut Ui<'_>)) {
-    let column = match width {
-        Some(w) => ui.column().w(w).h_fill(),
-        None => ui.column().fill(),
-    };
-    column
-        .p(20)
-        .gap(12)
-        .rounded(12)
-        .bg(t.card)
-        .border(1, t.line)
-        .shadow(12, 2, t.shadow)
-        .children(content);
+fn host_shares(ui: &mut Ui<'_>, t: Palette, r: &Report) {
+    let total = r.observed_calls();
+    let mut hosts: Vec<_> = r
+        .hosts
+        .iter()
+        .filter(|h| h.calls.is_some_and(|n| n > 0))
+        .collect();
+    hosts.sort_by_key(|h| std::cmp::Reverse(h.calls));
+    ui.row().w_fill().h(26).items_center().children(|ui| {
+        heading(ui, "宿主调用占比");
+        ui.spacer();
+        if let Some(n) = total {
+            ui.text(format!("共 {} 次", number(Some(n))))
+                .text_size(12.)
+                .muted();
+        }
+    });
+    if hosts.is_empty() {
+        note(
+            ui,
+            if total.is_none() {
+                "没有可核实的宿主记录。"
+            } else {
+                "此期间没有宿主调用。"
+            },
+        );
+    }
+    ui.column().w_fill().gap(0).children(|ui| {
+        for h in hosts {
+            ui.row()
+                .w_fill()
+                .h(38)
+                .items_center()
+                .gap(7)
+                .children(|ui| {
+                    host_logo(ui, &h.host, 20.);
+                    ui.text(if h.host == "dsh" && ui.window_size().0 < 720. {
+                        "DeepSeek"
+                    } else {
+                        host(&h.host)
+                    })
+                    .w_fill()
+                    .text_size(13.)
+                    .truncate()
+                    .tooltip(host(&h.host));
+                    ui.column().w(52).children(|ui| {
+                        charts::meter(
+                            ui,
+                            t,
+                            t.accent,
+                            h.calls.unwrap_or_default() as u128,
+                            total.unwrap_or_default() as u128,
+                        );
+                    });
+                    ui.text(number(h.calls))
+                        .w(46)
+                        .text_size(13.)
+                        .tabular_nums(true)
+                        .text_align(Align::End)
+                        .truncate()
+                        .tooltip(format!(
+                            "{} 次调用，其中 {} 次未归属项目",
+                            number(h.calls),
+                            number(Some(h.unassigned))
+                        ));
+                    ui.text(h.share.map(percentage).unwrap_or_else(|| "—".into()))
+                        .w(40)
+                        .text_size(12.)
+                        .text_align(Align::End)
+                        .tabular_nums(true)
+                        .muted();
+                });
+        }
+    });
 }
 fn ledger(ui: &mut Ui<'_>, t: Palette, local: Option<&LocalOlemGain>) {
     ui.row().w_fill().h(26).items_center().children(|ui| {
@@ -203,11 +397,12 @@ fn ledger(ui: &mut Ui<'_>, t: Palette, local: Option<&LocalOlemGain>) {
         ("展开增加", local.expanded_log_bytes, '-'),
         ("补读", local.spill_read_bytes, '-'),
     ];
-    ui.column().w_fill().gap(0).children(|ui| {
+    let peak = rows.iter().map(|row| row.1).max().unwrap();
+    ui.column().w_fill().gap(6).children(|ui| {
         for (label, bytes, sign) in rows {
             ui.row()
                 .w_fill()
-                .h(27)
+                .h(22)
                 .gap(8)
                 .items_center()
                 .children(|ui| {
@@ -224,6 +419,13 @@ fn ledger(ui: &mut Ui<'_>, t: Palette, local: Option<&LocalOlemGain>) {
                     .text_size(13.)
                     .tabular_nums(true);
                 });
+            charts::meter(
+                ui,
+                t,
+                if sign == '+' { t.green } else { t.plot },
+                bytes.into(),
+                peak.into(),
+            );
         }
     });
     ui.separator();
@@ -275,8 +477,7 @@ impl Desktop {
     fn tools(&mut self, ui: &mut Ui<'_>, t: Palette, r: &Report, width: f32) {
         ui.row()
             .w_fill()
-            .h(54)
-            .px(20)
+            .h(34)
             .items_center()
             .gap(6)
             .children(|ui| {
@@ -309,18 +510,24 @@ impl Desktop {
         let saved_w = width * 0.25;
         ui.row()
             .w_fill()
-            .h(34)
-            .px(20)
+            .h(32)
+            .px(8)
             .gap(12)
             .items_center()
-            .bg(t.nav.alpha(0.6))
             .children(|ui| {
                 ui.text("工具").w_fill().text_size(12.).muted();
-                ui.text("调用次数")
-                    .w(call_w)
-                    .text_align(Align::End)
-                    .text_size(12.)
-                    .muted();
+                ui.row().w(call_w).items_center().gap(8).children(|ui| {
+                    ui.text("占比")
+                        .w_fill()
+                        .text_align(Align::End)
+                        .text_size(12.)
+                        .muted();
+                    ui.text("调用次数")
+                        .w(78)
+                        .text_align(Align::End)
+                        .text_size(12.)
+                        .muted();
+                });
                 ui.text("预估净节省 Token")
                     .w(saved_w)
                     .text_align(Align::End)
@@ -328,47 +535,42 @@ impl Desktop {
                     .muted();
             });
         let total = r.tools.iter().filter_map(|tool| tool.calls).sum::<usize>();
-        ui.column().w_fill().px(20).pb(6).gap(0).children(|ui| {
+        ui.column().w_fill().px(8).pb(6).gap(0).children(|ui| {
             if r.tools.is_empty() {
                 ui.row().w_fill().h(46).items_center().children(|ui| {
                     note(ui, "此期间没有可统计的工具调用。");
                 });
             }
-            for (i, tool) in r.tools.iter().enumerate() {
-                let (icon, color, help) = tool_icon(&tool.name, t);
-                if i > 0 {
-                    ui.separator();
-                }
+            for tool in &r.tools {
+                let help = tool_help(&tool.name);
+                ui.separator();
                 ui.row()
                     .w_fill()
-                    .h(46)
+                    .h(42)
+                    .hover(|s| s.bg(t.nav.alpha(0.65)))
                     .items_center()
                     .gap(12)
                     .children(|ui| {
                         ui.row().w_fill().gap(10).items_center().children(|ui| {
-                            icon_box(ui, icon, color, 30.);
                             ui.text(tool_label(&tool.name))
-                                .font_semibold()
+                                .mono()
+                                .text_size(13.)
+                                .font_medium()
                                 .truncate()
                                 .tooltip(help);
                             ui.text(help).muted().text_size(12.);
                         });
                         ui.row().w(call_w).items_center().gap(8).children(|ui| {
-                            ui.canvas(Sizing::FILL, 6.)
-                                .aria_label("调用占比")
-                                .paint(|p| {
-                                    let (w, h) = p.size();
-                                    p.rounded(cpui::Rect::new(0., 0., w, h), 3., t.nav);
-                                    if let Some(n) = tool.calls
-                                        && n > 0
-                                    {
-                                        p.rounded(
-                                            cpui::Rect::new(0., 0., w * n as f32 / total as f32, h),
-                                            3.,
-                                            color,
-                                        );
-                                    }
-                                });
+                            let share = tool
+                                .calls
+                                .filter(|_| total > 0)
+                                .map(|n| percentage(n as f64 / total as f64));
+                            ui.text(share.as_deref().unwrap_or("—"))
+                                .w_fill()
+                                .text_size(12.)
+                                .muted()
+                                .tabular_nums(true)
+                                .text_align(Align::End);
                             let detail = tool
                                 .by_host
                                 .iter()
@@ -376,7 +578,8 @@ impl Desktop {
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             ui.text(number(tool.calls))
-                                .w(60)
+                                .w(78)
+                                .truncate()
                                 .text_align(Align::End)
                                 .tabular_nums(true)
                                 .tooltip(if detail.is_empty() {
@@ -392,6 +595,7 @@ impl Desktop {
                         };
                         ui.text(number(tool.net_saved_tokens))
                             .w(saved_w)
+                            .truncate()
                             .font_semibold()
                             .text_align(Align::End)
                             .tabular_nums(true)
@@ -432,44 +636,48 @@ impl Desktop {
         } else {
             format!("{} 至 {}", r.start, r.end)
         };
-        card(ui, t, |ui| {
+        ui.column().w_fill().gap(12).children(|ui| {
             ui.row()
                 .w_fill()
                 .h(28)
                 .gap(6)
                 .items_center()
                 .children(|ui| {
-                    heading(ui, "净节省趋势");
+                    ui.text("用量趋势").text_size(18.).font_semibold();
                     estimate_tip(ui);
-                    ui.spacer();
-                    ui.text(range).text_size(12.).muted().tabular_nums(true);
+                    comparison(ui, t, r);
+                    ui.text(&range)
+                        .w_fill()
+                        .text_align(Align::End)
+                        .text_size(12.)
+                        .muted()
+                        .tabular_nums(true)
+                        .truncate()
+                        .tooltip(&range);
                 });
-            summary(ui, t, Some(r), self.today);
-            charts::trend(ui, t, r, &r.daily, t.green, 200.);
+            summary(ui, t, r, &mut self.trend_metric);
         });
-        let calls = observed(r);
-        let left = ((width - 14.) / 2.).floor();
-        ui.row().w_fill().h(282).gap(14).children(|ui| {
-            half(ui, t, Some(left), |ui| {
-                ui.row().w_fill().h(26).items_center().children(|ui| {
-                    heading(ui, "宿主调用占比");
-                });
-                ui.row()
+        ui.row()
+            .w_fill()
+            .px(8)
+            .py(4)
+            .gap(20)
+            .items_start()
+            .children(|ui| {
+                ui.column()
                     .w_fill()
-                    .h_fill()
-                    .gap(12)
-                    .items_center()
-                    .children(|ui| {
-                        charts::donut(
-                            ui,
-                            t,
-                            &calls,
-                            ((left - 40.) * 0.4).clamp(92., 130.).min(left - 202.),
-                        );
-                    });
+                    .gap(10)
+                    .children(|ui| host_shares(ui, t, r));
+                ui.column().w(1).h_fill().bg(t.line).children(|_| {});
+                ui.column()
+                    .w_fill()
+                    .gap(10)
+                    .children(|ui| ledger(ui, t, r.totals.local.as_ref()));
             });
-            half(ui, t, None, |ui| ledger(ui, t, r.totals.local.as_ref()));
-        });
-        card_flush(ui, t, |ui| self.tools(ui, t, r, width));
+        ui.separator();
+        ui.column()
+            .w_fill()
+            .gap(0)
+            .children(|ui| self.tools(ui, t, r, width));
     }
 }

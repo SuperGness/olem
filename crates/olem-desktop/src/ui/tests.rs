@@ -5,7 +5,7 @@ mod clients;
 use cpui::{App, Context, Offscreen, TitleBarInsets};
 use olem_desktop::{
     manager::{Host, Program, Release, ReleaseCatalog, Settings},
-    usage::{LocalOlemGain, Snapshot},
+    usage::{LocalOlemGain, Snapshot, Totals},
 };
 use std::sync::Arc;
 
@@ -37,7 +37,15 @@ fn fixture() -> Report {
     r.daily = (0..=(r.end - r.start).num_days() as u64)
         .map(|d| Day {
             date: r.start + Days::new(d),
-            totals: totals(5900 + ((d * 2373 + d * d * 93) % 8300) as i128),
+            unassigned_calls: 0,
+            totals: Totals {
+                calls: Some([62, 96, 38, 104, 72, 120, 68][d as usize]),
+                local: Some(LocalOlemGain {
+                    event_count: 40 + (d * 37 % 90) as usize,
+                    ..Default::default()
+                }),
+                ..totals(5900 + ((d * 2373 + d * d * 93) % 8300) as i128)
+            },
         })
         .collect();
     let total = r
@@ -67,9 +75,32 @@ fn fixture() -> Report {
     for v in r.totals.by_host.values_mut() {
         *v *= 56
     }
+    r.hosts = r
+        .totals
+        .by_host
+        .iter()
+        .map(|(host, &n)| olem_desktop::usage::HostUsage {
+            host: host.clone(),
+            unassigned: 0,
+            calls: Some(n),
+            share: Some(n as f64 / 560.),
+            coverage: Coverage::Complete,
+            files_read: 1,
+            files_unavailable: 0,
+            malformed: 0,
+            missing_timestamp: 0,
+            missing_workspace: 0,
+        })
+        .collect();
     r.totals.local = Some(LocalOlemGain {
-        duplicate_read_saved_bytes: 318_420,
-        log_saved_bytes: 286_304,
+        event_count: r
+            .daily
+            .iter()
+            .map(|day| day.totals.local.as_ref().unwrap().event_count)
+            .sum(),
+        redaction_count: 28,
+        duplicate_read_saved_bytes: 180_420,
+        log_saved_bytes: 136_296,
         expanded_log_bytes: 41_260,
         spill_read_bytes: 9_872,
         net_saved_bytes: total * 4,
@@ -109,6 +140,22 @@ fn click(
     let output = ctx.frame(target, app);
     ctx.frame(target, app);
     output
+}
+fn center(ctx: &Context, text: &str) -> (f32, f32) {
+    let tree = ctx.accessibility();
+    let bounds = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.label() == Some(text) || node.value() == Some(text))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .unwrap_or_else(|| panic!("找不到控件 {text}"));
+    (
+        (bounds.x0 + bounds.x1) as f32 / 2.,
+        (bounds.y0 + bounds.y1) as f32 / 2.,
+    )
 }
 fn populate(d: &mut Desktop) {
     d.overview = Some(Arc::new(fixture()));
@@ -242,6 +289,9 @@ fn desktop_pages_render_and_navigate() {
         ctx.frame(&mut target, &mut app);
     }
     save(&target, "Fresh", 720, 800);
+    let at = center(&ctx, "选择版本");
+    click(&mut ctx, &mut target, &mut app, at);
+    assert_eq!(app.0.page, Page::Versions);
     populate(&mut app.0);
     for page in [
         Page::Home,
@@ -282,23 +332,29 @@ fn desktop_pages_render_and_navigate() {
 
     app.0.page = Page::Home;
     ctx.frame(&mut target, &mut app);
-    click(&mut ctx, &mut target, &mut app, (110., 112.));
+    let at = center(&ctx, "Olem CLI");
+    click(&mut ctx, &mut target, &mut app, at);
     assert_eq!(app.0.page, Page::Versions);
     click(&mut ctx, &mut target, &mut app, (41., 30.));
     assert_eq!(app.0.page, Page::Home);
-    click(&mut ctx, &mut target, &mut app, (500., 112.));
+    let at = center(&ctx, "健康状态");
+    click(&mut ctx, &mut target, &mut app, at);
     assert_eq!(app.0.page, Page::Health);
     ctx.input.keys.push(Key::Escape);
     ctx.frame(&mut target, &mut app);
     ctx.input.keys.clear();
     assert_eq!(app.0.page, Page::Home);
-    click(&mut ctx, &mut target, &mut app, (120., 250.));
+    ctx.frame(&mut target, &mut app);
+    let at = center(&ctx, "Claude Code");
+    click(&mut ctx, &mut target, &mut app, at);
     assert_eq!(app.0.page, Page::Hosts);
     ctx.input.back = true;
     ctx.frame(&mut target, &mut app);
     ctx.input.back = false;
     assert_eq!(app.0.page, Page::Home);
-    click(&mut ctx, &mut target, &mut app, (642., 445.));
+    ctx.frame(&mut target, &mut app);
+    let at = center(&ctx, "明细");
+    click(&mut ctx, &mut target, &mut app, at);
     assert_eq!(app.0.page, Page::Usage);
     ctx.input.shortcuts.push(Shortcut::command(','));
     ctx.frame(&mut target, &mut app);
@@ -326,12 +382,17 @@ fn desktop_pages_render_and_navigate() {
             .snapshot()
             .pixels
             .iter()
-            .any(|&v| v & 0xffffff == 0x101417)
+            .any(|&v| v & 0xffffff == 0x191916)
     );
     for (page, name) in [(Page::Hosts, "DarkHosts"), (Page::Usage, "DarkUsage")] {
         app.0.page = page;
         app.0.period = Period::Custom;
-        app.0.custom = cpui::Date::new(2026, 12, 10).zip(cpui::Date::new(2026, 12, 23));
+        let report = app.0.report.as_ref().unwrap();
+        let date = |d: chrono::NaiveDate| {
+            use chrono::Datelike;
+            cpui::Date::new(d.year(), d.month() as u8, d.day() as u8)
+        };
+        app.0.custom = date(report.start).zip(date(report.end));
         for _ in 0..2 {
             ctx.frame(&mut target, &mut app);
         }
@@ -347,6 +408,7 @@ fn desktop_pages_render_and_navigate() {
         ctx.frame(&mut target, &mut app);
     }
     save(&target, "Empty", 1280, 1200);
+    center(&ctx, "这段时间还没有用量记录");
 }
 #[test]
 fn home_shows_a_week_and_connected_hosts_then_offers_detected_hosts() {
@@ -390,7 +452,7 @@ fn home_shows_a_week_and_connected_hosts_then_offers_detected_hosts() {
         .flatten()
         .filter(|s| is_host(s) || *s == "接入宿主")
         .collect();
-    assert_eq!(labels, ["Antigravity", "DeepSeek Harness", "接入宿主"]);
+    assert_eq!(labels, ["接入宿主", "Antigravity", "DeepSeek Harness"]);
     let (_, button) = tree
         .nodes
         .iter()
@@ -410,6 +472,155 @@ fn home_shows_a_week_and_connected_hosts_then_offers_detected_hosts() {
     assert_eq!(choices, ["Claude Code", "Codex"]);
     assert_eq!(app.0.page, Page::Home);
 }
+#[test]
+fn dashboard_switches_metrics_without_reloading() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(640., 760., 1.).unwrap();
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    let at = center(&ctx, "Olem 调用次数");
+    click(&mut ctx, &mut target, &mut app, at);
+    assert_eq!(app.0.trend_metric, Metric::Calls);
+    ctx.input.pointer = Some((382., 270.));
+    let start = std::time::Instant::now();
+    for ms in [0, 100, 200, 300] {
+        ctx.input.time = Some(start + Duration::from_millis(ms));
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "Calls", 640, 760);
+    let at = center(&ctx, "517");
+    click(&mut ctx, &mut target, &mut app, at);
+    assert_eq!(app.0.trend_metric, Metric::Events);
+    ctx.input.pointer = None;
+    ctx.frame(&mut target, &mut app);
+    save(&target, "Events", 640, 760);
+    let at = center(&ctx, "预估净节省");
+    click(&mut ctx, &mut target, &mut app, at);
+    assert_eq!(app.0.trend_metric, Metric::Savings);
+    assert!(app.0.notice.is_none());
+}
+
+#[test]
+fn dashboard_keeps_large_savings_beside_the_chart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    let report = Arc::make_mut(app.0.overview.as_mut().unwrap());
+    report.previous = None;
+    for day in &mut report.daily {
+        *day.totals.net_saved_tokens.as_mut().unwrap() *= -10_000;
+    }
+    report.totals.net_saved_tokens = Some(-663_960_000);
+    for (width, metric, name) in [
+        (640, Metric::Calls, "LargeCompact"),
+        (980, Metric::Savings, "LargeMain"),
+    ] {
+        app.0.trend_metric = metric;
+        let mut ctx = Context::new(Theme::light());
+        let mut target = Offscreen::new(width as f32, 760., 1.).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut app);
+        }
+        save(&target, name, width, 760);
+        let tree = ctx.accessibility();
+        let bounds = |text: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.value() == Some(text) || node.label() == Some(text))
+                .unwrap()
+                .1
+                .bounds()
+                .unwrap()
+        };
+        let amount = bounds("-663,960,000");
+        let unit = bounds("Token");
+        assert!(amount.x1 - amount.x0 >= 100.);
+        assert!(amount.x1 <= unit.x0);
+        assert!(unit.x1 <= bounds("每日净节省 · Token").x0);
+    }
+}
+
+#[test]
+fn trend_distinguishes_negative_zero_and_missing_days_at_minimum_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.page = Page::Usage;
+    let mut target = Offscreen::new(640., 600., 1.).unwrap();
+    for (period, days, name) in [
+        (Period::Today, 1, "SingleDay"),
+        (Period::Week, 7, "SignedWeek"),
+        (Period::Month, 30, "SignedMonth"),
+        (Period::All, 64, "LongTrend"),
+    ] {
+        let mut r = Snapshot::default()
+            .report(Period::Week.range(None).unwrap())
+            .unwrap();
+        r.start = r.end - Days::new(days - 1);
+        r.daily = (0..days)
+            .filter(|i| i % 11 != 2)
+            .map(|i| Day {
+                date: r.start + Days::new(i),
+                totals: Totals {
+                    net_saved_tokens: Some([-920, 0, 310, 780, -320, 460, 1150][i as usize % 7]),
+                    ..Default::default()
+                },
+                unassigned_calls: 0,
+            })
+            .collect();
+        r.totals.net_saved_tokens = Some(
+            r.daily
+                .iter()
+                .filter_map(|d| d.totals.net_saved_tokens)
+                .sum(),
+        );
+        let mut ctx = Context::new(Theme::light());
+        app.0.period = period;
+        app.0.report = Some(Arc::new(r));
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut app);
+        }
+        save(&target, name, 640, 600);
+        if days == 7 {
+            let with_zero = target.snapshot().pixels.clone();
+            let r = Arc::make_mut(app.0.report.as_mut().unwrap());
+            r.daily[1].totals.net_saved_tokens = None;
+            ctx.frame(&mut target, &mut app);
+            assert!(with_zero != target.snapshot().pixels);
+        }
+    }
+}
+
+#[test]
+fn usage_aligns_single_host_with_savings_and_shows_tools_next() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = Harness(Desktop::new(tmp.path().into()).unwrap());
+    populate(&mut app.0);
+    app.0.page = Page::Usage;
+    let report = Arc::make_mut(app.0.report.as_mut().unwrap());
+    report.hosts.retain(|h| h.host == "agy");
+    report.hosts[0].calls = report.totals.calls;
+    report.hosts[0].share = Some(1.);
+    report.totals.by_host = [("agy".into(), report.totals.calls.unwrap())].into();
+    let mut ctx = Context::new(Theme::light());
+    let mut target = Offscreen::new(720., 1100., 1.).unwrap();
+    for _ in 0..2 {
+        ctx.frame(&mut target, &mut app);
+    }
+    save(&target, "UsageSingleHost", 720, 1100);
+    let hosts = center(&ctx, "宿主调用占比");
+    let savings = center(&ctx, "本地节省构成");
+    assert!((hosts.1 - savings.1).abs() < 1.);
+    assert!(center(&ctx, "工具使用情况").1 > savings.1);
+    assert!(ctx.accessibility().nodes.iter().all(|(_, node)| {
+        node.value() != Some("项目排行") && node.label() != Some("项目排行")
+    }));
+}
+
 #[test]
 fn usage_hides_hosts_without_calls() {
     let tmp = tempfile::tempdir().unwrap();
@@ -431,12 +642,25 @@ fn usage_hides_hosts_without_calls() {
     report.totals.by_host.remove("claude");
     report.totals.by_host.remove("pi");
     report.totals.calls = Some(280);
+    report
+        .hosts
+        .retain(|h| report.totals.by_host.contains_key(&h.host));
+    for h in &mut report.hosts {
+        h.share = h.calls.map(|n| n as f64 / 280.);
+    }
     let trimmed = render(&mut app, &report, "UsageTrimmed");
     assert!(full != trimmed);
 
     report.totals.by_host.insert("pi".into(), 0);
+    report.hosts.push(olem_desktop::usage::HostUsage {
+        host: "pi".into(),
+        calls: Some(0),
+        share: Some(0.),
+        ..report.hosts[0].clone()
+    });
     assert!(trimmed == render(&mut app, &report, "UsageTrimmed"));
 
+    report.hosts.clear();
     report.totals.by_host.clear();
     report.totals.calls = None;
     assert!(trimmed != render(&mut app, &report, "UsageNoHosts"));
@@ -638,19 +862,6 @@ fn versions_show_five_filter_by_tag_and_open_notes_without_installing() {
             .flatten()
             .map(str::to_owned)
             .collect::<Vec<_>>()
-    };
-    let center = |ctx: &Context, label: &str| {
-        let tree = ctx.accessibility();
-        let (_, node) = tree
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some(label))
-            .unwrap_or_else(|| panic!("没有找到 {label}"));
-        let rect = node.bounds().unwrap();
-        (
-            (rect.x0 + rect.x1) as f32 / 2.,
-            (rect.y0 + rect.y1) as f32 / 2.,
-        )
     };
     for _ in 0..2 {
         ctx.frame(&mut target, &mut app);
@@ -958,19 +1169,6 @@ fn home_shows_desktop_update_banner_details_dialog_and_dismiss() {
             .flatten()
             .map(str::to_owned)
             .collect()
-    };
-    let center = |ctx: &Context, label: &str| {
-        let tree = ctx.accessibility();
-        let (_, node) = tree
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label() == Some(label))
-            .unwrap_or_else(|| panic!("没有找到 {label}"));
-        let rect = node.bounds().unwrap();
-        (
-            (rect.x0 + rect.x1) as f32 / 2.,
-            (rect.y0 + rect.y1) as f32 / 2.,
-        )
     };
     for _ in 0..2 {
         ctx.frame(&mut target, &mut app);

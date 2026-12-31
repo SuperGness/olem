@@ -79,6 +79,12 @@ async fn worktree_totals_round_after_aggregation_and_preserve_signed_history() -
     for _ in 0..2 {
         let snapshot = history.sync(projects(&[&a, &b]), vec![])?;
         let report = snapshot.report(single(today))?;
+        let machine = snapshot.machine_report(single(today))?;
+        assert!(machine.projects.is_empty());
+        assert_eq!(machine.totals.net_saved_tokens, report.totals.net_saved_tokens);
+        assert_eq!(machine.daily.len(), report.daily.len());
+        let roots = snapshot.online_roots();
+        assert!(roots.contains(&a.worktree_root) && roots.contains(&b.worktree_root));
         assert_eq!(report.totals.net_saved_tokens, Some(-1));
         let explore = report
             .tools
@@ -544,8 +550,20 @@ fn unassigned_requests_do_not_become_zero_and_new_roots_recompute_scope() -> Res
     assert_eq!(partial.hosts[0].unassigned, 1);
     assert_eq!(partial.hosts[0].calls, Some(1));
     assert_eq!(partial.hosts[0].share, Some(1.0));
+    assert_eq!(partial.observed_calls(), Some(1));
+    assert_eq!(partial.daily[0].observed_calls(), partial.observed_calls());
+    assert_eq!(
+        partial.projects[0]
+            .daily
+            .iter()
+            .filter_map(Day::observed_calls)
+            .sum::<usize>(),
+        0
+    );
     let rescanned = sync(&[&outer, &child])?;
     assert_eq!(rescanned.totals.calls, Some(1));
+    assert_eq!(rescanned.observed_calls(), Some(1));
+    assert_eq!(rescanned.daily[0].observed_calls(), Some(1));
     assert_eq!(rescanned.hosts[0].unassigned, 0);
     assert_eq!(rescanned.projects[1].totals.calls, Some(1));
     assert_eq!(rescanned.totals.calls_coverage, Coverage::Partial);

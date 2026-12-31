@@ -21,7 +21,24 @@ impl Period {
 }
 
 impl Snapshot {
+    pub fn online_roots(&self) -> Vec<PathBuf> {
+        self.projects
+            .values()
+            .filter(|p| p.online)
+            .map(|p| p.path.clone())
+            .collect()
+    }
+
     pub fn report(&self, range: DateRange) -> Result<Report> {
+        self.build_report(range, true)
+    }
+
+    /// 全机概览和明细不需要生成每个工作树的统计序列。
+    pub fn machine_report(&self, range: DateRange) -> Result<Report> {
+        self.build_report(range, false)
+    }
+
+    fn build_report(&self, range: DateRange, include_projects: bool) -> Result<Report> {
         let today = chrono::Local::now().date_naive();
         let first = self
             .projects
@@ -42,6 +59,9 @@ impl Snapshot {
         for p in self.projects.values() {
             for (&day, bucket) in p.days.range(previous.map_or(start, |p| p.start)..=end) {
                 global.entry(day).or_default().merge(bucket)?;
+            }
+            if !include_projects {
+                continue;
             }
             let scope = std::slice::from_ref(&p);
             let totals = self.totals(&p.days, scope, period)?;
@@ -65,7 +85,14 @@ impl Snapshot {
         let scope: Vec<_> = self.projects.values().collect();
         let totals = self.totals(&global, &scope, period)?;
         let previous = self.comparison(&global, &scope, previous, &totals)?;
-        let daily = self.series(&global, &scope, period)?;
+        let mut daily = self.series(&global, &scope, period)?;
+        for day in &mut daily {
+            day.unassigned_calls = self
+                .hosts
+                .values()
+                .filter_map(|host| host.unassigned.get(&day.date))
+                .sum();
+        }
         let mut hosts = Vec::new();
         let unassigned = |h: &HostData| {
             h.unassigned
@@ -178,7 +205,11 @@ impl Snapshot {
                 };
                 let totals =
                     self.finish(days.get(&date).cloned().unwrap_or_default(), scope, period)?;
-                Ok(Day { date, totals })
+                Ok(Day {
+                    date,
+                    totals,
+                    unassigned_calls: 0,
+                })
             })
             .collect()
     }
