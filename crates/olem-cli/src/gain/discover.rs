@@ -24,7 +24,7 @@ pub(super) struct Discovery {
     since_unix_secs: i64,
     until_unix_secs: i64,
     provenance: MetricProvenance,
-    hosts: BTreeMap<String, Coverage>,
+    pub(super) hosts: BTreeMap<String, Coverage>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -32,6 +32,8 @@ pub(super) struct Coverage {
     session_files: usize,
     cached_session_files: usize,
     direct_olem_calls: usize,
+    #[serde(default)]
+    tool_calls: BTreeMap<String, usize>,
     native_candidates: BTreeMap<String, usize>,
     possible_hook_rewrites: BTreeMap<String, usize>,
     missing_timestamp: usize,
@@ -49,7 +51,8 @@ impl Coverage {
     fn record(&mut self, call: &Call) {
         self.session_files = 1;
         match call {
-            Call::Mcp(_) | Call::Cli(_) => self.direct_olem_calls += 1,
+            Call::Mcp(tool) => self.record_tool(tool),
+            Call::Cli(tool, _) => self.record_tool(tool),
             Call::Native(label) => *self.native_candidates.entry((*label).into()).or_default() += 1,
             Call::PossibleHookRewrite(label) => {
                 *self
@@ -58,6 +61,11 @@ impl Coverage {
                     .or_default() += 1
             }
         }
+    }
+
+    fn record_tool(&mut self, tool: &str) {
+        self.direct_olem_calls += 1;
+        *self.tool_calls.entry(tool.to_owned()).or_default() += 1;
     }
 
     fn merge(&mut self, file: Coverage, cached: bool) {
@@ -70,6 +78,7 @@ impl Coverage {
         self.missing_workspace += file.missing_workspace;
         self.unmatched_workspace += file.unmatched_workspace;
         for (total, counts) in [
+            (&mut self.tool_calls, file.tool_calls),
             (&mut self.native_candidates, file.native_candidates),
             (
                 &mut self.possible_hook_rewrites,
@@ -86,6 +95,28 @@ impl Coverage {
         self.direct_olem_calls
     }
 }
+
+pub(super) fn tools(
+    hosts: &BTreeMap<String, Coverage>,
+    local: Option<&super::LocalOlemGain>,
+) -> anyhow::Result<Vec<olem_cli::statistics::ToolUsage>> {
+    let counts = hosts.iter().flat_map(|(host, data)| {
+        data.tool_calls
+            .iter()
+            .map(move |(tool, &n)| (host.as_str(), tool.as_str(), n))
+    });
+    let complete = hosts.values().any(|h| h.session_files > 0)
+        && hosts
+            .values()
+            .all(|h| h.missing_timestamp == 0 && h.missing_workspace == 0);
+    olem_cli::statistics::tool_usage(
+        counts,
+        hosts.values().map(Coverage::calls).sum(),
+        complete,
+        local,
+    )
+}
+
 /// Only aggregate counts go into the existing per-file watermark.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct CachedCoverage {
@@ -286,7 +317,9 @@ impl Session<'_> {
 
     pub(super) fn restore(&mut self, cached: Option<CachedCoverage>) -> bool {
         let Some(cached) = cached else { return false };
-        if cached.worktree_id != self.worktree_id
+        // 旧缓存只有直连总数，需要重读有调用的会话才能按工具拆分。
+        if (cached.counts.direct_olem_calls > 0 && cached.counts.tool_calls.is_empty())
+            || cached.worktree_id != self.worktree_id
             || cached.projects.keys().any(|&i| i >= self.by_project.len())
             || !(cached.scanned_at..cached.expires_at).contains(self.window.end())
         {
@@ -382,7 +415,7 @@ impl Session<'_> {
         }
         // A relative CLI root is resolved from the tool's working directory.
         // An absolute path replaces it, even when the session lacks a cwd.
-        if let Call::Cli(Some(root)) = &call {
+        if let Call::Cli(_, Some(root)) = &call {
             dir.push(root);
         }
         Some((call, dir))
@@ -473,7 +506,7 @@ pub(super) struct Request {
 #[derive(Debug, Clone)]
 enum Call {
     Mcp(&'static str),
-    Cli(Option<PathBuf>),
+    Cli(String, Option<PathBuf>),
     Native(&'static str),
     PossibleHookRewrite(&'static str),
 }
@@ -496,8 +529,11 @@ fn classify(host: Source, name: &str, args: &Value) -> Option<Call> {
             }
         });
     }
-    if let Some((_, root)) = olem_cli::statistics::parse_olem_cli_call(cmd) {
-        return Some(Call::Cli(root.map(PathBuf::from)));
+    if let Some((command, root)) = olem_cli::statistics::parse_olem_cli_call(cmd) {
+        return Some(Call::Cli(
+            format!("olem_{}", command.replace('-', "_")),
+            root.map(PathBuf::from),
+        ));
     }
     let (program, rest) = if let Some(quote @ ('\'' | '"')) = cmd.chars().next() {
         cmd[1..].split_once(quote)?

@@ -163,6 +163,8 @@ pub struct GainReport {
     pub antigravity_dual_layer: AgyDualLayerReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery: Option<Discovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<olem_cli::statistics::ToolUsage>>,
 }
 
 pub async fn run_gain(opts: &GainOptions, extra: Vec<PathBuf>) -> Result<GainReport> {
@@ -292,6 +294,7 @@ impl GainReport {
             discovery,
             worktree_root: None,
             overview: None,
+            tools: None,
             measured: Vec::new(),
             missing: Vec::new(),
             antigravity_dual_layer: AgyDualLayerReport::default(),
@@ -398,6 +401,7 @@ impl GainReport {
 
         if let Some(report) = discovery {
             report.finish();
+            self.tools = Some(discover::tools(&report.hosts, Some(&self.local_olem))?);
         }
         self.antigravity_dual_layer = agy_report;
         Ok(())

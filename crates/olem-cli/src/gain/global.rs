@@ -23,6 +23,8 @@ struct ProjectUsage {
     net_saved_tokens: Option<i128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<BTreeMap<String, Coverage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<olem_cli::statistics::ToolUsage>>,
 }
 
 impl Overview {
@@ -79,6 +81,7 @@ pub async fn run_global_gain(opts: &GainOptions, projects: Projects) -> Result<G
             local_olem: None,
             net_saved_tokens: None,
             coverage: None,
+            tools: None,
         });
     }
     // One read-only handle per shared DB. Retain the single-project event limit
@@ -138,6 +141,7 @@ pub async fn run_global_gain(opts: &GainOptions, projects: Projects) -> Result<G
     result?;
     if let Some(scan) = &mut report.discovery {
         for (row, hosts) in rows.iter_mut().zip(scan.by_project.drain(..)) {
+            row.tools = Some(super::discover::tools(&hosts, row.local_olem.as_ref())?);
             row.coverage = Some(hosts);
         }
     }

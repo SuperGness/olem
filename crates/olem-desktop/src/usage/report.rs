@@ -119,73 +119,21 @@ impl Snapshot {
         totals: &Totals,
         observed: usize,
     ) -> Result<Vec<ToolUsage>> {
-        let mut calls: BTreeMap<String, BTreeMap<String, usize>> = olem_cli::statistics::MCP_TOOLS
-            .into_iter()
-            .map(|name| (name.to_owned(), BTreeMap::new()))
-            .collect();
-        let mut classified = 0;
-        for (host, data) in &self.hosts {
-            for (_, counts) in data.tool_calls.range(period.days()) {
-                for (tool, n) in counts {
-                    *calls
-                        .entry(tool.clone())
-                        .or_default()
-                        .entry(host.clone())
-                        .or_default() += n;
-                    classified += n;
-                }
-            }
-        }
-        // 旧历史可能只保留按宿主的次数。只在无法重读原会话时单列。
-        if observed > classified {
-            calls.entry("unknown".into()).or_default();
-        }
-        let mut savings = BTreeMap::<String, BTreeMap<String, ToolTelemetryTotals>>::new();
-        if let Some(local) = &totals.local {
-            for (name, values) in &local.by_tool {
-                let tool = match name.as_str() {
-                    olem_store::SPILL_READ_TOOL => "olem_explore".to_owned(),
-                    "explore" | "verify" | "apply" | "impact" | "exec" | "code_mode" => {
-                        format!("olem_{name}")
-                    }
-                    _ => name.clone(),
-                };
-                calls.entry(tool.clone()).or_default();
-                savings
-                    .entry(tool)
-                    .or_default()
-                    .insert(name.clone(), values.clone());
-            }
-        }
-        let mut tools = Vec::new();
-        for (name, by_host) in calls {
-            let bytes = savings
-                .remove(&name)
-                .map(|group| local_totals(group, None).map(|v| v.net_saved_bytes))
-                .transpose()?;
-            let count = if name == "unknown" {
-                Some(observed - classified)
-            } else if !by_host.is_empty()
-                || (observed == classified && totals.calls_coverage == Coverage::Complete)
-            {
-                Some(by_host.values().sum())
-            } else {
-                None
-            };
-            tools.push(ToolUsage {
-                name,
-                calls: count,
-                net_saved_bytes: bytes,
-                net_saved_tokens: bytes.map(net_saved_tokens),
-                by_host,
-            });
-        }
-        tools.sort_by(|a, b| {
-            b.calls
-                .cmp(&a.calls)
-                .then_with(|| b.net_saved_tokens.cmp(&a.net_saved_tokens))
+        let counts = self.hosts.iter().flat_map(|(host, data)| {
+            data.tool_calls
+                .range(period.days())
+                .flat_map(move |(_, tools)| {
+                    tools
+                        .iter()
+                        .map(move |(tool, &n)| (host.as_str(), tool.as_str(), n))
+                })
         });
-        Ok(tools)
+        olem_cli::statistics::tool_usage(
+            counts,
+            observed,
+            totals.calls_coverage == Coverage::Complete,
+            totals.local.as_ref(),
+        )
     }
 
     fn series(

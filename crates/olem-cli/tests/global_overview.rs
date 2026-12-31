@@ -193,6 +193,17 @@ async fn global_gain_sums_each_worktree_once_and_scans_a_multi_project_session_o
         row(&cached, &linked)["coverage"]["pi"]["direct_olem_calls"],
         1
     );
+    assert_eq!(cached["tools"], report["tools"]);
+    assert_eq!(cached["tools"][0]["name"], "olem_explore");
+    assert_eq!(cached["tools"][0]["net_saved_bytes"], 6);
+    assert_eq!(cached["tools"][0]["by_host"], json!({"pi": 1}));
+    let linked_tools = &row(&cached, &linked)["tools"];
+    assert_eq!(linked_tools[0]["name"], "olem_verify");
+    assert_eq!(linked_tools[0]["calls"], 1);
+    assert!(linked_tools[0]["net_saved_tokens"].is_null());
+    assert_eq!(linked_tools[1]["name"], "olem_explore");
+    assert_eq!(linked_tools[1]["calls"], 0);
+    assert_eq!(linked_tools[1]["net_saved_bytes"], 1);
     let parent_only = global(home, "gain", &[&root]);
     assert_eq!(
         parent_only["discovery"]["hosts"]["pi"]["cached_session_files"],

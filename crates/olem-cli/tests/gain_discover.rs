@@ -129,6 +129,26 @@ async fn discovery_can_read_cached_sessions_without_changing_provider_totals_or_
         2
     );
 
+    // 旧版只有直连总数，首次读取时补齐工具明细。
+    let store = olem_store::StoreHandle::open(repo.db_path()).unwrap();
+    let mut watermark = store.load_log_watermark(&key).await.unwrap().unwrap();
+    let mut old: Value = serde_json::from_str(&watermark.state_json).unwrap();
+    old["discovery_v4"]["counts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool_calls")
+        .unwrap();
+    watermark.state_json = old.to_string();
+    store.save_log_watermark(watermark).await.unwrap();
+    store.shutdown().await;
+    let rebuilt: Value = serde_json::from_str(&run(&["--discover", "--json"])).unwrap();
+    assert_eq!(
+        rebuilt["discovery"]["hosts"]["pi"]["cached_session_files"],
+        1
+    );
+    assert_eq!(rebuilt["tools"][0]["name"], "olem_verify");
+    assert_eq!(rebuilt["tools"][0]["by_host"], json!({"pi": 1}));
+
     // Pi 旧缓存已是 discovery_v4，但没有解析代理请求。保留另一份会话的缓存。
     let proxy = json!({"type":"message","message":{"role":"assistant","timestamp":now,"content":[
         {"type":"toolCall","id":"p1","name":"mcp","arguments":{"tool":"olem_impact","args":{"symbols":["not_for_metrics"]}}},

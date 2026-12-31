@@ -101,14 +101,7 @@ pub struct Issue {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct ToolUsage {
-    pub name: String,
-    pub calls: Option<usize>,
-    pub net_saved_tokens: Option<i128>,
-    pub net_saved_bytes: Option<i128>,
-    pub by_host: BTreeMap<String, usize>,
-}
+pub use olem_cli::statistics::ToolUsage;
 
 #[derive(Debug, Clone)]
 pub struct Report {
