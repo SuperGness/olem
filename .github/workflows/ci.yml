@@ -76,6 +76,19 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 -B scripts/test_magpie_release.py
 
+      - name: Verify MCP samples and release downloads against local fixtures
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          node --test scripts/test-bench-mcp.mjs
+          python3 -B scripts/test-release-https.py
+
+      - name: Test production source line counting
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/count-production-venv"
+          "$RUNNER_TEMP/count-production-venv/bin/python" -m pip install -r scripts/count-production-requirements.txt
+          "$RUNNER_TEMP/count-production-venv/bin/python" -B scripts/test_count_production.py
+
       - name: Offline concurrency and Pi benchmark smoke
         shell: bash
         run: |

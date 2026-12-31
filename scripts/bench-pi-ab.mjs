@@ -135,13 +135,40 @@ function readEvents(text) {
       }
     });
 }
-function checkIntegration(events, features) {
+// Query the selected binary once, outside the timed samples and their worktrees.
+async function advertisedOlemTools() {
+  const input = [
+    { id: 1, method: 'initialize', params: {
+      protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'pi-benchmark', version: '1' },
+    } },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/list', params: {} },
+  ].map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n') + '\n';
+  const result = await runProcess(
+    opts.olem, ['mcp', '--direct', '--global', '--host', 'pi', '--mode', 'full'],
+    runRoot, input, opts.timeoutMs,
+    { ...testCacheEnv(runRoot), PI_CODING_AGENT_DIR: join(runRoot, 'agent') },
+  );
+  if (!result.ok) throw new Error('Olem tools/list failed: ' + (result.stderr || result.error));
+  const reply = readEvents(result.stdout).find(message => message.id === 2);
+  const tools = reply?.result?.tools;
+  if (!Array.isArray(tools) || tools.some(tool => typeof tool?.name !== 'string' || !tool.name.startsWith('olem_')))
+    throw new Error('Invalid Olem tools/list response: ' + JSON.stringify(reply));
+  const names = new Set(tools.map(tool => tool.name));
+  const required = ['olem_explore', 'olem_apply', 'olem_verify', 'olem_impact', 'olem_code_mode'];
+  if (names.size !== tools.length || required.some(name => !names.has(name)))
+    throw new Error('Incomplete or duplicate Olem full-mode tools: ' + tools.map(tool => tool.name).join(', '));
+  return [...names].map(name => 'mcp__olem__' + name).sort();
+}
+
+let toolList;
+function checkIntegration(events, features, expected) {
   const messages = events.filter((e) => e.type === 'message_end').map((e) => e.message);
   const initial = messages.find((m) => m.role === 'system');
   if (!initial) return 'Missing Pi system message';
-  const tools = initial.toolsAdded.filter((tool) => tool.name.startsWith('mcp__olem__'));
-  if (tools.length !== (features.mcp ? 5 : 0))
-    return 'Unexpected number of Olem tools at startup: ' + tools.length;
+  const tools = initial.toolsAdded.map(tool => tool.name).filter(name => name.startsWith('mcp__olem__')).sort();
+  if (tools.length !== expected.length || tools.some((tool, i) => tool !== expected[i]))
+    return `Unexpected Olem tools at startup: expected [${expected}], received [${tools}]`;
   if (Boolean(initial.sections.olem) !== (features.rules !== 'off'))
     return 'Incorrect workflow rule injection';
   if (messages.some((m) => m.customType === 'olem-context') !== features.lifecycle)
@@ -290,6 +317,7 @@ async function prepareGroup(group, sample) {
   return { cwd, agentDir };
 }
 async function runSample(group, item, round) {
+  const expected = !opts.fixtureCmd && enabledGroup(group) ? await (toolList ??= advertisedOlemTools()) : [];
   const sample = mkdtempSync(join(runRoot, group + '-'));
   const { cwd, agentDir } = await prepareGroup(group, sample);
   const env = {
@@ -338,7 +366,7 @@ async function runSample(group, item, round) {
   const events = result.ok ? readEvents(result.stdout) : [];
   const output = extractOutput(events);
   const integrationError =
-    result.ok && !opts.fixtureCmd ? checkIntegration(events, request.features) : undefined;
+    result.ok && !opts.fixtureCmd ? checkIntegration(events, request.features, expected) : undefined;
   let accepted = result.ok && !integrationError && output !== undefined;
   const turns = assistantMessages(events).length;
   const calls = events.filter((v) => v.type === 'tool_execution_start').map((v) => v.toolName);
